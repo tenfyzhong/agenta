@@ -1,0 +1,372 @@
+// Package bus owns team state, ordered mailboxes and the dispatch outbox.
+// A team is a small scheduling aggregate. Bodies and historical deliveries
+// live in append-only tables, outside the bounded active scheduling state.
+package bus
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type object = map[string]any
+
+type Request struct {
+	Token, Root, Directory, Anchor, Method, RequestID string
+	Params                                            json.RawMessage
+}
+
+type Launch struct {
+	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
+	Index                                                                int
+}
+type Host interface {
+	Prepare(context.Context, Launch, []string) (string, string, error)
+	Start(context.Context, Launch) (string, error)
+	Verify(context.Context, string, string, string) (string, error)
+	Wake(context.Context, string, string, string) error
+}
+
+type Broker struct {
+	db      *sql.DB
+	host    Host
+	tick    sync.Mutex
+	mu      sync.Mutex
+	signal  chan struct{}
+	waiting map[string]string
+}
+
+type team struct {
+	ID, Root, Anchor string
+	Members          []*member
+	Tasks            []*task
+}
+type member struct {
+	ID, Parent, Provider, Role, Mode, Queue                  string
+	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
+	Online, Busy, Held, Starting                             bool
+	Index, Depth                                             int
+}
+type task struct {
+	ID, Key, Queue, Description, Owner, Worker, Mode, State, Reason string
+	Dependencies                                                    []string
+	Snapshot                                                        []version
+	Execution, Base, Message                                        string
+	Result                                                          version
+	Hold, Review                                                    bool
+	Priority                                                        int
+}
+type version struct {
+	Task    string `json:"task"`
+	Ref     string `json:"ref"`
+	Summary string `json:"summary"`
+	Commit  string `json:"commit,omitempty"`
+}
+type transaction struct {
+	*team
+	me    *member
+	db    *sql.Tx
+	host  Host
+	dirty bool
+}
+
+func id(prefix string) string {
+	var buf [12]byte
+	rand.Read(buf[:])
+	return prefix + hex.EncodeToString(buf[:])
+}
+func hash(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+
+func Open(path string, host Host) (*Broker, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = f.Close(); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`
+ PRAGMA busy_timeout=5000;
+ PRAGMA journal_mode=WAL;
+ PRAGMA foreign_keys=ON;
+ CREATE TABLE IF NOT EXISTS teams(id TEXT PRIMARY KEY,state BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS identities(key TEXT PRIMARY KEY,team TEXT NOT NULL,actor TEXT NOT NULL UNIQUE);
+ CREATE TABLE IF NOT EXISTS messages(
+ seq INTEGER PRIMARY KEY,id TEXT UNIQUE,team TEXT,sender TEXT,recipient TEXT,
+ thread TEXT,reply TEXT,task TEXT,execution TEXT,kind TEXT,body TEXT,
+ depth INTEGER,created INTEGER);
+ CREATE INDEX IF NOT EXISTS thread_messages ON messages(team,thread,seq);
+ CREATE INDEX IF NOT EXISTS task_messages ON messages(team,task,seq);
+ CREATE TABLE IF NOT EXISTS deliveries(
+ seq INTEGER PRIMARY KEY REFERENCES messages(seq),actor TEXT,state TEXT,changed INTEGER);
+ CREATE INDEX IF NOT EXISTS inbox ON deliveries(actor,state,seq);
+ CREATE TABLE IF NOT EXISTS receipts(actor TEXT,key TEXT,digest TEXT,result BLOB,PRIMARY KEY(actor,key));
+ CREATE TABLE IF NOT EXISTS results(ref TEXT PRIMARY KEY, team TEXT, task TEXT, execution TEXT, author TEXT, body TEXT, git_sha TEXT, created INTEGER);
+ CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,team TEXT,task TEXT,worker TEXT,snapshot BLOB,base TEXT,created INTEGER);
+ UPDATE deliveries SET state='uncertain' WHERE state='delivering';`)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	b := &Broker{db: db, host: host, signal: make(chan struct{})}
+	if err = b.recover(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return b, nil
+}
+func (b *Broker) Close() error { return b.db.Close() }
+func (b *Broker) notify() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	close(b.signal)
+	b.signal = make(chan struct{})
+}
+func (b *Broker) watch() <-chan struct{} { b.mu.Lock(); defer b.mu.Unlock(); return b.signal }
+
+func (t *team) member(key string) *member {
+	for _, m := range t.Members {
+		if m.ID == key {
+			return m
+		}
+	}
+	return nil
+}
+func (t *team) task(key string) *task {
+	for _, j := range t.Tasks {
+		if j.ID == key {
+			return j
+		}
+	}
+	return nil
+}
+
+func loadTeam(db *sql.Tx, key string) (*team, error) {
+	var data []byte
+	if err := db.QueryRow("SELECT state FROM teams WHERE id=?", key).Scan(&data); err != nil {
+		return nil, err
+	}
+	var t team
+	if err := json.Unmarshal(data, &t); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+func (tx *transaction) identify(r Request) error {
+	var key, teamID, actor string
+	if r.Token != "" {
+		key = "member:" + hash(r.Token)
+	} else if r.Root != "" && r.Directory != "" {
+		key = "root:" + hash(r.Root+"\x00"+r.Directory)
+	} else {
+		return errors.New("missing session identity")
+	}
+	err := tx.db.QueryRow("SELECT team,actor FROM identities WHERE key=?", key).Scan(&teamID, &actor)
+	if errors.Is(err, sql.ErrNoRows) && r.Token == "" {
+		tx.me = &member{ID: id("a"), Online: true, Dir: r.Directory}
+		tx.team = &team{ID: id("g"), Root: r.Directory, Anchor: r.Anchor, Members: []*member{tx.me}}
+		tx.dirty = true
+		_, err = tx.db.Exec("INSERT INTO identities VALUES(?,?,?)", key, tx.ID, tx.me.ID)
+		return err
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("unknown worker identity")
+	}
+	if err != nil {
+		return err
+	}
+	tx.team, err = loadTeam(tx.db, teamID)
+	if err != nil {
+		return err
+	}
+	tx.me = tx.member(actor)
+	if tx.me == nil {
+		return errors.New("unknown member")
+	}
+	return nil
+}
+func (tx *transaction) commit(b *Broker) error {
+	if tx.dirty {
+		raw, err := json.Marshal(tx.team)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.db.Exec("INSERT INTO teams VALUES(?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state", tx.ID, raw); err != nil {
+			return err
+		}
+	}
+	if err := tx.db.Commit(); err != nil {
+		return err
+	}
+	if tx.dirty {
+		b.notify()
+	}
+	return nil
+}
+func decode(raw json.RawMessage, v any) error {
+	if len(raw) == 0 {
+		raw = json.RawMessage("{}")
+	}
+	if len(bytes.TrimSpace(raw)) == 0 || bytes.TrimSpace(raw)[0] != '{' {
+		return errors.New("params must be an object")
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return errors.New("unexpected trailing input")
+	}
+	return nil
+}
+
+func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
+	if r.Method == "help" {
+		return help(r.Params)
+	}
+	var p receiveParams
+	if r.Method == "receive" {
+		if err := decode(r.Params, &p); err != nil {
+			return nil, err
+		}
+		if p.Wait < 0 || p.Wait > 30000 {
+			return nil, errors.New("wait_ms must be between 0 and 30000")
+		}
+	}
+	registered := false
+	until := time.Now().Add(time.Duration(p.Wait) * time.Millisecond)
+	for {
+		changed := b.watch()
+		v, empty, err := b.attempt(ctx, r, p)
+		if err != nil || !empty || p.Wait == 0 {
+			return v, err
+		}
+		if p.Reply != "" && !registered {
+			release, e := b.waitEdge(ctx, r, p.Reply)
+			if e != nil {
+				return nil, e
+			}
+			defer release()
+			registered = true
+		}
+		remaining := time.Until(until)
+		if remaining <= 0 {
+			return v, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(remaining):
+			return v, nil
+		case <-changed:
+		}
+	}
+}
+
+func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, bool, error) {
+	db, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = db.Rollback() }()
+	tx := &transaction{db: db, host: b.host}
+	if err := tx.identify(r); err != nil {
+		return nil, false, err
+	}
+	digest := hash(r.Method + "\x00" + string(r.Params))
+	if r.RequestID != "" {
+		var prev string
+		var result []byte
+		err = db.QueryRow("SELECT digest,result FROM receipts WHERE actor=? AND key=?", tx.me.ID, r.RequestID).Scan(&prev, &result)
+		if err == nil {
+			if prev != digest {
+				return nil, false, errors.New("request ID already used with different input")
+			}
+			return json.RawMessage(result), false, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, false, err
+		}
+	}
+	var v any
+	empty := false
+	switch r.Method {
+	case "delegate":
+		v, err = tx.delegate(r.Params)
+	case "send":
+		v, err = tx.send(r.Params)
+	case "receive":
+		v, empty, err = tx.receive(p)
+	case "read":
+		v, err = tx.read(r.Params)
+	case "publish", "pause", "resume", "retry", "cancel", "accept", "refresh", "integrate":
+		v, err = tx.control(ctx, r.Method, r.Params)
+	case "next", "event", "complete", "block", "fail", "hold", "release", "offline":
+		v, err = tx.worker(ctx, r.Method, r.Params)
+	default:
+		err = errors.New("unknown method. Call help for available operations")
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if r.RequestID != "" && tx.dirty && !empty {
+		result, e := json.Marshal(v)
+		if e != nil {
+			return nil, false, e
+		}
+		if _, e = db.Exec("INSERT INTO receipts VALUES(?,?,?,?)", tx.me.ID, r.RequestID, digest, result); e != nil {
+			return nil, false, e
+		}
+	}
+	return v, empty, tx.commit(b)
+}
+
+// Preparation does not start a process. A committed launch may already have
+// reached Rex, so keep its credential and never start a second copy on replay.
+func (b *Broker) recover() error {
+	ids, err := b.keys(context.Background())
+	if err != nil {
+		return err
+	}
+	for _, k := range ids {
+		if err = b.update(context.Background(), k, func(tx *transaction) error {
+			for _, a := range tx.Members {
+				if j := tx.task(a.Active); j != nil && j.State == "preparing" {
+					j.State = "waiting"
+					j.Worker = ""
+					j.Snapshot = nil
+					a.Active = ""
+					tx.dirty = true
+				}
+				if a.Starting {
+					a.Starting = false
+					if _, e := tx.emit(message{From: a.ID, To: a.Parent, Task: a.Active, Kind: "task.blocked", Text: "Launch outcome uncertain. Check the terminal before retrying."}); e != nil {
+						return e
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

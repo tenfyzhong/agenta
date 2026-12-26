@@ -1,0 +1,131 @@
+package extensions
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestInstalledOpenCodeReadsInlineMCPConfig(t *testing.T) {
+	if os.Getenv("AGENTA_TEST_NATIVE") == "" {
+		t.Skip("set AGENTA_TEST_NATIVE to exercise the installed OpenCode CLI")
+	}
+	opencode, err := exec.LookPath("opencode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	mock := filepath.Join(dir, "agenta")
+	t.Setenv("AGENTA_HOME", filepath.Join(dir, "agenta-data"))
+	t.Setenv("AGENTA_BIN", mock)
+	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
+	argv, err := Command("opencode", opencode, "Agenta delivery test. Read.", "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	defer cancel()
+	args := append(argv[1:4:4], "debug", "config", "--standalone")
+	cmd := exec.CommandContext(ctx, argv[0], args...)
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"HOME=" + dir, "PATH=" + os.Getenv("PATH"),
+		"XDG_CONFIG_HOME=" + filepath.Join(dir, "config"),
+		"XDG_DATA_HOME=" + filepath.Join(dir, "data"),
+		"XDG_CACHE_HOME=" + filepath.Join(dir, "cache"),
+		"XDG_STATE_HOME=" + filepath.Join(dir, "state"),
+		"OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_AUTOUPDATE=true",
+	}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("OpenCode MCP discovery: %v\n%s", err, output)
+	}
+	if !json.Valid(output) || !strings.Contains(string(output), mock) || !strings.Contains(string(output), `"agenta"`) {
+		t.Fatalf("OpenCode did not resolve the inline Agenta MCP configuration\n%s", output)
+	}
+}
+
+func TestInteractiveCommands(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "state with spaces")
+	t.Setenv("AGENTA_HOME", home)
+	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
+	prompt := "Agenta delivery example42. Read the task."
+
+	for _, provider := range []string{"pi", "omp", "opencode"} {
+		t.Run(provider, func(t *testing.T) {
+			binary := "/example/bin/" + provider
+			argv, err := Command(provider, binary, prompt, "write")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(argv) < 3 || argv[len(argv)-1] != prompt {
+				t.Fatalf("expected the prompt passed as one argument, got %q", argv)
+			}
+			if provider == "opencode" {
+				if argv[0] != "/usr/bin/env" || argv[3] != binary || argv[4] != "--standalone" {
+					t.Fatalf("expected a process-local config and standalone OpenCode, got %q", argv)
+				}
+				config, ok := strings.CutPrefix(argv[1], "OPENCODE_CLI_CONFIG_CONTENT=")
+				if !ok || !json.Valid([]byte(config)) {
+					t.Fatalf("expected JSON for OpenCode CLI plugins, got %q", argv[1])
+				}
+			} else {
+				flag := "-e"
+				if provider == "omp" {
+					flag = "--trusted-extension"
+				}
+				if argv[0] != binary || argv[1] != flag {
+					t.Fatalf("expected native CLI extension flag, got %q", argv)
+				}
+				if info, err := os.Stat(argv[2]); err != nil || info.Mode().Perm() != 0600 {
+					t.Fatalf("expected a private script, info %v, error %v", info, err)
+				}
+			}
+		})
+	}
+}
+
+func TestReadModeRestrictsNativeTools(t *testing.T) {
+	t.Setenv("AGENTA_HOME", t.TempDir())
+	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
+	for _, provider := range []string{"pi", "omp", "opencode"} {
+		argv, err := Command(provider, provider, "Agenta delivery task1. Read.", "read")
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := strings.Join(argv, " ")
+		for _, flag := range []string{"--auto", "--auto-approve", "yolo"} {
+			if strings.Contains(args, flag) {
+				t.Errorf("%s passed an approval override in %q", provider, args)
+			}
+		}
+		if provider == "opencode" && !strings.Contains(args, `"effect":"deny"`) {
+			t.Errorf("missing OpenCode read profile in %q", args)
+		}
+		if provider != "opencode" && !strings.Contains(args, "--tools") {
+			t.Errorf("missing %s tool allowlist in %q", provider, args)
+		}
+	}
+}
+
+func TestCommandRejectsInvalidInput(t *testing.T) {
+	t.Setenv("AGENTA_HOME", t.TempDir())
+	for _, test := range []struct{ provider, binary, prompt string }{
+		{"unknown", "/bin/example", "Agenta delivery 42."},
+		{"pi", "", "Agenta delivery 42."},
+		{"omp", "/bin/example", ""},
+		{"opencode", "/bin/example", "--dangerous"},
+	} {
+		if argv, err := Command(test.provider, test.binary, test.prompt, "write"); err == nil {
+			t.Errorf("Command(%q, %q, %q) succeeded with %q", test.provider, test.binary, test.prompt, argv)
+		}
+	}
+}

@@ -1,0 +1,130 @@
+import { randomUUID } from 'node:crypto';
+import { deliveryID, lifecycleReport, publicReply, run, visibleText } from './process.mjs';
+
+const kind = Symbol.for('TypeBox.Kind');
+const optional = Symbol.for('TypeBox.Optional');
+const paramsSchema = {
+    [kind]: 'Object',
+    type: 'object',
+    properties: {
+        method: { [kind]: 'String', type: 'string', minLength: 1 },
+        params: {
+            [kind]: 'Object',
+            [optional]: 'Optional',
+            type: 'object',
+            properties: {},
+            additionalProperties: true,
+        },
+    },
+    required: ['method'],
+    additionalProperties: false,
+};
+
+export function attach(api, provider, invoke = run, { polling = !!process.env.AGENTA_TOKEN } = {}) {
+    let context;
+    let session;
+    let active;
+    let last;
+    let offered;
+    let submitted;
+    let waiting = false;
+    let stopped = false;
+    let timer;
+    const notify = (error) => context?.ui?.notify?.(error.message, 'warning');
+    const report = lifecycleReport(invoke, notify);
+
+    function ready() {
+        return !stopped && last && !active && !submitted
+            && context?.isIdle?.() === true
+            && context.hasPendingMessages?.() === false
+            && context.ui?.getEditorText?.() === '';
+    }
+
+    async function poll() {
+        if (waiting) return;
+        waiting = true;
+        try {
+            if (!ready()) return;
+            if (!offered) {
+                const next = await invoke(['call', 'next'], {});
+                if (deliveryID(next?.prompt)) offered = next.prompt;
+            }
+            if (!offered || !ready()) return;
+            submitted = deliveryID(offered);
+            const prompt = offered;
+            offered = undefined;
+            // Recheck the same idle, empty editor after claiming the delivery.
+            // The native host submits the prompt through its ordinary turn path.
+            await api.sendUserMessage(prompt);
+        } catch (error) {
+            // No automatic resend after an uncertain submission.
+            notify(error);
+        } finally {
+            waiting = false;
+        }
+    }
+
+    api.on('session_start', (_event, current) => {
+        context = current;
+        session = current.sessionManager.getSessionId();
+        if (polling) {
+            clearInterval(timer);
+            timer = setInterval(() => { void poll(); }, 1000);
+            timer.unref?.();
+        }
+    });
+    api.on('message_start', async ({ message }) => {
+        if (stopped || !session || message?.role !== 'user') return;
+        const text = visibleText(message.content);
+        const delivery = deliveryID(text);
+        if (active) {
+            if (active.delivery === delivery) return;
+            const previous = active;
+            active = undefined;
+            void report('interrupt', session, previous.turn);
+        }
+        if (!delivery) return;
+        if (delivery === submitted) submitted = undefined;
+        active = { delivery, turn: randomUUID(), reply: '', aborted: false, failed: false };
+        await report('start', session, active.turn, text);
+    });
+    api.on('message_end', ({ message }) => {
+        if (!active || message?.role !== 'assistant') return;
+        active.aborted = message.stopReason === 'aborted';
+        active.failed = message.stopReason === 'error';
+        if (active.aborted || active.failed) active.reply = '';
+        const text = visibleText(message.content);
+        if (text) active.reply = publicReply(text);
+    });
+    api.on(provider === 'pi' ? 'agent_settled' : 'agent_end', async (event) => {
+        if (!active || (provider === 'omp' && (event.willContinue === true || event.isTerminal === false))) return;
+        last = active;
+        active = undefined;
+        const interrupted = event.aborted || last.aborted || last.failed;
+        await report(interrupted ? 'interrupt' : 'stop', session, last.turn, interrupted ? '' : last.reply);
+    });
+    api.on('session_shutdown', async () => {
+        stopped = true;
+        clearInterval(timer);
+        if (session && (active || last)) {
+            await report('exit', session, (active ?? last).turn);
+        }
+    });
+    api.registerCommand?.('agenta-inbox', {
+        description: 'Check for an Agenta message when the editor is idle and empty',
+        handler: poll,
+    });
+    api.registerTool({
+        name: 'agenta',
+        label: 'Agenta',
+        description: 'Exchange messages with local CLI agents. Use receive with {} to read the assigned task, or help with {} to discover methods.',
+        parameters: paramsSchema,
+        async execute(_id, { method, params = {} }, signal) {
+            if (!/^[a-z][a-z-]{0,31}$/.test(method)) throw new Error('Invalid Agenta method');
+            if (['event', 'offline', 'next'].includes(method)) throw new Error(`${method} is a reserved Agenta lifecycle method`);
+            const result = await invoke(['call', method], params, signal);
+            return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
+        },
+    });
+    return { poll };
+}

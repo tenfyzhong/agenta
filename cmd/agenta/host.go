@@ -1,0 +1,279 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/tenfyzhong/agenta/internal/adapter/extensions"
+	"github.com/tenfyzhong/agenta/internal/adapter/native"
+	"github.com/tenfyzhong/agenta/internal/adapter/rex"
+	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/transport"
+	"github.com/tenfyzhong/agenta/internal/workspace"
+)
+
+type host struct {
+	home, binary, socket string
+	launch               func(context.Context, rex.Launch) (string, error)
+}
+
+func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (string, string, error) {
+	dir, err := workspace.Prepare(ctx, l.Root, l.Team, l.Member, l.Mode)
+	if err != nil {
+		return "", "", err
+	}
+	if l.Mode == "read" {
+		if len(commits) == 0 {
+			baseline, err := workspace.ReadBaseline(ctx, dir)
+			return dir, baseline, err
+		}
+		head, err := workspace.Check(ctx, dir, l.Mode, commits)
+		if err != nil {
+			return "", "", err
+		}
+		baseline, err := workspace.ReadBaseline(ctx, dir)
+		if err != nil {
+			return "", "", err
+		}
+		current, err := workspace.Check(ctx, dir, l.Mode, nil)
+		if err != nil {
+			return "", "", err
+		}
+		if current != head {
+			return "", "", errors.New("checkout changed while preparing the read task")
+		}
+		return dir, baseline, nil
+	}
+	base, err := workspace.Check(ctx, dir, l.Mode, commits)
+	return dir, base, err
+}
+func (h host) Verify(ctx context.Context, dir, mode, base string) (string, error) {
+	if mode == "read" {
+		return "", workspace.VerifyRead(ctx, dir, base)
+	}
+	return workspace.Verify(ctx, dir, mode, base)
+}
+func (h host) Wake(ctx context.Context, provider, session, prompt string) error {
+	bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return native.Wake(bounded, provider, session, prompt)
+}
+func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
+
+type ticketData struct {
+	Provider, Executable, Mode, Token, Prompt, Socket, Dir string
+}
+
+// Transfer a credential once through a private file. Neither the terminal
+// command nor the provider's prompt contains a token or the task body.
+func (h host) Start(ctx context.Context, l bus.Launch) (string, error) {
+	program, err := exec.LookPath(l.Provider)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(program) {
+		return "", errors.New("provider executable must have an absolute path")
+	}
+	data, err := json.Marshal(ticketData{l.Provider, program, l.Mode, l.Token, l.Prompt, h.socket, l.Dir})
+	if err != nil {
+		return "", err
+	}
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	key := hex.EncodeToString(nonce[:])
+	path := filepath.Join(h.home, "ticket-"+key)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", err
+	}
+	_, err = f.Write(data)
+	closeErr := f.Close()
+	if err = errors.Join(err, closeErr); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	args := []string{"/usr/bin/env", "AGENTA_HOME=" + h.home, h.binary, "worker", key}
+	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	block, err := h.launch(bounded, rex.Launch{Team: l.Team, Member: l.Member, Dir: l.Dir, Anchor: l.Anchor, Index: l.Index, Argv: args})
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return block, err
+}
+
+func claim(home, key string) (ticketData, error) {
+	var t ticketData
+	if _, e := hex.DecodeString(key); len(key) != 32 || e != nil {
+		return t, errors.New("invalid launch ticket")
+	}
+	path := filepath.Join(home, "ticket-"+key)
+	f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if e != nil {
+		return t, e
+	}
+	defer func() { _ = f.Close() }()
+	if err := os.Remove(path); err != nil {
+		return t, err
+	}
+	info, e := f.Stat()
+	if e != nil {
+		return t, e
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || time.Since(info.ModTime()) > time.Minute {
+		return t, errors.New("expired or insecure launch ticket")
+	}
+	e = json.NewDecoder(f).Decode(&t)
+	return t, e
+}
+func runWorker(ctx context.Context, home, key string) error {
+	t, err := claim(home, key)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = transport.Call(c, t.Socket, transport.Request{Token: t.Token, Method: "offline"})
+	}()
+	binary, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	for k, v := range map[string]string{"AGENTA_TOKEN": t.Token, "AGENTA_HOME": home, "AGENTA_BIN": binary} {
+		if err = os.Setenv(k, v); err != nil {
+			return err
+		}
+	}
+	for _, k := range []string{"AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE"} {
+		if err := os.Unsetenv(k); err != nil {
+			return err
+		}
+	}
+	cmd, err := workerCommand(t, binary)
+	if err != nil {
+		return err
+	}
+	cmd.Dir = t.Dir
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func workerCommand(t ticketData, binary string) (*exec.Cmd, error) {
+	var args []string
+	var err error
+	switch t.Provider {
+	case "pi", "omp", "opencode":
+		args, err = extensions.Command(t.Provider, t.Executable, t.Prompt, t.Mode)
+	default:
+		args, err = native.Command(t.Provider, binary, t.Prompt, t.Mode)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var env []string
+	if t.Provider == "opencode" {
+		// Do not expose inherited JSON configuration in terminal process arguments.
+		if len(args) < 4 || args[3] != t.Executable {
+			return nil, errors.New("invalid OpenCode command")
+		}
+		env = append(os.Environ(), args[1:3]...)
+		args = args[3:]
+	}
+	cmd := exec.Command(t.Executable, args[1:]...)
+	cmd.Env = env
+	return cmd, nil
+}
+
+func hook(ctx context.Context, provider string, send func(string, json.RawMessage) error) error {
+	if os.Getenv("AGENTA_TOKEN") == "" {
+		return nil
+	}
+	err := relay(provider, os.Stdin, send)
+	if err == nil {
+		fmt.Println("{}")
+	}
+	return err
+}
+func relay(provider string, input io.Reader, send func(string, json.RawMessage) error) error {
+	var ev native.Event
+	var err error
+	if provider == "event" {
+		err = json.NewDecoder(io.LimitReader(input, 2<<20)).Decode(&ev)
+	} else {
+		ev, err = native.Decode(provider, input)
+	}
+	if err != nil {
+		return err
+	}
+	if ev.Kind == "ignore" {
+		return nil
+	}
+	// No manual input, private transcript or unrelated hook fields are persisted.
+	if ev.Kind == "start" && !strings.HasPrefix(ev.Text, "Agenta delivery ") {
+		ev.Text = ""
+	}
+	raw, err := json.Marshal(map[string]string{"kind": ev.Kind, "session": ev.Session, "turn": ev.Turn, "text": ev.Text})
+	if err != nil {
+		return err
+	}
+	return send("event", raw)
+}
+func serve(ctx context.Context, home, socket string) error {
+	// Lock before opening SQLite so concurrent auto-starters never run recovery.
+	f, err := os.OpenFile(filepath.Join(home, "service.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("service already running: %w", err)
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	engine, err := bus.Open(filepath.Join(home, "bus.sqlite"), host{home: home, binary: binary, socket: socket, launch: rex.Start})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = engine.Close() }()
+	stopToken, err := publishStopCredential(home)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(filepath.Join(home, stopTokenName)) }()
+	ctx, cancel := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		engine.Run(ctx, func(err error) {
+			if ctx.Err() == nil {
+				log.Printf("scheduler: %v", err)
+			}
+		})
+	}()
+	err = transport.Serve(ctx, socket, func(ctx context.Context, q transport.Request) (any, error) {
+		if q.Method == stopMethod {
+			return authorizeStop(q.Token, stopToken, cancel)
+		}
+		return engine.Handle(ctx, bus.Request{Token: q.Token, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, Method: q.Method, RequestID: q.RequestID, Params: q.Params})
+	})
+	cancel()
+	<-stopped
+	return err
+}

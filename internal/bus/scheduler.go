@@ -1,0 +1,422 @@
+package bus
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+type spec struct {
+	Key, Task string
+	Depends   []string `json:"depends_on"`
+	Priority  int
+}
+
+func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
+	var p struct {
+		Agent, Task, Mode, Role, Queue string
+		Count                          int
+		Review                         bool
+		Tasks                          []spec
+	}
+	if e := decode(raw, &p); e != nil {
+		return nil, e
+	}
+	if tx.me.Depth >= 2 {
+		return nil, errors.New("delegation depth exceeded")
+	}
+	var workers []string
+	if p.Queue != "" {
+		for _, a := range tx.Members {
+			if a.Parent == tx.me.ID && a.Queue == p.Queue {
+				if p.Mode != "" && p.Mode != a.Mode || p.Agent != "" && p.Agent != a.Provider {
+					return nil, errors.New("queue settings do not match")
+				}
+				workers = append(workers, a.ID)
+				p.Mode = a.Mode
+			}
+		}
+		if len(workers) == 0 || p.Count != 0 {
+			return nil, errors.New("specify an existing owned queue without count")
+		}
+	} else {
+		switch p.Agent {
+		case "codex", "agy", "claude", "pi", "omp", "opencode":
+		default:
+			return nil, errors.New("choose agent codex, agy, claude, pi, omp or opencode")
+		}
+		if p.Count == 0 {
+			p.Count = 1
+		}
+		if p.Mode == "" {
+			p.Mode = "read"
+		}
+		if p.Mode == "write" && tx.me.Mode == "read" {
+			return nil, errors.New("read-only workers cannot delegate writes")
+		}
+		if p.Mode != "read" && p.Mode != "write" {
+			return nil, errors.New("mode must be read or write")
+		}
+		if p.Count < 1 || p.Count > 6 || tx.capacityUsed()+p.Count > 6 {
+			return nil, errors.New("team limit is six workers. Reuse a queue")
+		}
+		p.Queue = id("q")
+		for i := 0; i < p.Count; i++ {
+			a := &member{ID: id("a"), Provider: p.Agent, Role: p.Role, Parent: tx.me.ID, Depth: tx.me.Depth + 1, Queue: p.Queue, Mode: p.Mode, Index: len(tx.Members) - 1}
+			workers = append(workers, a.ID)
+			tx.Members = append(tx.Members, a)
+		}
+	}
+	if p.Task != "" {
+		if len(p.Tasks) != 0 {
+			return nil, errors.New("specify task or tasks, not both")
+		}
+		p.Tasks = []spec{{Task: p.Task, Key: "task"}}
+	}
+	if len(p.Tasks) == 0 || len(p.Tasks) > 128 {
+		return nil, errors.New("provide a task or 1 to 128 tasks")
+	}
+	keys := map[string]string{}
+	for _, s := range p.Tasks {
+		if s.Key == "" || keys[s.Key] != "" || strings.TrimSpace(s.Task) == "" || len(s.Task) > 65536 {
+			return nil, errors.New("each task needs a unique key and nonempty task (up to 65536 bytes)")
+		}
+		keys[s.Key] = id("t")
+	}
+	for _, s := range p.Tasks {
+		j := &task{ID: keys[s.Key], Key: s.Key, Description: s.Task, Queue: p.Queue, Mode: p.Mode, Owner: tx.me.ID, State: "waiting", Priority: s.Priority, Review: p.Review}
+		for _, d := range s.Depends {
+			target := keys[d]
+			if target == "" && tx.task(d) != nil {
+				target = d
+			}
+			if target == "" {
+				return nil, fmt.Errorf("unknown dependency %q", d)
+			}
+			j.Dependencies = append(j.Dependencies, target)
+		}
+		tx.Tasks = append(tx.Tasks, j)
+	}
+	if tx.capacityUsed() > 6 {
+		return nil, errors.New("queue would exceed the six-worker team limit")
+	}
+	seen := map[string]int{}
+	var visit func(string) bool
+	visit = func(k string) bool {
+		if seen[k] != 0 {
+			return seen[k] == 2
+		}
+		seen[k] = 1
+		for _, dep := range tx.task(k).Dependencies {
+			if !visit(dep) {
+				return false
+			}
+		}
+		seen[k] = 2
+		return true
+	}
+	for _, k := range keys {
+		if !visit(k) {
+			return nil, errors.New("cyclic dependencies")
+		}
+	}
+	tx.dirty = true
+	if len(keys) == 1 && len(workers) == 1 {
+		return object{"task": keys[p.Tasks[0].Key], "agent": workers[0], "queue": p.Queue, "status": "queued"}, nil
+	}
+	return object{"agents": workers, "queue": p.Queue, "tasks": keys, "status": "queued"}, nil
+}
+func (t *team) inputs(j *task) ([]version, bool) {
+	var versions []version
+	for _, k := range j.Dependencies {
+		dep := t.task(k)
+		if dep == nil || dep.State != "done" || dep.Hold {
+			return nil, false
+		}
+		versions = append(versions, dep.Result)
+	}
+	return versions, true
+}
+func commits(v []version) []string {
+	var ids []string
+	for _, in := range v {
+		if in.Commit != "" {
+			ids = append(ids, in.Commit)
+		}
+	}
+	return ids
+}
+
+func (b *Broker) update(ctx context.Context, key string, fn func(*transaction) error) error {
+	db, e := b.db.BeginTx(ctx, nil)
+	if e != nil {
+		return e
+	}
+	defer func() { _ = db.Rollback() }()
+	t, e := loadTeam(db, key)
+	if e != nil {
+		return e
+	}
+	tx := &transaction{team: t, db: db, host: b.host}
+	if e = fn(tx); e != nil {
+		return e
+	}
+	return tx.commit(b)
+}
+
+// Count only online workers and workers reserved by a live queue.
+func (t *team) capacityUsed() int {
+	queues := map[string]bool{}
+	for _, j := range t.Tasks {
+		switch j.State {
+		case "waiting", "paused", "preparing", "assigned", "running":
+			queues[j.Queue] = true
+		}
+	}
+	n := 0
+	for _, a := range t.Members {
+		if a.Parent != "" && (a.Online || queues[a.Queue]) {
+			n++
+		}
+	}
+	return n
+}
+func (t *team) nextTask() (*task, *member) {
+	var pick *task
+	var worker *member
+	live := 0
+	for _, a := range t.Members {
+		if a.Online && a.Parent != "" {
+			live++
+		}
+	}
+	for _, j := range t.Tasks {
+		if j.State != "waiting" || j.Hold || pick != nil && j.Priority <= pick.Priority {
+			continue
+		}
+		if _, ok := t.inputs(j); !ok {
+			continue
+		}
+		for _, a := range t.Members {
+			if a.Queue == j.Queue && (a.Online || live < 6) && a.Active == "" && !a.Busy && !a.Held && !a.Starting && a.Current == "" {
+				pick = j
+				worker = a
+				break
+			}
+		}
+	}
+	return pick, worker
+}
+
+// Tick reserves work inside SQLite, but never holds a transaction while
+// creating a checkout or waiting for the terminal server.
+func (b *Broker) Tick(ctx context.Context) error {
+	b.tick.Lock()
+	defer b.tick.Unlock()
+	keys, e := b.keys(ctx)
+	if e != nil {
+		return e
+	}
+	for _, k := range keys {
+		for i := 0; i < 6; i++ {
+			var l Launch
+			var run string
+			var deps []string
+			e = b.update(ctx, k, func(tx *transaction) error {
+				j, a := tx.nextTask()
+				if j == nil {
+					return nil
+				}
+				if !a.Online {
+					a.Index = 0
+					for _, m := range tx.Members {
+						if m.Online && m.Block != "" {
+							a.Index++
+						}
+					}
+				}
+				run = id("x")
+				j.State = "preparing"
+				j.Execution = run
+				j.Worker = a.ID
+				a.Active = j.ID
+				j.Snapshot, _ = tx.inputs(j)
+				deps = commits(j.Snapshot)
+				l = Launch{Team: k, Member: a.ID, Provider: a.Provider, Mode: a.Mode, Task: j.ID, Root: tx.Root, Anchor: tx.Anchor, Index: a.Index}
+				tx.dirty = true
+				return nil
+			})
+			if e != nil {
+				return e
+			}
+			if l.Task == "" {
+				break
+			}
+			dir, head, prepErr := b.host.Prepare(ctx, l, deps)
+			e = b.update(ctx, k, func(tx *transaction) error {
+				j, a := tx.task(l.Task), tx.member(l.Member)
+				if j.Execution != run || j.State != "preparing" {
+					return nil
+				}
+				if now, ok := tx.inputs(j); !ok || !slices.Equal(now, j.Snapshot) {
+					j.State = "waiting"
+					j.Worker = ""
+					j.Snapshot = nil
+					j.Hold = false
+					a.Active = ""
+					tx.dirty = true
+					return nil
+				}
+				if prepErr != nil {
+					return tx.failTask(j, a, "blocked", prepErr.Error())
+				}
+				if j.Hold || a.Held || a.Busy || a.Current != "" {
+					j.State = "waiting"
+					a.Active = ""
+					tx.dirty = true
+					return nil
+				}
+				j.State = "assigned"
+				j.Base = head
+				a.Dir = dir
+				l.Dir = dir
+				snapshot, err := json.Marshal(j.Snapshot)
+				if err != nil {
+					return err
+				}
+				if _, err = tx.db.Exec("INSERT INTO runs VALUES(?,?,?,?,?,?,unixepoch())", run, k, j.ID, a.ID, snapshot, head); err != nil {
+					return err
+				}
+				msg, err := tx.emit(message{Kind: "task.assign", Task: j.ID, Execution: run, From: j.Owner, To: a.ID, Text: j.Description})
+				if err != nil {
+					return err
+				}
+				j.Message = msg.ID
+				if a.Online {
+					return nil
+				}
+				a.Starting = true
+				a.Online = true
+				a.Current = msg.ID
+				l.Token = id("credential") + id("")
+				l.Prompt = prompt(msg)
+				if _, err = tx.db.Exec("INSERT OR REPLACE INTO identities VALUES(?,?,?)", "member:"+hash(l.Token), k, a.ID); err != nil {
+					return err
+				}
+				return tx.setState(msg.ID, "delivering")
+			})
+			if e != nil {
+				return e
+			}
+			if l.Token == "" {
+				continue
+			}
+			block, startErr := b.host.Start(ctx, l)
+			if e = b.update(ctx, k, func(tx *transaction) error {
+				a := tx.member(l.Member)
+				a.Starting = false
+				tx.dirty = true
+				if startErr != nil {
+					a.Online = false
+					a.Current = ""
+					if a.Active != l.Task {
+						return nil
+					}
+					return tx.failTask(tx.task(l.Task), a, "blocked", startErr.Error())
+				}
+				a.Block = block
+				tx.Anchor = block
+				return nil
+			}); e != nil {
+				return e
+			}
+		}
+		if e = b.wake(ctx, k); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func prompt(m message) string {
+	instructions := "Agenta delivery " + m.ID + ". Call the agenta tool with method receive (CLI: agenta call receive). For truncated text use read with ref and view full, following each cursor."
+	if m.Kind == "task.assign" {
+		instructions += " Respect read mode. For write tasks make one signed-off commit after verification. Report evidence. If hooks are unavailable use method complete with text."
+	}
+	return instructions
+}
+
+func (b *Broker) wake(ctx context.Context, k string) error {
+	var pending []struct {
+		a member
+		m message
+	}
+	err := b.update(ctx, k, func(tx *transaction) error {
+		for _, a := range tx.Members {
+			if a.Provider != "codex" || a.Session == "" {
+				continue
+			}
+			m, e := tx.pending(a)
+			if errors.Is(e, sql.ErrNoRows) {
+				continue
+			}
+			if e != nil {
+				return e
+			}
+			if e = tx.setState(m.ID, "delivering"); e != nil {
+				return e
+			}
+			a.Current = m.ID
+			pending = append(pending, struct {
+				a member
+				m message
+			}{*a, m})
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, w := range pending {
+		if err = b.host.Wake(ctx, w.a.Provider, w.a.Session, prompt(w.m)); err != nil {
+			if e := b.update(ctx, k, func(tx *transaction) error {
+				m, e := tx.message(w.m.ID)
+				if e != nil {
+					return e
+				}
+				if m.State != "delivering" {
+					return nil
+				}
+				return tx.setState(m.ID, "uncertain")
+			}); e != nil {
+				return e
+			}
+		}
+	}
+	return nil
+}
+
+func (b *Broker) Run(ctx context.Context, report func(error)) {
+	probe := time.NewTicker(15 * time.Second)
+	defer probe.Stop()
+	for ctx.Err() == nil {
+		ch := b.watch()
+		if err := b.Tick(ctx); err != nil {
+			report(err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ch:
+		case <-probe.C:
+			if err := b.Probe(ctx); err != nil && ctx.Err() == nil {
+				report(err)
+			}
+		}
+	}
+}

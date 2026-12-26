@@ -1,0 +1,191 @@
+// Package extensions prepares native agent commands and their bundled extensions.
+package extensions
+
+import (
+	"crypto/sha256"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+//go:embed files
+var assets embed.FS
+
+var bootstrap = regexp.MustCompile(`^Agenta delivery [A-Za-z0-9]+\.`)
+
+// Command returns the executable and arguments for a worker. The bootstrap must
+// contain the delivery ID and may include fixed instructions.
+func Command(provider, binary, prompt, mode string) ([]string, error) {
+	switch provider {
+	case "pi", "omp", "opencode":
+	default:
+		return nil, fmt.Errorf("unsupported agent extension %q", provider)
+	}
+	if strings.TrimSpace(binary) == "" || !bootstrap.MatchString(prompt) {
+		return nil, errors.New("agent executable and a valid Agenta bootstrap prompt are required")
+	}
+	if mode == "" {
+		mode = "read"
+	}
+	if mode != "read" && mode != "write" {
+		return nil, fmt.Errorf("unsupported agent access mode %q", mode)
+	}
+	dir, err := installAssets()
+	if err != nil {
+		return nil, err
+	}
+	switch provider {
+	case "pi":
+		argv := []string{binary, "-e", filepath.Join(dir, "pi.ts")}
+		if mode == "read" {
+			argv = append(argv, "--no-mcp", "--tools", "read,grep,find,ls,agenta")
+		}
+		return append(argv, prompt), nil
+	case "omp":
+		argv := []string{binary, "--trusted-extension", filepath.Join(dir, "omp.ts")}
+		if mode == "read" {
+			argv = append(argv, "--tools", "read,grep,glob,agenta")
+		}
+		return append(argv, prompt), nil
+	default:
+		return openCodeCommand(binary, prompt, mode, filepath.Join(dir, "opencode"))
+	}
+}
+
+func openCodeCommand(binary, prompt, mode, plugin string) ([]string, error) {
+	agenta := os.Getenv("AGENTA_BIN")
+	if agenta == "" {
+		var err error
+		agenta, err = os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("find Agenta executable for OpenCode: %w", err)
+		}
+	}
+	cli, err := mergeConfig("OPENCODE_CLI_CONFIG_CONTENT", "plugins", func(config map[string]any) error {
+		plugins, ok := config["plugins"].([]any)
+		if !ok && config["plugins"] != nil {
+			return errors.New("plugins must be an array")
+		}
+		config["plugins"] = append(plugins, map[string]any{"package": plugin})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	server, err := mergeConfig("OPENCODE_CONFIG_CONTENT", "mcp", func(config map[string]any) error {
+		mcp, ok := config["mcp"].(map[string]any)
+		if !ok {
+			if config["mcp"] != nil {
+				return errors.New("mcp must be an object")
+			}
+			mcp = make(map[string]any)
+			config["mcp"] = mcp
+		}
+		servers, ok := mcp["servers"].(map[string]any)
+		if !ok {
+			if mcp["servers"] != nil {
+				return errors.New("mcp.servers must be an object")
+			}
+			servers = make(map[string]any)
+			mcp["servers"] = servers
+		}
+		servers["agenta"] = map[string]any{"type": "local", "command": []string{agenta, "mcp"}, "codemode": false}
+		if mode != "read" {
+			return nil
+		}
+		rules, ok := config["permissions"].([]any)
+		if !ok && config["permissions"] != nil {
+			return errors.New("permissions must be an array")
+		}
+		for _, action := range []string{"edit", "shell", "subagent", "execute"} {
+			rules = append(rules, map[string]any{"action": action, "resource": "*", "effect": "deny"})
+		}
+		config["permissions"] = rules
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return []string{"/usr/bin/env", cli, server, binary, "--standalone", "--prompt", prompt}, nil
+}
+
+func mergeConfig(name, field string, update func(map[string]any) error) (string, error) {
+	config := make(map[string]any)
+	if content := os.Getenv(name); content != "" {
+		if err := json.Unmarshal([]byte(content), &config); err != nil || config == nil {
+			return "", fmt.Errorf("%s must contain a JSON object to add %s", name, field)
+		}
+	}
+	if err := update(config); err != nil {
+		return "", fmt.Errorf("%s: %w", name, err)
+	}
+	body, err := json.Marshal(config)
+	return name + "=" + string(body), err
+}
+
+func installAssets() (string, error) {
+	home := os.Getenv("AGENTA_HOME")
+	if home == "" {
+		directory, err := os.UserConfigDir()
+		if err != nil {
+			return "", err
+		}
+		home = filepath.Join(directory, "agenta")
+	}
+	var files []string
+	digest := sha256.New()
+	err := fs.WalkDir(assets, "files", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		body, err := assets.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		digest.Write([]byte(name + "\x00"))
+		digest.Write(body)
+		files = append(files, name)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	dir, err := filepath.Abs(filepath.Join(home, "extensions", fmt.Sprintf("%x", digest.Sum(nil)[:12])))
+	if err != nil {
+		return "", err
+	}
+	for _, name := range files {
+		body, err := assets.ReadFile(name)
+		if err != nil {
+			return "", err
+		}
+		path := filepath.Join(dir, strings.TrimPrefix(name, "files/"))
+		if err := writeAsset(path, body); err != nil {
+			return "", fmt.Errorf("install Agenta extension: %w", err)
+		}
+	}
+	return dir, nil
+}
+
+func writeAsset(path string, body []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dir, ".asset-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(file.Name()) }()
+	_, writeErr := file.Write(body)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}

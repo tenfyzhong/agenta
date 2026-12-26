@@ -1,0 +1,342 @@
+package bus
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+)
+
+type message struct {
+	Cursor    int64     `json:"cursor,omitempty"`
+	Mode      string    `json:"mode,omitempty"`
+	Seq       int64     `json:"seq"`
+	ID        string    `json:"id"`
+	From      string    `json:"from"`
+	To        string    `json:"to"`
+	Thread    string    `json:"thread"`
+	Reply     string    `json:"reply_to,omitempty"`
+	Task      string    `json:"task,omitempty"`
+	Execution string    `json:"execution,omitempty"`
+	Kind      string    `json:"type"`
+	Text      string    `json:"text"`
+	Depth     int       `json:"-"`
+	Created   int64     `json:"created"`
+	State     string    `json:"state"`
+	Context   []version `json:"context,omitempty"`
+	Ref       string    `json:"ref,omitempty"`
+}
+
+const selectMsg = `SELECT m.seq,m.id,m.sender,m.recipient,m.thread,m.reply,m.task,m.execution,m.kind,m.body,m.depth,m.created,d.state FROM messages m JOIN deliveries d USING(seq) WHERE m.team=? `
+
+func scan(row interface{ Scan(...any) error }) (message, error) {
+	var m message
+	err := row.Scan(&m.Seq, &m.ID, &m.From, &m.To, &m.Thread, &m.Reply, &m.Task, &m.Execution, &m.Kind, &m.Text, &m.Depth, &m.Created, &m.State)
+	return m, err
+}
+func (tx *transaction) message(mid string) (message, error) {
+	return scan(tx.db.QueryRow(selectMsg+"AND m.id=?", tx.ID, mid))
+}
+func (tx *transaction) emit(m message) (message, error) {
+	if tx.member(m.To) == nil {
+		return m, errors.New("unknown recipient")
+	}
+	if m.Thread == "" {
+		m.Thread = id("th")
+	}
+	if m.ID == "" {
+		m.ID = id("m")
+	}
+	m.State = "queued"
+	tx.dirty = true
+	res, err := tx.db.Exec(`INSERT INTO messages(id,team,sender,recipient,thread,reply,task,execution,kind,body,depth,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,unixepoch())`, m.ID, tx.ID, m.From, m.To, m.Thread, m.Reply, m.Task, m.Execution, m.Kind, m.Text, m.Depth)
+	if err != nil {
+		return m, err
+	}
+	m.Seq, err = res.LastInsertId()
+	if err != nil {
+		return m, err
+	}
+	_, err = tx.db.Exec("INSERT INTO deliveries VALUES(?,?,?,unixepoch())", m.Seq, m.To, m.State)
+	return m, err
+}
+func (tx *transaction) setState(mid, state string) error {
+	tx.dirty = true
+	_, err := tx.db.Exec("UPDATE deliveries SET state=?,changed=unixepoch() WHERE seq=(SELECT seq FROM messages WHERE team=? AND id=?)", state, tx.ID, mid)
+	return err
+}
+
+type outgoing struct {
+	To, Text, Task, Kind string
+	Reply                string `json:"reply_to"`
+}
+
+func (tx *transaction) send(raw json.RawMessage) (any, error) {
+	var p outgoing
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.Text) == "" || len(p.Text) > 65536 {
+		return nil, errors.New("text must contain 1 to 65536 bytes")
+	}
+	m := message{From: tx.me.ID, To: p.To, Task: p.Task, Text: p.Text}
+	if p.Reply != "" {
+		src, e := tx.message(p.Reply)
+		if e != nil || src.To != tx.me.ID || (!strings.HasPrefix(src.Kind, "message.") && src.Kind != "decision.request") {
+			return nil, errors.New("invalid reply target")
+		}
+		if p.To != "" && p.To != src.From {
+			return nil, errors.New("recipient does not match the original sender")
+		}
+		if src.Depth >= 8 {
+			return nil, errors.New("reply limit reached. Request a parent decision")
+		}
+		m.Kind = "message.reply"
+		if src.Kind == "decision.request" {
+			m.Kind = "decision.response"
+		}
+		m.Thread = src.Thread
+		m.To = src.From
+		m.Task = src.Task
+		m.Reply = src.ID
+		m.Depth = src.Depth + 1
+		if tx.me.Current == p.Reply {
+			tx.me.Current = ""
+		}
+		if err := tx.setState(src.ID, "acknowledged"); err != nil {
+			return nil, err
+		}
+	} else {
+		switch p.Kind {
+		case "", "question":
+			m.Kind = "message.question"
+		case "note":
+			m.Kind = "message.send"
+		case "decision":
+			m.Kind = "decision.request"
+			m.To = tx.me.Parent
+		default:
+			return nil, errors.New("kind must be question, note or decision")
+		}
+	}
+	if m.To == m.From || tx.member(m.To) == nil {
+		return nil, errors.New("choose another member of your team")
+	}
+	if m.Task != "" && tx.task(m.Task) == nil {
+		return nil, errors.New("unknown task")
+	}
+	msg, e := tx.emit(m)
+	return object{"id": msg.ID, "thread": msg.Thread, "status": "queued"}, e
+}
+
+type receiveParams struct {
+	Reply            string `json:"reply_to"`
+	Wait             int    `json:"wait_ms"`
+	Task, From, Type string
+	Limit            int
+	After            int64
+}
+
+func (tx *transaction) receive(p receiveParams) (any, bool, error) {
+	if p.Limit == 0 {
+		p.Limit = 10
+	}
+	if p.Limit < 1 || p.Limit > 50 || p.After < 0 {
+		return nil, false, errors.New("invalid limit or cursor")
+	}
+	q := selectMsg + "AND d.actor=? AND d.state IN ('queued','delivering','uncertain','delivered') AND m.seq>?"
+	args := []any{tx.ID, tx.me.ID, p.After}
+	for _, f := range []struct{ k, v string }{{"reply", p.Reply}, {"task", p.Task}, {"sender", p.From}, {"kind", p.Type}} {
+		if f.v != "" {
+			q += " AND m." + f.k + "=?"
+			args = append(args, f.v)
+		}
+	}
+	if tx.me.Active != "" {
+		q += " AND (m.kind!='task.assign' OR m.task=?)"
+		args = append(args, tx.me.Active)
+	}
+	if tx.me.Held {
+		q += " AND m.kind!='task.assign'"
+	}
+	rows, err := tx.db.Query(q+" ORDER BY m.seq LIMIT ?", append(args, p.Limit)...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	ms := []message{}
+	var cur int64
+	for rows.Next() {
+		m, e := scan(rows)
+		if e != nil {
+			return nil, false, e
+		}
+		ms = append(ms, m)
+		cur = m.Seq
+		if m.ID == tx.me.Current || m.Kind == "task.assign" {
+			break
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if e := rows.Close(); e != nil {
+		return nil, false, e
+	}
+	for i := range ms {
+		m := &ms[i]
+		if m.Kind == "task.assign" {
+			j := tx.task(m.Task)
+			if j == nil || j.Worker != tx.me.ID || j.Execution != m.Execution {
+				return nil, false, errors.New("assignment expired")
+			}
+			tx.me.Current = m.ID
+			j.State = "running"
+			m.Context = j.Snapshot
+			m.Mode = j.Mode
+		}
+		if m.Kind == "task.result" || m.Kind == "context.updated" {
+			m.Ref = m.Text
+			m.Text = ""
+			var body string
+			if e := tx.db.QueryRow("SELECT body FROM results WHERE team=? AND ref=?", tx.ID, m.Ref).Scan(&body); e != nil {
+				return nil, false, e
+			}
+			m.Text = short(body, 480)
+		}
+		if len([]rune(m.Text)) > 1000 {
+			m.Ref = m.ID
+			m.Text = short(m.Text, 1000)
+		}
+		if err = tx.setState(m.ID, "acknowledged"); err != nil {
+			return nil, false, err
+		}
+		m.State = "acknowledged"
+	}
+	if cur == 0 {
+		cur = p.After
+	}
+	return object{"events": ms, "cursor": cur}, len(ms) == 0, nil
+}
+
+func short(text string, n int) string {
+	r := []rune(text)
+	if len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return text
+}
+func (tx *transaction) read(raw json.RawMessage) (any, error) {
+	var p struct {
+		Ref, View string
+		After     int64
+	}
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	if p.After < 0 {
+		return nil, errors.New("invalid cursor")
+	}
+	if p.Ref == "team" || p.Ref == "self" {
+		out := object{"team": tx.ID, "self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current}
+		if p.Ref == "team" {
+			var members, tasks []object
+			for _, a := range tx.Members {
+				members = append(members, memberInfo(a))
+			}
+			for _, t := range tx.Tasks {
+				tasks = append(tasks, object{"id": t.ID, "key": t.Key, "state": t.State, "worker": t.Worker, "hold": t.Hold})
+			}
+			out["members"] = members
+			start := min(p.After, int64(len(tasks)))
+			end := min(start+25, int64(len(tasks)))
+			out["tasks"] = tasks[start:end]
+			if end < int64(len(tasks)) {
+				out["cursor"] = end
+			}
+		}
+		return out, nil
+	}
+	if a := tx.member(p.Ref); a != nil {
+		return memberInfo(a), nil
+	}
+	if t := tx.task(p.Ref); t != nil && p.View != "threads" {
+		var delivery string
+		if t.Message != "" {
+			m, e := tx.message(t.Message)
+			if e != nil {
+				return nil, e
+			}
+			delivery = m.State
+		}
+		return object{"id": t.ID, "key": t.Key, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}, nil
+	}
+	if strings.HasPrefix(p.Ref, "th") || p.View == "threads" {
+		column := "thread"
+		if p.View == "threads" {
+			column = "task"
+		}
+		rows, err := tx.db.Query(selectMsg+"AND m."+column+"=? AND m.seq>? AND (m.sender=? OR m.recipient=? OR (m.task!='' AND m.kind LIKE 'message.%')) ORDER BY m.seq LIMIT 20", tx.ID, p.Ref, p.After, tx.me.ID, tx.me.ID)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rows.Close() }()
+		var records []message
+		var last int64
+		for rows.Next() {
+			m, e := scan(rows)
+			if e != nil {
+				return nil, e
+			}
+			last = m.Seq
+			m.Text = short(m.Text, 240)
+			records = append(records, m)
+		}
+		return object{"messages": records, "cursor": last}, rows.Err()
+	}
+	if strings.HasPrefix(p.Ref, "r") {
+		var text, sha, author, task string
+		if err := tx.db.QueryRow("SELECT body,git_sha,author,task FROM results WHERE team=? AND ref=?", tx.ID, p.Ref).Scan(&text, &sha, &author, &task); err != nil {
+			return nil, errors.New("unknown result")
+		}
+		limit := 480
+		if p.View == "full" {
+			limit = 4096
+		}
+		runes := []rune(text)
+		start := min(p.After, int64(len(runes)))
+		end := min(start+int64(limit), int64(len(runes)))
+		out := object{"text": string(runes[start:end]), "commit": sha, "from": author, "task": task}
+		if end < int64(len(runes)) {
+			out["cursor"] = end
+		}
+		return out, nil
+	}
+	m, err := tx.message(p.Ref)
+	allowed := m.From == tx.me.ID || m.To == tx.me.ID || m.Task != "" && strings.HasPrefix(m.Kind, "message.")
+	if err != nil || !allowed {
+		return nil, errors.New("unknown reference")
+	}
+	runes := []rune(m.Text)
+	limit := 480
+	if p.View == "full" {
+		limit = 4096
+	}
+	start := min(p.After, int64(len(runes)))
+	end := min(start+int64(limit), int64(len(runes)))
+	m.Text = string(runes[start:end])
+	if end < int64(len(runes)) {
+		m.Cursor = end
+	}
+	return m, nil
+}
+func memberInfo(a *member) object {
+	return object{"id": a.ID, "parent": a.Parent, "provider": a.Provider, "role": a.Role, "directory": a.Dir, "queue": a.Queue, "online": a.Online, "held": a.Held, "active": a.Active}
+}
+
+func (tx *transaction) pending(a *member) (message, error) {
+	if a.Busy || a.Held || a.Current != "" || !a.Online {
+		return message{}, sql.ErrNoRows
+	}
+	return scan(tx.db.QueryRow(selectMsg+` AND d.actor=? AND d.state='queued' AND m.kind IN ('message.question','message.send','message.reply','task.assign','decision.request','decision.response','task.result','task.blocked','task.failed') ORDER BY m.seq LIMIT 1`, tx.ID, a.ID))
+}
