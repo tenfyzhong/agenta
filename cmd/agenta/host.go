@@ -233,6 +233,32 @@ func relay(provider string, input io.Reader, send func(string, json.RawMessage) 
 	}
 	return send("event", raw)
 }
+
+// Shutdown unlinks the socket before SQLite finishes closing. An auto-starter
+// gets one launch attempt, so let it wait briefly for that final lock release.
+func lockService(ctx context.Context, file *os.File, socket string) error {
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	retry := time.NewTicker(25 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return err
+		}
+		if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("service already running: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("timed out waiting for the service lock: %w", err)
+		case <-retry.C:
+		}
+	}
+}
+
 func serve(ctx context.Context, home, socket string) error {
 	// Lock before opening SQLite so concurrent auto-starters never run recovery.
 	f, err := os.OpenFile(filepath.Join(home, "service.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
@@ -240,8 +266,8 @@ func serve(ctx context.Context, home, socket string) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("service already running: %w", err)
+	if err = lockService(ctx, f, socket); err != nil {
+		return err
 	}
 	binary, err := os.Executable()
 	if err != nil {

@@ -324,7 +324,8 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	awaitDaemonStop(t, ctx, paths)
 
 	if out, err := run(ctx, "call", "help"); err != nil || !json.Valid(out) {
-		t.Fatalf("restart after stopping: %v\n%s", err, out)
+		log, _ := os.ReadFile(filepath.Join(home, "daemon.log"))
+		t.Fatalf("restart after stopping: %v\n%s\n%s", err, out, log)
 	}
 	if _, err := transport.Call(ctx, paths.socket, transport.Request{Method: "stop", Token: string(first)}); err == nil {
 		t.Fatal("previous daemon's stop credential was accepted")
@@ -398,5 +399,50 @@ func TestLocalCommandsUseXDGDataHome(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "cfg")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("service touched configuration: %v", err)
+	}
+}
+
+func TestRestartWaitsForServiceLockAfterSocketRemoval(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "agenta-restart-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	// The previous daemon has removed its socket and token, but is still closing SQLite.
+	lock, err := os.OpenFile(filepath.Join(home, "service.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	socket := filepath.Join(home, "bus.sock")
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- serve(ctx, home, socket)
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("service shutdown: %v", err)
+		}
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("restart failed before the previous daemon released its lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := os.Stat(filepath.Join(home, "bus.sqlite")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("restart accessed SQLite while the old daemon held the lock: %v", err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	result, err := callWithAutostart(ctx, socket, transport.Request{Method: "help"}, func() error { return nil })
+	if err != nil || !json.Valid(result) {
+		t.Fatalf("restart did not become ready after the lock was released: %s, %v", result, err)
 	}
 }
