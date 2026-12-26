@@ -18,6 +18,7 @@ import (
 	"time"
 
 	mcptool "github.com/tenfyzhong/agenta/internal/mcp"
+	"github.com/tenfyzhong/agenta/internal/paths"
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
 
@@ -29,6 +30,7 @@ const usage = `Usage: agenta <command>
   agenta mcp                   Serve the Agenta tool over MCP stdio.
   agenta serve                 Run the local message bus in the foreground.
   agenta stop                  Stop the local message bus.
+  agenta paths                 Show the data, config and plans directories as JSON.
   agenta worker <ticket>       Launch the worker described by a local ticket.
   agenta hook <provider>       Forward a worker lifecycle event from stdin.
   agenta help                  Show this help.
@@ -58,6 +60,21 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 	case "version", "-v", "--version":
 		_, err := fmt.Fprintln(stdout, version)
 		return err
+	case "paths":
+		if len(args) != 1 {
+			return errors.New("usage: agenta paths")
+		}
+		data, err := paths.DataDir()
+		if err != nil {
+			return err
+		}
+		config, err := paths.ConfigDir()
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(map[string]string{
+			"data": data, "config": config, "plans": filepath.Join(data, "plans"),
+		})
 	case "serve", "stop", "mcp", "worker", "hook", "call":
 		return runLocal(ctx, args, stdin, stdout)
 	default:
@@ -66,7 +83,11 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 }
 
 func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) error {
-	paths, err := resolveLocalPaths(os.Getenv("AGENTA_HOME"))
+	home, err := paths.DataDir()
+	if err != nil {
+		return err
+	}
+	local, err := resolveLocalPaths(home)
 	if err != nil {
 		return err
 	}
@@ -75,12 +96,12 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		if len(args) != 1 {
 			return errors.New("usage: agenta serve")
 		}
-		return serve(ctx, paths.home, paths.socket)
+		return serve(ctx, local.home, local.socket)
 	case "stop":
 		if len(args) != 1 {
 			return errors.New("usage: agenta stop")
 		}
-		return paths.stop(ctx, stdout)
+		return local.stop(ctx, stdout)
 	case "mcp":
 		if len(args) != 1 {
 			return errors.New("usage: agenta mcp")
@@ -94,13 +115,13 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 			case "event", "offline", "next", stopMethod:
 				return nil, fmt.Errorf("%q is reserved for local control operations", method)
 			}
-			return paths.call(ctx, origin.request(thread, requestID, method, params))
+			return local.call(ctx, origin.request(thread, requestID, method, params))
 		})
 	case "worker":
 		if len(args) != 2 || args[1] == "" {
 			return errors.New("usage: agenta worker <ticket>")
 		}
-		return runWorker(ctx, paths.home, args[1])
+		return runWorker(ctx, local.home, args[1])
 	case "hook":
 		if len(args) != 2 || args[1] == "" {
 			return errors.New("usage: agenta hook <provider>")
@@ -110,7 +131,7 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 			return err
 		}
 		return hook(ctx, args[1], func(method string, params json.RawMessage) error {
-			_, err := paths.call(ctx, origin.request("", "", method, params))
+			_, err := local.call(ctx, origin.request("", "", method, params))
 			return err
 		})
 	case "call":
@@ -128,7 +149,7 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		if err != nil {
 			return err
 		}
-		result, err := paths.call(ctx, origin.request("", os.Getenv("AGENTA_REQUEST_ID"), args[1], params))
+		result, err := local.call(ctx, origin.request("", os.Getenv("AGENTA_REQUEST_ID"), args[1], params))
 		if err != nil {
 			return err
 		}
@@ -234,11 +255,7 @@ type localPaths struct {
 
 func resolveLocalPaths(home string) (localPaths, error) {
 	if home == "" {
-		config, err := os.UserConfigDir()
-		if err != nil {
-			return localPaths{}, fmt.Errorf("resolve Agenta home: %w", err)
-		}
-		home = filepath.Join(config, "agenta")
+		return localPaths{}, errors.New("missing Agenta data directory")
 	}
 	home, err := filepath.Abs(home)
 	if err != nil {

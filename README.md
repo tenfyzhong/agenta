@@ -148,8 +148,7 @@ team. Only the delegating parent can cancel its task.
   checkout. Otherwise the CLI uses its Rex block or workspace. Set
   `AGENTA_WORKSPACE` for a different starting directory and
   `AGENTA_REX_BIN` to pin the Rex executable.
-- State lives under `AGENTA_HOME` or the OS user configuration directory's
-  `agenta` folder. The private SQLite database includes task text, messages,
+- The private SQLite database includes task text, messages,
   results and receipts. Treat it as sensitive local data. The service does
   not forward model traffic. A Unix socket and worker credentials provide
   application-level isolation within one trusted OS account. Use a sandbox
@@ -158,6 +157,40 @@ team. Only the delegating parent can cancel its task.
   tools. Pass existing tracking references and verification expectations as
   task instructions. No shared tracker database or synchronization plugin
   is required.
+
+## Data and configuration
+
+Run `agenta paths` to see the effective directories as JSON. This command
+does not start a service or create files. macOS and Linux use the same XDG
+defaults. Relative XDG values are ignored.
+
+| Location | Default | Override |
+| --- | --- | --- |
+| Data directory | `~/.local/share/agenta` | `$XDG_DATA_HOME/agenta` |
+| Configuration directory | `~/.config/agenta` | `$XDG_CONFIG_HOME/agenta` |
+| Plan directory (reserved) | `~/.local/share/agenta/plans` | `plans/` under the data directory |
+
+`AGENTA_HOME` sets the exact data directory and takes precedence over
+`XDG_DATA_HOME`. The database (`bus.sqlite`), extension assets and local service
+files follow this setting. Configuration stays independent. The Plan directory
+is reserved for shared plans. Current task descriptions remain in SQLite.
+
+If neither data override is set and `~/.local/share/agenta/bus.sqlite` is
+absent, Agenta continues to use an existing `bus.sqlite` under the previous OS config
+directory (`~/Library/Application Support/agenta` on macOS, normally
+`~/.config/agenta` on Linux). Agenta never moves a running database.
+
+To select a Rex executable, optionally create `~/.config/agenta/config.json`
+or its XDG equivalent.
+
+```json
+{
+  "rex_bin": "/absolute/path/to/rex"
+}
+```
+
+`AGENTA_REX_BIN` takes precedence over `rex_bin`. Without either setting,
+Agenta searches the service PATH and then the native Rex installation.
 
 ## Development
 

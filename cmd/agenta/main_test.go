@@ -226,7 +226,9 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	home := filepath.Join(root, "home")
+	data := filepath.Join(root, "data")
+	home := filepath.Join(data, "agenta")
+	config := filepath.Join(root, "config")
 	binary := filepath.Join(root, "agenta")
 	build := exec.CommandContext(ctx, "go", "build", "-o", binary, ".")
 	if out, err := build.CombinedOutput(); err != nil {
@@ -234,7 +236,10 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	}
 	run := func(ctx context.Context, args ...string) ([]byte, error) {
 		command := exec.CommandContext(ctx, binary, args...)
-		command.Env = append(daemonEnvironment(os.Environ(), home), "AGENTA_WORKSPACE="+root)
+		// The CLI resolves XDG paths, while the MCP client below uses the
+		// equivalent explicit home that a detached worker receives.
+		command.Env = append(daemonEnvironment(os.Environ(), ""), "AGENTA_WORKSPACE="+root,
+			"XDG_DATA_HOME="+data, "XDG_CONFIG_HOME="+config)
 		return command.CombinedOutput()
 	}
 	t.Cleanup(func() {
@@ -254,6 +259,12 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	}
 	if out, err := run(ctx, "call", "help"); err != nil || !json.Valid(out) {
 		t.Fatalf("autostart and call help: %v\n%s", err, out)
+	}
+	if info, err := os.Stat(filepath.Join(home, "bus.sqlite")); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("missing XDG database: %v", err)
+	}
+	if _, err := os.Stat(config); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("daemon wrote to config directory: %v", err)
 	}
 	first, err := os.ReadFile(filepath.Join(home, "stop.token"))
 	if err != nil || len(first) == 0 {
@@ -339,5 +350,53 @@ func awaitDaemonStop(t *testing.T, ctx context.Context, paths localPaths) {
 			t.Fatalf("daemon did not clean up socket and stop credential: %v; %v", socketErr, tokenErr)
 		case <-delay.C:
 		}
+	}
+}
+
+func TestPathsShowsXDGLayoutWithoutStartingService(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("AGENTA_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "state"))
+	var out strings.Builder
+	if err := run(context.Background(), []string{"paths"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ Data, Config, Plans string }
+	if err := json.Unmarshal([]byte(out.String()), &got); err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(root, "state", "agenta")
+	if got.Data != data || got.Config != filepath.Join(root, "cfg", "agenta") || got.Plans != filepath.Join(data, "plans") {
+		t.Fatalf("unexpected XDG layout: %+v", got)
+	}
+	if err := run(context.Background(), []string{"paths", "extra"}, nil, &out); err == nil {
+		t.Fatal("paths accepted extra arguments")
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("paths must have no side effects: %v, %v", entries, err)
+	}
+}
+
+func TestLocalCommandsUseXDGDataHome(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "agenta-xdg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("HOME", root)
+	t.Setenv("AGENTA_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	if err := run(context.Background(), []string{"stop"}, nil, &strings.Builder{}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "data", "agenta")
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		t.Fatalf("missing private data directory at %s: %v, %v", dir, info, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "cfg")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("service touched configuration: %v", err)
 	}
 }

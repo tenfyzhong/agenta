@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
 //go:embed files
@@ -130,17 +132,13 @@ func mergeConfig(name, field string, update func(map[string]any) error) (string,
 }
 
 func installAssets() (string, error) {
-	home := os.Getenv("AGENTA_HOME")
-	if home == "" {
-		directory, err := os.UserConfigDir()
-		if err != nil {
-			return "", err
-		}
-		home = filepath.Join(directory, "agenta")
+	dataDir, err := paths.DataDir()
+	if err != nil {
+		return "", err
 	}
 	var files []string
 	digest := sha256.New()
-	err := fs.WalkDir(assets, "files", func(name string, entry fs.DirEntry, err error) error {
+	err = fs.WalkDir(assets, "files", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}
@@ -156,10 +154,7 @@ func installAssets() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir, err := filepath.Abs(filepath.Join(home, "extensions", fmt.Sprintf("%x", digest.Sum(nil)[:12])))
-	if err != nil {
-		return "", err
-	}
+	dir := filepath.Join(dataDir, "extensions", fmt.Sprintf("%x", digest.Sum(nil)[:12]))
 	for _, name := range files {
 		body, err := assets.ReadFile(name)
 		if err != nil {

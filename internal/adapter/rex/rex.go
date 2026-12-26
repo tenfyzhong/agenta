@@ -305,6 +305,9 @@ func rexExecutable() (string, error) {
 		}
 		return bin, nil
 	}
+	if bin, err := configuredRexExecutable(); bin != "" || err != nil {
+		return bin, err
+	}
 	if bin, err := exec.LookPath("rex"); err == nil {
 		return bin, nil
 	}

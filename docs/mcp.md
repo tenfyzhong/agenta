@@ -40,6 +40,7 @@ workspace. Restart the server from the MCP Servers panel.
 
 ## Workspace and conversation
 
+- When using custom [Agenta directories](../README.md#data-and-configuration), pass the same absolute `XDG_DATA_HOME`, `XDG_CONFIG_HOME` or `AGENTA_HOME` values to desktop hosts and CLI processes. Check the resolved paths with `agenta paths`.
 - Set `AGENTA_WORKSPACE` when the desktop host might start MCP outside the intended project directory. When it is unset, Agenta uses the MCP process's working directory.
 - Agenta scopes operations to the host thread when MCP supplies a thread ID. Otherwise, it uses `AGENTA_SESSION` if configured. If neither is available, it creates a fresh root for each stdio server process.
 - A host without thread IDs can reuse one MCP process across several conversations. To isolate those conversations, configure a separate MCP server entry for each conversation and give each entry a distinct `AGENTA_SESSION` value. Reuse a value only for conversations meant to share an Agenta session.

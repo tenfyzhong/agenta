@@ -92,6 +92,48 @@ func TestInteractiveCommands(t *testing.T) {
 	}
 }
 
+func TestExtensionAssetsUseDataDirectory(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		name := "xdg data"
+		if explicit {
+			name = "agenta home"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			data := filepath.Join(root, "xdg-data")
+			config := filepath.Join(root, "xdg-config")
+			t.Setenv("HOME", filepath.Join(root, "home"))
+			t.Setenv("XDG_DATA_HOME", data)
+			t.Setenv("XDG_CONFIG_HOME", config)
+			t.Setenv("AGENTA_HOME", "")
+
+			want := filepath.Join(data, "agenta")
+			if explicit {
+				want = filepath.Join(root, "custom-data")
+				t.Setenv("AGENTA_HOME", want)
+			}
+			dir, err := installAssets()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if base := filepath.Dir(dir); base != filepath.Join(want, "extensions") {
+				t.Errorf("extension asset location %q, want a child of %q", dir, filepath.Join(want, "extensions"))
+			}
+			if _, err := os.Stat(filepath.Join(dir, "pi.ts")); err != nil {
+				t.Fatalf("extension assets were not installed: %v", err)
+			}
+			if _, err := os.Stat(config); !os.IsNotExist(err) {
+				t.Errorf("asset installation touched XDG_CONFIG_HOME: %v", err)
+			}
+			if explicit {
+				if _, err := os.Stat(data); !os.IsNotExist(err) {
+					t.Errorf("explicit AGENTA_HOME installation touched XDG_DATA_HOME: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestReadModeRestrictsNativeTools(t *testing.T) {
 	t.Setenv("AGENTA_HOME", t.TempDir())
 	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
