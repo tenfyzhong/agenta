@@ -8,24 +8,26 @@ import (
 )
 
 type message struct {
-	Cursor    int64     `json:"cursor,omitempty"`
-	Mode      string    `json:"mode,omitempty"`
-	Seq       int64     `json:"seq"`
-	ID        string    `json:"id"`
-	From      string    `json:"from"`
-	To        string    `json:"to"`
-	Thread    string    `json:"thread"`
-	Reply     string    `json:"reply_to,omitempty"`
-	Task      string    `json:"task,omitempty"`
-	Execution string    `json:"execution,omitempty"`
-	Kind      string    `json:"type"`
-	Text      string    `json:"text"`
-	Depth     int       `json:"-"`
-	Created   int64     `json:"created"`
-	State     string    `json:"state"`
-	Context   []version `json:"context,omitempty"`
-	Ref       string    `json:"ref,omitempty"`
-	PlanRef   string    `json:"plan_ref,omitempty"`
+	Cursor           int64     `json:"cursor,omitempty"`
+	Mode             string    `json:"mode,omitempty"`
+	Seq              int64     `json:"seq"`
+	ID               string    `json:"id"`
+	From             string    `json:"from"`
+	To               string    `json:"to"`
+	Thread           string    `json:"thread"`
+	Reply            string    `json:"reply_to,omitempty"`
+	Task             string    `json:"task,omitempty"`
+	Execution        string    `json:"execution,omitempty"`
+	Kind             string    `json:"type"`
+	Text             string    `json:"text"`
+	Depth            int       `json:"-"`
+	Created          int64     `json:"created"`
+	State            string    `json:"state"`
+	Context          []version `json:"context,omitempty"`
+	Ref              string    `json:"ref,omitempty"`
+	PlanRef          string    `json:"plan_ref,omitempty"`
+	PlanVersion      int       `json:"plan_version,omitempty"`
+	PlanReadRequired bool      `json:"plan_read_required,omitempty"`
 }
 
 const selectMsg = `SELECT m.seq,m.id,m.sender,m.recipient,m.thread,m.reply,m.task,m.execution,m.kind,m.body,m.depth,m.created,d.state FROM messages m JOIN deliveries d USING(seq) WHERE m.team=? `
@@ -159,6 +161,10 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 	}
 	if tx.me.Held {
 		q += " AND m.kind!='task.assign'"
+	} else if tx.me.Busy {
+		// A native turn can receive its own assignment, never its successor.
+		q += " AND (m.kind!='task.assign' OR m.id=?)"
+		args = append(args, tx.me.Current)
 	}
 	rows, err := tx.db.Query(q+" ORDER BY m.seq LIMIT ?", append(args, p.Limit)...)
 	if err != nil {
@@ -196,6 +202,10 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 			m.Context = j.Snapshot
 			m.Mode = j.Mode
 			m.PlanRef = j.PlanRef
+			if version := tx.PlanVersions[j.PlanRef]; version != nil {
+				m.PlanVersion = version.Version
+				m.PlanReadRequired = !tx.hasReadPlan(tx.me, j.PlanRef)
+			}
 		}
 		if m.Kind == "task.result" || m.Kind == "context.updated" {
 			m.Ref = m.Text
@@ -274,6 +284,12 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		out := object{"id": t.ID, "key": t.Key, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
 		if t.PlanRef != "" {
 			out["plan_ref"] = t.PlanRef
+			if v := tx.PlanVersions[t.PlanRef]; v != nil {
+				out["plan_id"], out["plan_version"] = v.ID, v.Version
+			}
+			if a := tx.member(t.Worker); a != nil {
+				out["plan_read_required"] = !tx.hasReadPlan(a, t.PlanRef)
+			}
 		}
 		return out, nil
 	}
@@ -282,7 +298,11 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return textPage(object{"ref": p.Ref}, text, p.View, p.After), nil
+		v := tx.PlanVersions[p.Ref]
+		out := object{"ref": p.Ref, "plan_id": v.ID, "plan_ref": p.Ref, "version": v.Version, "state": v.State}
+		cursor := addTextPage(out, text, p.View, p.After)
+		tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
+		return out, nil
 	}
 	if strings.HasPrefix(p.Ref, "th") || p.View == "threads" {
 		column := "thread"
@@ -312,7 +332,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		if err := tx.db.QueryRow("SELECT body,git_sha,author,task FROM results WHERE team=? AND ref=?", tx.ID, p.Ref).Scan(&text, &sha, &author, &task); err != nil {
 			return nil, errors.New("unknown result")
 		}
-		return textPage(object{"commit": sha, "from": author, "task": task}, text, p.View, p.After), nil
+		out := object{"commit": sha, "from": author, "task": task}
+		addTextPage(out, text, p.View, p.After)
+		return out, nil
 	}
 	m, err := tx.message(p.Ref)
 	allowed := m.From == tx.me.ID || m.To == tx.me.ID || m.Task != "" && strings.HasPrefix(m.Kind, "message.")
@@ -323,13 +345,13 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 	return m, nil
 }
 
-func textPage(out object, text, view string, after int64) object {
+func addTextPage(out object, text, view string, after int64) int64 {
 	body, cursor := page(text, view, after)
 	out["text"] = body
 	if cursor != 0 {
 		out["cursor"] = cursor
 	}
-	return out
+	return cursor
 }
 
 func page(text, view string, after int64) (string, int64) {

@@ -9,9 +9,10 @@ import (
 )
 
 type helpTopic struct {
-	summary string
-	fields  map[string]string
-	example json.RawMessage
+	summary  string
+	fields   map[string]string
+	example  json.RawMessage
+	guidance []string
 }
 
 var helpTopics = map[string]helpTopic{
@@ -23,7 +24,7 @@ var helpTopics = map[string]helpTopic{
 		},
 	},
 	"delegate": {
-		summary: "Start or reuse workers. Supply task or tasks.",
+		summary: "Start or reuse workers. Supply task or tasks. Write tasks need an approved plan. See help with topic plan.",
 		fields: map[string]string{
 			"agent":            "Worker backend. One of codex, claude, agy, omp, pi, or opencode.",
 			"task":             "A single task description. Cannot be combined with tasks.",
@@ -32,15 +33,68 @@ var helpTopics = map[string]helpTopic{
 			"tasks.task":       "The instructions for this task.",
 			"tasks.depends_on": "Prerequisite keys from this submission or IDs of existing tasks.",
 			"tasks.priority":   "Higher integers give ready tasks priority. Defaults to 0.",
-			"plan":             "Optional nonblank Markdown up to 65536 bytes. Saves one snapshot for all submitted tasks and returns plan_ref. Omit plan_ref when supplying plan.",
-			"plan_ref":         "Optional ID of an existing plan in the same team. Reuses that snapshot for all submitted tasks. Omit plan when supplying plan_ref.",
+			"plan":             "Supply nonblank Markdown up to 65536 bytes. Saves one revision for all submitted tasks and returns plan_ref. Inline plans are optional drafts for read tasks. For write tasks, only the root may submit inline Markdown after the user explicitly agrees to it. Omit plan_ref when supplying plan.",
+			"plan_ref":         "Reference to a specific plan revision in the same team. Each new write batch needs the current approved revision. Child delegations inherit the active task's pinned revision when both plan fields are omitted. Omit plan when supplying plan_ref.",
 			"count":            "Number of workers to start, from 1 to 6. Defaults to 1. Omit when reusing a queue.",
-			"mode":             "read (default) uses a read workspace. write uses an independent Git worktree.",
+			"mode":             "read (default) uses a read workspace. write uses an independent Git worktree and requires an approved plan.",
 			"role":             "An optional display label for the workers.",
 			"review":           "Boolean. Require explicit acceptance of results.",
 			"queue":            "Reuse a queue you own. Omit count and use the existing agent and mode.",
 		},
 		example: json.RawMessage(`{"agent":"codex","task":"Review the CLI output"}`),
+	},
+	"plan": {
+		summary: "Create a draft with plan.create. Show that revision to the user, then record their explicit approval with plan.approve. Reuse the approved plan_ref in each write batch. Use plan.revise to propose an update, plan.apply to move unfinished tasks to the approved revision, plan.list to find plans, or plan.history to see revisions.",
+		guidance: []string{
+			"Use an Objective section to state the outcome.",
+			"Use Background for current behavior and relevant context.",
+			"Capture the agreed approach and rationale in Design Decisions.",
+			"Record compatibility, conventions, and scope in Constraints.",
+			"Define shared APIs, data, and contracts under Interfaces.",
+			"Describe responsibilities and dependencies in the Task Breakdown.",
+			"Specify expected behavior and verification in Acceptance Criteria.",
+		},
+		example: json.RawMessage(`{"method":"plan.create","params":` + examplePlanParams + `}`),
+	},
+	"plan.create": {
+		summary: "Save a draft Markdown plan and return its plan_id and immutable plan_ref. Only the team root can create a plan. Review it with the user before delegating write tasks.",
+		fields: map[string]string{
+			"plan": planMarkdownHelp,
+		},
+		example: json.RawMessage(examplePlanParams),
+	},
+	"plan.revise": {
+		summary: "Save a new draft revision under the same plan_id. Existing assignments keep their plan_ref.",
+		fields: map[string]string{
+			"plan_ref": "Reference to the latest revision. Only the team root may revise a plan.",
+			"plan":     planMarkdownHelp,
+		},
+	},
+	"plan.approve": {
+		summary: "Record explicit user approval of the latest draft so write tasks can use it. Approval supersedes the previous approved revision for new work. Existing tasks stay pinned to their revisions.",
+		fields: map[string]string{
+			"plan_ref": "Reference to the latest draft. Only the team root may record approval after showing that exact revision and receiving explicit approval from the user.",
+		},
+	},
+	"plan.list": {
+		summary: "List plans in the current team and the status of their latest revisions.",
+		fields: map[string]string{
+			"after": "Optional cursor from the preceding plan.list call.",
+		},
+	},
+	"plan.history": {
+		summary: "List immutable references and approval status for each revision of a plan.",
+		fields: map[string]string{
+			"plan_ref": "Reference to a plan revision in the same team.",
+			"after":    "Optional cursor from the preceding plan.history call.",
+		},
+	},
+	"plan.apply": {
+		summary: "Switch an unfinished task to a newer approved revision. A running worker receives a new assignment and reads the updated plan before completing the task.",
+		fields: map[string]string{
+			"task":     "ID of an unfinished task. Only its delegating parent may change the assigned revision.",
+			"plan_ref": "Reference to a newer approved revision of the same plan.",
+		},
 	},
 	"send": {
 		summary: "Queue a team message or reply. A queued message is awaiting delivery.",
@@ -54,7 +108,7 @@ var helpTopics = map[string]helpTopic{
 		example: json.RawMessage(`{"reply_to":"m123","text":"Use the existing field name."}`),
 	},
 	"receive": {
-		summary: "Read and acknowledge queued events for your session. If task.assign includes plan_ref, fetch that plan with read.",
+		summary: "Read and acknowledge queued events for your session. If task.assign sets plan_read_required, read its plan_ref with view full and follow each cursor before starting. When an assignment has plan_ref without that flag, reuse the revision already read in this session.",
 		fields: map[string]string{
 			"wait_ms":  "Wait up to this many milliseconds if no events match. Range 0 to 30000. Defaults to 0.",
 			"task":     "Return events for this task ID.",
@@ -69,8 +123,8 @@ var helpTopics = map[string]helpTopic{
 	"read": {
 		summary: "Inspect the team, a member, a task, a thread, a message, a result, or a shared plan.",
 		fields: map[string]string{
-			"ref":   "Required. Use team, self, or a member, task, result, thread, message, or plan ID.",
-			"view":  "Use threads with a task ID for its discussion, or full with a plan or result ID for a larger text page.",
+			"ref":   "Required. Use team, self, or a member, task, result, thread, message, or plan revision reference (plan_ref).",
+			"view":  "Use threads with a task ID for its discussion, or full with a plan or result reference to read the text. Follow each cursor using after until the full text is read.",
 			"after": "Continue with the nonnegative cursor returned by the preceding read.",
 		},
 		example: json.RawMessage(`{"ref":"team"}`),
@@ -78,7 +132,7 @@ var helpTopics = map[string]helpTopic{
 	"pause":   taskHelp("Pause a queued task."),
 	"resume":  taskHelp("Return a paused task to the queue."),
 	"cancel":  taskHelp("Cancel a delegated task. An active worker receives a cancellation notice."),
-	"retry":   taskHelp("Return a blocked or failed task to the queue."),
+	"retry":   taskHelp("Return blocked or failed work to the queue. For awaiting_plan, redeliver to the same worker without changing its Git base."),
 	"accept":  taskHelp("Accept a task result."),
 	"refresh": taskHelp("Refresh a task's dependency context."),
 	"publish": {
@@ -96,12 +150,15 @@ var helpTopics = map[string]helpTopic{
 			"commit": "Git commit that already contains the integrated work.",
 		},
 	},
-	"complete": workerReportHelp("Report the active task as complete or answer the current question."),
+	"complete": workerReportHelp("Report the active task as complete or answer the current question. Read the entire assigned plan revision before completing a task. You can reuse a full read of the same revision in this session."),
 	"block":    workerReportHelp("Report an obstacle to the active task."),
 	"fail":     workerReportHelp("Report the active task as failed."),
 	"hold":     {summary: "Hold automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
 	"release":  {summary: "Resume automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
 }
+
+const planMarkdownHelp = "Nonblank Markdown up to 65536 bytes. See help with topic plan for suggested headings."
+const examplePlanParams = `{"plan":"# Add CSV export\n\n## Acceptance Criteria\nExport the filtered rows. Cover quoting with a test."}`
 
 func taskHelp(summary string) helpTopic {
 	return helpTopic{summary: summary, fields: map[string]string{"task": "Task ID."}}
@@ -162,6 +219,9 @@ func help(raw json.RawMessage) (any, error) {
 	reply := map[string]any{"topic": topicName, "summary": topic.summary, "fields": fields}
 	if topic.example != nil {
 		reply["example"] = topic.example
+	}
+	if len(topic.guidance) > 0 {
+		reply["guidance"] = topic.guidance
 	}
 	return reply, nil
 }

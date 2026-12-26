@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,6 +41,11 @@ func TestStdioTool(t *testing.T) {
 	t.Logf("Advertised definition: %s", definition)
 	if len(definition) > 400 {
 		t.Fatalf("tool description grew to %d bytes", len(definition))
+	}
+	for _, part := range []string{"Write tasks", "approved plan", `help {topic:"plan"}`} {
+		if !strings.Contains(result.Tools[0].Description, part) {
+			t.Errorf("tool description is missing %q", part)
+		}
 	}
 
 	for _, tc := range []struct {

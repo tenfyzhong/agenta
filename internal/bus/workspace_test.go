@@ -100,6 +100,7 @@ func newGitDAG(t *testing.T) gitDAGFixture {
 	owner := client{t, b, Request{Root: "git-dag-owner", Directory: root}}
 	delegated := owner.call("delegate", obj{
 		"agent": "pi", "count": 2, "mode": "write",
+		"plan": "# Independent changes\nWrite the two files independently, then combine the verified commits.",
 		"tasks": []obj{
 			{"key": "one", "task": "Write one.txt"},
 			{"key": "two", "task": "Write two.txt"},
@@ -127,6 +128,7 @@ func newGitDAG(t *testing.T) gitDAGFixture {
 		if assignment["type"] != "task.assign" || assignment["task"] != launch.Task {
 			t.Fatalf("unexpected worker assignment: %v", assignment)
 		}
+		readFullPlan(worker, assignment["plan_ref"])
 		name := "two.txt"
 		if launch.Task == tasks["one"] {
 			name = "one.txt"

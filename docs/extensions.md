@@ -26,7 +26,10 @@ connects to a local `agenta mcp` subprocess. Each adapter invokes the bundled
 Agenta executable for lifecycle observations. The worker receives the task
 instructions through Agenta using a short delivery ID.
 
-Write mode leaves approvals to the provider. Read mode limits Pi and OMP
+Agenta requires an [approved plan](plans.md) before dispatching write tasks.
+Pi and OMP accept the same `plan.*` method names as MCP. Workers inherit
+their active plan when delegating and cannot approve revisions. Provider
+permissions still govern the tools a worker may use. Read mode limits Pi and OMP
 tools and adds deny rules for editing, shell commands, subagents, and Code
 Mode in OpenCode. These are application-level controls. Extensions, provider
 rules, and subprocesses run with the user's local privileges.

@@ -69,13 +69,15 @@ method and params, either as one JSON argument or via stdin.
 
 | Method | Common params | Behavior |
 | --- | --- | --- |
-| `delegate` | `agent`, `task` or `tasks`, optional `plan` or `plan_ref` | Reserve a new queue, or append to an owned `queue`. |
+| `delegate` | `agent`, `task` or `tasks`, `plan_ref` or `plan` for writes | Reserve a new queue, or append to an owned `queue`. |
+| `plan.create`, `plan.approve`, `plan.revise` | `plan` for Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
 | `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, plan, discussion, message or result. |
 | `help` | optional `topic` and `field` | Discover advanced operations or just one field. |
 
 ```sh
+agenta call help '{"topic":"plan"}'
 agenta call help '{"topic":"delegate","field":"tasks.depends_on"}'
 agenta call send '{"to":"<member-id>","text":"What is the API contract?","task":"<task-id>"}'
 agenta call receive '{"reply_to":"<message-id>","wait_ms":20000}'
@@ -99,8 +101,11 @@ that one operation. Do not reuse it for different requests.
 
 ## Parallel implementation
 
-This MCP call queues two independent tasks followed by a third. Members share
-a queue and retain their own native sessions. A role is a display label.
+After the user has agreed to the exact Markdown below, the team root can
+submit it inline. This call queues two independent tasks followed by a third.
+Members share a queue and retain their own native sessions. A role is a display
+label. For a plan already stored in Agenta, use its approved `plan_ref`
+instead of copying the Markdown into another plan.
 
 ```json
 {
@@ -138,27 +143,33 @@ team. Only the delegating parent can cancel its task.
 
 ### Shared plans
 
-Pass the agreed Markdown as `plan` in a delegation (1 to 65,536 bytes).
-Agenta stores one snapshot for the submitted tasks and returns its
-`plan_ref`. Each worker receives that reference in `task.assign` with
-instructions to read the plan before starting. The worker retrieves the
-text through the bus, including across Git worktrees.
+The root can save a draft before splitting work into tasks. Show the exact
+revision to the user and wait for explicit agreement before recording approval.
+Use the same team session and workspace throughout.
 
 ```sh
-agenta call read '{"ref":"<plan-id>","view":"full"}'
-agenta call delegate '{"agent":"claude","plan_ref":"<plan-id>","task":"Review the login tests."}'
+agenta call plan.create '{"plan":"# Login\nKeep the current API. Test failed logins."}'
+agenta call read '{"ref":"<plan-ref>","view":"full"}'
 ```
 
-If a read returns a `cursor`, pass it as `after` until there is no cursor.
-Any member of the same team can read or reuse the plan. A new delegation
-can supply updated Markdown to get a new ID. Previously assigned tasks keep
-their original reference. Submitting a task without either field leaves it
-independent of earlier plans, even in a reused queue.
+After the user agrees, record approval and reuse the returned reference.
 
-Agenta stores the snapshot at `plans/<team-id>/<plan-id>/v1.md` under the
-data directory. SQLite records the reference and content digest. Editing
-or deleting the file makes the reference unreadable. Agenta only saves
-plans explicitly submitted by a caller.
+```sh
+agenta call plan.approve '{"plan_ref":"<plan-ref>"}'
+agenta call delegate '{"agent":"codex","mode":"write","plan_ref":"<plan-ref>","task":"Implement login."}'
+agenta call delegate '{"queue":"<queue-id>","plan_ref":"<plan-ref>","task":"Add regression tests."}'
+```
+
+Write tasks require an approved revision. Read-only tasks may omit the plan
+or review a draft. Each assignment carries only a reference. A worker receiving
+`plan_read_required` must fetch every page with `read` and `view: "full"`
+before reporting results. Each session can reuse a fully read revision.
+
+An approved revision stays pinned to existing tasks. Use `plan.revise` to
+propose changes, then `plan.approve` and `plan.apply` to update selected work.
+Agenta stores each version under `plans/<team-id>/<plan-id>/vN.md` in the data
+directory. See [Plan review and delivery](docs/plans.md) for the review
+boundary, version history and recovery.
 
 ### Git handoff
 

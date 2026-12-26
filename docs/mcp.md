@@ -48,8 +48,11 @@ workspace. Restart the server from the MCP Servers panel.
 ## Call the tool
 
 Ask the agent to use Agenta to delegate a task to a configured CLI agent. A
-`delegate` call defaults to read-only. Use `mode: "write"` in `params` for tasks
-that require changes.
+`delegate` call defaults to read-only. For implementation, first call
+`{"method":"help","params":{"topic":"plan"}}` on the same tool.
+Use `mode: "write"` with an approved `plan_ref` after
+[reviewing the shared plan](plans.md). A missing plan returns
+`plan_required` with instructions before any worker starts.
 
 ```json
 {

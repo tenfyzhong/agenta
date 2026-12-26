@@ -2,15 +2,38 @@ import { spawn } from 'node:child_process';
 
 export const deliveryID = (text) => /^Agenta delivery ([a-zA-Z0-9]+)\./.exec(text)?.[1];
 
+const maxErrorBytes = 4096;
+const planErrors = new Set([
+    'plan_required', 'plan_review_required', 'plan_superseded', 'plan_conflict', 'plan_read_required',
+]);
+
+function structuredPlanError(output) {
+    let problem;
+    try {
+        problem = JSON.parse(output);
+    } catch {
+        return;
+    }
+    if (!problem || typeof problem !== 'object' || Object.keys(problem).length !== 3) return;
+    const { error, message, instructions } = problem;
+    if (!planErrors.has(error) || typeof message !== 'string' || !message.trim() ||
+        !Array.isArray(instructions) || !instructions.length ||
+        !instructions.every((instruction) => typeof instruction === 'string' && instruction.trim())) return;
+    return JSON.stringify({ error, message, instructions });
+}
+
 export function run(args, input, signal) {
     return new Promise((resolve, reject) => {
+        const capturesError = args[0] === 'call';
         const child = spawn(process.env.AGENTA_BIN || 'agenta', args, {
-            stdio: ['pipe', 'pipe', 'ignore'],
+            stdio: ['pipe', 'pipe', capturesError ? 'pipe' : 'ignore'],
             signal,
             timeout: 65000,
         });
         const buffers = [];
         let bytes = 0;
+        const errorBuffers = [];
+        let errorBytes = 0;
         child.on('error', reject);
         child.stdin.on('error', reject);
         child.stdout.on('data', (chunk) => {
@@ -22,9 +45,16 @@ export function run(args, input, signal) {
                 buffers.push(chunk);
             }
         });
+        child.stderr?.on('data', (chunk) => {
+            errorBytes += chunk.length;
+            if (errorBytes <= maxErrorBytes) errorBuffers.push(chunk);
+        });
         child.once('close', (code) => {
             if (code !== 0) {
-                reject(new Error(`Agenta command failed (${code ?? 'interrupted'})`));
+                const detail = code === 1 && capturesError && errorBytes <= maxErrorBytes
+                    ? structuredPlanError(Buffer.concat(errorBuffers).toString('utf8'))
+                    : undefined;
+                reject(new Error(detail ?? `Agenta command failed (${code ?? 'interrupted'})`));
                 return;
             }
             const output = Buffer.concat(buffers).toString('utf8').trim();

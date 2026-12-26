@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,18 @@ import (
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
+
+func TestUsageAdvertisesPlanHelp(t *testing.T) {
+	var out bytes.Buffer
+	if err := run(t.Context(), []string{"help"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{`agenta call help '{"topic":"plan"}'`, "write tasks"} {
+		if !strings.Contains(out.String(), part) {
+			t.Errorf("CLI usage is missing %q", part)
+		}
+	}
+}
 
 func TestReadCallParams(t *testing.T) {
 	for _, tc := range []struct {
@@ -311,6 +324,41 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	if roots["example-a"] == roots["example-b"] {
 		t.Fatal("two threads shared a team")
 	}
+	t.Run("plan review over the shared MCP connection", func(t *testing.T) {
+		call := func(thread, method string, params map[string]string, wantError bool) string {
+			t.Helper()
+			res, err := session.CallTool(ctx, &protocol.CallToolParams{
+				Name: "agenta", Meta: protocol.Meta{"threadId": thread},
+				Arguments: map[string]any{"method": method, "params": params},
+			})
+			if err != nil || res.IsError != wantError || len(res.Content) != 1 {
+				t.Fatalf("%s: %+v, %v", method, res, err)
+			}
+			return res.Content[0].(*protocol.TextContent).Text
+		}
+		var problem struct {
+			Error        string
+			Instructions []string
+		}
+		response := call("example-a", "delegate", map[string]string{"agent": "pi", "mode": "write", "task": "test"}, true)
+		if err := json.Unmarshal([]byte(response), &problem); err != nil || problem.Error != "plan_required" || len(problem.Instructions) == 0 {
+			t.Fatalf("missing MCP recovery instructions: %s", response)
+		}
+		var draft struct {
+			Ref string `json:"plan_ref"`
+		}
+		response = call("example-a", "plan.create", map[string]string{"plan": "# Test plan"}, false)
+		if err := json.Unmarshal([]byte(response), &draft); err != nil || draft.Ref == "" {
+			t.Fatalf("invalid draft: %s", response)
+		}
+		params := map[string]string{"plan_ref": draft.Ref}
+		call("example-b", "plan.approve", params, true)
+		approved := call("example-a", "plan.approve", params, false)
+		var revision struct{ State string }
+		if err := json.Unmarshal([]byte(approved), &revision); err != nil || revision.State != "approved" {
+			t.Fatalf("approval failed: %s", approved)
+		}
+	})
 	mcpResult, err := session.CallTool(ctx, &protocol.CallToolParams{
 		Name:      "agenta",
 		Arguments: json.RawMessage(`{"method":"stop"}`),

@@ -26,7 +26,7 @@ func Serve(ctx context.Context, handler Handler) error {
 	server := protocol.NewServer(&protocol.Implementation{Name: "agenta", Version: "0.1.0"}, nil)
 	protocol.AddTool(server, &protocol.Tool{
 		Name:        "agenta",
-		Description: "Coordinate agents through the Agenta message bus. Use delegate {agent, task}, send {to, text}, receive {} or {wait_ms}, read {ref}, and help {topic} for advanced operations.",
+		Description: `Coordinate agents via Agenta. Use delegate {agent, task}, send {to, text}, receive {}, read {ref}, or help {topic}. Write tasks need an approved plan. See help {topic:"plan"}.`,
 		InputSchema: json.RawMessage(`{
   "type": "object",
   "properties": {
