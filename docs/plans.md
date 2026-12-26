@@ -22,7 +22,7 @@ For an outline, call `help` with `{"topic":"plan"}`. For one argument, use
 4. After the user explicitly agrees, call `plan.approve` with that revision's
    `plan_ref`. The team root records the decision. Workers cannot approve.
 5. Split the work into tasks and include the approved `plan_ref` in each write
-   batch. See [parallel implementation](../README.md#parallel-implementation).
+   batch. See [parallel implementation](usage.md#parallel-implementation).
 
 For example, the root can send this MCP request before assigning any work.
 

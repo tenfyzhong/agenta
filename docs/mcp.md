@@ -1,46 +1,26 @@
 # Use Agenta from a desktop agent
 
-Run `agenta mcp` as a local stdio MCP server. Use the absolute path to the installed
-binary in desktop configuration. It exposes one tool named `agenta`.
+Agenta exposes one tool named `agenta` over stdio. Start with the
+[project configuration examples](../README.md#configure-mcp). These settings
+apply to a trusted workspace. To enable the server across projects, use
+the corresponding global file and omit `AGENTA_WORKSPACE` if your host starts
+the server in each project's directory.
 
 ## Codex App
 
-Add an entry to `~/.codex/config.toml`, or use `.codex/config.toml` in a trusted
-project. Codex App and Codex CLI share this configuration. Reload the MCP server
-or restart the app after editing it. [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-configtoml)
-
-```toml
-[mcp_servers.agenta]
-command = "/absolute/path/to/agenta"
-args = ["mcp"]
-env = { AGENTA_WORKSPACE = "/absolute/path/to/project" }
-```
+Use the [Codex configuration example](../README.md#codex-app-or-cli)
+in `~/.codex/config.toml` for a global server. Reload the MCP server or
+restart Codex after editing the file.
 
 ## Antigravity App
 
-Open **Settings → Customizations → Installed MCP Servers** and open the MCP
-config file. Add the `agenta` entry under `mcpServers` in
-`~/.gemini/config/mcp_config.json`, or use `.agents/mcp_config.json` for a trusted
-workspace. Restart the server from the MCP Servers panel.
-[Antigravity MCP configuration](https://antigravity.google/docs/mcp/)
-
-```json
-{
-  "mcpServers": {
-    "agenta": {
-      "command": "/absolute/path/to/agenta",
-      "args": ["mcp"],
-      "env": {
-        "AGENTA_WORKSPACE": "/absolute/path/to/project"
-      }
-    }
-  }
-}
-```
+Merge the [Antigravity configuration example](../README.md#antigravity-app-or-cli)
+into `~/.gemini/config/mcp_config.json` for a global server. Restart the
+server from the MCP Servers panel.
 
 ## Workspace and conversation
 
-- When using custom [Agenta directories](../README.md#data-and-configuration), pass the same absolute `XDG_DATA_HOME`, `XDG_CONFIG_HOME` or `AGENTA_HOME` values to desktop hosts and CLI processes. Check the resolved paths with `agenta paths`.
+- When using custom [Agenta directories](usage.md#data-and-configuration), pass the same absolute `XDG_DATA_HOME`, `XDG_CONFIG_HOME` or `AGENTA_HOME` values to desktop hosts and CLI processes. Check the resolved paths with `agenta paths`.
 - Set `AGENTA_WORKSPACE` when the desktop host might start MCP outside the intended project directory. When it is unset, Agenta uses the MCP process's working directory.
 - Agenta scopes operations to the host thread when MCP supplies a thread ID. Otherwise, it uses `AGENTA_SESSION` if configured. If neither is available, it creates a fresh root for each stdio server process.
 - A host without thread IDs can reuse one MCP process across several conversations. To isolate those conversations, configure a separate MCP server entry for each conversation and give each entry a distinct `AGENTA_SESSION` value. Reuse a value only for conversations meant to share an Agenta session.
