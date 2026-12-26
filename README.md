@@ -9,66 +9,63 @@ On macOS or Linux, install [Homebrew](https://brew.sh/), Git and Rex.
 Set up at least one worker CLI and sign in to it. Agenta supports Codex,
 Claude Code, Antigravity CLI, Pi, OMP and OpenCode.
 
-Once the [initial formula](https://github.com/tenfyzhong/homebrew-tap/pull/185)
-is in the tap, install the latest build from `main` with Homebrew.
+Install the latest build from `main` and start the service as your own user.
 
 ```sh
 brew tap tenfyzhong/tap
 brew install --HEAD tenfyzhong/tap/agenta
-agenta version
+brew services start tenfyzhong/tap/agenta
 ```
 
-When the tap publishes a stable release, use
-`brew install tenfyzhong/tap/agenta` for that version.
+If you previously started Agenta on demand, run `agenta stop` once before
+starting the Homebrew service. Homebrew starts Agenta again at login.
+Use `brew services stop tenfyzhong/tap/agenta` to stop it.
 
 ## Configure MCP
 
-Run this once from the project you want the agents to work in.
+Run setup **from the project you want to delegate**. It saves bearer tokens
+in your clients' user settings. Preview the paths with `agenta mcp setup --dry-run`
+and keep those files out of version control.
+
+If you previously configured Agenta in the project, remove the old `agenta`
+entry from files such as `.codex/config.toml` or `.agents/mcp_config.json`.
+Project settings can override the new connection.
 
 ```sh
-agenta mcp config
+agenta mcp setup
 ```
 
-This starts a shared Streamable HTTP service and prints a local `url` and
-a workspace `token`. Use the returned URL in the example for your app.
-Keep the token private and out of source control. After a reboot, run
-`agenta start` to reuse your credentials. See [MCP configuration](docs/mcp.md)
-for session isolation and token revocation.
+Agenta detects Codex, Claude Code, Antigravity, OpenCode, Pi and OMP.
+It updates the `agenta` entry in each detected client's user settings.
+Codex and Antigravity desktop apps share their CLI settings. Each entry
+points to this project even when you open another directory in the app.
+Run setup again from a different project to switch.
 
-### Codex App or CLI
+To configure only selected clients, specify their names.
 
-Set `AGENTA_MCP_TOKEN` to the returned token in the environment that
-launches Codex. Set the `agenta` entry in the trusted project's
-[`.codex/config.toml`](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-configtoml)
-to the following.
-
-```toml
-[mcp_servers.agenta]
-url = "http://127.0.0.1:17872/mcp"
-bearer_token_env_var = "AGENTA_MCP_TOKEN"
+```sh
+agenta mcp setup codex claude agy
 ```
 
-### Antigravity App or CLI
-
-Set the `agenta` entry in your private
-[`~/.gemini/config/mcp_config.json`](https://antigravity.google/docs/mcp/).
-Replace `YOUR_WORKSPACE_TOKEN` with the returned token. Preserve other
-servers. This global entry always targets the selected workspace. See
-[Antigravity worker setup](docs/native.md#antigravity-cli) if you also
-launch Antigravity as a child.
+The default MCP URL is `http://127.0.0.1:2200/mcp`. To change the port,
+set `mcp_port` in `~/.config/agenta/config.json`, preserving any existing
+settings. For example, to use port 3200, set the following value.
 
 ```json
 {
-  "mcpServers": {
-    "agenta": {
-      "serverUrl": "http://127.0.0.1:17872/mcp",
-      "headers": {
-        "Authorization": "Bearer YOUR_WORKSPACE_TOKEN"
-      }
-    }
-  }
+  "mcp_port": 3200
 }
 ```
+
+Then restart the service and update the clients from the same project.
+
+```sh
+brew services restart tenfyzhong/tap/agenta
+agenta mcp setup
+```
+
+See [MCP configuration](docs/mcp.md)
+for manual setup, credential revocation and workspace isolation.
 
 ## Quick start
 

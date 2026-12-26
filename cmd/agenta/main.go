@@ -26,6 +26,8 @@ var version = "dev"
 const usage = `Usage: agenta <command>
 
   agenta call <method> [JSON]  Call a bus method. Omit JSON to read piped input.
+  agenta mcp setup [--dry-run] [all|CLIENT ...]
+                               Configure detected clients or select codex, claude, agy, opencode, pi, omp.
   agenta mcp config            Start the service and issue a workspace HTTP URL and bearer token.
   agenta mcp revoke            Revoke desktop MCP tokens for this workspace.
   agenta start                 Start the local service and print its MCP URL.
@@ -78,6 +80,9 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 			"data": data, "config": config, "plans": filepath.Join(data, "plans"),
 		})
 	case "serve", "start", "stop", "mcp", "worker", "hook", "call":
+		if args[0] == "mcp" && len(args) > 1 && args[1] == "setup" {
+			return setupMCP(ctx, args[2:], stdout)
+		}
 		return runLocal(ctx, args, stdin, stdout)
 	default:
 		return fmt.Errorf("unknown command %q. Run agenta help for usage", args[0])
@@ -111,7 +116,7 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		return local.mcpControl(ctx, endpointMethod, stdout)
 	case "mcp":
 		if len(args) != 2 || (args[1] != "config" && args[1] != "revoke") {
-			return errors.New("usage: agenta mcp <config|revoke>")
+			return errors.New("usage: agenta mcp <setup|config|revoke>")
 		}
 		return local.mcpControl(ctx, "mcp."+args[1], stdout)
 	case "worker":

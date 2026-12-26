@@ -23,7 +23,9 @@ Extension files use owner-only permissions under `extensions/` in the
 `~/.local/share/agenta/extensions`. Worker startup leaves the user's config files intact.
 Pi and OMP expose the `agenta` tool through their extension APIs. OpenCode
 connects to the shared MCP URL with a worker bearer token from its
-environment. Each adapter invokes the bundled
+environment. Managed Pi write sessions exclude the parent Agenta tools.
+OMP expands the worker's `AGENTA_TOKEN` in the HTTP header when present
+and uses its configured desktop token otherwise. Each adapter invokes the bundled
 Agenta executable for lifecycle observations. The worker receives the task
 instructions through Agenta using a short delivery ID.
 

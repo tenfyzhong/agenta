@@ -8,12 +8,11 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/config"
 	mcptool "github.com/tenfyzhong/agenta/internal/mcp"
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
@@ -32,22 +31,30 @@ func ownerMethod(method string) bool {
 	return false
 }
 
-// Credentials are provisioned only through the private Unix socket.
-func (p localPaths) mcpControl(ctx context.Context, method string, output io.Writer) error {
+func controlRequest(method string) (transport.Request, error) {
 	q := transport.Request{Method: method}
 	if method != endpointMethod {
 		o, err := readOrigin()
 		if err != nil {
-			return err
+			return q, err
 		}
 		if o.token != "" {
-			return errors.New("managed workers cannot configure desktop MCP access")
+			return q, errors.New("managed workers cannot configure desktop MCP access")
 		}
 		// The terminal issuing a credential can close before the client connects.
 		q.Directory = o.directory
 		if strings.HasPrefix(o.fallback, "session:") {
 			q.Root = o.fallback
 		}
+	}
+	return q, nil
+}
+
+// Credentials are provisioned only through the private Unix socket.
+func (p localPaths) mcpControl(ctx context.Context, method string, output io.Writer) error {
+	q, err := controlRequest(method)
+	if err != nil {
+		return err
 	}
 	raw, err := p.call(ctx, q)
 	if err != nil {
@@ -63,7 +70,17 @@ func handleMCPControl(ctx context.Context, b *bus.Broker, url string, q transpor
 	}
 	switch q.Method {
 	case configMethod:
-		token, err := b.Grant(ctx, bus.Access{Directory: q.Directory, Session: q.Root})
+		access := bus.Access{Directory: q.Directory, Session: q.Root}
+		var previous string
+		if len(q.Params) > 0 {
+			if err := json.Unmarshal(q.Params, &previous); err != nil {
+				return nil, errors.New("invalid credential request")
+			}
+			if a, ok := b.Resolve(ctx, previous); ok && a == access && a.Token == "" {
+				return map[string]string{"url": url, "token": previous}, nil
+			}
+		}
+		token, err := b.Grant(ctx, access)
 		if err != nil {
 			return nil, err
 		}
@@ -76,17 +93,13 @@ func handleMCPControl(ctx context.Context, b *bus.Broker, url string, q transpor
 }
 
 func listenMCP() (net.Listener, error) {
-	port := os.Getenv("AGENTA_MCP_PORT")
-	if port == "" {
-		port = "17872"
-	}
-	n, err := strconv.ParseUint(port, 10, 16)
+	port, err := config.MCPPort()
 	if err != nil {
-		return nil, errors.New("AGENTA_MCP_PORT must be a number from 0 to 65535")
+		return nil, err
 	}
-	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", n))
+	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		return nil, fmt.Errorf("listen for MCP (set AGENTA_MCP_PORT to change the port): %w", err)
+		return nil, fmt.Errorf("listen for MCP (set mcp_port in Agenta's config.json or AGENTA_MCP_PORT): %w", err)
 	}
 	return listener, nil
 }

@@ -18,8 +18,7 @@ Run `make help` to see the available targets.
 
 ## Try a local build with Homebrew
 
-After the [Agenta formula](https://github.com/tenfyzhong/homebrew-tap/pull/185)
-lands in the tap, run these commands from the checkout.
+Run these commands from the checkout to install the local build.
 
 ```sh
 brew tap tenfyzhong/tap
@@ -28,6 +27,11 @@ brew list --versions agenta
 agenta version
 agenta paths
 ```
+
+If Homebrew already manages the service, run
+`brew services restart tenfyzhong/tap/agenta` after switching builds.
+Run `agenta mcp setup --dry-run` in the target workspace to inspect client
+paths before applying changes.
 
 Both `make install` and `make update` default to `VERSION=local`. Homebrew
 installs the built executable into the Cellar and links it under its own

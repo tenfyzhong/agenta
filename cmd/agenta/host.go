@@ -177,11 +177,28 @@ func runWorker(ctx context.Context, home, key string) error {
 	if err != nil {
 		return err
 	}
+	cleanup, err := prepareWorkerSettings(cmd, home, t.Provider)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
 	cmd.Dir = t.Dir
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+func prepareWorkerSettings(cmd *exec.Cmd, home, provider string) (func(), error) {
+	if provider != "agy" && provider != "antigravity" {
+		return func() {}, nil
+	}
+	path, err := native.WorkerSettings(home)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Args = append([]string{cmd.Args[0], "--settings", path}, cmd.Args[1:]...)
+	return func() { _ = os.Remove(path) }, nil
 }
 
 func workerCommand(t ticketData, binary string) (*exec.Cmd, error) {

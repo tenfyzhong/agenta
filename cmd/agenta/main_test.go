@@ -580,7 +580,7 @@ func TestDesktopConfigDoesNotPinTheProvisioningTerminal(t *testing.T) {
 	}
 	defer func() { _ = b.Close() }()
 	req := transport.Request{Method: configMethod, Root: "session:desktop", Directory: dir, Anchor: "block:temporary"}
-	v, err := handleMCPControl(t.Context(), b, "http://127.0.0.1:17872/mcp", req)
+	v, err := handleMCPControl(t.Context(), b, "http://127.0.0.1:2200/mcp", req)
 	if err != nil {
 		t.Fatal(err)
 	}

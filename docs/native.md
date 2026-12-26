@@ -21,8 +21,8 @@ and enabled MCP tools independently of the provider's plan mode.
 
 Agenta supplies command hooks and the HTTP MCP endpoint through
 session-scoped CLI overrides. Codex reads the worker bearer token from
-`AGENTA_TOKEN`. Use the environment-based [Codex client settings](mcp.md#codex-app)
-to keep desktop credentials out of inherited HTTP headers. On first launch, review the
+`AGENTA_TOKEN`. The worker override takes precedence over the [desktop
+configuration](mcp.md#codex-app). On first launch, review the
 Agenta commands in Codex's native hook trust prompt or in `/hooks`. A managed
 policy can disable hooks or MCP independently. Unapproved hooks do not record
 delivery or automatic completion.
@@ -81,10 +81,10 @@ Antigravity loads hooks from its hook files and installed plugins. The
 `--settings` flag does not install hooks. For a parent session, use the
 [Antigravity HTTP settings](mcp.md#antigravity-app) and verify them in `/mcp`.
 
-The CLI and App share global MCP settings. The CLI has no per-launch MCP
-override. Agenta directs managed Antigravity workers to use `agenta call`
-with their own worker credentials. A configured desktop tool can still be
-visible and acts as a parent. Keep that entry disabled in worker sessions.
+The CLI and App share global MCP settings. Agenta passes a temporary
+permissions file to managed CLI sessions. It preserves existing permissions
+and adds a deny rule for `mcp(agenta/*)` so the worker uses `agenta call`
+with its own identity. The worker removes the temporary file on exit.
 In Antigravity App, check **Plugins → Installed → MCP Servers**. Use
 `agy mcp remove agenta` when you want to remove the global entry. Remove the
 `agenta` group from the hook file to turn off lifecycle capture.

@@ -19,6 +19,8 @@ func TestRexExecutableConfigPrecedence(t *testing.T) {
 	}{
 		{name: "environment overrides invalid config", useXDG: true, config: "invalid", env: true, want: "env"},
 		{name: "XDG config overrides PATH", useXDG: true, config: "valid", want: "config"},
+		{name: "MCP port and Rex executable share the XDG config", useXDG: true, config: "combined", want: "config"},
+		{name: "MCP port alone falls back to PATH", useXDG: true, config: "mcp", want: "path"},
 		{name: "home config overrides PATH", config: "valid", want: "config"},
 		{name: "missing config falls back to PATH", useXDG: true, want: "path"},
 		{name: "empty object falls back to PATH", useXDG: true, config: "empty", want: "path"},
@@ -31,8 +33,15 @@ func TestRexExecutableConfigPrecedence(t *testing.T) {
 				t.Setenv("AGENTA_REX_BIN", envBin)
 			}
 			switch tc.config {
-			case "valid":
-				config, err := json.Marshal(map[string]string{"rex_bin": configBin})
+			case "valid", "combined", "mcp":
+				settings := map[string]any{}
+				if tc.config != "mcp" {
+					settings["rex_bin"] = configBin
+				}
+				if tc.config != "valid" {
+					settings["mcp_port"] = 2201
+				}
+				config, err := json.Marshal(settings)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -72,6 +81,7 @@ func TestRexExecutableRejectsInvalidConfig(t *testing.T) {
 		{name: "empty path", config: `{"rex_bin":""}`, field: "rex_bin"},
 		{name: "relative path", config: `{"rex_bin":"bin/rex"}`, field: "rex_bin"},
 		{name: "invalid UTF-8", config: "{\"rex_bin\":\"\xff\"}", field: "UTF-8"},
+		{name: "duplicate port", config: `{"mcp_port":2201,"mcp_port":2202}`, field: "duplicate field mcp_port"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, pathBin := rexExecutableFixture(t, true)

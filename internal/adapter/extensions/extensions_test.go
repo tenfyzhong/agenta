@@ -201,6 +201,18 @@ func TestReadModeRestrictsNativeTools(t *testing.T) {
 	}
 }
 
+func TestPiWriteWorkerExcludesParentAgentaTools(t *testing.T) {
+	t.Setenv("AGENTA_HOME", t.TempDir())
+	argv, err := Command("pi", "pi", "Agenta delivery task1. Read.", "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(argv, " ")
+	if !strings.Contains(joined, "--exclude-tools mcp__agenta__*") || strings.Contains(joined, "--no-mcp") {
+		t.Fatal("managed Pi must keep unrelated MCP tools while using the Agenta extension")
+	}
+}
+
 func TestCommandRejectsInvalidInput(t *testing.T) {
 	t.Setenv("AGENTA_HOME", t.TempDir())
 	for _, test := range []struct{ provider, binary, prompt string }{

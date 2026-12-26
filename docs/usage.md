@@ -16,14 +16,15 @@ agenta call read '{"ref":"team"}'
 agenta call receive '{"wait_ms":30000}'
 ```
 
-The first CLI bus call starts the service on demand. Run `agenta start` to
-make the HTTP endpoint available before opening a desktop client.
+Use [Homebrew services](../README.md#install-with-homebrew) to start Agenta at
+login. To run without a registered service, use `agenta start` before opening
+a desktop client. The first CLI bus call can also start Agenta on demand.
 For a predictable worker PATH,
 start `agenta serve` in a separate terminal first. Use a stable absolute path
 to the executable for long-running workers. `agenta stop` requests shutdown
 without terminating the workers or removing their worktrees. Clients, including
-active worker extensions, may start the service again. No login service is
-installed.
+active worker extensions, may start the service again. When Homebrew manages
+Agenta, use `brew services stop tenfyzhong/tap/agenta` to stop it.
 
 Read-only is the default. Launching a real provider can use its own credentials
 and model quota. Check its native approval prompts in Rex.
@@ -216,14 +217,17 @@ absent, Agenta continues to use an existing `bus.sqlite` under the previous OS c
 directory (`~/Library/Application Support/agenta` on macOS, normally
 `~/.config/agenta` on Linux). Agenta never moves a running database.
 
-To select a Rex executable, optionally create `~/.config/agenta/config.json`
-or its XDG equivalent.
+To set the MCP port or select a Rex executable, create
+`~/.config/agenta/config.json` or its XDG equivalent. Both fields are optional.
 
 ```json
 {
-  "rex_bin": "/absolute/path/to/rex"
+  "rex_bin": "/absolute/path/to/rex",
+  "mcp_port": 2200
 }
 ```
 
 `AGENTA_REX_BIN` takes precedence over `rex_bin`. Without either setting,
 Agenta searches the service PATH and then the native Rex installation.
+`AGENTA_MCP_PORT` takes precedence over `mcp_port`. See [service and client
+configuration](mcp.md#start-and-stop) before changing a running service.

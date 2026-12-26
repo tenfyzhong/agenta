@@ -47,6 +47,10 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 		argv := []string{binary, "-e", filepath.Join(dir, "pi.ts")}
 		if mode == "read" {
 			argv = append(argv, "--no-mcp", "--tools", "read,grep,find,ls,agenta")
+		} else {
+			// This extension owns the worker's bus identity. Keep the desktop
+			// Agenta server out of Pi's tool list without removing other servers.
+			argv = append(argv, "--exclude-tools", "mcp__agenta__*")
 		}
 		return append(argv, prompt), nil
 	case "omp":
