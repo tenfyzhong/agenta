@@ -16,7 +16,9 @@ agenta call read '{"ref":"team"}'
 agenta call receive '{"wait_ms":30000}'
 ```
 
-The first bus call starts the service on demand. For a predictable worker PATH,
+The first CLI bus call starts the service on demand. Run `agenta start` to
+make the HTTP endpoint available before opening a desktop client.
+For a predictable worker PATH,
 start `agenta serve` in a separate terminal first. Use a stable absolute path
 to the executable for long-running workers. `agenta stop` requests shutdown
 without terminating the workers or removing their worktrees. Clients, including
@@ -32,7 +34,7 @@ and model quota. Check its native approval prompts in Rex.
 
 ## One MCP tool
 
-Register the executable with argument `mcp`. The stdio server advertises
+Configure the [HTTP endpoint](mcp.md). The shared service advertises
 only `agenta`. No Skill or global prompt is needed. The CLI accepts the same
 method and params, either as one JSON argument or via stdin.
 
@@ -184,8 +186,8 @@ boundary, version history and recovery.
   `AGENTA_REX_BIN` to pin the Rex executable.
 - The private SQLite database includes task text, messages,
   results and receipts. Treat it as sensitive local data. The service does
-  not forward model traffic. A Unix socket and worker credentials provide
-  application-level isolation within one trusted OS account. Use a sandbox
+  not forward model traffic. A private Unix control socket and authenticated
+  loopback HTTP endpoint serve a single trusted OS account. Use a sandbox
   for untrusted executables. Never put credentials in delegation text.
 - External task tracking remains the responsibility of the agents' own
   tools. Pass existing tracking references and verification expectations as

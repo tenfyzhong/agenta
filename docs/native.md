@@ -19,9 +19,10 @@ and enabled MCP tools independently of the provider's plan mode.
 
 ## Codex
 
-Agenta supplies command hooks and the `agenta` stdio MCP server through
-session-scoped CLI overrides. Its MCP process gets the managed worker
-environment through Codex's `env_vars` allowlist. On first launch, review the
+Agenta supplies command hooks and the HTTP MCP endpoint through
+session-scoped CLI overrides. Codex reads the worker bearer token from
+`AGENTA_TOKEN`. Use the environment-based [Codex client settings](mcp.md#codex-app)
+to keep desktop credentials out of inherited HTTP headers. On first launch, review the
 Agenta commands in Codex's native hook trust prompt or in `/hooks`. A managed
 policy can disable hooks or MCP independently. Unapproved hooks do not record
 delivery or automatic completion.
@@ -36,7 +37,7 @@ worker is not reopened by a queue operation.
 
 ## Claude Code
 
-Agenta supplies command hooks via inline `--settings` and its stdio MCP server
+Agenta supplies command hooks via inline `--settings` and the HTTP MCP endpoint
 via `--mcp-config`. The settings live for that launch. For managed launches,
 the MCP configuration references the worker's environment variables without
 placing their values in the command arguments. The selected permission mode
@@ -77,17 +78,14 @@ by Agenta. Review it in `/hooks` and start a new CLI session.
 ```
 
 Antigravity loads hooks from its hook files and installed plugins. The
-`--settings` flag does not install hooks. To let an Antigravity model use
-Agenta's MCP tools, set up the local stdio server with your absolute path
-and verify it in `/mcp`.
+`--settings` flag does not install hooks. For a parent session, use the
+[Antigravity HTTP settings](mcp.md#antigravity-app) and verify them in `/mcp`.
 
-```fish
-agy mcp add agenta /absolute/path/to/agenta mcp
-```
-
-The CLI and App use the shared global MCP configuration. In Antigravity App,
-check **Plugins → Installed → MCP Servers**. With a project-scoped MCP
-configuration, trust the workspace before using its tools. Use
+The CLI and App share global MCP settings. The CLI has no per-launch MCP
+override. Agenta directs managed Antigravity workers to use `agenta call`
+with their own worker credentials. A configured desktop tool can still be
+visible and acts as a parent. Keep that entry disabled in worker sessions.
+In Antigravity App, check **Plugins → Installed → MCP Servers**. Use
 `agy mcp remove agenta` when you want to remove the global entry. Remove the
 `agenta` group from the hook file to turn off lifecycle capture.
 

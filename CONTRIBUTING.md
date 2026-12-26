@@ -59,14 +59,23 @@ node --test internal/adapter/extensions/lifecycle_test.mjs
 ```
 
 Pull requests run the same checks on Linux and macOS. The default integration
-test exercises the daemon, native worker launch, shared plan retrieval and
+test exercises the daemon, authenticated HTTP MCP, native worker launch, shared plan retrieval and
 result delivery with isolated Rex and Codex substitutes. A separate Linux job
 loads extensions in pinned Pi, OMP and OpenCode CLIs without model inference.
+
+To measure local MCP overhead, run the following benchmark. It uses an
+isolated service on a temporary port and excludes setup time. The first case
+opens a session, calls `help` and closes the session. The second measures
+`help` on an established session.
+
+```sh
+go test ./cmd/agenta -run '^$' -bench '^BenchmarkMCP$' -count=3
+```
 
 ### Test against installed tools
 
 The Rex tests use temporary sessions and a fixture worker. The native
-tests load the installed OpenCode, Pi and OMP integrations. These checks
+tests load the installed Codex, Claude Code, OpenCode, Pi and OMP integrations. These checks
 do not run model inference.
 
 ```sh

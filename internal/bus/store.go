@@ -41,13 +41,15 @@ type Host interface {
 }
 
 type Broker struct {
-	db      *sql.DB
-	home    string
-	host    Host
-	tick    sync.Mutex
-	mu      sync.Mutex
-	signal  chan struct{}
-	waiting map[string]string
+	db       *sql.DB
+	home     string
+	host     Host
+	tick     sync.Mutex
+	mu       sync.Mutex
+	signal   chan struct{}
+	waiting  map[string]string
+	accessMu sync.RWMutex
+	clients  map[string]Access
 }
 
 type team struct {
@@ -116,6 +118,8 @@ func Open(path string, host Host) (*Broker, error) {
  PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS teams(id TEXT PRIMARY KEY,state BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS identities(key TEXT PRIMARY KEY,team TEXT NOT NULL,actor TEXT NOT NULL UNIQUE);
+ CREATE TABLE IF NOT EXISTS mcp_clients(
+ digest TEXT PRIMARY KEY,directory TEXT NOT NULL,session TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS messages(
  seq INTEGER PRIMARY KEY,id TEXT UNIQUE,team TEXT,sender TEXT,recipient TEXT,
  thread TEXT,reply TEXT,task TEXT,execution TEXT,kind TEXT,body TEXT,
@@ -133,7 +137,11 @@ func Open(path string, host Host) (*Broker, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	b := &Broker{db: db, home: filepath.Dir(path), host: host, signal: make(chan struct{})}
+	b := &Broker{db: db, home: filepath.Dir(path), host: host, signal: make(chan struct{}), clients: make(map[string]Access)}
+	if err = b.loadClients(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err = b.recover(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -181,7 +189,7 @@ func loadTeam(db *sql.Tx, key string) (*team, error) {
 func (tx *transaction) identify(r Request) error {
 	var key, teamID, actor string
 	if r.Token != "" {
-		key = "member:" + hash(r.Token)
+		key = workerKey(r.Token)
 	} else if r.Root != "" && r.Directory != "" {
 		key = "root:" + hash(r.Root+"\x00"+r.Directory)
 	} else {

@@ -17,7 +17,6 @@ import (
 	"syscall"
 	"time"
 
-	mcptool "github.com/tenfyzhong/agenta/internal/mcp"
 	"github.com/tenfyzhong/agenta/internal/paths"
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
@@ -27,8 +26,10 @@ var version = "dev"
 const usage = `Usage: agenta <command>
 
   agenta call <method> [JSON]  Call a bus method. Omit JSON to read piped input.
-  agenta mcp                   Serve the Agenta tool over MCP stdio.
-  agenta serve                 Run the local message bus in the foreground.
+  agenta mcp config            Start the service and issue a workspace HTTP URL and bearer token.
+  agenta mcp revoke            Revoke desktop MCP tokens for this workspace.
+  agenta start                 Start the local service and print its MCP URL.
+  agenta serve                 Run the bus and Streamable HTTP MCP service in the foreground.
   agenta stop                  Stop the local message bus.
   agenta paths                 Show the data, config and plans directories as JSON.
   agenta worker <ticket>       Launch the worker described by a local ticket.
@@ -76,7 +77,7 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 		return json.NewEncoder(stdout).Encode(map[string]string{
 			"data": data, "config": config, "plans": filepath.Join(data, "plans"),
 		})
-	case "serve", "stop", "mcp", "worker", "hook", "call":
+	case "serve", "start", "stop", "mcp", "worker", "hook", "call":
 		return runLocal(ctx, args, stdin, stdout)
 	default:
 		return fmt.Errorf("unknown command %q. Run agenta help for usage", args[0])
@@ -103,21 +104,16 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 			return errors.New("usage: agenta stop")
 		}
 		return local.stop(ctx, stdout)
-	case "mcp":
+	case "start":
 		if len(args) != 1 {
-			return errors.New("usage: agenta mcp")
+			return errors.New("usage: agenta start")
 		}
-		origin, err := readOrigin(rand.Text())
-		if err != nil {
-			return err
+		return local.mcpControl(ctx, endpointMethod, stdout)
+	case "mcp":
+		if len(args) != 2 || (args[1] != "config" && args[1] != "revoke") {
+			return errors.New("usage: agenta mcp <config|revoke>")
 		}
-		return mcptool.Serve(ctx, func(ctx context.Context, thread, requestID, method string, params json.RawMessage) (any, error) {
-			switch method {
-			case "event", "offline", "next", stopMethod:
-				return nil, fmt.Errorf("%q is reserved for local control operations", method)
-			}
-			return local.call(ctx, origin.request(thread, requestID, method, params))
-		})
+		return local.mcpControl(ctx, "mcp."+args[1], stdout)
 	case "worker":
 		if len(args) != 2 || args[1] == "" {
 			return errors.New("usage: agenta worker <ticket>")
@@ -127,7 +123,7 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		if len(args) != 2 || args[1] == "" {
 			return errors.New("usage: agenta hook <provider>")
 		}
-		origin, err := readOrigin("")
+		origin, err := readOrigin()
 		if err != nil {
 			return err
 		}
@@ -139,14 +135,14 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
 			return errors.New("usage: agenta call <method> [JSON]")
 		}
-		if args[1] == stopMethod {
-			return errors.New("stop is reserved for the owner control command")
+		if ownerMethod(args[1]) {
+			return fmt.Errorf("%s is reserved for owner control commands", args[1])
 		}
 		params, err := readCallParams(args[2:], stdin, terminalFile(stdin))
 		if err != nil {
 			return err
 		}
-		origin, err := readOrigin("")
+		origin, err := readOrigin()
 		if err != nil {
 			return err
 		}
@@ -198,7 +194,7 @@ type requestOrigin struct {
 	token, fallback, directory, anchor string
 }
 
-func readOrigin(mcpProcess string) (requestOrigin, error) {
+func readOrigin() (requestOrigin, error) {
 	if token := os.Getenv("AGENTA_TOKEN"); token != "" {
 		return requestOrigin{token: token}, nil
 	}
@@ -226,8 +222,6 @@ func readOrigin(mcpProcess string) (requestOrigin, error) {
 	switch session := os.Getenv("AGENTA_SESSION"); {
 	case session != "":
 		fallback = "session:" + session
-	case mcpProcess != "":
-		fallback = "stdio:" + mcpProcess
 	case anchor != "":
 		fallback = "rex:" + anchor
 	default:
@@ -369,7 +363,7 @@ func daemonEnvironment(env []string, home string) []string {
 	for _, variable := range env {
 		key, _, _ := strings.Cut(variable, "=")
 		switch key {
-		case "AGENTA_HOME", "AGENTA_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE",
+		case "AGENTA_HOME", "AGENTA_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE", "AGENTA_MCP_URL", "AGENTA_MCP_TOKEN",
 			"REX_BLOCK", "REX_CLIENT", "REX_SERVER":
 		default:
 			result = append(result, variable)

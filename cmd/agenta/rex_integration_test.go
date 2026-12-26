@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
@@ -96,10 +99,26 @@ func runRexIntegrationCodex(workspace string) error {
 	if err := hook("UserPromptSubmit", "prompt", prompt); err != nil {
 		return err
 	}
-	out, err := exec.CommandContext(ctx, bin, "call", "receive", "{}").Output()
-	if err != nil {
-		return fmt.Errorf("receive worker assignment: %w", err)
+	endpoint := os.Getenv("AGENTA_MCP_URL")
+	if endpoint == "" || !strings.Contains(strings.Join(os.Args, " "), endpoint) {
+		return fmt.Errorf("worker did not get its managed HTTP endpoint")
 	}
+	if u, err := url.Parse(endpoint); err != nil || u.Port() != os.Getenv("AGENTA_MCP_PORT") {
+		return fmt.Errorf("worker cannot restart the daemon on its managed port")
+	}
+	session, err := (mcpTestConfig{endpoint, os.Getenv("AGENTA_TOKEN")}).connect(ctx)
+	if err != nil {
+		return fmt.Errorf("connect worker: %w", err)
+	}
+	defer func() { _ = session.Close() }()
+	result, err := session.CallTool(ctx, &protocol.CallToolParams{
+		Name: "agenta", Meta: protocol.Meta{"threadId": "untrusted-worker-thread"},
+		Arguments: json.RawMessage(`{"method":"receive"}`),
+	})
+	if err != nil || result.IsError || len(result.Content) != 1 {
+		return fmt.Errorf("receive worker assignment through HTTP: %v", err)
+	}
+	out := []byte(result.Content[0].(*protocol.TextContent).Text)
 	var assignment rexIntegrationMessage
 	if err := json.Unmarshal(out, &assignment); err != nil {
 		return fmt.Errorf("decode worker assignment: %w", err)
@@ -216,6 +235,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 		"XDG_DATA_HOME=" + data,
 		"XDG_CONFIG_HOME=" + config,
 		"AGENTA_SESSION=fixture-root",
+		"AGENTA_MCP_PORT=0",
 		"GORACE=atexit_sleep_ms=0",
 	}
 	if !simulated {

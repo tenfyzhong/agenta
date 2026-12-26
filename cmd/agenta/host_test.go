@@ -62,6 +62,7 @@ func TestIsolatedProviderExecutableAndConfig(t *testing.T) {
 	for _, provider := range []string{"codex", "claude", "agy", "opencode", "pi", "omp"} {
 		t.Run(provider, func(t *testing.T) {
 			t.Setenv("AGENTA_HOME", t.TempDir())
+			t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:17872/mcp")
 			t.Setenv("OPENCODE_CONFIG_CONTENT", `{"env":{"secret":"private-value"}}`)
 			bin := "/pinned/" + provider
 			cmd, e := workerCommand(ticketData{Provider: provider, Executable: bin, Mode: "read", Prompt: "Agenta delivery m1."}, "/usr/bin/agenta")

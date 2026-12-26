@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const testMCPURL = "http://127.0.0.1:47331/mcp"
+
 func TestInstalledOpenCodeReadsInlineMCPConfig(t *testing.T) {
 	if os.Getenv("AGENTA_TEST_NATIVE") == "" {
 		t.Skip("set AGENTA_TEST_NATIVE to exercise the installed OpenCode CLI")
@@ -20,9 +22,8 @@ func TestInstalledOpenCodeReadsInlineMCPConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	mock := filepath.Join(dir, "agenta")
 	t.Setenv("AGENTA_HOME", filepath.Join(dir, "agenta-data"))
-	t.Setenv("AGENTA_BIN", mock)
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
 	argv, err := Command("opencode", opencode, "Agenta delivery test. Read.", "read")
@@ -41,12 +42,14 @@ func TestInstalledOpenCodeReadsInlineMCPConfig(t *testing.T) {
 		"XDG_CACHE_HOME=" + filepath.Join(dir, "cache"),
 		"XDG_STATE_HOME=" + filepath.Join(dir, "state"),
 		"OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_AUTOUPDATE=true",
+		"AGENTA_TOKEN=test-only-worker-token",
 	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("OpenCode MCP discovery: %v\n%s", err, output)
 	}
-	if !json.Valid(output) || !strings.Contains(string(output), mock) || !strings.Contains(string(output), `"agenta"`) {
+	if !json.Valid(output) || !strings.Contains(string(output), testMCPURL) || !strings.Contains(string(output), `"agenta"`) ||
+		!strings.Contains(string(output), `"type": "remote"`) || !strings.Contains(string(output), `"Authorization":`) {
 		t.Fatalf("OpenCode did not resolve the inline Agenta MCP configuration\n%s", output)
 	}
 }
@@ -54,6 +57,7 @@ func TestInstalledOpenCodeReadsInlineMCPConfig(t *testing.T) {
 func TestInteractiveCommands(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "state with spaces")
 	t.Setenv("AGENTA_HOME", home)
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
 	prompt := "Agenta delivery example42. Read the task."
@@ -89,6 +93,44 @@ func TestInteractiveCommands(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOpenCodeUsesHTTPMCP(t *testing.T) {
+	t.Setenv("AGENTA_HOME", t.TempDir())
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
+	t.Setenv("AGENTA_TOKEN", "test-only-worker-token")
+	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
+	t.Setenv("OPENCODE_CONFIG_CONTENT", `{"mcp":{"servers":{"existing":{"type":"remote","url":"http://127.0.0.1:1/mcp"},"agenta":{"type":"remote","url":"http://127.0.0.1:2/mcp"}}}}`)
+	argv, err := Command("opencode", "/bin/opencode", "Agenta delivery b1.", "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(argv, " "), "test-only-worker-token") {
+		t.Fatal("worker token included in command arguments")
+	}
+	raw := strings.TrimPrefix(argv[2], "OPENCODE_CONFIG_CONTENT=")
+	var config struct {
+		MCP struct {
+			Servers map[string]struct {
+				Type     string            `json:"type"`
+				URL      string            `json:"url"`
+				Headers  map[string]string `json:"headers"`
+				OAuth    *bool             `json:"oauth"`
+				CodeMode *bool             `json:"codemode"`
+			} `json:"servers"`
+		} `json:"mcp"`
+	}
+	if err := json.Unmarshal([]byte(raw), &config); err != nil {
+		t.Fatal(err)
+	}
+	server := config.MCP.Servers["agenta"]
+	if server.Type != "remote" || server.URL != testMCPURL || server.Headers["Authorization"] != "Bearer {env:AGENTA_TOKEN}" ||
+		server.OAuth == nil || *server.OAuth || server.CodeMode == nil || *server.CodeMode {
+		t.Errorf("expected an HTTP OpenCode config with a worker credential reference, got %#v", server)
+	}
+	if got := config.MCP.Servers["existing"]; got.Type != "remote" || got.URL != "http://127.0.0.1:1/mcp" {
+		t.Errorf("OpenCode changed the existing MCP server: %+v", got)
 	}
 }
 
@@ -136,6 +178,7 @@ func TestExtensionAssetsUseDataDirectory(t *testing.T) {
 
 func TestReadModeRestrictsNativeTools(t *testing.T) {
 	t.Setenv("AGENTA_HOME", t.TempDir())
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
 	for _, provider := range []string{"pi", "omp", "opencode"} {

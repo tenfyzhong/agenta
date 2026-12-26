@@ -3,14 +3,24 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const testMCPURL = "http://127.0.0.1:47331/mcp"
+
 func TestCommandStartsNativeTUI(t *testing.T) {
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	const binary = "/a path/agenta"
 	const prompt = "Agenta delivery abc123. Read the task."
 	for _, tc := range []struct {
@@ -49,6 +59,7 @@ func TestCommandStartsNativeTUI(t *testing.T) {
 }
 
 func TestCommandScopesNativeHooks(t *testing.T) {
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	const binary = "/work with 'quotes'/agenta"
 	command, err := Command("claude", binary, "Agenta delivery a1.", "write")
 	if err != nil {
@@ -76,10 +87,150 @@ func TestCommandScopesNativeHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"hooks.UserPromptSubmit=", "hooks.Stop=", "hooks.Interrupt=", "hooks.SessionEnd=", "mcp_servers.agenta.env_vars="} {
+	for _, key := range []string{"hooks.UserPromptSubmit=", "hooks.Stop=", "hooks.Interrupt=", "hooks.SessionEnd="} {
 		if !slices.ContainsFunc(command, func(arg string) bool { return strings.HasPrefix(arg, key) }) {
 			t.Errorf("missing %s in %q", key, command)
 		}
+	}
+}
+
+func TestCommandUsesHTTPMCP(t *testing.T) {
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
+	t.Setenv("AGENTA_TOKEN", "test-only-worker-token")
+
+	codexArgs, err := Command("codex", "/bin/agenta", "Agenta delivery a1.", "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexConfig := `mcp_servers.agenta={url="http://127.0.0.1:47331/mcp",bearer_token_env_var="AGENTA_TOKEN"}`
+	if !slices.Contains(codexArgs, codexConfig) {
+		t.Errorf("expected a process-local HTTP Codex config, got %q", codexArgs)
+	}
+
+	claudeArgs, err := Command("claude", "/bin/agenta", "Agenta delivery a1.", "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.Index(claudeArgs, "--mcp-config")
+	if i < 0 || i+1 >= len(claudeArgs) {
+		t.Fatalf("missing inline MCP config in %q", claudeArgs)
+	}
+	var config struct {
+		Servers map[string]struct {
+			Type    string            `json:"type"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal([]byte(claudeArgs[i+1]), &config); err != nil {
+		t.Fatal(err)
+	}
+	server := config.Servers["agenta"]
+	if server.Type != "http" || server.URL != testMCPURL || server.Headers["Authorization"] != "Bearer ${AGENTA_TOKEN}" {
+		t.Errorf("expected an HTTP Claude config with a worker credential reference, got %#v", server)
+	}
+	for _, args := range [][]string{codexArgs, claudeArgs} {
+		if strings.Contains(strings.Join(args, " "), "test-only-worker-token") {
+			t.Fatal("worker token included in command arguments")
+		}
+	}
+}
+
+func TestInstalledCodexOverridesHTTPMCPConfig(t *testing.T) {
+	if os.Getenv("AGENTA_TEST_NATIVE") == "" {
+		t.Skip("set AGENTA_TEST_NATIVE to exercise the installed Codex CLI")
+	}
+	binary, err := exec.LookPath("codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Setenv("CODEX_HOME", dir)
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(`[mcp_servers.agenta]
+url = "http://127.0.0.1:1/mcp"
+bearer_token_env_var = "AGENTA_MCP_TOKEN"
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	argv, err := Command("codex", "/bin/agenta", "Agenta delivery a1.", "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var overrides []string
+	for _, arg := range argv {
+		if strings.HasPrefix(arg, "mcp_servers.") {
+			overrides = append(overrides, "-c", arg)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, append(overrides, "mcp", "get", "agenta", "--json")...)
+	cmd.Dir = dir
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Codex MCP discovery: %v\n%s", err, output)
+	}
+	var config struct {
+		Transport struct {
+			Type              string `json:"type"`
+			URL               string `json:"url"`
+			BearerTokenEnvVar string `json:"bearer_token_env_var"`
+		} `json:"transport"`
+	}
+	if err := json.Unmarshal(output, &config); err != nil {
+		t.Fatal(err)
+	}
+	if got := config.Transport; got.Type != "streamable_http" || got.URL != testMCPURL || got.BearerTokenEnvVar != "AGENTA_TOKEN" {
+		t.Fatalf("Codex resolved incorrect transport config: %+v", got)
+	}
+}
+
+func TestInstalledClaudeAuthenticatesWithInlineHTTPMCPConfig(t *testing.T) {
+	if os.Getenv("AGENTA_TEST_NATIVE") == "" {
+		t.Skip("set AGENTA_TEST_NATIVE to exercise the installed Claude Code CLI")
+	}
+	binary, err := exec.LookPath("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authenticated atomic.Bool
+	toolServer := protocol.NewServer(&protocol.Implementation{Name: "agenta-test", Version: "test"}, nil)
+	transport := protocol.NewStreamableHTTPHandler(func(*http.Request) *protocol.Server {
+		return toolServer
+	}, &protocol.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-only-worker-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		authenticated.Store(true)
+		transport.ServeHTTP(w, r)
+	}))
+	defer endpoint.Close()
+	t.Setenv("AGENTA_MCP_URL", endpoint.URL+"/mcp")
+	argv, err := Command("claude", "/bin/agenta", "Agenta delivery a1.", "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.Index(argv, "--mcp-config")
+	if i < 0 || i+1 >= len(argv) {
+		t.Fatal("missing inline MCP config")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	cmd := exec.CommandContext(ctx, binary, "-p", "--strict-mcp-config", "--mcp-config", argv[i+1], "--", "/mcp")
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"HOME=" + dir, "PATH=" + os.Getenv("PATH"),
+		"CLAUDE_CONFIG_DIR=" + filepath.Join(dir, "config"),
+		"DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+		"ENABLE_CLAUDEAI_MCP_SERVERS=false", "AGENTA_TOKEN=test-only-worker-token",
+		"ANTHROPIC_AUTH_TOKEN=test-only", "ANTHROPIC_BASE_URL=http://127.0.0.1:1",
+	}
+	if output, err := cmd.CombinedOutput(); err != nil || !authenticated.Load() {
+		t.Fatalf("Claude Code MCP discovery: %v\n%s", err, output)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -52,19 +53,23 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 		return nil, fmt.Errorf("unsupported native worker mode %q", mode)
 	}
 
+	mcpURL := os.Getenv("AGENTA_MCP_URL")
+	if host != agy && mcpURL == "" {
+		return nil, errors.New("missing Agenta MCP endpoint")
+	}
 	switch host {
 	case codex:
 		sandbox := "workspace-write"
 		if mode == "read" {
 			sandbox = "read-only"
 		}
-		return codexCommand(binary, prompt, sandbox), nil
+		return codexCommand(binary, mcpURL, prompt, sandbox), nil
 	case claude:
 		permission := "manual"
 		if mode == "read" {
 			permission = "plan"
 		}
-		return claudeCommand(binary, prompt, permission)
+		return claudeCommand(binary, mcpURL, prompt, permission)
 	default:
 		args := []string{agy}
 		if mode == "read" {
@@ -74,12 +79,10 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 	}
 }
 
-func codexCommand(binary, prompt, sandbox string) []string {
+func codexCommand(binary, mcpURL, prompt, sandbox string) []string {
 	args := []string{
 		codex, "--sandbox", sandbox,
-		"-c", "mcp_servers.agenta.command=" + strconv.Quote(binary),
-		"-c", `mcp_servers.agenta.args=["mcp"]`,
-		"-c", `mcp_servers.agenta.env_vars=["AGENTA_TOKEN","AGENTA_BIN","AGENTA_HOME"]`,
+		"-c", fmt.Sprintf(`mcp_servers.agenta={url=%s,bearer_token_env_var="AGENTA_TOKEN"}`, strconv.Quote(mcpURL)),
 	}
 	command := strconv.Quote(shellHook(binary, codex))
 	for _, event := range []string{"UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"} {
@@ -97,7 +100,7 @@ type hookGroup struct {
 	Hooks []commandHook `json:"hooks"`
 }
 
-func claudeCommand(binary, prompt, permission string) ([]string, error) {
+func claudeCommand(binary, mcpURL, prompt, permission string) ([]string, error) {
 	settings := struct {
 		Hooks map[string][]hookGroup `json:"hooks"`
 	}{Hooks: make(map[string][]hookGroup)}
@@ -109,19 +112,17 @@ func claudeCommand(binary, prompt, permission string) ([]string, error) {
 		return nil, fmt.Errorf("encode Claude Code hooks: %w", err)
 	}
 	type server struct {
-		Command string            `json:"command"`
-		Args    []string          `json:"args"`
-		Env     map[string]string `json:"env"`
+		Type    string            `json:"type"`
+		URL     string            `json:"url"`
+		Headers map[string]string `json:"headers"`
 	}
 	config, err := json.Marshal(struct {
 		Servers map[string]server `json:"mcpServers"`
 	}{Servers: map[string]server{"agenta": {
-		Command: binary,
-		Args:    []string{"mcp"},
-		Env: map[string]string{
-			"AGENTA_TOKEN": "${AGENTA_TOKEN}",
-			"AGENTA_BIN":   "${AGENTA_BIN}",
-			"AGENTA_HOME":  "${AGENTA_HOME}",
+		Type: "http",
+		URL:  mcpURL,
+		Headers: map[string]string{
+			"Authorization": "Bearer ${AGENTA_TOKEN}",
 		},
 	}}})
 	if err != nil {
