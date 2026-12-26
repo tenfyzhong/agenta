@@ -1,0 +1,220 @@
+package native
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestCommandStartsNativeTUI(t *testing.T) {
+	const binary = "/a path/agenta"
+	const prompt = "Agenta delivery abc123. Read the task."
+	for _, tc := range []struct {
+		provider string
+		mode     string
+		want     []string
+	}{
+		{"codex", "read", []string{"codex", "--sandbox", "read-only", prompt}},
+		{"codex", "write", []string{"codex", "--sandbox", "workspace-write", prompt}},
+		{"claude", "read", []string{"claude", "--permission-mode", "plan", prompt}},
+		{"claude", "write", []string{"claude", "--permission-mode", "manual", prompt}},
+		{"agy", "read", []string{"agy", "--mode", "plan", "--sandbox", "--prompt-interactive", prompt}},
+		{"antigravity", "write", []string{"agy", "--prompt-interactive", prompt}},
+	} {
+		t.Run(tc.provider+"/"+tc.mode, func(t *testing.T) {
+			argv, err := Command(tc.provider, binary, prompt, tc.mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var present []string
+			for _, value := range argv {
+				if slices.Contains(tc.want, value) {
+					present = append(present, value)
+				}
+			}
+			if !slices.Equal(present, tc.want) || argv[0] != tc.want[0] {
+				t.Fatalf("unexpected argv: %q", argv)
+			}
+			for _, flag := range []string{"--print", "--dangerously-bypass-hook-trust", "--dangerously-skip-permissions"} {
+				if slices.Contains(argv, flag) {
+					t.Fatalf("unsafe or non-interactive flag in %q", argv)
+				}
+			}
+		})
+	}
+}
+
+func TestCommandScopesNativeHooks(t *testing.T) {
+	const binary = "/work with 'quotes'/agenta"
+	command, err := Command("claude", binary, "Agenta delivery a1.", "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Type    string `json:"type"`
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	i := slices.Index(command, "--settings")
+	if i < 0 || json.Unmarshal([]byte(command[i+1]), &settings) != nil {
+		t.Fatalf("missing inline settings in %q", command)
+	}
+	for _, name := range []string{"UserPromptSubmit", "Stop", "StopFailure", "SessionEnd"} {
+		if got := settings.Hooks[name]; len(got) != 1 || len(got[0].Hooks) != 1 ||
+			got[0].Hooks[0].Type != "command" || !strings.Contains(got[0].Hooks[0].Command, `'/work with '\''quotes'\''/agenta' hook claude`) {
+			t.Errorf("invalid %s hook: %#v", name, got)
+		}
+	}
+	command, err = Command("codex", binary, "Agenta delivery a1.", "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"hooks.UserPromptSubmit=", "hooks.Stop=", "hooks.Interrupt=", "hooks.SessionEnd=", "mcp_servers.agenta.env_vars="} {
+		if !slices.ContainsFunc(command, func(arg string) bool { return strings.HasPrefix(arg, key) }) {
+			t.Errorf("missing %s in %q", key, command)
+		}
+	}
+}
+
+func TestCommandRejectsInvalidInputs(t *testing.T) {
+	for _, tc := range [][4]string{
+		{"unknown", "/a/agenta", "hello", "read"},
+		{"codex", "agenta", "hello", "read"},
+		{"codex", "/a/agenta", "", "read"},
+		{"codex", "/a/agenta", "hello", "unsafe"},
+		{"codex", "/a/agenta", "hello", ""},
+	} {
+		if _, err := Command(tc[0], tc[1], tc[2], tc[3]); err == nil {
+			t.Errorf("accepted invalid input %q", tc)
+		}
+	}
+}
+
+func TestDecodePublicLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		payload  string
+		want     Event
+	}{
+		{"codex", `{"hook_event_name":"UserPromptSubmit","session_id":"cs","turn_id":"ct","prompt":"Agenta delivery a1. First","last_assistant_message":"old"}`, Event{"start", "cs", "ct", "Agenta delivery a1. First"}},
+		{"codex", `{"hook_event_name":"Stop","session_id":"cs","turn_id":"ct","last_assistant_message":"public","reasoning":"private"}`, Event{"stop", "cs", "ct", "public"}},
+		{"codex", `{"hook_event_name":"Interrupt","session_id":"cs","turn_id":"ct","last_assistant_message":"old"}`, Event{"interrupt", "cs", "ct", ""}},
+		{"codex", `{"hook_event_name":"SessionEnd","session_id":"cs","reason":"exit"}`, Event{"exit", "cs", "", ""}},
+		{"codex", `{"hook_event_name":"SubagentStop","session_id":"cs","turn_id":"ct","last_assistant_message":"child"}`, Event{Kind: "ignore"}},
+		{"claude", `{"hook_event_name":"UserPromptSubmit","session_id":"ls","prompt":"Agenta delivery a2."}`, Event{"start", "ls", "", "Agenta delivery a2."}},
+		{"claude-code", `{"hook_event_name":"Stop","session_id":"ls","last_assistant_message":"answer"}`, Event{"stop", "ls", "", "answer"}},
+		{"claude", `{"hook_event_name":"StopFailure","session_id":"ls","last_assistant_message":"authentication_failed"}`, Event{"interrupt", "ls", "", ""}},
+		{"claude", `{"hook_event_name":"SessionEnd","session_id":"ls","reason":"clear"}`, Event{"exit", "ls", "", ""}},
+		{"agy", `{"hookEventName":"PreInvocation","conversationId":"as","invocationNum":0,"lastUserInput":"Agenta delivery a3."}`, Event{"start", "as", "", "Agenta delivery a3."}},
+		{"agy", `{"hookEventName":"PreInvocation","conversationId":"as","invocationNum":1,"lastUserInput":"Agenta delivery a3."}`, Event{Kind: "ignore"}},
+		{"agy", `{"hookEventName":"PreInvocation","conversationId":"as","rootConversationId":"other","invocationNum":0,"lastUserInput":"Agenta delivery a3."}`, Event{Kind: "ignore"}},
+		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"NO_TOOL_CALL","fullyIdle":true}`, Event{"stop", "as", "", ""}},
+		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"NO_TOOL_CALL","fullyIdle":false}`, Event{Kind: "ignore"}},
+		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"USER_CANCELED","fullyIdle":true}`, Event{"interrupt", "as", "", ""}},
+		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"MAX_INVOCATIONS","fullyIdle":true}`, Event{"interrupt", "as", "", ""}},
+	} {
+		t.Run(tc.provider+"/"+tc.payload, func(t *testing.T) {
+			got, err := Decode(tc.provider, strings.NewReader(tc.payload))
+			if err != nil || got != tc.want {
+				t.Fatalf("Decode = %#v, %v; want %#v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDecodeRejectsInvalidPayloads(t *testing.T) {
+	for _, value := range []string{`{`, `[]`, `{}`, `{"hook_event_name":"Stop"}`, `{"hook_event_name":"Stop","session_id":"cs"} {}`} {
+		if _, err := Decode("codex", strings.NewReader(value)); err == nil {
+			t.Errorf("accepted invalid payload %q", value)
+		}
+	}
+}
+
+func TestWakeQueuesCodexPromptWithoutResume(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$AGENTA_TEST_ARGS\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	record := filepath.Join(dir, "args")
+	t.Setenv("AGENTA_TEST_ARGS", record)
+	if err := Wake(context.Background(), "codex", "thread-id", "Agenta delivery a3."); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(record)
+	if err != nil || string(data) != "queue\n--thread\nthread-id\n--message\nAgenta delivery a3.\n" {
+		t.Fatalf("wake arguments = %q, %v", data, err)
+	}
+	if err := Wake(context.Background(), "agy", "conversation-id", "Agenta delivery a4."); err == nil {
+		t.Fatal("agy wake succeeded with no native queue")
+	}
+}
+
+func TestAGYTranscriptUsesOnlyCurrentPublicTurn(t *testing.T) {
+	const start = `{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":1,"created_at":"2026-12-26T09:11:00Z","content":"<USER_REQUEST>Agenta delivery abc.</USER_REQUEST>"}` + "\n"
+	const visible = `{"type":"PLANNER_RESPONSE","source":"MODEL","content":"public text","thinking":"private thought"}` + "\n"
+	const private = `{"type":"PLANNER_THOUGHT","source":"MODEL","content":"internal text"}` + "\n"
+	const tool = `{"type":"PLANNER_RESPONSE","source":"TOOL","content":"tool credentials"}` + "\n"
+	const toolRequest = `{"type":"PLANNER_RESPONSE","source":"MODEL","content":"running tests","tool_calls":[{"name":"run_command"}]}` + "\n"
+	const next = `{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":1,"created_at":"2026-12-26T09:12:00Z","content":"Agenta delivery def."}` + "\n"
+	for _, tc := range []struct {
+		name, transcript, prompt, wantText string
+		hasTurn                            bool
+	}{
+		{"visible", start + visible + private + tool, "Agenta delivery abc.", "public text", true},
+		{"newer", start + visible + next, "Agenta delivery abc.", "", false},
+		{"next-without-answer", start + visible + next, "Agenta delivery def.", "", true},
+		{"tools-without-final-answer", start + visible + toolRequest + tool, "Agenta delivery abc.", "", true},
+		{"incomplete-newer-row", start + visible + `{"type":"USER_INPUT","source":"USER_EXPLICIT"`, "Agenta delivery abc.", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn, text := readAGYTurn(strings.NewReader(tc.transcript), int64(len(tc.transcript)), "session1", tc.prompt)
+			if (turn != "") != tc.hasTurn || text != tc.wantText {
+				t.Fatalf("readAGYTurn = %q, %q", turn, text)
+			}
+		})
+	}
+}
+
+func TestAGYHookDoesNotReadUnrelatedTranscript(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	unrelated := filepath.Join(home, "transcript.jsonl")
+	data := `{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":1,"created_at":"2026-12-26T09:11:00Z","content":"Agenta delivery abc."}` + "\n" +
+		`{"type":"PLANNER_RESPONSE","source":"MODEL","content":"public reply"}` + "\n"
+	if err := os.WriteFile(unrelated, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "session1", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, transcript := range []string{path, unrelated} {
+		payload := `{"hookEventName":"Stop","conversationId":"session1","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"lastUserInput":"Agenta delivery abc.","transcriptPath":`
+		encoded, err := json.Marshal(transcript)
+		if err != nil {
+			t.Fatal(err)
+		}
+		event, err := Decode("agy", strings.NewReader(payload+string(encoded)+"}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if transcript == path && (event.Text != "public reply" || event.Turn == "") {
+			t.Errorf("managed transcript projected as %#v", event)
+		}
+		if transcript != path && (event.Text != "" || event.Turn != "") {
+			t.Errorf("unrelated transcript was read: %#v", event)
+		}
+	}
+}

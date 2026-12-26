@@ -1,0 +1,388 @@
+package bus
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+)
+
+func (tx *transaction) failTask(j *task, a *member, state, reason string) error {
+	j.State = state
+	j.Reason = short(reason, 640)
+	if j.Message != "" {
+		if err := tx.setState(j.Message, "cancelled"); err != nil {
+			return err
+		}
+	}
+	if a.Active == j.ID {
+		a.Active = ""
+	}
+	if a.Current == j.Message {
+		a.Current = ""
+	}
+	_, err := tx.emit(message{From: a.ID, To: j.Owner, Kind: "task." + state, Text: j.Reason, Task: j.ID, Execution: j.Execution})
+	return err
+}
+func (tx *transaction) publish(j *task, text, commit string) error {
+	if strings.TrimSpace(text) == "" {
+		return errors.New("provide nonempty text")
+	}
+	ref := id("r")
+	_, err := tx.db.Exec("INSERT INTO results VALUES(?,?,?,?,?,?,?,unixepoch())", ref, tx.ID, j.ID, j.Execution, tx.me.ID, text, commit)
+	if err != nil {
+		return err
+	}
+	j.Result = version{Task: j.ID, Ref: ref, Summary: short(text, 480), Commit: commit}
+	tx.dirty = true
+	// Never rewrite a running task's inputs behind its back.
+	changed := map[string]bool{j.ID: true}
+	for more := true; more; {
+		more = false
+		for _, t := range tx.Tasks {
+			if changed[t.ID] || t.State == "cancelled" || t.State == "waiting" || t.State == "preparing" {
+				continue
+			}
+			for _, in := range t.Snapshot {
+				if !changed[in.Task] {
+					continue
+				}
+				changed[t.ID] = true
+				more = true
+				t.Hold = true
+				t.Reason = "dependency changed. Review and refresh the snapshot"
+				if t.Worker != "" {
+					if _, err = tx.emit(message{From: tx.me.ID, To: t.Worker, Kind: "context.updated", Task: t.ID, Text: ref}); err != nil {
+						return err
+					}
+				}
+				if _, err = tx.emit(message{From: t.Worker, To: t.Owner, Kind: "task.blocked", Task: t.ID, Text: t.Reason}); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
+	a := tx.me
+	if a.Current == "" {
+		return nil, errors.New("no current delivery. Call receive first")
+	}
+	m, err := tx.message(a.Current)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("missing result text")
+	}
+	if m.State != "acknowledged" {
+		return nil, errors.New("read the current delivery before completing")
+	}
+	if m.Kind != "task.assign" {
+		a.Current = ""
+		tx.dirty = true
+		if m.Kind == "message.question" || m.Kind == "decision.request" {
+			_, err = tx.emit(message{From: a.ID, To: m.From, Task: m.Task, Kind: "message.reply", Reply: m.ID, Thread: m.Thread, Text: text, Depth: m.Depth + 1})
+		}
+		return object{"status": "answered"}, err
+	}
+	j := tx.task(m.Task)
+	if j == nil || j.Execution != m.Execution || j.Worker != a.ID || j.State != "running" {
+		return nil, errors.New("inactive execution")
+	}
+	if j.Hold {
+		return nil, errors.New("dependency changed. Ask the parent to refresh the snapshot")
+	}
+	commit, err := tx.host.Verify(ctx, a.Dir, j.Mode, j.Base)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.publish(j, text, commit); err != nil {
+		return nil, err
+	}
+	j.State = "done"
+	if j.Review {
+		j.State = "review"
+	}
+	a.Active = ""
+	a.Current = ""
+	_, err = tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.result", Text: j.Result.Ref})
+	return object{"task": j.ID, "ref": j.Result.Ref, "status": j.State}, err
+}
+
+type hookEvent struct{ Kind, Session, Turn, Text string }
+
+func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	a := tx.me
+	if method == "hold" || method == "release" {
+		var args struct{ Agent string }
+		if err := decode(raw, &args); err != nil {
+			return nil, err
+		}
+		if args.Agent != "" {
+			a = tx.member(args.Agent)
+			if a == nil || a.Parent != tx.me.ID {
+				return nil, errors.New("only the parent can hold another member")
+			}
+		}
+		if a.Parent == "" {
+			return nil, errors.New("specify a worker")
+		}
+		a.Held = method == "hold"
+		tx.dirty = true
+		return object{"agent": a.ID, "held": a.Held}, nil
+	}
+	if a.Parent == "" {
+		return nil, errors.New("only a worker can perform this operation")
+	}
+	var p hookEvent
+	if e := decode(raw, &p); e != nil {
+		return nil, e
+	}
+	ok := object{"status": "ok"}
+	switch method {
+	case "next":
+		m, err := tx.pending(a)
+		if errors.Is(err, sql.ErrNoRows) {
+			return object{"prompt": ""}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		a.Current = m.ID
+		return object{"prompt": tx.prompt(m)}, tx.setState(m.ID, "delivering")
+	case "complete":
+		return tx.finish(ctx, p.Text)
+	case "block", "fail":
+		if p.Text == "" {
+			return nil, errors.New("reason text is required")
+		}
+		j := tx.task(a.Active)
+		if j == nil || a.Current != j.Message {
+			return nil, errors.New("no active task")
+		}
+		state := "blocked"
+		if method == "fail" {
+			state = "failed"
+		}
+		return ok, tx.failTask(j, a, state, p.Text)
+	case "offline":
+		p.Kind = "exit"
+	}
+	ignored := object{"status": "ignored"}
+	if p.Session != "" && a.Session != "" && p.Session != a.Session {
+		return ignored, nil
+	}
+	if p.Kind == "start" {
+		if p.Session != "" {
+			a.Session = p.Session
+		}
+		a.Online = true
+		a.Busy = true
+		a.Turn = p.Turn
+		a.TurnDelivery = ""
+		tx.dirty = true
+		if a.Current != "" {
+			if strings.HasPrefix(p.Text, "Agenta delivery "+a.Current+".") {
+				a.TurnDelivery = a.Current
+				m, e := tx.message(a.Current)
+				if e != nil {
+					return nil, e
+				}
+				if m.State != "acknowledged" {
+					return ok, tx.setState(a.Current, "delivered")
+				}
+			}
+		}
+		return ok, nil
+	}
+	if p.Turn != "" && a.Turn != "" && p.Turn != a.Turn {
+		return ignored, nil
+	}
+	switch p.Kind {
+	case "stop":
+		if !a.Busy {
+			return ignored, nil
+		}
+		a.Busy = false
+		tx.dirty = true
+		if a.Current == "" || a.TurnDelivery != a.Current {
+			return ok, nil
+		}
+		if p.Text == "" {
+			return object{"status": "awaiting_result"}, nil
+		}
+		res, e := tx.finish(ctx, p.Text)
+		if e != nil {
+			// Preserve a failed handoff for inspection and an explicit retry.
+			m, err := tx.message(a.Current)
+			if err != nil {
+				return nil, err
+			}
+			if j := tx.task(a.Active); j != nil && m.Kind == "task.assign" {
+				if !j.Hold {
+					return object{"status": "blocked", "reason": e.Error()}, tx.failTask(j, a, "blocked", e.Error())
+				}
+				j.State = "stale"
+			}
+			a.Current = ""
+			if _, err = tx.emit(message{From: a.ID, To: m.From, Task: m.Task, Kind: "task.blocked", Text: short(e.Error(), 400)}); err != nil {
+				return nil, err
+			}
+			return object{"status": "blocked", "reason": e.Error()}, nil
+		}
+		return res, nil
+	case "interrupt", "exit":
+		a.Busy = false
+		tx.dirty = true
+		if p.Kind == "exit" {
+			a.Online = false
+			if tx.Anchor == a.Block {
+				tx.Anchor = ""
+				for _, peer := range tx.Members {
+					if peer.Online && peer.Block != "" {
+						tx.Anchor = peer.Block
+					}
+				}
+			}
+			a.Session = ""
+			if _, err := tx.db.Exec("DELETE FROM identities WHERE actor=?", a.ID); err != nil {
+				return nil, err
+			}
+		}
+		if j := tx.task(a.Active); j != nil {
+			return ok, tx.failTask(j, a, "blocked", "worker "+p.Kind)
+		}
+		if a.Current != "" {
+			mid := a.Current
+			a.Current = ""
+			return ok, tx.setState(mid, "uncertain")
+		}
+		return ok, nil
+	}
+	return ignored, nil
+}
+
+func (tx *transaction) control(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	var p struct{ Task, Text, Commit string }
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	j := tx.task(p.Task)
+	if j == nil || j.Owner != tx.me.ID {
+		return nil, errors.New("operation requires the delegating parent")
+	}
+	a := tx.member(j.Worker)
+	switch method {
+	case "cancel":
+		if j.State == "done" || j.State == "cancelled" {
+			return nil, errors.New("task is closed")
+		}
+		j.State = "cancelled"
+		if a != nil && a.Active == j.ID {
+			a.Active = ""
+			if a.Current == j.Message {
+				a.Current = ""
+			}
+			if j.Message != "" {
+				if err := tx.setState(j.Message, "cancelled"); err != nil {
+					return nil, err
+				}
+			}
+			if _, err := tx.emit(message{From: tx.me.ID, To: a.ID, Task: j.ID, Kind: "task.cancel", Text: "Stop at the next safe boundary."}); err != nil {
+				return nil, err
+			}
+		}
+	case "retry":
+		if j.State != "blocked" && j.State != "failed" {
+			return nil, errors.New("only blocked or failed tasks can be retried")
+		}
+		j.State = "waiting"
+		j.Reason = ""
+		j.Worker = ""
+		j.Message = ""
+		j.Hold = false
+		j.Snapshot = nil
+	case "pause":
+		if j.State != "waiting" {
+			return nil, errors.New("only queued tasks can be paused")
+		}
+		j.State = "paused"
+	case "resume":
+		if j.State != "paused" {
+			return nil, errors.New("task is not paused")
+		}
+		j.State = "waiting"
+	case "accept":
+		if j.State != "review" || j.Hold {
+			return nil, errors.New("task is not ready for acceptance")
+		}
+		j.State = "done"
+	case "refresh":
+		if j.Hold && (j.State == "done" || j.State == "review") {
+			j.State = "waiting"
+			j.Hold = false
+			j.Reason = ""
+			j.Worker = ""
+			j.Message = ""
+			j.Snapshot = nil
+			break
+		}
+		if !j.Hold || a == nil || a.Active != j.ID {
+			return nil, errors.New("no active stale task")
+		}
+		updated, ready := tx.inputs(j)
+		if !ready {
+			return nil, errors.New("dependencies are not ready")
+		}
+		_, head, e := tx.host.Prepare(ctx, Launch{Root: tx.Root, Member: a.ID, Team: tx.ID, Mode: j.Mode}, commits(updated))
+		if e != nil {
+			return nil, e
+		}
+		j.Base = head
+		snapshot, e := json.Marshal(updated)
+		if e != nil {
+			return nil, e
+		}
+		if _, e = tx.db.Exec("UPDATE runs SET snapshot=?,base=? WHERE id=? AND team=?", snapshot, head, j.Execution, tx.ID); e != nil {
+			return nil, e
+		}
+		j.Snapshot = updated
+		j.Hold = false
+		j.Reason = ""
+		if j.State == "stale" {
+			m, e := tx.emit(message{From: j.Owner, To: a.ID, Task: j.ID, Execution: j.Execution, Kind: "task.assign", Text: j.Description})
+			if e != nil {
+				return nil, e
+			}
+			j.State = "assigned"
+			j.Message = m.ID
+			break
+		}
+		if _, e = tx.emit(message{From: tx.me.ID, To: a.ID, Task: j.ID, Kind: "message.send", Text: "Review the updated task context before delivery."}); e != nil {
+			return nil, e
+		}
+	case "publish", "integrate":
+		if j.State != "done" && j.State != "review" {
+			return nil, errors.New("only completed work can be revised")
+		}
+		if p.Commit == "" {
+			p.Commit = j.Result.Commit
+		}
+		if method == "integrate" {
+			if p.Text == "" {
+				if e := tx.db.QueryRow("SELECT body FROM results WHERE team=? AND ref=?", tx.ID, j.Result.Ref).Scan(&p.Text); e != nil {
+					return nil, e
+				}
+			}
+		}
+		if err := tx.publish(j, p.Text, p.Commit); err != nil {
+			return nil, err
+		}
+	}
+	tx.dirty = true
+	return object{"task": j.ID, "state": j.State, "ref": j.Result.Ref}, nil
+}

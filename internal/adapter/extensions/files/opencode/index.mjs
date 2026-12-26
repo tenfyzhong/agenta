@@ -1,0 +1,122 @@
+import { deliveryID, lifecycleReport, publicReply, run } from '../process.mjs';
+
+export function openCodeLifecycle(context, invoke = run) {
+    let session;
+    let active;
+    let last;
+    let closed = false;
+    let requested = false;
+    let offered;
+    let submitted;
+    const acknowledged = new Set();
+    const disposers = [];
+    const notify = (error) => context.ui.toast?.show({
+        title: 'Agenta', message: error.message, variant: 'warning',
+    });
+    const report = lifecycleReport(invoke, notify);
+    const on = (type, handler) => {
+        disposers.push(context.data.on(type, ({ data }) => {
+            if (closed || !data?.sessionID) return;
+            if (session && data.sessionID !== session) return;
+            return handler(data);
+        }));
+    };
+
+    on('session.inbox.delivered', async ({ sessionID, inboxID }) => {
+        const route = context.ui.router.current();
+        if (route.type !== 'session' || route.sessionID !== sessionID || typeof inboxID !== 'string') return;
+        const user = context.data.session.message.get(sessionID, inboxID);
+        if (user?.type !== 'user' || acknowledged.has(inboxID)) return;
+        const text = user.text || '';
+        if (active) {
+            const previous = active;
+            active = undefined;
+            void report('interrupt', session, previous.turn);
+        }
+        if (!deliveryID(text)) return;
+        if (deliveryID(text) === submitted) submitted = undefined;
+        session = sessionID;
+        active = { turn: inboxID, assistants: new Set(), parts: new Map(), remaining: 60000 };
+        acknowledged.add(inboxID);
+        if (acknowledged.size > 128) acknowledged.delete(acknowledged.values().next().value);
+        await report('start', session, active.turn, text);
+    });
+    on('session.step.started', ({ assistantMessageID }) => {
+        active?.assistants.add(assistantMessageID);
+    });
+    on('session.text.ended', ({ assistantMessageID, ordinal, text }) => {
+        if (active?.remaining && active.assistants.has(assistantMessageID) && typeof text === 'string') {
+            const part = `${assistantMessageID}:${ordinal}`;
+            if (active.parts.has(part)) return;
+            const bytes = Buffer.from(text).subarray(0, active.remaining);
+            active.parts.set(part, bytes.toString('utf8'));
+            active.remaining -= bytes.length;
+        }
+    });
+    async function finish(kind) {
+        if (!active) return;
+        last = active;
+        active = undefined;
+        const reply = kind === 'stop' ? publicReply([...last.parts.values()].join('\n')) : '';
+        last.parts.clear();
+        last.assistants.clear();
+        await report(kind, session, last.turn, reply);
+    }
+    on('session.execution.succeeded', () => finish('stop'));
+    on('session.execution.failed', () => finish('interrupt'));
+    on('session.execution.interrupted', () => finish('interrupt'));
+
+    function ready() {
+        const route = context.ui.router.current();
+        return !!session && !closed && !active && !submitted
+            && route.type === 'session' && route.sessionID === session
+            && context.data.session.status?.(session) === 'idle';
+    }
+
+    async function receiveNext() {
+        if (requested || !ready()) return;
+        requested = true;
+        try {
+            if (!offered) {
+                const next = await invoke(['call', 'next'], {});
+                if (deliveryID(next?.prompt)) offered = next.prompt;
+            }
+            if (!offered || !ready()) return;
+            submitted = deliveryID(offered);
+            const text = offered;
+            offered = undefined;
+            await context.client.session.prompt({ sessionID: session, text });
+        } catch (error) {
+            notify(error);
+        } finally {
+            requested = false;
+        }
+    }
+
+    context.keymap?.layer?.(() => ({
+        mode: 'global',
+        commands: [{
+            id: 'agenta.inbox',
+            title: 'Receive next Agenta task',
+            group: 'Agenta',
+            palette: true,
+            slash: { name: 'agenta-inbox' },
+            enabled: ready,
+            run: receiveNext,
+        }],
+    }));
+
+    const close = async () => {
+        if (closed) return;
+        closed = true;
+        for (const dispose of disposers) if (typeof dispose === 'function') dispose();
+        if (session && (active || last)) await report('exit', session, (active ?? last).turn);
+    };
+    on('session.deleted', close);
+    return close;
+}
+
+export default {
+    id: 'agenta',
+    setup: openCodeLifecycle,
+};
