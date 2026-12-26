@@ -37,6 +37,9 @@ type Launch struct {
 	Index                                                                int
 }
 type Host interface {
+	Target(context.Context, string) (branch, head string, err error)
+	Integrate(ctx context.Context, dir, branch, base string, commits []string) (string, error)
+	Contains(ctx context.Context, dir, branch, base, commit string) error
 	Prepare(context.Context, Launch, []string) (string, string, error)
 	Start(context.Context, Launch) (string, string, error)
 	Rename(context.Context, string, string) error
@@ -73,6 +76,8 @@ type member struct {
 	PlanReads                                                map[string]planRead `json:",omitempty"`
 }
 type task struct {
+	TargetBranch, TargetBase, ParentTask, ParentRun                 string
+	IntegrationHead, IntegrationBatch                               string
 	ID, Key, Queue, Description, Owner, Worker, Mode, State, Reason string
 	Title                                                           string
 	PlanRef                                                         string `json:",omitempty"`
@@ -340,7 +345,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 	empty := false
 	switch r.Method {
 	case "delegate":
-		v, err = tx.delegate(r.Params)
+		v, err = tx.delegate(ctx, r.Params)
 	case "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply":
 		v, err = tx.managePlan(r.Method, r.Params)
 	case "send":
@@ -382,6 +387,14 @@ func (b *Broker) recover() error {
 	}
 	for _, k := range ids {
 		if err = b.update(context.Background(), k, func(tx *transaction) error {
+			// A crash after the Git update but before SQLite commit is safe to
+			// replay. The merge checks actual ancestry before moving the branch.
+			for _, j := range tx.Tasks {
+				if j.State == "integrating" {
+					j.State = "pending_integration"
+					tx.dirty = true
+				}
+			}
 			for _, a := range tx.Members {
 				if j := tx.task(a.Active); j != nil && j.State == "preparing" {
 					j.State = "waiting"

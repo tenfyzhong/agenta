@@ -551,15 +551,19 @@ func Verify(ctx context.Context, dir, mode, base string) (string, error) {
 		return "", err
 	}
 	for _, trailer := range strings.Split(trailers, "\n") {
-		name, address, ok := strings.Cut(strings.TrimSpace(trailer), " <")
-		if !ok || name == "" || !strings.HasSuffix(address, ">") {
-			continue
-		}
-		email := strings.TrimSuffix(address, ">")
-		addr, err := mail.ParseAddress(email)
-		if err == nil && addr.Address == email {
+		if validSignoff(trailer) {
 			return head, nil
 		}
 	}
 	return "", fmt.Errorf("commit %s lacks a valid Signed-off-by trailer", head)
+}
+
+func validSignoff(value string) bool {
+	name, address, ok := strings.Cut(strings.TrimSpace(value), " <")
+	if !ok || name == "" || !strings.HasSuffix(address, ">") {
+		return false
+	}
+	email := strings.TrimSuffix(address, ">")
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr.Address == email
 }

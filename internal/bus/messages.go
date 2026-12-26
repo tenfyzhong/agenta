@@ -8,6 +8,8 @@ import (
 )
 
 type message struct {
+	TaskState        string    `json:"task_state,omitempty"`
+	IntegrationHead  string    `json:"integration_head,omitempty"`
 	Title            string    `json:"title,omitempty"`
 	Cursor           int64     `json:"cursor,omitempty"`
 	Mode             string    `json:"mode,omitempty"`
@@ -209,7 +211,12 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 				m.PlanReadRequired = !tx.hasReadPlan(tx.me, j.PlanRef)
 			}
 		}
-		if m.Kind == "task.result" || m.Kind == "context.updated" {
+		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "task.integration_blocked" {
+			if j := tx.task(m.Task); j != nil && j.Execution == m.Execution {
+				m.TaskState, m.IntegrationHead = j.State, j.IntegrationHead
+			}
+		}
+		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
 			m.Ref = m.Text
 			m.Text = ""
 			var body string
@@ -259,7 +266,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 				members = append(members, memberInfo(a))
 			}
 			for _, t := range tx.Tasks {
-				tasks = append(tasks, object{"id": t.ID, "key": t.Key, "title": t.Title, "state": t.State, "worker": t.Worker, "hold": t.Hold})
+				info := object{"id": t.ID, "key": t.Key, "title": t.Title, "state": t.State, "worker": t.Worker, "hold": t.Hold}
+				t.addIntegrationInfo(info)
+				tasks = append(tasks, info)
 			}
 			out["members"] = members
 			start := min(p.After, int64(len(tasks)))
@@ -284,6 +293,7 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			delivery = m.State
 		}
 		out := object{"id": t.ID, "key": t.Key, "title": t.Title, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
+		t.addIntegrationInfo(out)
 		if t.PlanRef != "" {
 			out["plan_ref"] = t.PlanRef
 			if v := tx.PlanVersions[t.PlanRef]; v != nil {
@@ -368,6 +378,16 @@ func page(text, view string, after int64) (string, int64) {
 		return string(runes[start:end]), end
 	}
 	return string(runes[start:]), 0
+}
+
+func (t *task) addIntegrationInfo(out object) {
+	if t.Mode != "write" {
+		return
+	}
+	out["target_branch"], out["integration_head"], out["reason"] = t.TargetBranch, t.IntegrationHead, t.Reason
+	if t.ParentTask != "" {
+		out["parent_task"] = t.ParentTask
+	}
 }
 
 func memberInfo(a *member) object {

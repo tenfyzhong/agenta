@@ -48,7 +48,7 @@ func (j *task) displayTitle(a *member) string {
 	return "Review Project"
 }
 
-func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
+func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		Agent, Task, Mode, Role, Queue, Title string
 		SessionTitle                          string `json:"session_title"`
@@ -136,11 +136,27 @@ func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var branch, base, parent, run string
+	if p.Mode == "write" {
+		if tx.me.Parent == "" {
+			branch, base, err = tx.host.Target(ctx, tx.Root)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			j := tx.task(tx.me.Active)
+			if j == nil || j.State != "running" || j.Worker != tx.me.ID || j.Hold || j.Mode != "write" || j.TargetBase == "" {
+				return nil, errors.New("a nested write requires an active parent write assignment")
+			}
+			branch, base, parent, run = j.TargetBranch, j.TargetBase, j.ID, j.Execution
+		}
+	}
 	for _, s := range p.Tasks {
 		if (tx.requireTitle || s.Title != "") && !delivery.ValidTitle(s.Title) {
 			return nil, errors.New("supply title (or tasks[].title) as a short public English summary of the work, 1-72 ASCII characters starting with a letter or digit")
 		}
 		j := &task{Title: s.Title, ID: keys[s.Key], Key: s.Key, Description: s.Task, PlanRef: ref, Queue: p.Queue, Mode: p.Mode, Owner: tx.me.ID, State: "waiting", Priority: s.Priority, Review: p.Review}
+		j.TargetBranch, j.TargetBase, j.ParentTask, j.ParentRun = branch, base, parent, run
 		for _, d := range s.Depends {
 			target := keys[d]
 			if target == "" && tx.task(d) != nil {
@@ -178,6 +194,10 @@ func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 	}
 	tx.dirty = true
 	reply := object{"queue": p.Queue, "status": "queued"}
+	if p.Mode == "write" {
+		reply["target_branch"] = branch
+		reply["integration"] = "automatic"
+	}
 	if len(keys) == 1 && len(workers) == 1 {
 		reply["task"], reply["agent"] = keys[p.Tasks[0].Key], workers[0]
 	} else {
@@ -194,7 +214,7 @@ func (t *team) inputs(j *task) ([]version, bool) {
 	var versions []version
 	for _, k := range j.Dependencies {
 		dep := t.task(k)
-		if dep == nil || dep.State != "done" || dep.Hold {
+		if dep == nil || dep.Hold || (dep.State != "done" && !(dep.State == "pending_integration" && j.ParentRun != "" && j.ParentRun == dep.ParentRun)) {
 			return nil, false
 		}
 		versions = append(versions, dep.Result)
@@ -248,6 +268,13 @@ func (t *team) capacityUsed() int {
 func (t *team) nextTask() (*task, *member) {
 	var pick *task
 	var worker *member
+	// A subsequent commit on an unreviewed worktree would inherit its history.
+	reserved := map[string]bool{}
+	for _, j := range t.Tasks {
+		if j.Mode == "write" && (j.State == "review" || j.State == "integration_blocked" || j.State == "integrating") {
+			reserved[j.Worker] = true
+		}
+	}
 	live := 0
 	for _, a := range t.Members {
 		if a.Online && a.Parent != "" {
@@ -261,8 +288,14 @@ func (t *team) nextTask() (*task, *member) {
 		if _, ok := t.inputs(j); !ok {
 			continue
 		}
+		if j.ParentTask != "" {
+			p := t.task(j.ParentTask)
+			if p == nil || p.Execution != j.ParentRun || (p.State != "running" && p.State != "awaiting_children") || p.Hold {
+				continue
+			}
+		}
 		for _, a := range t.Members {
-			if a.Queue == j.Queue && (a.Online || live < 6) && a.Active == "" && !a.Busy && !a.Held && !a.Starting && a.Current == "" {
+			if a.Queue == j.Queue && !reserved[a.ID] && (a.Online || live < 6) && a.Active == "" && !a.Busy && !a.Held && !a.Starting && a.Current == "" {
 				pick = j
 				worker = a
 				break
@@ -282,6 +315,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 		return e
 	}
 	for _, k := range keys {
+		if err := b.integrateReady(ctx, k); err != nil {
+			return err
+		}
 		for i := 0; i < 6; i++ {
 			var l Launch
 			var run, renameBlock string
@@ -441,6 +477,9 @@ func (t *team) prompt(m message) string {
 			if a != nil && a.Provider == "codex" {
 				instructions += " If available, call mcp__codex_tui__set_thread_title with that title and omit threadId to rename only this thread. Continue if unavailable."
 			}
+		}
+		if j != nil && j.Mode == "write" {
+			instructions += " Wait for delegated writes and accept reviewed child results before completing. Agenta merges verified commits into the root branch."
 		}
 		if j != nil && j.PlanRef != "" {
 			if a == nil || !t.hasReadPlan(a, j.PlanRef) {

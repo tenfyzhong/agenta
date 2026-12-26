@@ -153,6 +153,8 @@ func TestPlanVersionPinningAndExplicitReassignment(t *testing.T) {
 	}
 	w.bad("complete", obj{"text": "unread"})
 	w.call("read", obj{"ref": second, "view": "full"})
+	w.bad("complete", obj{"text": "still waiting on the delegated write"})
+	w.call("cancel", obj{"task": child["task"]})
 	w.call("complete", obj{"text": "followed v2"})
 	root.bad("plan.apply", obj{"task": task, "plan_ref": first})
 }
@@ -308,7 +310,7 @@ func TestPlanChangeWaitsForNativeTurn(t *testing.T) {
 			}
 			readFullPlan(worker, v2["plan_ref"])
 			result := worker.call("event", obj{"kind": "stop", "turn": "new", "text": "updated reply"})
-			if result["status"] != "done" {
+			if result["status"] != "pending_integration" {
 				t.Fatal(result)
 			}
 		})
@@ -336,7 +338,7 @@ func TestUnreadNativeResultKeepsExecutionForRetry(t *testing.T) {
 				}
 			}
 			readFullPlan(w, batch["plan_ref"])
-			if got := w.call("complete", obj{"text": "reviewed earlier commit"}); got["status"] != "done" {
+			if got := w.call("complete", obj{"text": "reviewed earlier commit"}); got["status"] != "pending_integration" {
 				t.Fatal(got)
 			}
 		})

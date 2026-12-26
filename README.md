@@ -85,9 +85,13 @@ Continue in the same session.
 
 > Ask the same Codex worker which configuration errors lack test coverage.
 
-For code changes, review the plan first.
+For code changes, start on a clean working branch and review the plan first.
 
 > Use Agenta to draft a plan for the missing tests. Wait for my approval,
 > then ask Codex to implement the plan in a separate Git worktree.
+
+Agenta verifies the worker's signed-off commit and merges it into the
+working branch that delegated the task. Merges stay local. Check the
+[integration status](docs/usage.md#automatic-integration) before pushing.
 
 [Usage guide](docs/usage.md) · [Contributing](CONTRIBUTING.md)

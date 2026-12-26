@@ -33,8 +33,20 @@ func (f *fakeHost) Rename(_ context.Context, block, title string) error {
 	f.renamed[block] = title
 	return nil
 }
-func (f *fakeHost) Verify(context.Context, string, string, string) (string, error) { return "", nil }
-func (f *fakeHost) Wake(context.Context, string, string, string) error             { return errTest("unsupported") }
+func (f *fakeHost) Verify(_ context.Context, dir, mode, base string) (string, error) {
+	if mode == "write" {
+		return "verified", nil
+	}
+	return "", nil
+}
+func (*fakeHost) Target(context.Context, string) (string, string, error) {
+	return "refs/heads/test", "initial", nil
+}
+func (*fakeHost) Integrate(context.Context, string, string, string, []string) (string, error) {
+	return "integrated", nil
+}
+func (*fakeHost) Contains(context.Context, string, string, string, string) error { return nil }
+func (f *fakeHost) Wake(context.Context, string, string, string) error           { return errTest("unsupported") }
 
 type errTest string
 

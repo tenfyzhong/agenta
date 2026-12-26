@@ -61,6 +61,16 @@ func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (stri
 	base, err := workspace.Check(ctx, dir, l.Mode, commits)
 	return dir, base, err
 }
+func (host) Target(ctx context.Context, dir string) (string, string, error) {
+	return workspace.WriteTarget(ctx, dir)
+}
+func (host) Integrate(ctx context.Context, dir, branch, base string, commits []string) (string, error) {
+	return workspace.Integrate(ctx, dir, branch, base, commits)
+}
+func (host) Contains(ctx context.Context, dir, branch, base, commit string) error {
+	return workspace.Contains(ctx, dir, branch, base, commit)
+}
+
 func (h host) Verify(ctx context.Context, dir, mode, base string) (string, error) {
 	if mode == "read" {
 		return "", workspace.VerifyRead(ctx, dir, base)

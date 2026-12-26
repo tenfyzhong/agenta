@@ -127,7 +127,8 @@ instead of copying the Markdown into another plan.
 ```
 
 The response maps submission keys to persistent task IDs. Use those IDs for
-later calls. `review: true` adds a parent acceptance gate via `accept`.
+later calls. `review: true` requires parent acceptance via `accept` before
+integration.
 A worker may delegate within its permission level. The root is depth zero.
 The service allows two delegation levels and six simultaneous workers per
 team. Only the delegating parent can cancel its task.
@@ -172,20 +173,52 @@ boundary, version history and recovery.
    `agenta/implement-login`. Agenta keeps these names short and adds numeric
    suffixes when necessary. Each worker reuses its original worktree for later
    tasks, including worktrees created by earlier versions.
-   The branch starts at the source commit.
-   Leave one signed-off commit directly on the recorded base and a clean
-   checkout per task. Agenta never stages files or merges code.
-3. The scheduler checks all required commits against the actual target HEAD.
-   Cross-worktree joins can block until the parent integrates both changes
-   into that worker's branch. Inspect the task's `worker` and read the
-   member's `directory`. After integration, use `retry` with the blocked
-   task ID. For a reviewed squash, use `integrate` to record an equivalent
-   full commit SHA on the prerequisite first.
-4. `publish` revises an upstream result. Affected workers keep their snapshot
-   until the parent confirms the new state via `refresh`. Delivery remains
-   on hold until then. A running worker must check the revised evidence.
-5. After closing a worker and preserving its changes, the repository owner can
+   Each task ends with one signed-off commit directly on its recorded base
+   and a clean worker checkout.
+3. After closing a worker and preserving its changes, the repository owner can
    run `git worktree unlock <directory>`. Closing a pane does not delete work.
+
+### Automatic integration
+
+Write tasks require an approved plan. When a worker reports completion,
+Agenta verifies its commit. The task becomes `pending_integration`, or
+`review` if the parent requested `review: true`. The `task.review` event carries
+the preliminary result. After reviewing it, use `accept` with the task ID to
+release it for integration. A worker must wait until its child write tasks
+are verified and accepted before completing its own write task. Their
+commits are included with the accepted parent. If a native turn stops early, `awaiting_children`
+preserves its assignment. After resolving the child writes, use `retry` to
+redeliver it to the same worker. Cancelling a parent also cancels unfinished
+child writes from that execution.
+
+After active worker assignments settle, the scheduler merges the verified
+commits as a batch into the root agent's working branch captured at
+delegation. Integration requires that branch to remain checked out and
+clean, with the expected ancestry. Use a working branch other than `main`
+or `master`. Agenta rejects write delegation on these protected branches
+and on a detached HEAD. Merges stay local. Worker branches and worktrees
+remain available for inspection.
+
+After integration the root receives `task.result`. Use `read` with
+`ref: "team"` or a task ID to see progress and fields such as
+`target_branch`, `integration_head` and `reason`. A task in
+`integration_blocked` needs attention. Fix the reported issue or merge
+manually while preserving the original worker commits. Then retry the saved
+batch without rerunning workers.
+
+```sh
+agenta call integrate '{"task":"<task-id>"}'
+```
+
+A squash changes commit identity and cannot satisfy that ancestry check. A
+replacement commit passed to `publish` must already be reachable from the
+root branch. Affected workers keep their snapshots until the parent confirms
+the revision with `refresh`.
+
+Agenta checks dependency commits in the assigned worker checkout before
+starting a task. If a worker has a stale checkout, inspect the task's
+`worker` and the member's `directory`. Fast-forward that checkout to the
+integrated root if possible, then use `retry` with the blocked task ID.
 
 ## Operations and boundaries
 
