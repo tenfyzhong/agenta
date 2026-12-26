@@ -12,6 +12,7 @@ import (
 
 type fakeHost struct {
 	launches []Launch
+	renamed  map[string]string
 	dirty    bool
 }
 
@@ -21,9 +22,16 @@ func (f *fakeHost) Prepare(ctx context.Context, l Launch, commits []string) (str
 	}
 	return l.Root, "base", nil
 }
-func (f *fakeHost) Start(_ context.Context, l Launch) (string, error) {
+func (f *fakeHost) Start(_ context.Context, l Launch) (string, string, error) {
 	f.launches = append(f.launches, l)
-	return "block" + l.Member, nil
+	return "block" + l.Member, "session:" + l.Team, nil
+}
+func (f *fakeHost) Rename(_ context.Context, block, title string) error {
+	if f.renamed == nil {
+		f.renamed = make(map[string]string)
+	}
+	f.renamed[block] = title
+	return nil
 }
 func (f *fakeHost) Verify(context.Context, string, string, string) (string, error) { return "", nil }
 func (f *fakeHost) Wake(context.Context, string, string, string) error             { return errTest("unsupported") }

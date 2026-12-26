@@ -26,16 +26,20 @@ type object = map[string]any
 
 type Request struct {
 	Token, Root, Directory, Anchor, Method, RequestID string
+	SessionTitle                                      string
+	RequireTitle                                      bool
 	Params                                            json.RawMessage
 }
 
 type Launch struct {
 	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
+	SessionTitle, Title, RexSession                                      string
 	Index                                                                int
 }
 type Host interface {
 	Prepare(context.Context, Launch, []string) (string, string, error)
-	Start(context.Context, Launch) (string, error)
+	Start(context.Context, Launch) (string, string, error)
+	Rename(context.Context, string, string) error
 	Verify(context.Context, string, string, string) (string, error)
 	Wake(context.Context, string, string, string) error
 }
@@ -53,14 +57,16 @@ type Broker struct {
 }
 
 type team struct {
-	ID, Root, Anchor string
-	Members          []*member
-	Tasks            []*task
-	Plans            map[string]string       `json:",omitempty"` // Reference to Markdown digest.
-	PlanVersions     map[string]*planVersion `json:",omitempty"`
+	ID, Root, Anchor         string
+	SessionTitle, RexSession string
+	Members                  []*member
+	Tasks                    []*task
+	Plans                    map[string]string       `json:",omitempty"` // Reference to Markdown digest.
+	PlanVersions             map[string]*planVersion `json:",omitempty"`
 }
 type member struct {
 	ID, Parent, Provider, Role, Mode, Queue                  string
+	Title                                                    string
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
 	Online, Busy, Held, Starting                             bool
 	Index, Depth                                             int
@@ -68,6 +74,7 @@ type member struct {
 }
 type task struct {
 	ID, Key, Queue, Description, Owner, Worker, Mode, State, Reason string
+	Title                                                           string
 	PlanRef                                                         string `json:",omitempty"`
 	Dependencies                                                    []string
 	Snapshot                                                        []version
@@ -84,12 +91,13 @@ type version struct {
 }
 type transaction struct {
 	*team
-	me    *member
-	db    *sql.Tx
-	host  Host
-	dirty bool
-	home  string
-	plan  *pendingPlan
+	me           *member
+	db           *sql.Tx
+	host         Host
+	dirty        bool
+	home         string
+	plan         *pendingPlan
+	requireTitle bool
 }
 
 func id(prefix string) string {
@@ -187,6 +195,7 @@ func loadTeam(db *sql.Tx, key string) (*team, error) {
 	return &t, nil
 }
 func (tx *transaction) identify(r Request) error {
+	tx.requireTitle = r.RequireTitle
 	var key, teamID, actor string
 	if r.Token != "" {
 		key = workerKey(r.Token)
@@ -198,7 +207,7 @@ func (tx *transaction) identify(r Request) error {
 	err := tx.db.QueryRow("SELECT team,actor FROM identities WHERE key=?", key).Scan(&teamID, &actor)
 	if errors.Is(err, sql.ErrNoRows) && r.Token == "" {
 		tx.me = &member{ID: id("a"), Online: true, Dir: r.Directory}
-		tx.team = &team{ID: id("g"), Root: r.Directory, Anchor: r.Anchor, Members: []*member{tx.me}}
+		tx.team = &team{ID: id("g"), Root: r.Directory, Anchor: r.Anchor, Members: []*member{tx.me}, SessionTitle: sessionTitle(r.SessionTitle)}
 		tx.dirty = true
 		_, err = tx.db.Exec("INSERT INTO identities VALUES(?,?,?)", key, tx.ID, tx.me.ID)
 		return err
@@ -216,6 +225,10 @@ func (tx *transaction) identify(r Request) error {
 	tx.me = tx.member(actor)
 	if tx.me == nil {
 		return errors.New("unknown member")
+	}
+	if r.Token == "" && tx.SessionTitle == "" {
+		tx.SessionTitle = sessionTitle(r.SessionTitle)
+		tx.dirty = tx.SessionTitle != ""
 	}
 	return nil
 }

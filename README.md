@@ -67,13 +67,19 @@ selection.
 ## Quick start
 
 Open Rex and reload the MCP servers in your app. Check that the `agenta`
-tool is available.
+tool is available. After upgrading, rerun `agenta mcp setup agy` to enable
+automatic conversation titles in Antigravity App. Reload the app and approve
+the `agenta-origin` hook if prompted. See the [MCP guide](docs/mcp.md#antigravity-conversation-titles).
 
 Try a read-only task in chat. Replace Codex with the CLI you configured.
 
 > Use Agenta to ask Codex how this project loads its configuration. Pass the
-> current project's absolute path as `workspace`. Report the relevant files
-> and tests without changing anything.
+> current project's absolute path as `workspace` and title the task
+> "Trace Configuration Loading". Report the relevant files and tests
+> without changing anything.
+
+Look for `Agenta <conversation title>` in Rex. Workers for that team share the
+session, with tabs and panes labeled by their tasks.
 
 Continue in the same session.
 

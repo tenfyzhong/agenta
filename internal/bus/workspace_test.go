@@ -18,7 +18,7 @@ type gitDAGHost struct {
 
 func (h *gitDAGHost) Prepare(ctx context.Context, l Launch, commits []string) (string, string, error) {
 	h.attempts = append(h.attempts, l)
-	dir, err := workspace.Prepare(ctx, l.Root, l.Team, l.Member, l.Mode)
+	dir, err := workspace.PrepareNamed(ctx, l.Root, l.Team, l.Member, l.Mode, l.Title)
 	if err != nil {
 		return "", "", err
 	}

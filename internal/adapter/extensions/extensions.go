@@ -10,16 +10,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
+	"github.com/tenfyzhong/agenta/internal/delivery"
 	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
 //go:embed files
 var assets embed.FS
-
-var bootstrap = regexp.MustCompile(`^Agenta delivery [A-Za-z0-9]+\.`)
 
 // Command returns the executable and arguments for a worker. The bootstrap must
 // contain the delivery ID and may include fixed instructions.
@@ -29,7 +27,8 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("unsupported agent extension %q", provider)
 	}
-	if strings.TrimSpace(binary) == "" || !bootstrap.MatchString(prompt) {
+	id, _ := delivery.Parse(prompt)
+	if strings.TrimSpace(binary) == "" || id == "" {
 		return nil, errors.New("agent executable and a valid Agenta bootstrap prompt are required")
 	}
 	if mode == "" {

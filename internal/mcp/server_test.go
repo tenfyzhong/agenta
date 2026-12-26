@@ -16,9 +16,14 @@ import (
 
 type bearerTransport string
 
+type testHostHeader struct{}
+
 func (token bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", "Bearer "+string(token))
+	if host, ok := req.Context().Value(testHostHeader{}).(string); ok {
+		req.Header.Set("X-Agenta-Host", host)
+	}
 	return http.DefaultTransport.RoundTrip(req)
 }
 
@@ -50,7 +55,7 @@ func TestStreamableHTTPTool(t *testing.T) {
 			if call.Method == "test.fail" {
 				return nil, errors.New("worker is unavailable")
 			}
-			return []any{call.SessionID, call.ThreadID, call.RequestID, call.Method, call.Params}, nil
+			return []any{call.SessionID, call.SessionTitle, call.Antigravity, call.ThreadID, call.RequestID, call.Method, call.Params}, nil
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -77,31 +82,46 @@ func TestStreamableHTTPTool(t *testing.T) {
 	if len(definition) > 400 {
 		t.Fatalf("tool description grew to %d bytes", len(definition))
 	}
-	for _, part := range []string{"workspace", "absolute", "Write tasks", "approved plan", `help {topic:"plan"}`} {
+	for _, part := range []string{"workspace", "absolute", "delegate", "short English title", "tasks[].title", "session_title", "Write tasks", "approved plan", `help {topic:"plan"}`} {
 		if !strings.Contains(result.Tools[0].Description, part) {
 			t.Errorf("tool description is missing %q", part)
 		}
 	}
 
 	for _, tc := range []struct {
-		name      string
-		meta      protocol.Meta
-		args      string
-		want      string
-		wantError bool
+		name, args, want, host, title string
+		meta                          protocol.Meta
+		antigravity, wantError        bool
 	}{
 		{
 			name: "route thread A",
 			meta: protocol.Meta{
-				"threadId":  "thread-a",
-				"sessionId": "root",
-				"callId":    "call-a",
+				"threadId":          "thread-a",
+				"threadTitle":       "Thread A",
+				"conversationId":    "other-conversation",
+				"conversationTitle": "Other conversation",
+				"sessionId":         "root",
+				"callId":            "call-a",
 				"x-codex-turn-metadata": map[string]any{
-					"thread_id": "other-thread",
+					"thread_id":    "other-thread",
+					"thread_title": "Other thread",
 				},
 			},
-			args: `{"method":"send","params":{"to":"worker-a","text":"first"}}`,
-			want: `["thread-a","call-a","send",{"to":"worker-a","text":"first"}]`,
+			args:  `{"method":"send","params":{"to":"worker-a","text":"first"}}`,
+			want:  `["thread-a","call-a","send",{"to":"worker-a","text":"first"}]`,
+			title: "Thread A",
+		},
+		{
+			name: "read Antigravity host and conversation",
+			meta: protocol.Meta{
+				"conversationId":    "antigravity-id",
+				"conversationTitle": "查询性能优化方案",
+			},
+			args:        `{"method":"read","params":{"ref":"team"}}`,
+			want:        `["antigravity-id","","read",{"ref":"team"}]`,
+			host:        "antigravity",
+			title:       "查询性能优化方案",
+			antigravity: true,
 		},
 		{
 			name: "route thread B on same connection",
@@ -117,16 +137,21 @@ func TestStreamableHTTPTool(t *testing.T) {
 		{
 			name: "read nested thread metadata",
 			meta: protocol.Meta{
-				"x-codex-turn-metadata": map[string]any{"thread_id": "nested-thread"},
+				"x-codex-turn-metadata": map[string]any{"thread_id": "nested-thread", "thread_title": "Saved Codex title"},
 			},
-			args: `{"method":"read","params":{"ref":"artifact"}}`,
-			want: `["nested-thread","","read",{"ref":"artifact"}]`,
+			args:  `{"method":"read","params":{"ref":"artifact"}}`,
+			want:  `["nested-thread","","read",{"ref":"artifact"}]`,
+			title: "Saved Codex title",
 		},
 		{
 			name: "ignore model supplied identity and non string metadata",
-			meta: protocol.Meta{"threadId": 42, "callId": []any{"fake"}, "sessionId": "unbound"},
-			args: `{"method":"help","params":{"threadId":"fake","callId":"fake"}}`,
-			want: `["","","help",{"threadId":"fake","callId":"fake"}]`,
+			meta: protocol.Meta{
+				"threadId": 42, "callId": []any{"fake"}, "sessionId": "unbound",
+				"threadTitle": false, "conversationId": 7, "conversationTitle": 5.0,
+			},
+			host: "Antigravity",
+			args: `{"method":"help","params":{"threadId":"fake","callId":"fake","threadTitle":"fake","antigravity":true}}`,
+			want: `["","","help",{"threadId":"fake","callId":"fake","threadTitle":"fake","antigravity":true}]`,
 		},
 		{
 			name: "workspace is separate from method params",
@@ -161,6 +186,7 @@ func TestStreamableHTTPTool(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.WithValue(ctx, testHostHeader{}, tc.host)
 			result, err := session.CallTool(ctx, &protocol.CallToolParams{
 				Name:      "agenta",
 				Meta:      tc.meta,
@@ -185,8 +211,8 @@ func TestStreamableHTTPTool(t *testing.T) {
 				}
 				return
 			}
-			sessionJSON, _ := json.Marshal(session.ID())
-			want := "[" + string(sessionJSON) + "," + tc.want[1:]
+			metadataJSON, _ := json.Marshal([]any{session.ID(), tc.title, tc.antigravity})
+			want := strings.TrimSuffix(string(metadataJSON), "]") + "," + tc.want[1:]
 			assertJSON(t, content.Text, want)
 			structured, err := json.Marshal(result.StructuredContent)
 			if err != nil {

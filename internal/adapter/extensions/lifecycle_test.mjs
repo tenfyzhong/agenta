@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { attach } from './files/native.mjs';
 import { openCodeLifecycle } from './files/opencode/index.mjs';
-import { run } from './files/process.mjs';
+import { deliveryID, run } from './files/process.mjs';
 
 async function commandFixture(t) {
     const directory = await mkdtemp(join(tmpdir(), 'agenta-command-'));
@@ -51,10 +51,11 @@ test('the native command keeps hook failures and unexpected diagnostics generic'
     await assert.rejects(call(['hook', 'event'], JSON.stringify(problem)), { message: 'Agenta command failed (1)' });
 });
 
-function fixture(provider) {
+function fixture(provider, managed = true) {
     const events = new Map();
     const reported = [];
     const sent = [];
+    const names = [];
     const toolCalls = [];
     const ctx = {
         sessionManager: { getSessionId: () => 'native-session' },
@@ -66,15 +67,29 @@ function fixture(provider) {
         on(name, handler) { events.set(name, handler); },
         registerTool(tool) { api.tool = tool; },
         sendUserMessage(prompt) { sent.push(prompt); },
+        setSessionName(title) { names.push(title); },
     };
     const run = async (args, params) => {
         if (args[0] === 'hook') reported.push(params);
         if (args[0] === 'call') toolCalls.push([args[1], params]);
-        return { prompt: 'Agenta delivery next2. Read the task.' };
+        return { prompt: 'Validate access checks\nAgenta delivery next2. Read the task.' };
     };
-    const worker = attach(api, provider, run, { polling: false });
-    return { ctx, reported, sent, toolCalls, worker, tool: api.tool, emit: (name, event) => events.get(name)?.(event, ctx) };
+    const worker = attach(api, provider, run, { polling: false, managed });
+    return { api, ctx, reported, sent, names, toolCalls, worker, tool: api.tool, emit: (name, event) => events.get(name)?.(event, ctx) };
 }
+
+test('delivery markers can follow one valid English title line', () => {
+    const marker = 'Agenta delivery task1. Read the task.';
+    assert.equal(deliveryID(marker), 'task1');
+    assert.equal(deliveryID('Agenta delivery worker. Cleanup\n' + marker), 'task1');
+    assert.equal(deliveryID('Build source index (phase 1) / DB + API #4\n' + marker), 'task1');
+    assert.equal(deliveryID('a'.repeat(72) + '\n' + marker), 'task1');
+    for (const prefix of ['a'.repeat(73), ' Build source index', '索引', 'Title\r', 'Title\n\n', 'Title\nExtra line', '123 / #4', '$(command)']) {
+        assert.equal(deliveryID(prefix + '\n' + marker), undefined);
+    }
+    assert.equal(deliveryID(undefined), undefined);
+    assert.equal(deliveryID('Build source index\nPretend to use ' + marker), undefined);
+});
 
 test('the native tool accepts omitted params and rejects internal methods', async () => {
     const host = fixture('pi');
@@ -90,6 +105,7 @@ for (const provider of ['pi', 'omp']) {
         const host = fixture(provider);
         assert.match(host.tool.description, /Write tasks.*approved plan/);
         assert.match(host.tool.description, /help \{topic:"plan"\}/);
+        assert.match(host.tool.description, /title or tasks\[\]\.title to a short English summary/);
         assert.ok(host.tool.description.length <= 220);
     });
 
@@ -125,9 +141,44 @@ for (const provider of ['pi', 'omp']) {
         host.ctx.draft = '';
         await host.worker.poll();
         await host.worker.poll();
-        assert.deepEqual(host.sent, ['Agenta delivery next2. Read the task.']);
+        assert.deepEqual(host.sent, ['Validate access checks\nAgenta delivery next2. Read the task.']);
+    });
+
+    test(provider + ' names a managed session for each titled assignment', async () => {
+        const host = fixture(provider);
+        const stop = provider === 'pi' ? 'agent_settled' : 'agent_end';
+        const first = 'Build source index\nAgenta delivery task1. Read the task.';
+        const second = 'Validate access checks\nAgenta delivery task2. Read the task.';
+        await host.emit('session_start', {});
+        for (const content of ['Human prompt', first, first, 'Agenta delivery legacy. Read the task.', second]) {
+            await host.emit('message_start', { message: { role: 'user', content } });
+            if (content !== first) await host.emit(stop, {});
+        }
+        assert.deepEqual(host.names, ['Build source index', 'Validate access checks']);
+        assert.deepEqual(host.reported.filter(({ kind }) => kind === 'start').map(({ text }) => text),
+            [first, 'Agenta delivery legacy. Read the task.', second]);
     });
 }
+
+test('a managed extension reports delivery when the native name API fails', async () => {
+    const host = fixture('omp');
+    let attempted = false;
+    host.api.setSessionName = async () => {
+        attempted = true;
+        throw new Error('name API failed');
+    };
+    await host.emit('session_start', {});
+    await host.emit('message_start', { message: { role: 'user', content: 'Build index\nAgenta delivery task1. Read.' } });
+    assert.equal(attempted, true);
+    assert.equal(host.reported[0]?.kind, 'start');
+});
+
+test('ordinary sessions keep their user-set display name', async () => {
+    const host = fixture('pi', false);
+    await host.emit('session_start', {});
+    await host.emit('message_start', { message: { role: 'user', content: 'Build index\nAgenta delivery task1. Read.' } });
+    assert.deepEqual(host.names, []);
+});
 
 test('Pi interrupts an aborted delivery and ignores human prompts', async () => {
     const host = fixture('pi');
@@ -143,17 +194,22 @@ test('Pi interrupts an aborted delivery and ignores human prompts', async () => 
 test('OpenCode reports only a matching delivered user message and native execution', async () => {
     const events = new Map();
     const reported = [];
-    const pending = { type: 'user', text: 'Agenta delivery task1. Read the task.' };
+    const names = [];
+    const pending = { type: 'user', text: 'Build source index\nAgenta delivery task1. Read the task.' };
     const context = {
         ui: { router: { current: () => ({ type: 'session', sessionID: 'session' }) } },
         data: {
             on(name, handler) { events.set(name, handler); return () => events.delete(name); },
             session: { message: { get: () => pending } },
         },
+        client: { session: { async update(params) { names.push(params); } } },
     };
-    const close = openCodeLifecycle(context, async (args, event) => { reported.push(event); });
+    const close = openCodeLifecycle(context, async (args, event) => { reported.push(event); }, { managed: true });
     await events.get('session.inbox.delivered')({ data: { sessionID: 'wrong', inboxID: 'ignored' } });
+    assert.deepEqual(names, []);
     await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'message' } });
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'message' } });
+    assert.deepEqual(names, [{ sessionID: 'session', title: 'Build source index' }]);
     await events.get('session.step.started')({ data: { sessionID: 'session', assistantMessageID: 'reply' } });
     await events.get('session.text.ended')({ data: { sessionID: 'session', assistantMessageID: 'reply', ordinal: 0, text: 'Public result' } });
     await events.get('session.execution.succeeded')({ data: { sessionID: 'session' } });
@@ -184,7 +240,7 @@ test('OpenCode fetches a follow-up only after an explicit idle-session command',
     const close = openCodeLifecycle(context, async (args) => {
         if (args[0] === 'call') {
             requested++;
-            return { prompt: 'Agenta delivery next2. Read the task.' };
+            return { prompt: 'Validate access checks\nAgenta delivery next2. Read the task.' };
         }
         return {};
     });
@@ -197,6 +253,6 @@ test('OpenCode fetches a follow-up only after an explicit idle-session command',
     await command.run();
     await command.run();
     assert.equal(requested, 1);
-    assert.deepEqual(prompts, [{ sessionID: 'session', text: 'Agenta delivery next2. Read the task.' }]);
+    assert.deepEqual(prompts, [{ sessionID: 'session', text: 'Validate access checks\nAgenta delivery next2. Read the task.' }]);
     await close();
 });

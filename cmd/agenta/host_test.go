@@ -20,10 +20,16 @@ func TestPrivateOneShotTicket(t *testing.T) {
 	}
 	t.Setenv("PATH", home)
 	var argv []string
-	h := host{home: home, binary: "/fake/agenta", launch: func(_ context.Context, l rex.Launch) (string, error) { argv = l.Argv; return "b1", nil }}
-	v := bus.Launch{Member: "a1", Team: "g1", Dir: home, Provider: "codex", Mode: "read", Token: "secret", Prompt: "Agenta delivery m1."}
-	if _, e := h.Start(context.Background(), v); e != nil {
-		t.Fatal(e)
+	h := host{home: home, binary: "/fake/agenta", launch: func(_ context.Context, l rex.Launch) (string, string, error) {
+		if l.Session != "session:1" || l.Team != "查询性能优化方案" || l.Member != "Optimize Uploads" || l.Dir != home {
+			t.Fatal("wrong Rex placement", l)
+		}
+		argv = l.Argv
+		return "b1", "session:1", nil
+	}}
+	v := bus.Launch{Member: "a1", Team: "g1", Dir: home, Provider: "codex", Mode: "read", Token: "secret", Prompt: "Agenta delivery m1.", Title: "Optimize Uploads", SessionTitle: "查询性能优化方案", RexSession: "session:1"}
+	if _, session, e := h.Start(context.Background(), v); e != nil || session != "session:1" {
+		t.Fatal(e, session)
 	}
 	if strings.Contains(strings.Join(argv, " "), "secret") {
 		t.Fatal("secret exposed in Rex argv")
@@ -79,6 +85,17 @@ func TestHooksOnlyDispatchPublicOutput(t *testing.T) {
 	e := relay("codex", strings.NewReader(`{"hook_event_name":"Stop","session_id":"s","turn_id":"t","last_assistant_message":"ok","private":"hidden"}`), send)
 	if e != nil || got["text"] != "ok" || got["private"] != nil {
 		t.Fatal(e, got)
+	}
+}
+
+func TestTitledHookDelivery(t *testing.T) {
+	for _, text := range []string{"Optimize SQL\nAgenta delivery m13. Call receive.", "private input\nUnrelated"} {
+		var got map[string]string
+		raw, _ := json.Marshal(map[string]string{"kind": "start", "text": text})
+		err := relay("event", strings.NewReader(string(raw)), func(_ string, p json.RawMessage) error { return json.Unmarshal(p, &got) })
+		if err != nil || (strings.HasPrefix(text, "Optimize") && got["text"] != text) || (strings.HasPrefix(text, "private") && got["text"] != "") {
+			t.Fatal(err, got)
+		}
 	}
 }
 

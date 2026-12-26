@@ -27,6 +27,8 @@ type Call struct {
 	Workspace string          `json:"workspace,omitempty"`
 
 	SessionID, ThreadID, RequestID string `json:"-"`
+	SessionTitle                   string `json:"-"`
+	Antigravity                    bool   `json:"-"`
 }
 
 // HTTPHandler serves the Agenta tool and owns the SDK's MCP sessions.
@@ -47,7 +49,7 @@ func NewHandler(resolve func(context.Context, string) Handler) *HTTPHandler {
 	h.server = protocol.NewServer(&protocol.Implementation{Name: "agenta", Version: "0.1.0"}, nil)
 	protocol.AddTool(h.server, &protocol.Tool{
 		Name:        "agenta",
-		Description: `Use an absolute workspace path. Try delegate {agent,task}, send {to,text}, receive, read {ref}. Write tasks need an approved plan. See help {topic:"plan"}.`,
+		Description: `Use absolute workspace. delegate needs short English title or tasks[].title. Optional session_title. Write tasks need approved plan. help {topic:"plan"}.`,
 		InputSchema: json.RawMessage(`{
   "type": "object",
   "properties": {
@@ -158,9 +160,20 @@ func (h *HTTPHandler) callTool(ctx context.Context, req *protocol.CallToolReques
 	turn, _ := meta["x-codex-turn-metadata"].(map[string]any)
 	call.SessionID = req.Session.ID()
 	call.RequestID, _ = meta["callId"].(string)
+	call.Antigravity = req.Extra.Header.Get("X-Agenta-Host") == "antigravity"
 	call.ThreadID, _ = meta["threadId"].(string)
 	if call.ThreadID == "" {
+		call.ThreadID, _ = meta["conversationId"].(string)
+	}
+	if call.ThreadID == "" {
 		call.ThreadID, _ = turn["thread_id"].(string)
+	}
+	call.SessionTitle, _ = meta["threadTitle"].(string)
+	if call.SessionTitle == "" {
+		call.SessionTitle, _ = meta["conversationTitle"].(string)
+	}
+	if call.SessionTitle == "" {
+		call.SessionTitle, _ = turn["thread_title"].(string)
 	}
 	if call.Workspace == "" {
 		call.Workspace, _ = meta["cwd"].(string)

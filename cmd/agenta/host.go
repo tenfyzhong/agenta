@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -21,17 +20,19 @@ import (
 	"github.com/tenfyzhong/agenta/internal/adapter/native"
 	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/delivery"
+	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/transport"
 	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
 type host struct {
 	home, binary, socket, mcpURL string
-	launch                       func(context.Context, rex.Launch) (string, error)
+	launch                       func(context.Context, rex.Launch) (string, string, error)
 }
 
 func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (string, string, error) {
-	dir, err := workspace.Prepare(ctx, l.Root, l.Team, l.Member, l.Mode)
+	dir, err := workspace.PrepareNamed(ctx, l.Root, l.Team, l.Member, l.Mode, l.Title)
 	if err != nil {
 		return "", "", err
 	}
@@ -90,19 +91,23 @@ func providerExecutable(provider string) (string, error) {
 
 // Transfer a credential once through a private file. Neither the terminal
 // command nor the provider's prompt contains a token or the task body.
-func (h host) Start(ctx context.Context, l bus.Launch) (string, error) {
+func (h host) Rename(ctx context.Context, block, title string) error {
+	return rex.Rename(ctx, block, title)
+}
+
+func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	// Keep a resolved CLI pinned. A GUI service may lack the provider until
 	// Rex loads the user's shell, so defer only a missing executable.
 	program, err := providerExecutable(l.Provider)
 	if err != nil && !errors.Is(err, exec.ErrNotFound) {
-		return "", err
+		return "", "", err
 	}
 	data, err := json.Marshal(ticketData{
 		Provider: l.Provider, Executable: program, Mode: l.Mode, Token: l.Token,
 		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir, MCPURL: h.mcpURL,
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var nonce [16]byte
 	rand.Read(nonce[:])
@@ -110,22 +115,24 @@ func (h host) Start(ctx context.Context, l bus.Launch) (string, error) {
 	path := filepath.Join(h.home, "ticket-"+key)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	_, err = f.Write(data)
 	closeErr := f.Close()
 	if err = errors.Join(err, closeErr); err != nil {
 		_ = os.Remove(path)
-		return "", err
+		return "", "", err
 	}
 	args := []string{"/usr/bin/env", "AGENTA_HOME=" + h.home, h.binary, "worker", key}
 	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	block, err := h.launch(bounded, rex.Launch{Team: l.Team, Member: l.Member, Dir: l.Dir, Anchor: l.Anchor, Index: l.Index, Argv: args})
+	block, session, err := h.launch(bounded, rex.Launch{
+		Team: l.SessionTitle, Member: l.Title, Dir: l.Dir, Session: l.RexSession, Anchor: l.Anchor, Index: l.Index, Argv: args,
+	})
 	if err != nil {
 		_ = os.Remove(path)
 	}
-	return block, err
+	return block, session, err
 }
 
 func claim(home, key string) (ticketData, error) {
@@ -268,7 +275,7 @@ func relay(provider string, input io.Reader, send func(string, json.RawMessage) 
 		return nil
 	}
 	// No manual input, private transcript or unrelated hook fields are persisted.
-	if ev.Kind == "start" && !strings.HasPrefix(ev.Text, "Agenta delivery ") {
+	if id, _ := delivery.Parse(ev.Text); ev.Kind == "start" && id == "" {
 		ev.Text = ""
 	}
 	raw, err := json.Marshal(map[string]string{"kind": ev.Kind, "session": ev.Session, "turn": ev.Turn, "text": ev.Text})
@@ -337,9 +344,10 @@ func serve(ctx context.Context, home, socket string) error {
 	defer func() { _ = os.Remove(filepath.Join(home, stopTokenName)) }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var receipts origin.Receipts
 	httpDone := make(chan error, 1)
 	go func() {
-		httpDone <- serveMCP(ctx, listener, engine)
+		httpDone <- serveMCP(ctx, listener, engine, &receipts)
 		cancel()
 	}()
 	stopped := make(chan struct{})
@@ -355,10 +363,13 @@ func serve(ctx context.Context, home, socket string) error {
 		if q.Method == stopMethod {
 			return authorizeStop(q.Token, stopToken, cancel)
 		}
+		if q.Method == originMethod {
+			return recordOrigin(&receipts, q)
+		}
 		if ownerMethod(q.Method) {
 			return handleMCPControl(ctx, engine, endpoint, q)
 		}
-		return dispatch(ctx, engine, q)
+		return engine.Handle(ctx, busRequest(q))
 	})
 	cancel()
 	<-stopped

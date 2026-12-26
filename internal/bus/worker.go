@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"github.com/tenfyzhong/agenta/internal/delivery"
 )
 
 func (tx *transaction) failTask(j *task, a *member, state, reason string) error {
@@ -194,7 +196,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		a.TurnDelivery = ""
 		tx.dirty = true
 		if a.Current != "" {
-			if strings.HasPrefix(p.Text, "Agenta delivery "+a.Current+".") {
+			if id, _ := delivery.Parse(p.Text); id == a.Current {
 				a.TurnDelivery = a.Current
 				m, e := tx.message(a.Current)
 				if e != nil {

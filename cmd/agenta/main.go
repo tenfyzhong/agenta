@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/paths"
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
@@ -34,6 +35,7 @@ const usage = `Usage: agenta <command>
   agenta paths                 Show the data, config and plans directories as JSON.
   agenta worker <ticket>       Launch the worker described by a local ticket.
   agenta hook <provider>       Forward a worker lifecycle event from stdin.
+  agenta hook agy-origin       Observe an Antigravity MCP call from stdin.
   agenta help                  Show this help.
   agenta version               Show the installed version.
 
@@ -82,11 +84,44 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 			return errors.New("usage: " + setupUsage)
 		}
 		return setupMCP(ctx, args[2:], stdout)
-	case "serve", "start", "stop", "worker", "hook", "call":
+	case "hook":
+		if len(args) == 2 && args[1] == "agy-origin" {
+			if stdin != nil && os.Getenv("AGENTA_TOKEN") == "" {
+				reportAGYOrigin(ctx, stdin)
+			}
+			_, err := io.WriteString(stdout, "{}\n")
+			return err
+		}
+		return runLocal(ctx, args, stdin, stdout)
+	case "serve", "start", "stop", "worker", "call":
 		return runLocal(ctx, args, stdin, stdout)
 	default:
 		return fmt.Errorf("unknown command %q. Run agenta help for usage", args[0])
 	}
+}
+
+// Only report to an existing service. The hook has no role in deciding
+// whether Antigravity should allow the call.
+func reportAGYOrigin(ctx context.Context, input io.Reader) {
+	receipt, err := origin.ReadReceipt(input)
+	if err != nil || receipt.ID == "" {
+		return
+	}
+	home, err := paths.DataDir()
+	if err != nil {
+		return
+	}
+	local, err := resolveLocalPathsWith(home, checkPrivateDirectory)
+	if err != nil {
+		return
+	}
+	params, err := json.Marshal(receipt)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_, _ = transport.Call(ctx, local.socket, transport.Request{Method: originMethod, Params: params})
 }
 
 func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) error {
@@ -257,6 +292,10 @@ type localPaths struct {
 }
 
 func resolveLocalPaths(home string) (localPaths, error) {
+	return resolveLocalPathsWith(home, privateDirectory)
+}
+
+func resolveLocalPathsWith(home string, checkDir func(string) error) (localPaths, error) {
 	if home == "" {
 		return localPaths{}, errors.New("missing Agenta data directory")
 	}
@@ -264,7 +303,7 @@ func resolveLocalPaths(home string) (localPaths, error) {
 	if err != nil {
 		return localPaths{}, fmt.Errorf("resolve Agenta home: %w", err)
 	}
-	if err := privateDirectory(home); err != nil {
+	if err := checkDir(home); err != nil {
 		return localPaths{}, err
 	}
 	home, err = filepath.EvalSymlinks(home)
@@ -275,7 +314,7 @@ func resolveLocalPaths(home string) (localPaths, error) {
 	if len(socket) >= len(syscall.RawSockaddrUnix{}.Path) {
 		sum := sha256.Sum256([]byte(home))
 		dir := filepath.Join("/tmp", fmt.Sprintf("agenta-%d-%x", os.Geteuid(), sum[:8]))
-		if err := privateDirectory(dir); err != nil {
+		if err := checkDir(dir); err != nil {
 			return localPaths{}, err
 		}
 		socket = filepath.Join(dir, "bus.sock")
@@ -287,6 +326,10 @@ func privateDirectory(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create Agenta directory %q: %w", dir, err)
 	}
+	return checkPrivateDirectory(dir)
+}
+
+func checkPrivateDirectory(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return fmt.Errorf("inspect Agenta directory %q: %w", dir, err)

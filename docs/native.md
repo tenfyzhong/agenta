@@ -2,9 +2,12 @@
 
 Agenta launches the provider's interactive command in a Rex block. You can
 answer approvals, interrupt work, or take over in the provider's own UI. The
-initial command receives a short Agenta delivery prompt containing a delivery
-ID. The worker retrieves the task body through the Agenta MCP server or
-`agenta call receive`.
+initial prompt starts with the English task title when provided and includes
+the delivery ID. The worker retrieves the task body through the Agenta MCP
+server or `agenta call receive`. Rex labels use the supplied title directly.
+Codex workers are asked to set their own thread title with
+`codex_tui.set_thread_title` when available. Without that tool, Codex and
+Antigravity CLI can generate their own names from the initial prompt.
 
 | Provider | Read profile | Write profile | Follow-up delivery |
 | --- | --- | --- | --- |
@@ -41,8 +44,9 @@ worker is not reopened by a queue operation.
 Agenta supplies command hooks via inline `--settings` and the HTTP MCP endpoint
 via `--mcp-config`. The settings live for that launch. For managed launches,
 the MCP configuration references the worker's environment variables without
-placing their values in the command arguments. The selected permission mode
-still leaves permission decisions to Claude Code.
+placing their values in the command arguments. Agenta supplies the title at
+launch with `--name`. The selected permission mode still leaves permission
+decisions to Claude Code.
 
 Claude Code reports submitted prompts, final visible assistant text, API
 failures, and session end. The standard prompt and stop payloads identify the
@@ -80,7 +84,9 @@ by Agenta. Review it in `/hooks` and start a new CLI session.
 
 Antigravity loads hooks from its hook files and installed plugins. The
 `--settings` flag does not install hooks. For a parent session, run
-`agenta mcp setup agy` and verify the Agenta entry in `/mcp`.
+`agenta mcp setup agy` and verify the Agenta entry in `/mcp`. The
+[desktop conversation hook](mcp.md#antigravity-conversation-titles) installed
+by setup handles the parent title independently of these worker lifecycle hooks.
 
 The CLI and App share global MCP settings. Agenta passes a temporary
 permissions file to managed CLI sessions. It preserves existing permissions

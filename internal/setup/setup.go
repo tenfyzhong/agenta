@@ -19,15 +19,20 @@ type Credential struct {
 }
 
 type Result struct {
-	Name    string `json:"agent"`
-	Path    string `json:"path"`
-	Changed bool   `json:"changed"`
+	Name     string `json:"agent"`
+	Path     string `json:"path"`
+	HookPath string `json:"hook_path,omitempty"`
+	Changed  bool   `json:"changed"`
 }
 
 type target struct {
 	Result
-	before, after []byte
+	config, hooks fileEdit
 	previous      string
+}
+
+type fileEdit struct {
+	before, after []byte
 	info          os.FileInfo
 }
 
@@ -40,14 +45,20 @@ func Configure(names []string, dryRun bool, issue func(string) (Credential, erro
 	}
 	for i := range files {
 		f := &files[i]
-		f.before, f.info, err = readConfig(f.Path)
+		f.config.before, f.config.info, err = readConfig(f.Path)
 		if err != nil {
 			return nil, err
 		}
 		// Validate the complete edit, including inline tables and nested objects.
-		_, f.previous, err = patch(f.Name, f.before, Credential{URL: "http://127.0.0.1:1/mcp", Token: "client_preview"})
+		_, f.previous, err = patch(f.Name, f.config.before, Credential{URL: "http://127.0.0.1:1/mcp", Token: "client_preview"})
 		if err != nil {
 			return nil, fmt.Errorf("check %s: %w", f.Path, err)
+		}
+		if f.HookPath != "" {
+			f.hooks, err = prepareAGYHooks(f.HookPath)
+			if err != nil {
+				return nil, fmt.Errorf("check %s: %w", f.HookPath, err)
+			}
 		}
 	}
 	var results []Result
@@ -61,18 +72,25 @@ func Configure(names []string, dryRun bool, issue func(string) (Credential, erro
 			if !localEndpoint(c.URL) || !strings.HasPrefix(c.Token, "client_") {
 				return nil, errors.New("invalid MCP credentials from the local service")
 			}
-			f.after, _, err = patch(f.Name, f.before, c)
+			f.config.after, _, err = patch(f.Name, f.config.before, c)
 			if err != nil {
 				return nil, fmt.Errorf("configure %s: %w", f.Path, err)
 			}
-			f.Changed = f.info == nil || f.info.Mode().Perm() != 0600 || !bytes.Equal(f.before, f.after)
+			f.Changed = f.config.changed() || f.HookPath != "" && f.hooks.changed()
 		}
 		results = append(results, f.Result)
 	}
 	for i := range files {
-		if files[i].Changed {
-			if err := files[i].save(); err != nil {
-				return nil, err
+		if f := &files[i]; f.Changed {
+			if f.HookPath != "" && f.hooks.changed() {
+				if err := f.hooks.save(f.HookPath); err != nil {
+					return nil, err
+				}
+			}
+			if f.config.changed() {
+				if err := f.config.save(f.Path); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -126,14 +144,22 @@ func selectClients(names []string) ([]target, error) {
 				continue
 			}
 		}
-		if !filepath.IsAbs(path) {
-			return nil, fmt.Errorf("%s config path must be absolute", name)
+		res := Result{Name: name, Path: path}
+		paths := []string{path}
+		if name == "agy" {
+			res.HookPath = filepath.Join(filepath.Dir(path), "hooks.json")
+			paths = append(paths, res.HookPath)
 		}
-		if prior := seen[path]; prior != "" {
-			return nil, fmt.Errorf("%s and %s share %s. Select a single client or use separate configuration directories", prior, name, path)
+		for _, configPath := range paths {
+			if !filepath.IsAbs(configPath) {
+				return nil, fmt.Errorf("%s config path must be absolute", name)
+			}
+			if prior := seen[configPath]; prior != "" {
+				return nil, fmt.Errorf("%s and %s share %s. Select a single client or use separate configuration directories", prior, name, configPath)
+			}
+			seen[configPath] = name
 		}
-		seen[path] = name
-		files = append(files, target{Result: Result{Name: name, Path: path}})
+		files = append(files, target{Result: res})
 	}
 	if len(files) == 0 {
 		return nil, errors.New("no supported clients detected. Specify client names or run agenta mcp setup all")
@@ -223,8 +249,12 @@ func readConfig(path string) ([]byte, os.FileInfo, error) {
 	return data, info, err
 }
 
-func (f target) save() error {
-	dir := filepath.Dir(f.Path)
+func (f fileEdit) changed() bool {
+	return f.info == nil || f.info.Mode().Perm() != 0600 || !bytes.Equal(f.before, f.after)
+}
+
+func (f fileEdit) save(path string) error {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -237,12 +267,12 @@ func (f target) save() error {
 	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
-	current, info, err := readConfig(f.Path)
+	current, info, err := readConfig(path)
 	if err != nil {
 		return err
 	}
 	if (info == nil) != (f.info == nil) || info != nil && !os.SameFile(info, f.info) || !bytes.Equal(current, f.before) {
-		return fmt.Errorf("%s changed during setup. Retry with the client closed", f.Path)
+		return fmt.Errorf("%s changed during setup. Retry with the client closed", path)
 	}
-	return os.Rename(tmp.Name(), f.Path)
+	return os.Rename(tmp.Name(), path)
 }

@@ -8,6 +8,7 @@ import (
 )
 
 type message struct {
+	Title            string    `json:"title,omitempty"`
 	Cursor           int64     `json:"cursor,omitempty"`
 	Mode             string    `json:"mode,omitempty"`
 	Seq              int64     `json:"seq"`
@@ -200,6 +201,7 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 			tx.me.Current = m.ID
 			j.State = "running"
 			m.Context = j.Snapshot
+			m.Title = j.Title
 			m.Mode = j.Mode
 			m.PlanRef = j.PlanRef
 			if version := tx.PlanVersions[j.PlanRef]; version != nil {
@@ -250,14 +252,14 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		return nil, errors.New("invalid cursor")
 	}
 	if p.Ref == "team" || p.Ref == "self" {
-		out := object{"team": tx.ID, "self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current}
+		out := object{"team": tx.ID, "session_title": tx.SessionTitle, "rex_session": tx.RexSession, "self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current}
 		if p.Ref == "team" {
 			var members, tasks []object
 			for _, a := range tx.Members {
 				members = append(members, memberInfo(a))
 			}
 			for _, t := range tx.Tasks {
-				tasks = append(tasks, object{"id": t.ID, "key": t.Key, "state": t.State, "worker": t.Worker, "hold": t.Hold})
+				tasks = append(tasks, object{"id": t.ID, "key": t.Key, "title": t.Title, "state": t.State, "worker": t.Worker, "hold": t.Hold})
 			}
 			out["members"] = members
 			start := min(p.After, int64(len(tasks)))
@@ -281,7 +283,7 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			}
 			delivery = m.State
 		}
-		out := object{"id": t.ID, "key": t.Key, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
+		out := object{"id": t.ID, "key": t.Key, "title": t.Title, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
 		if t.PlanRef != "" {
 			out["plan_ref"] = t.PlanRef
 			if v := tx.PlanVersions[t.PlanRef]; v != nil {
@@ -369,7 +371,7 @@ func page(text, view string, after int64) (string, int64) {
 }
 
 func memberInfo(a *member) object {
-	return object{"id": a.ID, "parent": a.Parent, "provider": a.Provider, "role": a.Role, "directory": a.Dir, "queue": a.Queue, "online": a.Online, "held": a.Held, "active": a.Active}
+	return object{"id": a.ID, "parent": a.Parent, "provider": a.Provider, "role": a.Role, "title": a.Title, "directory": a.Dir, "queue": a.Queue, "online": a.Online, "held": a.Held, "active": a.Active}
 }
 
 func (tx *transaction) pending(a *member) (message, error) {

@@ -11,7 +11,7 @@ from the workspace you want to share.
 
 ```sh
 agenta call help
-agenta call delegate '{"agent":"codex","task":"Review the login flow. Report findings with file references."}'
+agenta call delegate '{"agent":"codex","title":"Review the Login Flow","task":"Review the login flow. Report findings with file references."}'
 agenta call read '{"ref":"team"}'
 agenta call receive '{"wait_ms":30000}'
 ```
@@ -27,7 +27,9 @@ service again. When Homebrew manages Agenta, use
 
 Rex loads your default shell's login and interactive startup files before
 starting each worker. Export variables and add hook tools such as `node` to
-`PATH` there. Start a new worker after changing your shell configuration.
+`PATH` there. A read worker starts in the project directory, and a write
+worker starts in its assigned worktree. Start a new worker after changing
+your shell configuration.
 Agenta pins the agent CLI when the service can find it. Otherwise the worker
 looks it up on the shell's `PATH`. Use an executable for the CLI, since shell
 functions and aliases are local to the shell. For automatic Codex follow-ups,
@@ -48,10 +50,13 @@ method and params, either as one JSON argument or via stdin.
 
 For desktop MCP calls, pass the project's absolute path in the top-level
 [`workspace` field](mcp.md#workspace-and-conversation). You can omit it for `help`.
+Give each task a [short English title](mcp.md#call-the-tool) when delegating
+through MCP or from a managed worker. Root CLI calls can omit the title for
+compatibility.
 
 | Method | Common params | Behavior |
 | --- | --- | --- |
-| `delegate` | `agent`, `task` or `tasks`, `plan_ref` or `plan` for writes | Reserve a new queue, or append to an owned `queue`. |
+| `delegate` | `agent`, `task` and `title` or titled `tasks`, `plan_ref` or `plan` for writes | Reserve a new queue, or append to an owned `queue`. |
 | `plan.create`, `plan.approve`, `plan.revise` | `plan` for Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
@@ -102,14 +107,17 @@ instead of copying the Markdown into another plan.
     "tasks": [
       {
         "key": "model",
+        "title": "Implement the User Model",
         "task": "Implement and test the user model."
       },
       {
         "key": "password",
+        "title": "Verify Passwords",
         "task": "Implement and test password verification."
       },
       {
         "key": "login",
+        "title": "Implement the Login Handler",
         "task": "Implement and test the login handler.",
         "depends_on": ["model", "password"]
       }
@@ -139,8 +147,8 @@ After the user agrees, record approval and reuse the returned reference.
 
 ```sh
 agenta call plan.approve '{"plan_ref":"<plan-ref>"}'
-agenta call delegate '{"agent":"codex","mode":"write","plan_ref":"<plan-ref>","task":"Implement login."}'
-agenta call delegate '{"queue":"<queue-id>","plan_ref":"<plan-ref>","task":"Add regression tests."}'
+agenta call delegate '{"agent":"codex","mode":"write","plan_ref":"<plan-ref>","title":"Implement Login","task":"Implement login."}'
+agenta call delegate '{"queue":"<queue-id>","plan_ref":"<plan-ref>","title":"Cover Login Regressions","task":"Add regression tests."}'
 ```
 
 Write tasks require an approved revision. Read-only tasks may omit the plan
@@ -159,8 +167,12 @@ boundary, version history and recovery.
 1. A read worker uses the shared directory. Agenta fingerprints tracked Git
    state before and after the task. Existing edits are allowed. Untracked
    files and non-Git directories have no content-level verification.
-2. A write worker uses a locked worktree under the Git common directory at
-   `wtm/agenta/<team>/<member>`. The branch starts at the source commit.
+2. A write worker uses a locked worktree under the Git common directory. For
+   example, `Implement Login` becomes `wtm/agenta/implement-login` on branch
+   `agenta/implement-login`. Agenta keeps these names short and adds numeric
+   suffixes when necessary. Each worker reuses its original worktree for later
+   tasks, including worktrees created by earlier versions.
+   The branch starts at the source commit.
    Leave one signed-off commit directly on the recorded base and a clean
    checkout per task. Agenta never stages files or merges code.
 3. The scheduler checks all required commits against the actual target HEAD.

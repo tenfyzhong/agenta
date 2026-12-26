@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { deliveryID, lifecycleReport, publicReply, run, visibleText } from './process.mjs';
+import { deliveryID, lifecycleReport, parseDelivery, publicReply, run, setDeliveryTitle, visibleText } from './process.mjs';
 
 const kind = Symbol.for('TypeBox.Kind');
 const optional = Symbol.for('TypeBox.Optional');
@@ -20,7 +20,10 @@ const paramsSchema = {
     additionalProperties: false,
 };
 
-export function attach(api, provider, invoke = run, { polling = !!process.env.AGENTA_TOKEN } = {}) {
+export function attach(api, provider, invoke = run, {
+    polling = !!process.env.AGENTA_TOKEN,
+    managed = !!process.env.AGENTA_TOKEN,
+} = {}) {
     let context;
     let session;
     let active;
@@ -76,7 +79,8 @@ export function attach(api, provider, invoke = run, { polling = !!process.env.AG
     api.on('message_start', async ({ message }) => {
         if (stopped || !session || message?.role !== 'user') return;
         const text = visibleText(message.content);
-        const delivery = deliveryID(text);
+        const assignment = parseDelivery(text);
+        const delivery = assignment?.id;
         if (active) {
             if (active.delivery === delivery) return;
             const previous = active;
@@ -86,6 +90,7 @@ export function attach(api, provider, invoke = run, { polling = !!process.env.AG
         if (!delivery) return;
         if (delivery === submitted) submitted = undefined;
         active = { delivery, turn: randomUUID(), reply: '', aborted: false, failed: false };
+        if (managed) void setDeliveryTitle(assignment.title, title => api.setSessionName?.(title));
         await report('start', session, active.turn, text);
     });
     api.on('message_end', ({ message }) => {
@@ -117,7 +122,7 @@ export function attach(api, provider, invoke = run, { polling = !!process.env.AG
     api.registerTool({
         name: 'agenta',
         label: 'Agenta',
-        description: 'Exchange messages with local CLI agents. Use receive {} to read assigned work or help {} to discover methods. Write tasks need an approved plan. See help {topic:"plan"}.',
+        description: 'Use receive to read assigned work or help to discover methods. For delegate, set title or tasks[].title to a short English summary. Write tasks need an approved plan. See help {topic:"plan"}.',
         parameters: paramsSchema,
         async execute(_id, { method, params = {} }, signal) {
             if (typeof method !== 'string' || method.length > 32 || !/^[a-z][a-z-]*(?:\.[a-z][a-z-]*)*$/.test(method)) {

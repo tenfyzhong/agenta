@@ -41,7 +41,8 @@ Run setup from any directory. Each configured entry works across workspaces.
 | `agenta mcp setup all` | Configure all six, even if their config files do not exist yet. |
 
 Setup replaces the `agenta` server entry in each selected client's settings.
-Other servers and unrelated settings are preserved. Setup checks the files
+For Antigravity it also installs a [conversation hook](#antigravity-conversation-titles).
+Other servers, hooks and unrelated settings are preserved. Setup checks the files
 before issuing credentials, refuses symlinks and malformed documents, and
 replaces each changed file atomically with owner-only permissions. Close
 clients that rewrite their own settings before running setup. If a write
@@ -73,6 +74,27 @@ repositories. A global token can act as a parent in any workspace the
 service account can access. Remove the `agenta` entry and reload the client
 to disconnect it. Any copies of its token remain valid.
 
+## Antigravity conversation titles
+
+After updating Agenta and restarting its service, run `agenta mcp setup agy`,
+then reload Antigravity App or restart it. Approve the `agenta-origin` hook
+if prompted. Setup adds the `X-Agenta-Host` header to the Agenta MCP entry
+and adds the `agenta-origin` group with a `PreToolUse` hook to
+`~/.gemini/config/hooks.json`.
+
+For an Agenta call in the active project, the hook gives the local service the
+conversation UUID and a digest of the exact workspace, method and arguments.
+The service matches the call once within 20 seconds and looks up the saved
+title by UUID and workspace in the desktop conversation database. Retries
+with the same MCP session ID, call ID and arguments use the original
+conversation within that interval. Ambiguous matches are rejected. Unrelated
+calls are skipped. The association is held in memory, and the title lookup
+uses metadata only. It does not open the transcript.
+
+To turn off this association, remove only the `agenta-origin` group and
+remove `X-Agenta-Host` from the Agenta MCP entry's headers, then reload the app.
+This keeps the MCP connection and any separate worker lifecycle hooks.
+
 ## Workspace and conversation
 
 Run setup and the service with the same [Agenta directories](usage.md#data-and-configuration).
@@ -85,11 +107,21 @@ the client's call metadata, including `x-codex-turn-metadata.cwd`. When
 Agenta has neither path, it asks for one. Managed workers use their assigned
 identity and directory.
 
-Each team is scoped to the resolved workspace and the host thread ID. For
-clients without thread IDs, set `AGENTA_SESSION` when running setup to
-resume a named conversation across connections. Otherwise Agenta uses the
-MCP session ID, and idle MCP sessions expire after one hour. A new desktop
-team starts its first worker in a dedicated Rex session.
+Each team is scoped to the resolved workspace and the host conversation ID
+when available. For clients without conversation IDs, set `AGENTA_SESSION`
+when running setup to resume a named conversation across connections.
+Otherwise Agenta uses the MCP session ID, and idle MCP sessions expire after
+one hour.
+
+A new desktop team gets one Rex session named `Agenta <conversation title>`.
+If Agenta cannot read the title from the host, the team root can pass the
+original title as `params.session_title` on its `delegate` call. Keep the
+original language and use one line of up to 120 characters. With neither
+title, the project directory name is used. Agenta chooses the label at
+creation and preserves later manual renames.
+Subsequent workers get panes or tabs within the same Rex session, even
+after a worker exits. An existing Rex session used by the parent keeps its
+label.
 
 ## Call the tool
 
@@ -100,12 +132,21 @@ Use `mode: "write"` with an approved `plan_ref` after
 [reviewing the shared plan](plans.md). A missing plan returns
 `plan_required` with instructions before any worker starts.
 
+For a single MCP task, supply `params.title`. Managed workers must also
+supply a title when delegating via the CLI. For a batch, supply a
+`title` on each item in `params.tasks`. Use a public English summary of the
+actual work, limited to 72 ASCII characters on one line. Start with a letter
+or digit and include at least one letter. Titles can contain letters, digits,
+spaces and `.,+&()_:/#-`. Agenta uses the title in Rex and when naming new
+write worktrees. Keep credentials and private instructions out of titles.
+
 ```json
 {
   "workspace": "/absolute/path/to/project",
   "method": "delegate",
   "params": {
     "agent": "codex",
+    "title": "Trace Configuration Loading",
     "task": "Locate and summarize the tests for configuration loading."
   }
 }

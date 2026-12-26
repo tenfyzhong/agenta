@@ -28,6 +28,8 @@ OMP expands the worker's `AGENTA_TOKEN` in the HTTP header when present
 and uses its configured desktop token otherwise. Each adapter invokes the bundled
 Agenta executable for lifecycle observations. The worker receives the task
 instructions through Agenta using a short delivery ID.
+The extensions set the native session title when the provider exposes a
+supported title API. This also applies when a reused worker takes a new task.
 
 Agenta requires an [approved plan](plans.md) before dispatching write tasks.
 Pi and OMP accept the same `plan.*` method names as MCP. Workers inherit

@@ -68,7 +68,7 @@ func runRexIntegrationCodex(workspace string) error {
 		return fmt.Errorf("fake Codex requires read-only sandbox arguments")
 	}
 	prompt := os.Args[len(os.Args)-1]
-	if !strings.HasPrefix(prompt, "Agenta delivery ") {
+	if !strings.HasPrefix(prompt, "Review Fixture Plan\nAgenta delivery ") {
 		return fmt.Errorf("fake Codex did not receive an Agenta delivery prompt")
 	}
 	bin := os.Getenv("AGENTA_BIN")
@@ -276,7 +276,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 		return out
 	}
 	delegate := map[string]string{
-		"agent": "codex", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
+		"agent": "codex", "title": "Review Fixture Plan", "session_title": "Fixture Parent", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
 	}
 	params, err := json.Marshal(delegate)
 	if err != nil {

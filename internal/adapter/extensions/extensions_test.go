@@ -60,7 +60,7 @@ func TestInteractiveCommands(t *testing.T) {
 	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
-	prompt := "Agenta delivery example42. Read the task."
+	prompt := "Build source index (phase 1)\nAgenta delivery example42. Read the task."
 
 	for _, provider := range []string{"pi", "omp", "opencode"} {
 		t.Run(provider, func(t *testing.T) {
@@ -219,6 +219,8 @@ func TestCommandRejectsInvalidInput(t *testing.T) {
 		{"unknown", "/bin/example", "Agenta delivery 42."},
 		{"pi", "", "Agenta delivery 42."},
 		{"omp", "/bin/example", ""},
+		{"omp", "/bin/example", "Build source index\nExtra line\nAgenta delivery 42."},
+		{"pi", "/bin/example", "索引\nAgenta delivery 42."},
 		{"opencode", "/bin/example", "--dangerous"},
 	} {
 		if argv, err := Command(test.provider, test.binary, test.prompt, "write"); err == nil {
