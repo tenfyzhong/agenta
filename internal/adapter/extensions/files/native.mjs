@@ -117,10 +117,12 @@ export function attach(api, provider, invoke = run, { polling = !!process.env.AG
     api.registerTool({
         name: 'agenta',
         label: 'Agenta',
-        description: 'Exchange messages with local CLI agents. Use receive with {} to read the assigned task, or help with {} to discover methods.',
+        description: 'Exchange messages with local CLI agents. Use receive {} to read assigned work or help {} to discover methods. Write tasks need an approved plan. See help {topic:"plan"}.',
         parameters: paramsSchema,
         async execute(_id, { method, params = {} }, signal) {
-            if (!/^[a-z][a-z-]{0,31}$/.test(method)) throw new Error('Invalid Agenta method');
+            if (typeof method !== 'string' || method.length > 32 || !/^[a-z][a-z-]*(?:\.[a-z][a-z-]*)*$/.test(method)) {
+                throw new Error('Invalid Agenta method');
+            }
             if (['event', 'offline', 'next'].includes(method)) throw new Error(`${method} is a reserved Agenta lifecycle method`);
             const result = await invoke(['call', method], params, signal);
             return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };

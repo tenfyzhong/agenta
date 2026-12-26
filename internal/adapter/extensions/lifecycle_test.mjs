@@ -1,12 +1,61 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { attach } from './files/native.mjs';
 import { openCodeLifecycle } from './files/opencode/index.mjs';
+import { run } from './files/process.mjs';
+
+async function commandFixture(t) {
+    const directory = await mkdtemp(join(tmpdir(), 'agenta-command-'));
+    const binary = join(directory, 'agenta');
+    const previous = process.env.AGENTA_BIN;
+    t.after(async () => {
+        if (previous === undefined) delete process.env.AGENTA_BIN;
+        else process.env.AGENTA_BIN = previous;
+        await rm(directory, { recursive: true, force: true });
+    });
+    await writeFile(binary, '#!/bin/sh\ncat >/dev/null\ncat "$0.stderr" >&2\nexit 1\n', { mode: 0o700 });
+    process.env.AGENTA_BIN = binary;
+    return async (args, stderr) => {
+        await writeFile(binary + '.stderr', stderr);
+        return run(args, {});
+    };
+}
+
+test('the native command exposes structured plan errors from calls', async (t) => {
+    const call = await commandFixture(t);
+    for (const error of ['plan_required', 'plan_review_required', 'plan_superseded', 'plan_conflict', 'plan_read_required']) {
+        const problem = { error, message: 'Plan needs attention.', instructions: ['Run the requested plan operation.'] };
+        await assert.rejects(call(['call', 'delegate'], JSON.stringify(problem) + '\n'), {
+            message: JSON.stringify(problem),
+        });
+    }
+});
+
+test('the native command keeps hook failures and unexpected diagnostics generic', async (t) => {
+    const call = await commandFixture(t);
+    const problem = { error: 'plan_required', message: 'Plan required.', instructions: ['Provide a plan.'] };
+    const invalid = [
+        'An internal detail',
+        JSON.stringify({ ...problem, error: 'internal' }),
+        JSON.stringify({ ...problem, trace: 'An internal detail' }),
+        JSON.stringify({ ...problem, instructions: 'Provide a plan.' }),
+        JSON.stringify({ ...problem, instructions: ['x'.repeat(5000)] }),
+        JSON.stringify(problem) + '\nAn internal detail',
+    ];
+    for (const stderr of invalid) {
+        await assert.rejects(call(['call', 'delegate'], stderr), { message: 'Agenta command failed (1)' });
+    }
+    await assert.rejects(call(['hook', 'event'], JSON.stringify(problem)), { message: 'Agenta command failed (1)' });
+});
 
 function fixture(provider) {
     const events = new Map();
     const reported = [];
     const sent = [];
+    const toolCalls = [];
     const ctx = {
         sessionManager: { getSessionId: () => 'native-session' },
         isIdle: () => true,
@@ -20,10 +69,11 @@ function fixture(provider) {
     };
     const run = async (args, params) => {
         if (args[0] === 'hook') reported.push(params);
+        if (args[0] === 'call') toolCalls.push([args[1], params]);
         return { prompt: 'Agenta delivery next2. Read the task.' };
     };
     const worker = attach(api, provider, run, { polling: false });
-    return { ctx, reported, sent, worker, tool: api.tool, emit: (name, event) => events.get(name)?.(event, ctx) };
+    return { ctx, reported, sent, toolCalls, worker, tool: api.tool, emit: (name, event) => events.get(name)?.(event, ctx) };
 }
 
 test('the native tool accepts omitted params and rejects internal methods', async () => {
@@ -36,6 +86,24 @@ test('the native tool accepts omitted params and rejects internal methods', asyn
 });
 
 for (const provider of ['pi', 'omp']) {
+    test(provider + ' advertises the plan requirement and where to discover it', () => {
+        const host = fixture(provider);
+        assert.match(host.tool.description, /Write tasks.*approved plan/);
+        assert.match(host.tool.description, /help \{topic:"plan"\}/);
+        assert.ok(host.tool.description.length <= 220);
+    });
+
+    test(provider + ' routes dotted plan methods and rejects malformed names', async () => {
+        const host = fixture(provider);
+        const params = { plan: '# Export CSV' };
+        await host.tool.execute('request', { method: 'plan.create', params });
+        assert.deepEqual(host.toolCalls, [['plan.create', params]]);
+        for (const method of ['.plan', 'plan.', 'plan..create', 'plan/create', '--plan', 'p'.repeat(33), 'plan.create\n']) {
+            await assert.rejects(host.tool.execute('request', { method }), /Invalid Agenta method/);
+        }
+        assert.equal(host.toolCalls.length, 1);
+    });
+
     test(provider + ' reports one marked delivery and visible text only', async () => {
         const host = fixture(provider);
         await host.emit('session_start', {});

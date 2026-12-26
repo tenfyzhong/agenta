@@ -90,11 +90,17 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 		return object{"status": "answered"}, err
 	}
 	j := tx.task(m.Task)
-	if j == nil || j.Execution != m.Execution || j.Worker != a.ID || j.State != "running" {
+	if j == nil || j.Execution != m.Execution || j.Message != m.ID || j.Worker != a.ID || (j.State != "running" && j.State != "awaiting_plan") {
 		return nil, errors.New("inactive execution")
 	}
 	if j.Hold {
 		return nil, errors.New("dependency changed. Ask the parent to refresh the snapshot")
+	}
+	if err := tx.checkTaskPlan(j); err != nil {
+		return nil, err
+	}
+	if err := tx.requirePlanRead(j); err != nil {
+		return nil, err
 	}
 	commit, err := tx.host.Verify(ctx, a.Dir, j.Mode, j.Base)
 	if err != nil {
@@ -104,6 +110,7 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 		return nil, err
 	}
 	j.State = "done"
+	j.Reason = ""
 	if j.Review {
 		j.State = "review"
 	}
@@ -177,8 +184,9 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		return ignored, nil
 	}
 	if p.Kind == "start" {
-		if p.Session != "" {
+		if p.Session != "" && a.Session != p.Session {
 			a.Session = p.Session
+			a.PlanReads = nil
 		}
 		a.Online = true
 		a.Busy = true
@@ -223,6 +231,14 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 				return nil, err
 			}
 			if j := tx.task(a.Active); j != nil && m.Kind == "task.assign" {
+				var problem *planProblem
+				if errors.As(e, &problem) && problem.Code == "plan_read_required" {
+					// Preserve the acknowledged assignment and its Git base. The
+					// worker may already have committed before this stop hook.
+					j.State, j.Reason = "awaiting_plan", problem.Error()
+					_, err := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: j.Reason})
+					return object{"status": "blocked", "reason": j.Reason}, err
+				}
 				if !j.Hold {
 					return object{"status": "blocked", "reason": e.Error()}, tx.failTask(j, a, "blocked", e.Error())
 				}
@@ -249,11 +265,16 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 				}
 			}
 			a.Session = ""
+			a.PlanReads = nil
 			if _, err := tx.db.Exec("DELETE FROM identities WHERE actor=?", a.ID); err != nil {
 				return nil, err
 			}
 		}
 		if j := tx.task(a.Active); j != nil {
+			if p.Kind == "interrupt" && j.State == "assigned" && j.Message != a.Current {
+				// An interrupted old turn cannot cancel its queued replacement.
+				return ok, nil
+			}
 			return ok, tx.failTask(j, a, "blocked", "worker "+p.Kind)
 		}
 		if a.Current != "" {
@@ -264,6 +285,30 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		return ok, nil
 	}
 	return ignored, nil
+}
+
+// Redelivery keeps the execution, worktree, Git base and dependency snapshot.
+// Retire the old message so a late native stop cannot publish the wrong turn.
+func (tx *transaction) redeliver(j *task) error {
+	a := tx.member(j.Worker)
+	if a == nil || a.Active != j.ID {
+		return errors.New("inactive execution")
+	}
+	if err := tx.setState(j.Message, "cancelled"); err != nil {
+		return err
+	}
+	if a.Current == j.Message {
+		a.Current = ""
+	}
+	m, err := tx.emit(message{From: j.Owner, To: a.ID, Task: j.ID, Execution: j.Execution, Kind: "task.assign", Text: j.Description})
+	if err != nil {
+		return err
+	}
+	if !j.Hold {
+		j.Reason = ""
+	}
+	j.Message, j.State = m.ID, "assigned"
+	return nil
 }
 
 func (tx *transaction) control(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -297,6 +342,12 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			}
 		}
 	case "retry":
+		if j.State == "awaiting_plan" {
+			if err := tx.redeliver(j); err != nil {
+				return nil, err
+			}
+			break
+		}
 		if j.State != "blocked" && j.State != "failed" {
 			return nil, errors.New("only blocked or failed tasks can be retried")
 		}
@@ -354,12 +405,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		j.Hold = false
 		j.Reason = ""
 		if j.State == "stale" {
-			m, e := tx.emit(message{From: j.Owner, To: a.ID, Task: j.ID, Execution: j.Execution, Kind: "task.assign", Text: j.Description})
-			if e != nil {
+			if e := tx.redeliver(j); e != nil {
 				return nil, e
 			}
-			j.State = "assigned"
-			j.Message = m.ID
 			break
 		}
 		if _, e = tx.emit(message{From: tx.me.ID, To: a.ID, Task: j.ID, Kind: "message.send", Text: "Review the updated task context before delivery."}); e != nil {

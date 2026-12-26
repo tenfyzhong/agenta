@@ -54,13 +54,15 @@ type team struct {
 	ID, Root, Anchor string
 	Members          []*member
 	Tasks            []*task
-	Plans            map[string]string `json:",omitempty"` // Reference to Markdown digest.
+	Plans            map[string]string       `json:",omitempty"` // Reference to Markdown digest.
+	PlanVersions     map[string]*planVersion `json:",omitempty"`
 }
 type member struct {
 	ID, Parent, Provider, Role, Mode, Queue                  string
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
 	Online, Busy, Held, Starting                             bool
 	Index, Depth                                             int
+	PlanReads                                                map[string]planRead `json:",omitempty"`
 }
 type task struct {
 	ID, Key, Queue, Description, Owner, Worker, Mode, State, Reason string
@@ -173,6 +175,7 @@ func loadTeam(db *sql.Tx, key string) (*team, error) {
 	if err := json.Unmarshal(data, &t); err != nil {
 		return nil, err
 	}
+	t.loadLegacyPlans()
 	return &t, nil
 }
 func (tx *transaction) identify(r Request) error {
@@ -317,6 +320,8 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 	switch r.Method {
 	case "delegate":
 		v, err = tx.delegate(r.Params)
+	case "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply":
+		v, err = tx.managePlan(r.Method, r.Params)
 	case "send":
 		v, err = tx.send(r.Params)
 	case "receive":
@@ -333,7 +338,9 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 	if err != nil {
 		return nil, false, err
 	}
-	if r.RequestID != "" && tx.dirty && !empty {
+	// A read can advance a worker's plan cursor. Replaying it is safe and
+	// must not copy the Markdown into the delivery receipt table.
+	if r.RequestID != "" && tx.dirty && !empty && r.Method != "read" {
 		result, e := json.Marshal(v)
 		if e != nil {
 			return nil, false, e

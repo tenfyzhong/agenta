@@ -90,7 +90,7 @@ func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 		}
 		keys[s.Key] = id("t")
 	}
-	ref, err := tx.preparePlan(p.Plan, p.PlanRef)
+	ref, err := tx.preparePlan(p.Mode, p.Plan, p.PlanRef)
 	if err != nil {
 		return nil, err
 	}
@@ -140,6 +140,8 @@ func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 	}
 	if ref != "" {
 		reply["plan_ref"] = ref
+		reply["plan_id"] = tx.PlanVersions[ref].ID
+		reply["plan_version"] = tx.PlanVersions[ref].Version
 	}
 	return reply, nil
 }
@@ -244,6 +246,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 				if j == nil {
 					return nil
 				}
+				if err := tx.checkTaskPlan(j); err != nil {
+					return tx.failTask(j, a, "blocked", err.Error())
+				}
 				if !a.Online {
 					a.Index = 0
 					for _, m := range tx.Members {
@@ -314,6 +319,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 				}
 				a.Starting = true
 				a.Online = true
+				a.PlanReads = nil
 				a.Current = msg.ID
 				l.Token = id("credential") + id("")
 				l.Prompt = tx.prompt(msg)
@@ -359,7 +365,11 @@ func (t *team) prompt(m message) string {
 	instructions := "Agenta delivery " + m.ID + ". Call the agenta tool with method receive (CLI: agenta call receive). For truncated text use read with ref and view full, following each cursor."
 	if m.Kind == "task.assign" {
 		if j := t.task(m.Task); j != nil && j.PlanRef != "" {
-			instructions += " Before starting, use read with ref set to plan_ref and view full. Follow each cursor and apply the plan to your task."
+			if a := t.member(m.To); a == nil || !t.hasReadPlan(a, j.PlanRef) {
+				instructions += " Before starting, use read with ref set to plan_ref and view full. Follow each cursor and apply the plan to your task."
+			} else {
+				instructions += " Follow the plan_ref already read in this session."
+			}
 		}
 		instructions += " Respect read mode. For write tasks make one signed-off commit after verification. Report evidence. If hooks are unavailable use method complete with text."
 	}

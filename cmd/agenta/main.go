@@ -37,6 +37,7 @@ const usage = `Usage: agenta <command>
   agenta version               Show the installed version.
 
 Run agenta call help for the available bus methods.
+Run agenta call help '{"topic":"plan"}' to prepare an approved plan for write tasks.
 `
 
 func main() {

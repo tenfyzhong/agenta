@@ -32,7 +32,7 @@ func TestHelpIndexIsCompactAndOmitsInternalMethods(t *testing.T) {
 	if len(raw) > 512 || reply.Usage == "" {
 		t.Fatalf("unexpected help index: %s", raw)
 	}
-	for _, name := range []string{"help", "delegate", "send", "receive", "read", "complete", "integrate", "release"} {
+	for _, name := range []string{"help", "delegate", "send", "receive", "read", "complete", "integrate", "release", "plan", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply"} {
 		if !slices.Contains(reply.Topics, name) {
 			t.Errorf("help index is missing %q", name)
 		}
@@ -52,7 +52,7 @@ func TestHelpTopicListsFieldsAndExample(t *testing.T) {
 		Example json.RawMessage
 	}
 	raw := decodeHelp(t, `{"topic":"delegate"}`, &reply)
-	if reply.Topic != "delegate" || reply.Summary == "" || len(raw) > 800 {
+	if reply.Topic != "delegate" || !strings.Contains(reply.Summary, "approved plan") || len(raw) > 800 {
 		t.Fatalf("unexpected topic response: %s", raw)
 	}
 	for _, name := range []string{"agent", "task", "tasks", "tasks.depends_on", "count", "mode", "role", "review", "queue", "plan", "plan_ref"} {
@@ -78,11 +78,18 @@ func TestHelpFieldReturnsOnlyRequestedDetails(t *testing.T) {
 		{"receive", "wait_ms", []string{"30000"}},
 		{"receive", "limit", []string{"50"}},
 		{"delegate", "tasks.depends_on", []string{"keys"}},
-		{"delegate", "plan", []string{"Markdown", "65536 bytes", "nonblank", "all submitted tasks", "plan_ref"}},
-		{"delegate", "plan_ref", []string{"same team", "Omit plan"}},
+		{"delegate", "plan", []string{"Markdown", "65536 bytes", "nonblank", "all submitted tasks", "plan_ref", "root", "user"}},
+		{"delegate", "plan_ref", []string{"same team", "Omit plan", "approved", "inherit"}},
+		{"plan.create", "plan", []string{"Markdown", "65536 bytes"}},
+		{"plan.revise", "plan_ref", []string{"latest", "revision", "root"}},
+		{"plan.approve", "plan_ref", []string{"latest", "explicit", "user", "root"}},
+		{"plan.list", "after", []string{"cursor"}},
+		{"plan.history", "plan_ref", []string{"same team"}},
+		{"plan.apply", "plan_ref", []string{"approved", "newer", "same plan"}},
+		{"plan.apply", "task", []string{"unfinished", "parent"}},
 		{"send", "reply_to", []string{"message ID"}},
-		{"read", "ref", []string{"plan ID"}},
-		{"read", "view", []string{"threads", "full", "plan"}},
+		{"read", "ref", []string{"plan_ref"}},
+		{"read", "view", []string{"threads", "full", "plan", "cursor"}},
 	} {
 		t.Run(tc.topic+"/"+tc.field, func(t *testing.T) {
 			var reply map[string]any
@@ -106,9 +113,32 @@ func TestReceiveHelpDescribesPlanReferences(t *testing.T) {
 		Summary string
 	}
 	raw := decodeHelp(t, `{"topic":"receive"}`, &reply)
-	for _, part := range []string{"task.assign", "plan_ref", "read"} {
+	for _, part := range []string{"task.assign", "plan_read_required", "plan_ref", "read", "full", "cursor"} {
 		if !strings.Contains(reply.Summary, part) {
 			t.Errorf("receive help is missing %q: %s", part, raw)
+		}
+	}
+}
+
+func TestPlanHelpDescribesLifecycleAndMarkdown(t *testing.T) {
+	var reply struct {
+		Summary  string
+		Guidance []string
+		Example  json.RawMessage
+	}
+	raw := decodeHelp(t, `{"topic":"plan"}`, &reply)
+	for _, part := range []string{"plan.create", "plan.approve", "plan.revise", "plan.list", "plan.history", "plan.apply", "user", "plan_ref"} {
+		if !strings.Contains(reply.Summary, part) {
+			t.Errorf("plan summary is missing %q: %s", part, raw)
+		}
+	}
+	if !strings.Contains(string(reply.Example), "plan.create") {
+		t.Errorf("plan help is missing a creation example: %s", raw)
+	}
+	guidance := strings.Join(reply.Guidance, "\n")
+	for _, part := range []string{"Objective", "Background", "Design Decisions", "Constraints", "Interfaces", "Task Breakdown", "Acceptance Criteria"} {
+		if !strings.Contains(guidance, part) {
+			t.Errorf("plan guidance is missing %q: %s", part, raw)
 		}
 	}
 }

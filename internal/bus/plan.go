@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const maxPlanBytes = 65536
@@ -15,33 +16,72 @@ type pendingPlan struct {
 	body string
 }
 
-// A delegation shares one snapshot. Keep bodies out of queue state and receipts.
-func (tx *transaction) preparePlan(body, ref *string) (string, error) {
-	if ref != nil {
-		if body != nil {
-			return "", errors.New("specify plan or plan_ref, not both")
+// A plan ID is stable. Only its first version shares that ID as its ref.
+// Later refs always name a single immutable version, never a moving head.
+type planVersion struct {
+	ID         string `json:"plan_id"`
+	Ref        string `json:"plan_ref"`
+	Version    int    `json:"version"`
+	State      string `json:"state"`
+	Author     string `json:"author,omitempty"`
+	CreatedAt  int64  `json:"created_at,omitempty"`
+	ApprovedBy string `json:"approved_by,omitempty"`
+	ApprovedAt int64  `json:"approved_at,omitempty"`
+}
+
+func (t *team) loadLegacyPlans() {
+	// Older databases only have per-ref digests. Never infer a user's
+	// approval from a historical attachment.
+	if len(t.Plans) == 0 || t.PlanVersions != nil {
+		return
+	}
+	t.PlanVersions = make(map[string]*planVersion, len(t.Plans))
+	for ref := range t.Plans {
+		t.PlanVersions[ref] = &planVersion{ID: ref, Ref: ref, Version: 1, State: "draft"}
+	}
+}
+
+func (tx *transaction) stagePlan(body string, previous *planVersion) (*planVersion, error) {
+	if len(body) > maxPlanBytes || strings.TrimSpace(body) == "" {
+		return nil, fmt.Errorf("plan must be nonempty Markdown up to %d bytes", maxPlanBytes)
+	}
+	ref := id("p")
+	v := &planVersion{ID: ref, Ref: ref, Version: 1, State: "draft", Author: tx.me.ID, CreatedAt: time.Now().Unix()}
+	if previous != nil {
+		v.ID, v.Version = previous.ID, previous.Version+1
+		if previous.State == "draft" {
+			previous.State = "superseded"
 		}
-		if _, err := tx.readPlan(*ref); err != nil {
-			return "", err
-		}
-		return *ref, nil
 	}
-	if body == nil {
-		return "", nil
-	}
-	if len(*body) > maxPlanBytes || strings.TrimSpace(*body) == "" {
-		return "", fmt.Errorf("plan must be nonempty Markdown up to %d bytes", maxPlanBytes)
-	}
-	tx.plan = &pendingPlan{ref: id("p"), body: *body}
 	if tx.Plans == nil {
 		tx.Plans = make(map[string]string)
 	}
-	tx.Plans[tx.plan.ref] = hash(*body)
-	return tx.plan.ref, nil
+	if tx.PlanVersions == nil {
+		tx.PlanVersions = make(map[string]*planVersion)
+	}
+	tx.Plans[ref] = hash(body)
+	tx.PlanVersions[ref] = v
+	tx.plan = &pendingPlan{ref: ref, body: body}
+	tx.dirty = true
+	return v, nil
+}
+
+func (tx *transaction) approvePlan(v *planVersion) {
+	if v.State == "approved" {
+		return
+	}
+	for _, old := range tx.PlanVersions {
+		if old.ID == v.ID && old.State == "approved" {
+			old.State = "superseded"
+		}
+	}
+	v.State, v.ApprovedBy, v.ApprovedAt = "approved", tx.me.ID, time.Now().Unix()
+	tx.dirty = true
 }
 
 func (t *team) planPath(ref string) string {
-	return filepath.Join("plans", t.ID, ref, "v1.md")
+	v := t.PlanVersions[ref]
+	return filepath.Join("plans", t.ID, v.ID, fmt.Sprintf("v%d.md", v.Version))
 }
 
 // Write only after request validation and SQL staging. The bus cannot see a
@@ -58,6 +98,16 @@ func (tx *transaction) commitWithPlan() error {
 	path := tx.planPath(tx.plan.ref)
 	if err := root.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return fmt.Errorf("create plan directory: %w", err)
+	}
+	// The team's SQLite write lock is held and stagePlan only allocates the
+	// next version. A regular file already at this unpublished path can be
+	// left by a crash between Sync and Commit. Preserve it off the live path.
+	if v := tx.PlanVersions[tx.plan.ref]; v.Version > 1 {
+		if info, e := root.Lstat(path); e == nil && info.Mode().IsRegular() {
+			if err := root.Rename(path, path+".uncommitted-"+id("")); err != nil {
+				return fmt.Errorf("preserve uncommitted plan: %w", err)
+			}
+		}
 	}
 	f, err := root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
@@ -83,7 +133,7 @@ func (tx *transaction) commitWithPlan() error {
 
 func (tx *transaction) readPlan(ref string) (string, error) {
 	digest, ok := tx.Plans[ref]
-	if !ok {
+	if !ok || tx.PlanVersions[ref] == nil {
 		return "", errors.New("unknown plan reference")
 	}
 	root, err := os.OpenRoot(tx.home)

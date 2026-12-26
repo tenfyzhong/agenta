@@ -1,0 +1,94 @@
+# Contributing to Agenta
+
+## Build from source
+
+Use Git, Go 1.25 or later and Make on macOS or Linux. Install Node.js 24,
+Ruby, tar and gzip for the full test suite.
+
+```sh
+git clone https://github.com/tenfyzhong/agenta.git
+cd agenta
+make build
+./bin/agenta version
+```
+
+`make build` writes `bin/agenta` and leaves your installed version alone.
+Use `OUTPUT` to change the destination or `VERSION` to set the version string.
+Run `make help` to see the available targets.
+
+## Try a local build with Homebrew
+
+After the [Agenta formula](https://github.com/tenfyzhong/homebrew-tap/pull/185)
+lands in the tap, run these commands from the checkout.
+
+```sh
+brew tap tenfyzhong/tap
+make update VERSION=local
+brew list --versions agenta
+agenta version
+agenta paths
+```
+
+Both `make install` and `make update` default to `VERSION=local`. Homebrew
+installs the built executable into the Cellar and links it under its own
+prefix. Local versions have a `0.0.0-local.<digest>` keg and report `dev`.
+Identical builds reuse the same keg. If another copy shadows the Homebrew
+link, check `type -a agenta` before moving the older executable.
+
+| Command | Effect |
+| --- | --- |
+| `make install VERSION=stable` | Install the latest release from the [tap](https://github.com/tenfyzhong/homebrew-tap) after the first formula update merges. |
+| `make update VERSION=head` | Fetch and build the latest `main` branch. |
+| `make switch VERSION=local` | Link an installed local build. Also accepts `stable` or `head`. |
+| `make uninstall` | Uninstall through Homebrew. Agenta configuration and data remain in place. |
+
+## Run the tests
+
+```sh
+make check
+```
+
+This target checks formatting, runs `go vet` and Go tests with the race
+detector, and exercises extensions, Homebrew installation logic and release
+packaging with Node.js. For a narrower check, run a package or test file
+directly.
+
+```sh
+go test -race ./internal/bus
+node --test internal/adapter/extensions/lifecycle_test.mjs
+```
+
+Pull requests run the same checks on Linux and macOS. The default integration
+test exercises the daemon, native worker launch, shared plan retrieval and
+result delivery with isolated Rex and Codex substitutes. A separate Linux job
+loads extensions in pinned Pi, OMP and OpenCode CLIs without model inference.
+
+### Test against installed tools
+
+The Rex tests use temporary sessions and a fixture worker. The native
+tests load the installed OpenCode, Pi and OMP integrations. These checks
+do not run model inference.
+
+```sh
+env AGENTA_REX_INTEGRATION=1 AGENTA_TEST_NATIVE=1 go test -race -count=1 ./...
+env AGENTA_TEST_NATIVE=1 node --test internal/adapter/extensions/native_smoke_test.mjs
+```
+
+## Submit a change
+
+Work on a branch from `main`. Include a regression test for behavior changes
+and update the relevant [usage guide](docs/usage.md) sections. Run
+`make check` and `git diff --check`, sign off commits with `git commit -s`,
+and open a pull request against `main`. Describe the behavior and the checks
+you ran. Mention any optional integrations you could not exercise.
+
+## Package a release locally
+
+```sh
+make release TAG=1.2.3
+```
+
+This produces archives and checksums under `dist/` without publishing a
+release. The release workflow also builds native Homebrew bottles for macOS
+arm64, Linux arm64 and Linux x86-64. See [Releasing Agenta](docs/releasing.md)
+for tag requirements, bottle checks, tap updates and retries.
