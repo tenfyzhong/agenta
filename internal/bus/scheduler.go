@@ -321,9 +321,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 				a.Online = true
 				a.PlanReads = nil
 				a.Current = msg.ID
-				l.Token = id("credential") + id("")
+				l.Token = id(workerPrefix) + id("")
 				l.Prompt = tx.prompt(msg)
-				if _, err = tx.db.Exec("INSERT OR REPLACE INTO identities VALUES(?,?,?)", "member:"+hash(l.Token), k, a.ID); err != nil {
+				if _, err = tx.db.Exec("INSERT OR REPLACE INTO identities VALUES(?,?,?)", workerKey(l.Token), k, a.ID); err != nil {
 					return err
 				}
 				return tx.setState(msg.ID, "delivering")
@@ -362,7 +362,13 @@ func (b *Broker) Tick(ctx context.Context) error {
 }
 
 func (t *team) prompt(m message) string {
-	instructions := "Agenta delivery " + m.ID + ". Call the agenta tool with method receive (CLI: agenta call receive). For truncated text use read with ref and view full, following each cursor."
+	receive := "Call the agenta tool with method receive (CLI: agenta call receive)."
+	if a := t.member(m.To); a != nil && (a.Provider == "agy" || a.Provider == "antigravity") {
+		// Antigravity shares its MCP settings with the desktop app. Only
+		// the managed CLI environment has this worker's identity.
+		receive = "Use only agenta call for Agenta operations in this worker. Run agenta call receive first."
+	}
+	instructions := "Agenta delivery " + m.ID + ". " + receive + " For truncated text use read with ref and view full, following each cursor."
 	if m.Kind == "task.assign" {
 		if j := t.task(m.Task); j != nil && j.PlanRef != "" {
 			if a := t.member(m.To); a == nil || !t.hasReadPlan(a, j.PlanRef) {

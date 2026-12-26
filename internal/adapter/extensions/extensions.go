@@ -47,6 +47,10 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 		argv := []string{binary, "-e", filepath.Join(dir, "pi.ts")}
 		if mode == "read" {
 			argv = append(argv, "--no-mcp", "--tools", "read,grep,find,ls,agenta")
+		} else {
+			// This extension owns the worker's bus identity. Keep the desktop
+			// Agenta server out of Pi's tool list without removing other servers.
+			argv = append(argv, "--exclude-tools", "mcp__agenta__*")
 		}
 		return append(argv, prompt), nil
 	case "omp":
@@ -61,13 +65,9 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 }
 
 func openCodeCommand(binary, prompt, mode, plugin string) ([]string, error) {
-	agenta := os.Getenv("AGENTA_BIN")
-	if agenta == "" {
-		var err error
-		agenta, err = os.Executable()
-		if err != nil {
-			return nil, fmt.Errorf("find Agenta executable for OpenCode: %w", err)
-		}
+	mcpURL := os.Getenv("AGENTA_MCP_URL")
+	if mcpURL == "" {
+		return nil, errors.New("missing Agenta MCP endpoint")
 	}
 	cli, err := mergeConfig("OPENCODE_CLI_CONFIG_CONTENT", "plugins", func(config map[string]any) error {
 		plugins, ok := config["plugins"].([]any)
@@ -97,7 +97,10 @@ func openCodeCommand(binary, prompt, mode, plugin string) ([]string, error) {
 			servers = make(map[string]any)
 			mcp["servers"] = servers
 		}
-		servers["agenta"] = map[string]any{"type": "local", "command": []string{agenta, "mcp"}, "codemode": false}
+		servers["agenta"] = map[string]any{
+			"type": "remote", "url": mcpURL, "oauth": false, "codemode": false,
+			"headers": map[string]string{"Authorization": "Bearer {env:AGENTA_TOKEN}"},
+		}
 		if mode != "read" {
 			return nil
 		}

@@ -62,6 +62,7 @@ func TestIsolatedProviderExecutableAndConfig(t *testing.T) {
 	for _, provider := range []string{"codex", "claude", "agy", "opencode", "pi", "omp"} {
 		t.Run(provider, func(t *testing.T) {
 			t.Setenv("AGENTA_HOME", t.TempDir())
+			t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
 			t.Setenv("OPENCODE_CONFIG_CONTENT", `{"env":{"secret":"private-value"}}`)
 			bin := "/pinned/" + provider
 			cmd, e := workerCommand(ticketData{Provider: provider, Executable: bin, Mode: "read", Prompt: "Agenta delivery m1."}, "/usr/bin/agenta")
@@ -112,5 +113,31 @@ func TestSharedReadCheckoutKeepsOriginalEdits(t *testing.T) {
 	change("other edit")
 	if _, e = h.Verify(t.Context(), dir, "read", base); e == nil {
 		t.Fatal("missed tracked drift")
+	}
+}
+
+func TestManagedAntigravityRestrictsDesktopTool(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	for _, provider := range []string{"agy", "antigravity"} {
+		cmd, err := workerCommand(ticketData{Provider: provider, Executable: "/test/agy", Mode: "read", Prompt: "Agenta delivery m1."}, "/test/agenta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanup, err := prepareWorkerSettings(cmd, home, provider)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		if cmd.Args[1] != "--settings" || filepath.Dir(cmd.Args[2]) != home || cmd.Args[len(cmd.Args)-1] != "Agenta delivery m1." {
+			t.Fatal("missing per-worker Antigravity settings")
+		}
+		if _, err := os.Stat(cmd.Args[2]); err != nil {
+			t.Fatal(err)
+		}
+		cleanup()
+		if _, err := os.Stat(cmd.Args[2]); !os.IsNotExist(err) {
+			t.Fatal("retained temporary Antigravity permissions")
+		}
 	}
 }

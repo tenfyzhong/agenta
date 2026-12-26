@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tenfyzhong/agenta/internal/bus"
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
 
@@ -65,54 +68,37 @@ func TestRequestOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("AGENTA_WORKSPACE", workspace)
-	mcpA, err := readOrigin("stdio-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mcpB, err := readOrigin("stdio-b")
+	cli, err := readOrigin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	request := func(o requestOrigin, thread string) transport.Request {
 		return o.request(thread, "call-id", "help", json.RawMessage(`{"root":"fake"}`))
 	}
-	isolatedA := request(mcpA, "")
-	isolatedB := request(mcpB, "")
-	if isolatedA.Root == "" || isolatedA.Root == isolatedB.Root || isolatedA.Directory != resolved {
-		t.Fatalf("unexpected fallback requests %+v and %+v", isolatedA, isolatedB)
-	}
-	a, b := request(mcpA, "thread-a"), request(mcpA, "thread-b")
-	if a.Root == b.Root || a.Root == isolatedA.Root || a.Root == "fake" || a.RequestID != "call-id" {
-		t.Fatalf("unexpected thread requests %+v and %+v", a, b)
-	}
-	if afterRestart := request(mcpB, "thread-a"); a.Root != afterRestart.Root {
-		t.Fatalf("same thread changed scope across processes: %+v and %+v", a, afterRestart)
+	if q := request(cli, ""); q.Root != "workspace" || q.Directory != resolved || q.RequestID != "call-id" {
+		t.Fatalf("unexpected local request %+v", q)
 	}
 
 	t.Setenv("AGENTA_SESSION", "shared-session")
 	t.Setenv("REX_BLOCK", "block:anchor")
-	configured, err := readOrigin("otherstdio")
+	configured, err := readOrigin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cli, err := readOrigin("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if explicit := request(configured, ""); explicit.Root == isolatedA.Root || explicit.Root != request(cli, "").Root || explicit.Anchor != "block:anchor" {
+	if explicit := request(configured, ""); explicit.Root != "session:shared-session" || explicit.Anchor != "block:anchor" {
 		t.Fatalf("unexpected configured request %+v", explicit)
 	}
-	if native := request(configured, "thread-a"); native.Root != a.Root {
+	if native := request(configured, "thread-a"); native.Root != "thread:thread-a" {
 		t.Fatalf("configured fallback overrode thread: %+v", native)
 	}
 
 	t.Setenv("AGENTA_SESSION", "")
-	anchored, err := readOrigin("")
+	anchored, err := readOrigin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("REX_BLOCK", "")
-	unanchored, err := readOrigin("")
+	unanchored, err := readOrigin()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +108,7 @@ func TestRequestOrigin(t *testing.T) {
 
 	t.Setenv("AGENTA_TOKEN", "worker-capability")
 	t.Setenv("AGENTA_WORKSPACE", filepath.Join(workspace, "missing"))
-	worker, err := readOrigin("ignored")
+	worker, err := readOrigin()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,10 +235,9 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	}
 	run := func(ctx context.Context, args ...string) ([]byte, error) {
 		command := exec.CommandContext(ctx, binary, args...)
-		// The CLI resolves XDG paths, while the MCP client below uses the
-		// equivalent explicit home that a detached worker receives.
+		// Keep the daemon independent of other Agenta installations.
 		command.Env = append(daemonEnvironment(os.Environ(), ""), "AGENTA_WORKSPACE="+root,
-			"XDG_DATA_HOME="+data, "XDG_CONFIG_HOME="+config)
+			"XDG_DATA_HOME="+data, "XDG_CONFIG_HOME="+config, "AGENTA_MCP_PORT=0")
 		return command.CombinedOutput()
 	}
 	t.Cleanup(func() {
@@ -270,8 +255,22 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	credentials := func(dir string) mcpTestConfig {
+		t.Helper()
+		command := exec.CommandContext(ctx, binary, "mcp", "config")
+		command.Env = append(daemonEnvironment(os.Environ(), home), "AGENTA_WORKSPACE="+dir, "AGENTA_MCP_PORT=0")
+		return testMCPConfig(t, command)
+	}
+	configA := credentials(root)
+	configB := credentials(data)
+	if configA.URL != configB.URL || configA.Token == configB.Token {
+		t.Fatal("expected a shared URL and distinct credentials")
+	}
+	if out, err := run(ctx, "start"); err != nil || !strings.Contains(string(out), configA.URL) || strings.Contains(string(out), configA.Token) {
+		t.Fatal("start must return the active endpoint without credentials")
+	}
 	if out, err := run(ctx, "call", "help"); err != nil || !json.Valid(out) {
-		t.Fatalf("autostart and call help: %v\n%s", err, out)
+		t.Fatalf("call help: %v\n%s", err, out)
 	}
 	if info, err := os.Stat(filepath.Join(home, "bus.sqlite")); err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("missing XDG database: %v", err)
@@ -296,33 +295,29 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	if out, err := run(ctx, "call", "stop"); err == nil {
 		t.Fatalf("generic tool call could stop the daemon: %s", out)
 	}
-	command := exec.CommandContext(ctx, binary, "mcp")
-	command.Env = append(daemonEnvironment(os.Environ(), home), "AGENTA_WORKSPACE="+root)
-	client := protocol.NewClient(&protocol.Implementation{Name: "agenta-stop-test", Version: "test"}, nil)
-	session, err := client.Connect(ctx, &protocol.CommandTransport{Command: command}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = session.Close() }()
-	// Prove that the real bridge passes the bus result through as JSON, scoped
-	// to the caller thread across multiple calls on this stdio connection.
+	session := testMCPConnect(t, ctx, configA)
+	// Check the same caller thread across requests on one HTTP session.
 	roots := map[string]string{}
 	for _, thread := range []string{"example-a", "example-b", "example-a"} {
-		result, e := session.CallTool(ctx, &protocol.CallToolParams{Name: "agenta", Meta: protocol.Meta{"threadId": thread}, Arguments: json.RawMessage(`{"method":"read","params":{"ref":"self"}}`)})
-		if e != nil || result.IsError || len(result.Content) != 1 {
-			t.Fatal(result, e)
-		}
-		var identity struct{ Team, Self string }
-		if e = json.Unmarshal([]byte(result.Content[0].(*protocol.TextContent).Text), &identity); e != nil || identity.Team == "" || identity.Self == "" {
-			t.Fatal(e, result)
-		}
-		if previous := roots[thread]; previous != "" && previous != identity.Team {
+		team := testMCPTeam(t, ctx, session, thread)
+		if previous := roots[thread]; previous != "" && previous != team {
 			t.Fatal("unstable root")
 		}
-		roots[thread] = identity.Team
+		roots[thread] = team
 	}
 	if roots["example-a"] == roots["example-b"] {
 		t.Fatal("two threads shared a team")
+	}
+	other := testMCPConnect(t, ctx, configB)
+	if testMCPTeam(t, ctx, other, "example-a") == roots["example-a"] {
+		t.Fatal("a thread escaped its workspace")
+	}
+	second := testMCPConnect(t, ctx, configA)
+	if testMCPTeam(t, ctx, second, "example-a") != roots["example-a"] {
+		t.Fatal("lost the thread on reconnect")
+	}
+	if testMCPTeam(t, ctx, second, "") == testMCPTeam(t, ctx, session, "") {
+		t.Fatal("unidentified sessions shared a team")
 	}
 	t.Run("plan review over the shared MCP connection", func(t *testing.T) {
 		call := func(thread, method string, params map[string]string, wantError bool) string {
@@ -359,13 +354,21 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 			t.Fatalf("approval failed: %s", approved)
 		}
 	})
-	mcpResult, err := session.CallTool(ctx, &protocol.CallToolParams{
-		Name:      "agenta",
-		Arguments: json.RawMessage(`{"method":"stop"}`),
-	})
-	if err != nil || mcpResult == nil || !mcpResult.IsError {
-		t.Fatalf("MCP tool could stop the daemon: %+v, %v", mcpResult, err)
+	for _, method := range []string{"stop", "event", "next", "offline", "mcp.config", "mcp.revoke", "mcp.endpoint"} {
+		result, err := session.CallTool(ctx, &protocol.CallToolParams{
+			Name: "agenta", Arguments: map[string]string{"method": method},
+		})
+		if err != nil || result == nil || !result.IsError || !strings.Contains(result.Content[0].(*protocol.TextContent).Text, "reserved") {
+			t.Fatalf("MCP control method %s was not blocked: %+v, %v", method, result, err)
+		}
 	}
+	if _, err := run(ctx, "mcp", "revoke"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.ListTools(ctx, nil); err == nil {
+		t.Fatal("revoked workspace credential still grants access to an established session")
+	}
+	teamB := testMCPTeam(t, ctx, other, "example-a")
 	if out, err := run(ctx, "stop"); err != nil || !strings.Contains(string(out), "acknowledged") {
 		t.Fatalf("owner stop did not acknowledge: %v\n%s", err, out)
 	}
@@ -374,6 +377,10 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	if out, err := run(ctx, "call", "help"); err != nil || !json.Valid(out) {
 		log, _ := os.ReadFile(filepath.Join(home, "daemon.log"))
 		t.Fatalf("restart after stopping: %v\n%s\n%s", err, out, log)
+	}
+	configB.URL = credentials(data).URL
+	if got := testMCPTeam(t, ctx, testMCPConnect(t, ctx, configB), "example-a"); got != teamB {
+		t.Fatal("restart lost workspace access or thread identity")
 	}
 	if _, err := transport.Call(ctx, paths.socket, transport.Request{Method: "stop", Token: string(first)}); err == nil {
 		t.Fatal("previous daemon's stop credential was accepted")
@@ -451,6 +458,7 @@ func TestLocalCommandsUseXDGDataHome(t *testing.T) {
 }
 
 func TestRestartWaitsForServiceLockAfterSocketRemoval(t *testing.T) {
+	t.Setenv("AGENTA_MCP_PORT", "0")
 	home, err := os.MkdirTemp("/tmp", "agenta-restart-")
 	if err != nil {
 		t.Fatal(err)
@@ -492,5 +500,102 @@ func TestRestartWaitsForServiceLockAfterSocketRemoval(t *testing.T) {
 	result, err := callWithAutostart(ctx, socket, transport.Request{Method: "help"}, func() error { return nil })
 	if err != nil || !json.Valid(result) {
 		t.Fatalf("restart did not become ready after the lock was released: %s, %v", result, err)
+	}
+}
+
+type mcpTestConfig struct{ URL, Token string }
+
+func testMCPConfig(t testing.TB, cmd *exec.Cmd) mcpTestConfig {
+	t.Helper()
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("configure HTTP MCP: %v", err)
+	}
+	var c mcpTestConfig
+	if json.Unmarshal(out, &c) != nil || len(c.Token) < 24 {
+		t.Fatal("no HTTP MCP credentials")
+	}
+	u, err := url.Parse(c.URL)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.Port() == "0" || u.Path != "/mcp" || u.RawQuery != "" || u.User != nil {
+		t.Fatal("expected a loopback MCP endpoint without credentials")
+	}
+	return c
+}
+
+type testBearerTransport string
+
+func (token testBearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("Authorization", "Bearer "+string(token))
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func (c mcpTestConfig) connect(ctx context.Context) (*protocol.ClientSession, error) {
+	client := protocol.NewClient(&protocol.Implementation{Name: "agenta-test", Version: "test"}, nil)
+	return client.Connect(ctx, &protocol.StreamableClientTransport{
+		Endpoint: c.URL, HTTPClient: &http.Client{Transport: testBearerTransport(c.Token)},
+	}, nil)
+}
+
+func testMCPConnect(t *testing.T, ctx context.Context, c mcpTestConfig) *protocol.ClientSession {
+	t.Helper()
+	session, err := c.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session
+}
+
+func testMCPTeam(t *testing.T, ctx context.Context, s *protocol.ClientSession, thread string) string {
+	t.Helper()
+	result, err := s.CallTool(ctx, &protocol.CallToolParams{Name: "agenta", Meta: protocol.Meta{"threadId": thread}, Arguments: json.RawMessage(`{"method":"read","params":{"ref":"self"}}`)})
+	if err != nil || result.IsError || len(result.Content) != 1 {
+		t.Fatal(result, err)
+	}
+	var identity struct{ Team, Self string }
+	if err = json.Unmarshal([]byte(result.Content[0].(*protocol.TextContent).Text), &identity); err != nil || identity.Team == "" || identity.Self == "" {
+		t.Fatal(result, err)
+	}
+	return identity.Team
+}
+
+func TestMCPRejectsWorkerProvisioning(t *testing.T) {
+	t.Setenv("AGENTA_HOME", filepath.Join(t.TempDir(), "home"))
+	t.Setenv("AGENTA_TOKEN", "managed-worker")
+	for _, op := range []string{"config", "revoke"} {
+		var output bytes.Buffer
+		err := run(t.Context(), []string{"mcp", op}, nil, &output)
+		if err == nil || !strings.Contains(err.Error(), "worker") || output.Len() != 0 {
+			t.Fatalf("%s: unexpected result: %v", op, err)
+		}
+	}
+}
+
+func TestDesktopConfigDoesNotPinTheProvisioningTerminal(t *testing.T) {
+	dir := t.TempDir()
+	b, err := bus.Open(filepath.Join(dir, "test.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.Close() }()
+	req := transport.Request{Method: configMethod, Root: "session:desktop", Directory: dir, Anchor: "block:temporary"}
+	v, err := handleMCPControl(t.Context(), b, "http://127.0.0.1:2200/mcp", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access, ok := b.Resolve(t.Context(), v.(map[string]string)["token"])
+	if !ok || access != (bus.Access{Directory: dir, Session: req.Root}) {
+		t.Fatal("desktop credentials should outlive the Rex block used for provisioning")
+	}
+}
+
+func TestMCPPortCannotChangeBindAddress(t *testing.T) {
+	for _, value := range []string{"65536", "-1", "0.0.0.0:8080", "localhost:http"} {
+		t.Setenv("AGENTA_MCP_PORT", value)
+		if l, err := listenMCP(); err == nil {
+			_ = l.Close()
+			t.Fatalf("invalid port accepted: %q", value)
+		}
 	}
 }

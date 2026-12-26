@@ -4,27 +4,62 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
-	"os/exec"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func TestStdioTool(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAgentaMCPServerProcess$")
-	command.Env = append(os.Environ(), "AGENTA_TEST_MCP_PROCESS=1")
+type bearerTransport string
+
+func (token bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("Authorization", "Bearer "+string(token))
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func connect(t *testing.T, ctx context.Context, endpoint, token string) *protocol.ClientSession {
+	t.Helper()
 	client := protocol.NewClient(&protocol.Implementation{Name: "agenta-test", Version: "test"}, nil)
-	session, err := client.Connect(ctx, &protocol.CommandTransport{Command: command}, nil)
+	session, err := client.Connect(ctx, &protocol.StreamableClientTransport{
+		Endpoint:   endpoint,
+		HTTPClient: &http.Client{Transport: bearerTransport(token)},
+		MaxRetries: -1,
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = session.Close() }()
+	t.Cleanup(func() { _ = session.Close() })
+	return session
+}
+
+const validToken = "local-test-token"
+
+func TestStreamableHTTPTool(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	handler := NewHandler(func(_ context.Context, token string) Handler {
+		if token != validToken {
+			return nil
+		}
+		return func(_ context.Context, sessionID, thread, requestID, method string, params json.RawMessage) (any, error) {
+			if method == "test.fail" {
+				return nil, errors.New("worker is unavailable")
+			}
+			return []any{sessionID, thread, requestID, method, params}, nil
+		}
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	t.Cleanup(handler.Close)
+	session := connect(t, ctx, server.URL+"/mcp", validToken)
+	if session.ID() == "" {
+		t.Fatal("missing MCP session ID")
+	}
 
 	result, err := session.ListTools(ctx, nil)
 	if err != nil {
@@ -145,12 +180,14 @@ func TestStdioTool(t *testing.T) {
 				}
 				return
 			}
-			assertJSON(t, content.Text, tc.want)
+			sessionJSON, _ := json.Marshal(session.ID())
+			want := "[" + string(sessionJSON) + "," + tc.want[1:]
+			assertJSON(t, content.Text, want)
 			structured, err := json.Marshal(result.StructuredContent)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertJSON(t, string(structured), tc.want)
+			assertJSON(t, string(structured), want)
 		})
 	}
 }
@@ -171,19 +208,175 @@ func assertJSON(t *testing.T, got, want string) {
 	}
 }
 
-func TestAgentaMCPServerProcess(t *testing.T) {
-	if os.Getenv("AGENTA_TEST_MCP_PROCESS") != "1" {
-		return
-	}
-	err := Serve(t.Context(), func(_ context.Context, identity, requestID, method string, params json.RawMessage) (any, error) {
-		if method == "test.fail" {
-			return nil, errors.New("worker is unavailable")
+func TestHTTPTrustBoundary(t *testing.T) {
+	var revoked atomic.Bool
+	handler := NewHandler(func(_ context.Context, token string) Handler {
+		if token == validToken && revoked.Load() {
+			return nil
 		}
-		return []any{identity, requestID, method, params}, nil
+		switch token {
+		case validToken, "different-test-token":
+			return func(_ context.Context, sessionID, _, _, _ string, _ json.RawMessage) (any, error) {
+				return sessionID, nil
+			}
+		}
+		return nil
 	})
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	t.Cleanup(handler.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	endpoint := server.URL + "/mcp"
+	session := connect(t, ctx, endpoint, validToken)
+	second := connect(t, ctx, endpoint, validToken)
+	if second.ID() == session.ID() {
+		t.Fatal("two connections using the same credential share an MCP session")
 	}
-	os.Exit(0)
+
+	for _, tc := range []struct {
+		name       string
+		httpMethod string
+		path       string
+		host       string
+		origins    []string
+		tokens     []string
+		body       string
+		chunked    bool
+		revoke     bool
+		want       int
+	}{
+		{name: "missing token", want: http.StatusUnauthorized},
+		{name: "unknown token", tokens: []string{"unknown"}, want: http.StatusUnauthorized},
+		{name: "revoked token", tokens: []string{validToken}, revoke: true, want: http.StatusUnauthorized},
+		{name: "duplicate authorization", tokens: []string{validToken, validToken}, want: http.StatusUnauthorized},
+		{name: "session replay on POST", tokens: []string{"different-test-token"}, want: http.StatusForbidden},
+		{name: "session replay on GET", httpMethod: http.MethodGet, tokens: []string{"different-test-token"}, want: http.StatusForbidden},
+		{name: "session replay on DELETE", httpMethod: http.MethodDelete, tokens: []string{"different-test-token"}, want: http.StatusForbidden},
+		{name: "foreign Host", host: "example.com", tokens: []string{validToken}, want: http.StatusForbidden},
+		{name: "wrong port", host: "127.0.0.1:1", tokens: []string{validToken}, want: http.StatusForbidden},
+		{name: "foreign Origin", origins: []string{"https://example.com"}, tokens: []string{validToken}, want: http.StatusForbidden},
+		{name: "empty Origin", origins: []string{""}, tokens: []string{validToken}, want: http.StatusForbidden},
+		{name: "duplicate Origin", origins: []string{server.URL, server.URL}, tokens: []string{validToken}, want: http.StatusForbidden},
+		{name: "other path", path: "/sse", tokens: []string{validToken}, want: http.StatusNotFound},
+		{name: "credential in URL", path: "/mcp?token=" + validToken, want: http.StatusNotFound},
+		{name: "oversized body", tokens: []string{validToken}, body: strings.Repeat(" ", 1<<20+1), want: http.StatusRequestEntityTooLarge},
+		{name: "oversized chunked body", tokens: []string{validToken}, body: strings.Repeat(" ", 1<<20+1), chunked: true, want: http.StatusRequestEntityTooLarge},
+		{name: "allowed Origin", origins: []string{server.URL}, tokens: []string{validToken}, want: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			revoked.Store(tc.revoke)
+			defer revoked.Store(false)
+			method, path, body := tc.httpMethod, tc.path, tc.body
+			if method == "" {
+				method = http.MethodPost
+			}
+			if path == "" {
+				path = "/mcp"
+			}
+			if body == "" && method == http.MethodPost {
+				body = `{"jsonrpc":"2.0","id":"boundary-test","method":"ping"}`
+			}
+			req, err := http.NewRequestWithContext(ctx, method, server.URL+path, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.chunked {
+				req.ContentLength = -1
+			}
+			if tc.host != "" {
+				req.Host = tc.host
+			}
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Mcp-Session-Id", session.ID())
+			for _, token := range tc.tokens {
+				req.Header.Add("Authorization", "Bearer "+token)
+			}
+			for _, origin := range tc.origins {
+				req.Header.Add("Origin", origin)
+			}
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != tc.want {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+			if tc.want == http.StatusOK && resp.Header.Get("Content-Type") != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", resp.Header.Get("Content-Type"))
+			}
+		})
+	}
+}
+
+func TestCloseCancelsPendingToolCalls(t *testing.T) {
+	started, ended := make(chan struct{}, 1), make(chan struct{}, 1)
+	handler := NewHandler(func(_ context.Context, token string) Handler {
+		if token != validToken {
+			return nil
+		}
+		return func(ctx context.Context, sessionID, _, _, method string, _ json.RawMessage) (any, error) {
+			if method == "receive" {
+				started <- struct{}{}
+				<-ctx.Done()
+				ended <- struct{}{}
+				return nil, ctx.Err()
+			}
+			return sessionID, nil
+		}
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	t.Cleanup(handler.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	endpoint := server.URL + "/mcp"
+	first := connect(t, ctx, endpoint, validToken)
+	second := connect(t, ctx, endpoint, validToken)
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+
+	call := func(ctx context.Context, session *protocol.ClientSession, method string) (*protocol.CallToolResult, error) {
+		return session.CallTool(ctx, &protocol.CallToolParams{
+			Name:      "agenta",
+			Arguments: map[string]any{"method": method},
+		})
+	}
+	wait := func(ch <-chan struct{}, description string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", description)
+		}
+	}
+	pending := func(ctx context.Context, session *protocol.ClientSession) <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = call(ctx, session, "receive")
+		}()
+		wait(started, "long poll to start")
+		return done
+	}
+
+	cancelled := pending(callCtx, first)
+	cancelCall()
+	wait(cancelled, "client cancellation")
+	wait(ended, "server cancellation")
+	result, err := call(ctx, second, "help")
+	if err != nil || result.IsError || result.StructuredContent != second.ID() {
+		t.Fatalf("independent session response = %+v, %v", result, err)
+	}
+	closed := pending(ctx, second)
+	shutdown := make(chan struct{})
+	go func() {
+		defer close(shutdown)
+		handler.Close()
+	}()
+	wait(ended, "shutdown cancellation")
+	wait(shutdown, "handler shutdown")
+	wait(closed, "client request to finish after shutdown")
 }

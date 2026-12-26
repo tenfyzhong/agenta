@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,8 +26,8 @@ import (
 )
 
 type host struct {
-	home, binary, socket string
-	launch               func(context.Context, rex.Launch) (string, error)
+	home, binary, socket, mcpURL string
+	launch                       func(context.Context, rex.Launch) (string, error)
 }
 
 func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (string, string, error) {
@@ -73,7 +74,7 @@ func (h host) Wake(ctx context.Context, provider, session, prompt string) error 
 func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
 
 type ticketData struct {
-	Provider, Executable, Mode, Token, Prompt, Socket, Dir string
+	Provider, Executable, Mode, Token, Prompt, Socket, Dir, MCPURL string
 }
 
 // Transfer a credential once through a private file. Neither the terminal
@@ -86,7 +87,10 @@ func (h host) Start(ctx context.Context, l bus.Launch) (string, error) {
 	if !filepath.IsAbs(program) {
 		return "", errors.New("provider executable must have an absolute path")
 	}
-	data, err := json.Marshal(ticketData{l.Provider, program, l.Mode, l.Token, l.Prompt, h.socket, l.Dir})
+	data, err := json.Marshal(ticketData{
+		Provider: l.Provider, Executable: program, Mode: l.Mode, Token: l.Token,
+		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir, MCPURL: h.mcpURL,
+	})
 	if err != nil {
 		return "", err
 	}
@@ -148,11 +152,18 @@ func runWorker(ctx context.Context, home, key string) error {
 		defer cancel()
 		_, _ = transport.Call(c, t.Socket, transport.Request{Token: t.Token, Method: "offline"})
 	}()
+	endpoint, err := url.Parse(t.MCPURL)
+	if err != nil || endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" || endpoint.Port() == "" || endpoint.Path != "/mcp" {
+		return errors.New("invalid worker MCP endpoint")
+	}
 	binary, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	for k, v := range map[string]string{"AGENTA_TOKEN": t.Token, "AGENTA_HOME": home, "AGENTA_BIN": binary} {
+	for k, v := range map[string]string{
+		"AGENTA_TOKEN": t.Token, "AGENTA_HOME": home, "AGENTA_BIN": binary,
+		"AGENTA_MCP_URL": t.MCPURL, "AGENTA_MCP_TOKEN": t.Token, "AGENTA_MCP_PORT": endpoint.Port(),
+	} {
 		if err = os.Setenv(k, v); err != nil {
 			return err
 		}
@@ -166,11 +177,28 @@ func runWorker(ctx context.Context, home, key string) error {
 	if err != nil {
 		return err
 	}
+	cleanup, err := prepareWorkerSettings(cmd, home, t.Provider)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
 	cmd.Dir = t.Dir
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+func prepareWorkerSettings(cmd *exec.Cmd, home, provider string) (func(), error) {
+	if provider != "agy" && provider != "antigravity" {
+		return func() {}, nil
+	}
+	path, err := native.WorkerSettings(home)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Args = append([]string{cmd.Args[0], "--settings", path}, cmd.Args[1:]...)
+	return func() { _ = os.Remove(path) }, nil
 }
 
 func workerCommand(t ticketData, binary string) (*exec.Cmd, error) {
@@ -273,7 +301,15 @@ func serve(ctx context.Context, home, socket string) error {
 	if err != nil {
 		return err
 	}
-	engine, err := bus.Open(filepath.Join(home, "bus.sqlite"), host{home: home, binary: binary, socket: socket, launch: rex.Start})
+	listener, err := listenMCP()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = listener.Close() }()
+	endpoint := "http://" + listener.Addr().String() + "/mcp"
+	engine, err := bus.Open(filepath.Join(home, "bus.sqlite"), host{
+		home: home, binary: binary, socket: socket, mcpURL: endpoint, launch: rex.Start,
+	})
 	if err != nil {
 		return err
 	}
@@ -284,6 +320,12 @@ func serve(ctx context.Context, home, socket string) error {
 	}
 	defer func() { _ = os.Remove(filepath.Join(home, stopTokenName)) }()
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	httpDone := make(chan error, 1)
+	go func() {
+		httpDone <- serveMCP(ctx, listener, engine)
+		cancel()
+	}()
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -297,9 +339,12 @@ func serve(ctx context.Context, home, socket string) error {
 		if q.Method == stopMethod {
 			return authorizeStop(q.Token, stopToken, cancel)
 		}
-		return engine.Handle(ctx, bus.Request{Token: q.Token, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, Method: q.Method, RequestID: q.RequestID, Params: q.Params})
+		if ownerMethod(q.Method) {
+			return handleMCPControl(ctx, engine, endpoint, q)
+		}
+		return dispatch(ctx, engine, q)
 	})
 	cancel()
 	<-stopped
-	return err
+	return errors.Join(err, <-httpDone)
 }

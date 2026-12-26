@@ -18,8 +18,7 @@ Run `make help` to see the available targets.
 
 ## Try a local build with Homebrew
 
-After the [Agenta formula](https://github.com/tenfyzhong/homebrew-tap/pull/185)
-lands in the tap, run these commands from the checkout.
+Run these commands from the checkout to install the local build.
 
 ```sh
 brew tap tenfyzhong/tap
@@ -28,6 +27,11 @@ brew list --versions agenta
 agenta version
 agenta paths
 ```
+
+If Homebrew already manages the service, run
+`brew services restart tenfyzhong/tap/agenta` after switching builds.
+Run `agenta mcp setup --dry-run` in the target workspace to inspect client
+paths before applying changes.
 
 Both `make install` and `make update` default to `VERSION=local`. Homebrew
 installs the built executable into the Cellar and links it under its own
@@ -59,14 +63,23 @@ node --test internal/adapter/extensions/lifecycle_test.mjs
 ```
 
 Pull requests run the same checks on Linux and macOS. The default integration
-test exercises the daemon, native worker launch, shared plan retrieval and
+test exercises the daemon, authenticated HTTP MCP, native worker launch, shared plan retrieval and
 result delivery with isolated Rex and Codex substitutes. A separate Linux job
 loads extensions in pinned Pi, OMP and OpenCode CLIs without model inference.
+
+To measure local MCP overhead, run the following benchmark. It uses an
+isolated service on a temporary port and excludes setup time. The first case
+opens a session, calls `help` and closes the session. The second measures
+`help` on an established session.
+
+```sh
+go test ./cmd/agenta -run '^$' -bench '^BenchmarkMCP$' -count=3
+```
 
 ### Test against installed tools
 
 The Rex tests use temporary sessions and a fixture worker. The native
-tests load the installed OpenCode, Pi and OMP integrations. These checks
+tests load the installed Codex, Claude Code, OpenCode, Pi and OMP integrations. These checks
 do not run model inference.
 
 ```sh

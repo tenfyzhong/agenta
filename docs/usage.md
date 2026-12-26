@@ -16,12 +16,15 @@ agenta call read '{"ref":"team"}'
 agenta call receive '{"wait_ms":30000}'
 ```
 
-The first bus call starts the service on demand. For a predictable worker PATH,
+Use [Homebrew services](../README.md#install-with-homebrew) to start Agenta at
+login. To run without a registered service, use `agenta start` before opening
+a desktop client. The first CLI bus call can also start Agenta on demand.
+For a predictable worker PATH,
 start `agenta serve` in a separate terminal first. Use a stable absolute path
 to the executable for long-running workers. `agenta stop` requests shutdown
 without terminating the workers or removing their worktrees. Clients, including
-active worker extensions, may start the service again. No login service is
-installed.
+active worker extensions, may start the service again. When Homebrew manages
+Agenta, use `brew services stop tenfyzhong/tap/agenta` to stop it.
 
 Read-only is the default. Launching a real provider can use its own credentials
 and model quota. Check its native approval prompts in Rex.
@@ -32,7 +35,7 @@ and model quota. Check its native approval prompts in Rex.
 
 ## One MCP tool
 
-Register the executable with argument `mcp`. The stdio server advertises
+Configure the [HTTP endpoint](mcp.md). The shared service advertises
 only `agenta`. No Skill or global prompt is needed. The CLI accepts the same
 method and params, either as one JSON argument or via stdin.
 
@@ -184,8 +187,8 @@ boundary, version history and recovery.
   `AGENTA_REX_BIN` to pin the Rex executable.
 - The private SQLite database includes task text, messages,
   results and receipts. Treat it as sensitive local data. The service does
-  not forward model traffic. A Unix socket and worker credentials provide
-  application-level isolation within one trusted OS account. Use a sandbox
+  not forward model traffic. A private Unix control socket and authenticated
+  loopback HTTP endpoint serve a single trusted OS account. Use a sandbox
   for untrusted executables. Never put credentials in delegation text.
 - External task tracking remains the responsibility of the agents' own
   tools. Pass existing tracking references and verification expectations as
@@ -214,14 +217,17 @@ absent, Agenta continues to use an existing `bus.sqlite` under the previous OS c
 directory (`~/Library/Application Support/agenta` on macOS, normally
 `~/.config/agenta` on Linux). Agenta never moves a running database.
 
-To select a Rex executable, optionally create `~/.config/agenta/config.json`
-or its XDG equivalent.
+To set the MCP port or select a Rex executable, create
+`~/.config/agenta/config.toml` or `$XDG_CONFIG_HOME/agenta/config.toml`.
+Both fields are optional. If you used the previous JSON format, copy your
+settings into this TOML file. Agenta only reads the TOML file.
 
-```json
-{
-  "rex_bin": "/absolute/path/to/rex"
-}
+```toml
+rex_bin = "/absolute/path/to/rex"
+mcp_port = 2200
 ```
 
 `AGENTA_REX_BIN` takes precedence over `rex_bin`. Without either setting,
 Agenta searches the service PATH and then the native Rex installation.
+`AGENTA_MCP_PORT` takes precedence over `mcp_port`. See [service and client
+configuration](mcp.md#start-and-stop) before changing a running service.
