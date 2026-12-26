@@ -277,6 +277,22 @@ func TestRegularFileAtSocketPathIsPreserved(t *testing.T) {
 	}
 }
 
+func TestAcceptRequestsReportsUnexpectedListenerClose(t *testing.T) {
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: testSocket(t), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = acceptRequests(t.Context(), listener, func(context.Context, Request) (any, error) {
+		return nil, errors.New("unexpected request")
+	})
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("acceptRequests with an active context returned %v, want net.ErrClosed", err)
+	}
+}
+
 func TestConcurrentStartupReclaimsStaleSocketOnce(t *testing.T) {
 	socket := testSocket(t)
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})

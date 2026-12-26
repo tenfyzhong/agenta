@@ -100,7 +100,9 @@ func Serve(ctx context.Context, socket string, handle Handler) error {
 }
 
 func acceptRequests(ctx context.Context, listener *net.UnixListener, handle Handler) error {
-	ctx, cancel := context.WithCancel(ctx)
+	// Check the same context that closes the listener. Its callback can run
+	// before cancellation has reached the workers' child context.
+	workerCtx, cancel := context.WithCancel(ctx)
 	slots := make(chan struct{}, maxConnections)
 	var workers sync.WaitGroup
 	defer func() {
@@ -122,7 +124,7 @@ func acceptRequests(ctx context.Context, listener *net.UnixListener, handle Hand
 		}
 		workers.Go(func() {
 			defer func() { <-slots }()
-			serveRequest(ctx, conn, handle)
+			serveRequest(workerCtx, conn, handle)
 		})
 	}
 }
