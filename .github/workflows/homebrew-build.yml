@@ -1,0 +1,94 @@
+name: Build Homebrew bottles
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+  TAP_NAME: tenfyzhong/tap
+  BOTTLE_ROOT_URL: https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare source formula
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: tenfyzhong/homebrew-tap
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Set source archive and SHA256
+        env:
+          AGENTA_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/update-agenta.mjs
+      - name: Save the prepared formula
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: agenta-source-formula
+          path: Formula/agenta.rb
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Bottle (${{ matrix.platform }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: arm64_sequoia
+          - runner: ubuntu-24.04
+            platform: x86_64_linux
+          - runner: ubuntu-24.04-arm
+            platform: arm64_linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: Homebrew/actions/setup-homebrew@1f8e202ffddf94def7f42f6fa3a482e821489f9c # 2026.07.10.1
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: agenta-source-formula
+          path: prepared
+      - name: Install source, build bottle and test a fresh pour
+        env:
+          FORMULA_PATH: ${{ github.workspace }}/prepared/agenta.rb
+          PLATFORM: ${{ matrix.platform }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew trust "$TAP_NAME"
+          brew tap "$TAP_NAME"
+          mkdir bottles
+          cd bottles
+          bash ../.github/scripts/build-agenta-bottle.sh
+          version="${RELEASE_TAG#v}"
+          test -s "agenta-$version.$PLATFORM.bottle.tar.gz"
+          test -s "agenta--$version.$PLATFORM.bottle.json"
+      - name: Save tested bottle
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: agenta-bottle-${{ matrix.platform }}
+          path: bottles/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

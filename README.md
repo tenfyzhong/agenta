@@ -7,26 +7,33 @@ starts workers or requests delivery to an existing worker.
 
 ## Installation
 
-Agenta runs on macOS and Linux. Build the checkout with Go 1.25+ and Make.
-Add `~/.local/bin` to your PATH if needed.
+Agenta runs on macOS and Linux. Install Homebrew, Go 1.25+ and Make.
+From the checkout, build and link a local Homebrew installation.
 
 ```sh
-make install
+brew tap tenfyzhong/tap
+make update VERSION=local
+brew list --versions agenta
 agenta version
 agenta paths
 ```
 
-`make update` rebuilds the checkout and replaces the local binary.
-`make uninstall` removes only that binary. Use the same `PREFIX` or
-`BINDIR` for each command when overriding the default `~/.local/bin`.
-`DESTDIR` stages the installation under a separate root. The installer
-leaves configuration, data and Homebrew symlinks alone.
+Both `make install` and `make update` default to `VERSION=local`. Homebrew
+installs the built executable into the Cellar and links it under its own
+prefix. Local versions have a `0.0.0-local.<digest>` keg and report `dev`.
+Identical builds reuse the same keg. If another copy shadows the Homebrew
+link, check `type -a agenta` before moving the older executable.
 
-The [Homebrew tap](https://github.com/tenfyzhong/homebrew-tap) provides
-`brew install --HEAD tenfyzhong/tap/agenta` for the latest main branch.
-After the first stable formula update merges, use
-`brew install tenfyzhong/tap/agenta` or `brew upgrade tenfyzhong/tap/agenta`.
-Stable packages contain the compiled binary and need no Go toolchain.
+| Command | Effect |
+| --- | --- |
+| `make install VERSION=stable` | Install the latest release from the [tap](https://github.com/tenfyzhong/homebrew-tap) after the first formula update merges. |
+| `make update VERSION=head` | Fetch and build the latest main branch. |
+| `make switch VERSION=local` | Link an installed local build. Also accepts `stable` or `head`. |
+| `make uninstall` | Uninstall through Homebrew. Agenta configuration and data remain in place. |
+
+The stable formula uses native bottles for macOS arm64, Linux arm64 and
+Linux x86-64. Homebrew builds the tagged source on other supported systems.
+Use `make build` for a standalone `bin/agenta` without Homebrew.
 
 ## Quick start
 
@@ -241,7 +248,7 @@ Agenta searches the service PATH and then the native Rex installation.
 
 ## Development
 
-Use Node.js 24 and Make alongside Go. `make build` writes `bin/agenta`
+Use Node.js 24, Ruby and Make alongside Go. `make build` writes `bin/agenta`
 without installing it. `make check` runs formatting checks, vet, Go race
 tests and Node tests for extensions, installation and release packaging.
 

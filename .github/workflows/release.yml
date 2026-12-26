@@ -54,39 +54,60 @@ jobs:
       revision: ${{ needs.resolve.outputs.revision }}
       tag: ${{ needs.resolve.outputs.tag }}
 
+  build-homebrew:
+    needs: resolve
+    uses: ./.github/workflows/homebrew-build.yml
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+
   publish:
-    name: Publish verified archives
-    needs: [resolve, verify]
+    name: Publish verified archives and bottles
+    needs: [resolve, verify, build-homebrew]
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: agenta-release
           path: dist
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: agenta-bottle-*
+          path: dist
+          merge-multiple: true
       - name: Verify checksums and publish without replacing existing assets
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          BOTTLE_ROOT_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve.outputs.tag }}
           REVISION: ${{ needs.resolve.outputs.revision }}
         run: |
           sha256sum --strict --check SHA256SUMS
           test "$(wc -l < SHA256SUMS)" -eq 4
-          archives=(agenta-"$TAG"-{darwin,linux}-{amd64,arm64}.tar.gz)
+          archives=(agenta-"$RELEASE_TAG"-{darwin,linux}-{amd64,arm64}.tar.gz)
           for archive in "${archives[@]}"; do
             test -s "$archive"
             grep -Fx "$(sha256sum "$archive")" SHA256SUMS
           done
-          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq '.sha')
+          node ../.github/scripts/agenta-bottles.mjs pack .
+          version="${RELEASE_TAG#v}"
+          bottles=(agenta-"$version".{arm64_sequoia,x86_64_linux,arm64_linux}.bottle.tar.gz)
+          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq '.sha')
           if [[ "$current" != "$REVISION" ]]; then
             echo "::error::Tag no longer matches the tested commit"
             exit 1
           fi
-          gh release create "$TAG" "${archives[@]}" SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG"
+          gh release create "$RELEASE_TAG" "${archives[@]}" SHA256SUMS "${bottles[@]}" agenta-bottles.json \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$RELEASE_TAG"
 
   homebrew:
     needs: [resolve, publish]

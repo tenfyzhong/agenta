@@ -14,7 +14,7 @@
 ## Check the distribution locally
 
 Run these commands from the Agenta checkout with Go 1.25+, Node.js 24,
-Git, Make and tar. Replace the example tag with your intended release.
+Ruby, Git, Make and tar. Replace the example tag with your intended release.
 
 ```sh
 make check
@@ -30,12 +30,24 @@ output directory for partial builds, for example
 `env DIST=dist/arm64 make release TAG=1.2.3 TARGET=linux-arm64`.
 These commands do not create Git tags, publish assets or change the tap.
 
-To test the actual archives against an adjacent tap checkout, run the
-following from the tap with `AGENTA_RELEASE_DIR` pointing at the full build.
+## Homebrew bottles
 
-```sh
-env AGENTA_RELEASE_DIR=/absolute/path/to/agenta/dist AGENTA_TAG=1.2.3 node --test tests/agenta.test.mjs
-```
+The [bottle build](../.github/workflows/homebrew-build.yml) pins the tap's
+source recipe to the Git tag and computes its source archive SHA-256. Three
+native runners build from that recipe.
+
+| Runner | Bottle tag |
+| --- | --- |
+| macos-15 | `arm64_sequoia` |
+| ubuntu-24.04 | `x86_64_linux` |
+| ubuntu-24.04-arm | `arm64_linux` |
+
+Each runner installs with `brew install --build-bottle`, checks linkage,
+runs the formula tests and exports a bottle with `brew bottle --json`.
+It uninstalls the staging keg and pours the exported bottle to repeat the
+version, linkage and formula checks. The script expects a clean runner and
+refuses to replace an existing installation. Use `make update VERSION=local`
+for day-to-day development.
 
 ## Publish and retry
 
@@ -46,6 +58,8 @@ case. Use one spelling per release.
 The [Release workflow](../.github/workflows/release.yml) verifies the tag
 belongs to main, pins its commit, runs the [PR checks](../.github/workflows/test.yml)
 and publishes the tested archives for macOS and Linux on amd64 and arm64.
+The release also contains three native bottles and `agenta-bottles.json`,
+which preserves Homebrew's per-platform SHA-256 digests and merge data.
 It checks the remote tag again before creating a GitHub Release. Existing
 published assets are never overwritten. If publication failed before a release
 was created, retry against the original tag.
@@ -55,8 +69,10 @@ gh workflow run release.yml --ref main -f tag=1.2.3
 ```
 
 After publication, the [Homebrew workflow](../.github/workflows/homebrew.yml)
-checks out the tap, downloads the published archives, verifies all four SHA-256
-digests and opens or updates a signed-off PR for `Formula/agenta.rb`.
+checks out the tap, downloads the published bottles and verifies all three
+SHA-256 digests against their metadata. It uses
+`brew bottle --merge --write --no-commit` to update the tagged source recipe
+and opens or updates a signed-off PR for `Formula/agenta.rb`.
 The tap tests installation on macOS and Linux. Merge the formula PR to make
 the release available to `brew upgrade tenfyzhong/tap/agenta`.
 

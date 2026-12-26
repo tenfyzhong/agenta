@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing published Agenta release tag
+        description: Existing published Agenta release tag with bottles
         required: true
         type: string
 
@@ -26,29 +26,64 @@ concurrency:
 jobs:
   update:
     name: Update tenfyzhong/tap/agenta
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      BOTTLE_ROOT_URL: https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}
+      TAP_NAME: tenfyzhong/tap
+      GH_TOKEN: ${{ github.token }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          repository: tenfyzhong/homebrew-tap
-          ref: main
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
-      - name: Download published binaries and verify against SHA256SUMS
+      - name: Verify the published bottles and unpack their merge data
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a stable release tag"
+            exit 1
+          fi
+          published_tag=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isDraft,isPrerelease --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')
+          test "$published_tag" = "$RELEASE_TAG"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir bottles \
+            --pattern 'agenta-*.bottle.tar.gz' --pattern agenta-bottles.json
+          node .github/scripts/agenta-bottles.mjs unpack bottles
+      - name: Check out the tap
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: tenfyzhong/homebrew-tap
+          ref: main
+          path: tap
+          persist-credentials: false
+      - name: Refresh the source formula
         id: update
+        working-directory: tap
         env:
           AGENTA_TAG: ${{ inputs.tag }}
-          GH_TOKEN: ${{ github.token }}
         run: node scripts/update-agenta.mjs
-      - name: Check the updated formula
+      - uses: Homebrew/actions/setup-homebrew@1f8e202ffddf94def7f42f6fa3a482e821489f9c # 2026.07.10.1
+      - name: Merge native bottle metadata into the formula
         run: |
+          brew trust "$TAP_NAME"
+          brew tap "$TAP_NAME"
+          tap_formula="$(brew --repository "$TAP_NAME")/Formula/agenta.rb"
+          cp tap/Formula/agenta.rb "$tap_formula"
+          brew bottle --merge --write --no-commit bottles/metadata/*.bottle.json
+          cp "$tap_formula" tap/Formula/agenta.rb
+          cd tap
           ruby -c Formula/agenta.rb
           node --test tests/agenta.test.mjs
+          if ! git diff --quiet -- Formula/agenta.rb; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+        id: formula
       - name: Check tap credentials
-        if: steps.update.outputs.changed == 'true'
+        if: steps.formula.outputs.changed == 'true'
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
@@ -57,9 +92,10 @@ jobs:
             exit 1
           fi
       - name: Open or refresh the tap pull request
-        if: steps.update.outputs.changed == 'true'
+        if: steps.formula.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
         with:
+          path: tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           base: main
           branch: automation/agenta-${{ steps.update.outputs.version }}
@@ -71,4 +107,4 @@ jobs:
           body: |
             Update Agenta to [${{ steps.update.outputs.tag }}](https://github.com/tenfyzhong/agenta/releases/tag/${{ steps.update.outputs.tag }}).
 
-            Verified the published macOS and Linux archives for amd64 and arm64 against SHA256SUMS.
+            Verified the published Homebrew bottles for macOS arm64, Linux x86-64 and Linux arm64 against their recorded SHA256 digests.
