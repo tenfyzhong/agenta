@@ -15,10 +15,10 @@ func TestMCPPortPrecedence(t *testing.T) {
 		want    int
 	}{
 		{name: "missing config", want: 2200},
-		{name: "empty config object", content: `{}`, want: 2200},
-		{name: "configured port", content: `{"mcp_port":3210}`, want: 3210},
-		{name: "environment overrides file", content: `{"mcp_port":3210}`, env: "3211", want: 3211},
-		{name: "environment overrides invalid file", content: `{`, env: "3211", want: 3211},
+		{name: "comments only", content: "# Use the defaults\n", want: 2200},
+		{name: "configured port", content: "mcp_port = 3210 # local service\n", want: 3210},
+		{name: "environment overrides file", content: "mcp_port = 3210", env: "3211", want: 3211},
+		{name: "environment overrides invalid file", content: "mcp_port =", env: "3211", want: 3211},
 		{name: "environment allows ephemeral port", env: "0", want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -30,7 +30,7 @@ func TestMCPPortPrecedence(t *testing.T) {
 				if err := os.Mkdir(dir, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(tc.content), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(tc.content), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -43,6 +43,37 @@ func TestMCPPortPrecedence(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLoadOnlyReadsTOML(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", root)
+	dir := filepath.Join(root, "agenta")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := []byte(`{"mcp_port":1234,"rex_bin":"/old/rex"}`)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Load(); err != nil || got != (Settings{}) {
+		t.Fatalf("unexpected settings without config.toml: %+v, %v", got, err)
+	}
+	path := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("expected a TOML syntax error identifying %s, got %v", path, err)
+	}
+	data := "rex_bin = '/Applications/Rex Terminal/rex'\nmcp_port = 3200\n"
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := Settings{RexBin: "/Applications/Rex Terminal/rex", MCPPort: 3200}
+	if got, err := Load(); err != nil || got != want {
+		t.Fatalf("Load() = %+v, %v, want %+v", got, err, want)
 	}
 }
 

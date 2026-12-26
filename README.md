@@ -48,13 +48,11 @@ agenta mcp setup codex claude agy
 ```
 
 The default MCP URL is `http://127.0.0.1:2200/mcp`. To change the port,
-set `mcp_port` in `~/.config/agenta/config.json`, preserving any existing
-settings. For example, to use port 3200, set the following value.
+set `mcp_port` in `~/.config/agenta/config.toml` (or
+`$XDG_CONFIG_HOME/agenta/config.toml` if set). This example uses port 3200.
 
-```json
-{
-  "mcp_port": 3200
-}
+```toml
+mcp_port = 3200
 ```
 
 Then restart the service and update the clients from the same project.

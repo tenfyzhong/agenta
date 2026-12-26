@@ -22,7 +22,7 @@ run `agenta serve` in the foreground. HTTP clients need a running service.
 
 The default URL is `http://127.0.0.1:2200/mcp`. Keep the numeric loopback
 address. Agenta validates the host and any supplied origin. Set `mcp_port`
-to an integer from 1 through 65535 in [config.json](usage.md#data-and-configuration).
+to an integer from 1 through 65535 in [config.toml](usage.md#data-and-configuration).
 The service environment variable `AGENTA_MCP_PORT` overrides that setting.
 An environment value of `0` selects a temporary port for tests. Homebrew
 services may have a different environment from your shell. Use the same

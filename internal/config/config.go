@@ -2,17 +2,15 @@
 package config
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/pelletier/go-toml/v2"
 	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
@@ -23,14 +21,14 @@ type Settings struct {
 	MCPPort int
 }
 
-// Load reads config.json from the XDG configuration directory. A missing file
+// Load reads config.toml from the XDG configuration directory. A missing file
 // leaves fields unset.
 func Load() (Settings, error) {
 	dir, err := paths.ConfigDir()
 	if err != nil {
 		return Settings{}, fmt.Errorf("locate the Agenta config directory: %w", err)
 	}
-	path := filepath.Join(dir, "config.json")
+	path := filepath.Join(dir, "config.toml")
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Settings{}, nil
@@ -69,54 +67,35 @@ func decode(data []byte) (Settings, error) {
 	if !utf8.Valid(data) {
 		return Settings{}, errors.New("expected UTF-8")
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	opening, err := decoder.Token()
-	if err != nil {
+	// Preserve case-sensitive TOML keys and distinguish absent values from
+	// explicit zeroes, which are invalid for both settings.
+	var fields map[string]any
+	if err := toml.Unmarshal(data, &fields); err != nil {
+		var syntax *toml.DecodeError
+		if errors.As(err, &syntax) {
+			line, column := syntax.Position()
+			return Settings{}, fmt.Errorf("line %d, column %d: %w", line, column, err)
+		}
 		return Settings{}, err
 	}
-	if opening != json.Delim('{') {
-		return Settings{}, errors.New("expected a JSON object")
-	}
 	var settings Settings
-	for decoder.More() {
-		key, err := decoder.Token()
-		if err != nil {
-			return Settings{}, err
-		}
+	for key, value := range fields {
 		switch key {
 		case "rex_bin":
-			if settings.RexBin != "" {
-				return Settings{}, errors.New("duplicate field rex_bin")
-			}
-			var path string
-			if err := decoder.Decode(&path); err != nil {
-				return Settings{}, fmt.Errorf("decode rex_bin: %w", err)
-			}
-			if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+			path, ok := value.(string)
+			if !ok || !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
 				return Settings{}, errors.New("rex_bin must be a string containing an absolute path without NUL bytes")
 			}
 			settings.RexBin = path
 		case "mcp_port":
-			if settings.MCPPort != 0 {
-				return Settings{}, errors.New("duplicate field mcp_port")
-			}
-			var port uint16
-			if err := decoder.Decode(&port); err != nil {
-				return Settings{}, fmt.Errorf("decode mcp_port: expected an integer from 1 to 65535: %w", err)
-			}
-			if port == 0 {
+			port, ok := value.(int64)
+			if !ok || port < 1 || port > 65535 {
 				return Settings{}, errors.New("mcp_port must be an integer from 1 to 65535")
 			}
 			settings.MCPPort = int(port)
 		default:
 			return Settings{}, fmt.Errorf("unknown field %q", key)
 		}
-	}
-	if _, err := decoder.Token(); err != nil {
-		return Settings{}, err
-	}
-	if _, err := decoder.Token(); err != io.EOF {
-		return Settings{}, errors.New("expected exactly one JSON object")
 	}
 	return settings, nil
 }

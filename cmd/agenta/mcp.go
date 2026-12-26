@@ -99,7 +99,7 @@ func listenMCP() (net.Listener, error) {
 	}
 	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		return nil, fmt.Errorf("listen for MCP (set mcp_port in Agenta's config.json or AGENTA_MCP_PORT): %w", err)
+		return nil, fmt.Errorf("listen for MCP (set mcp_port in Agenta's config.toml or AGENTA_MCP_PORT): %w", err)
 	}
 	return listener, nil
 }

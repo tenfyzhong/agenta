@@ -218,13 +218,13 @@ directory (`~/Library/Application Support/agenta` on macOS, normally
 `~/.config/agenta` on Linux). Agenta never moves a running database.
 
 To set the MCP port or select a Rex executable, create
-`~/.config/agenta/config.json` or its XDG equivalent. Both fields are optional.
+`~/.config/agenta/config.toml` or `$XDG_CONFIG_HOME/agenta/config.toml`.
+Both fields are optional. If you used the previous JSON format, copy your
+settings into this TOML file. Agenta only reads the TOML file.
 
-```json
-{
-  "rex_bin": "/absolute/path/to/rex",
-  "mcp_port": 2200
-}
+```toml
+rex_bin = "/absolute/path/to/rex"
+mcp_port = 2200
 ```
 
 `AGENTA_REX_BIN` takes precedence over `rex_bin`. Without either setting,

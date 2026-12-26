@@ -1,12 +1,13 @@
 package rex
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 func TestRexExecutableConfigPrecedence(t *testing.T) {
@@ -23,7 +24,7 @@ func TestRexExecutableConfigPrecedence(t *testing.T) {
 		{name: "MCP port alone falls back to PATH", useXDG: true, config: "mcp", want: "path"},
 		{name: "home config overrides PATH", config: "valid", want: "config"},
 		{name: "missing config falls back to PATH", useXDG: true, want: "path"},
-		{name: "empty object falls back to PATH", useXDG: true, config: "empty", want: "path"},
+		{name: "empty file falls back to PATH", useXDG: true, config: "empty", want: "path"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, pathBin := rexExecutableFixture(t, tc.useXDG)
@@ -41,15 +42,15 @@ func TestRexExecutableConfigPrecedence(t *testing.T) {
 				if tc.config != "valid" {
 					settings["mcp_port"] = 2201
 				}
-				config, err := json.Marshal(settings)
+				config, err := toml.Marshal(settings)
 				if err != nil {
 					t.Fatal(err)
 				}
 				writeRexExecutableConfig(t, dir, string(config))
 			case "invalid":
-				writeRexExecutableConfig(t, dir, "{")
+				writeRexExecutableConfig(t, dir, "rex_bin =")
 			case "empty":
-				writeRexExecutableConfig(t, dir, "{}")
+				writeRexExecutableConfig(t, dir, "")
 			}
 			want := map[string]string{"env": envBin, "config": configBin, "path": pathBin}[tc.want]
 			if got, err := rexExecutable(); err != nil || got != want {
@@ -70,32 +71,24 @@ func TestRexExecutableRejectsInvalidConfig(t *testing.T) {
 		config string
 		field  string
 	}{
-		{name: "invalid JSON", config: `{"rex_bin":`},
-		{name: "trailing JSON", config: `{} {}`},
-		{name: "array", config: `[]`},
-		{name: "null object", config: `null`},
-		{name: "unknown field", config: `{"typo":true}`, field: "typo"},
-		{name: "duplicate field", field: "duplicate field rex_bin"},
-		{name: "null path", config: `{"rex_bin":null}`, field: "rex_bin"},
-		{name: "numeric path", config: `{"rex_bin":42}`, field: "rex_bin"},
-		{name: "empty path", config: `{"rex_bin":""}`, field: "rex_bin"},
-		{name: "relative path", config: `{"rex_bin":"bin/rex"}`, field: "rex_bin"},
-		{name: "invalid UTF-8", config: "{\"rex_bin\":\"\xff\"}", field: "UTF-8"},
-		{name: "duplicate port", config: `{"mcp_port":2201,"mcp_port":2202}`, field: "duplicate field mcp_port"},
+		{name: "invalid TOML", config: "rex_bin ="},
+		{name: "trailing text", config: `rex_bin = "/bin/rex" extra`},
+		{name: "unknown table", config: "[other]\nrex_bin = '/bin/rex'", field: "other"},
+		{name: "unknown field", config: "typo = true", field: "typo"},
+		{name: "incorrect case", config: "REX_BIN = '/bin/rex'", field: "REX_BIN"},
+		{name: "duplicate field", config: "rex_bin = '/first'\nrex_bin = '/second'", field: "rex_bin"},
+		{name: "NUL in path", config: `rex_bin = "/bin/\u0000rex"`, field: "rex_bin"},
+		{name: "numeric path", config: "rex_bin = 42", field: "rex_bin"},
+		{name: "empty path", config: "rex_bin = ''", field: "rex_bin"},
+		{name: "relative path", config: "rex_bin = 'bin/rex'", field: "rex_bin"},
+		{name: "invalid UTF-8", config: "rex_bin = '\xff'", field: "UTF-8"},
+		{name: "duplicate port", config: "mcp_port = 2201\nmcp_port = 2202", field: "mcp_port"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir, pathBin := rexExecutableFixture(t, true)
-			config := tc.config
-			if tc.name == "duplicate field" {
-				path, err := json.Marshal(pathBin)
-				if err != nil {
-					t.Fatal(err)
-				}
-				config = `{"rex_bin":` + string(path) + `,"rex_bin":` + string(path) + `}`
-			}
-			writeRexExecutableConfig(t, dir, config)
+			dir, _ := rexExecutableFixture(t, true)
+			writeRexExecutableConfig(t, dir, tc.config)
 			got, err := rexExecutable()
-			if got != "" || err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "config.json")) ||
+			if got != "" || err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "config.toml")) ||
 				(tc.field != "" && !strings.Contains(err.Error(), tc.field)) {
 				t.Fatalf("rexExecutable() = %q, %v, want an error identifying the config", got, err)
 			}
@@ -105,7 +98,7 @@ func TestRexExecutableRejectsInvalidConfig(t *testing.T) {
 
 func TestRexExecutableReportsConfigReadFailure(t *testing.T) {
 	dir, _ := rexExecutableFixture(t, true)
-	path := filepath.Join(dir, "config.json")
+	path := filepath.Join(dir, "config.toml")
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +142,7 @@ func writeRexExecutableConfig(t *testing.T, dir, contents string) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(contents), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

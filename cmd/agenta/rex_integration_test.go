@@ -16,6 +16,7 @@ import (
 	"time"
 
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/pelletier/go-toml/v2"
 )
 
 const (
@@ -210,11 +211,11 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 			t.Fatal(err)
 		}
 	}
-	cfg, err := json.Marshal(map[string]string{"rex_bin": rexBin})
+	cfg, err := toml.Marshal(map[string]string{"rex_bin": rexBin})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(config, "agenta", "config.json"), cfg, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(config, "agenta", "config.toml"), cfg, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	gitBin, err := exec.LookPath("git")
