@@ -17,6 +17,7 @@ import (
 
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/mcp"
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
 
@@ -257,9 +258,9 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	}
 	credentials := func(dir string) mcpTestConfig {
 		t.Helper()
-		command := exec.CommandContext(ctx, binary, "mcp", "config")
-		command.Env = append(daemonEnvironment(os.Environ(), home), "AGENTA_WORKSPACE="+dir, "AGENTA_MCP_PORT=0")
-		return testMCPConfig(t, command)
+		command := exec.CommandContext(ctx, binary, "mcp", "setup", "claude")
+		command.Env = append(daemonEnvironment(os.Environ(), home), "AGENTA_MCP_PORT=0")
+		return testMCPSetup(t, command, dir)
 	}
 	configA := credentials(root)
 	configB := credentials(data)
@@ -299,7 +300,7 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	// Check the same caller thread across requests on one HTTP session.
 	roots := map[string]string{}
 	for _, thread := range []string{"example-a", "example-b", "example-a"} {
-		team := testMCPTeam(t, ctx, session, thread)
+		team := testMCPTeam(t, ctx, session, thread, root)
 		if previous := roots[thread]; previous != "" && previous != team {
 			t.Fatal("unstable root")
 		}
@@ -308,15 +309,23 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	if roots["example-a"] == roots["example-b"] {
 		t.Fatal("two threads shared a team")
 	}
+	teamB := testMCPTeam(t, ctx, session, "example-a", data)
+	if teamB == roots["example-a"] {
+		t.Fatal("the same thread and token shared a team across workspaces")
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(data, alias); err != nil {
+		t.Fatal(err)
+	}
 	other := testMCPConnect(t, ctx, configB)
-	if testMCPTeam(t, ctx, other, "example-a") == roots["example-a"] {
-		t.Fatal("a thread escaped its workspace")
+	if testMCPTeam(t, ctx, other, "example-a", alias) != teamB {
+		t.Fatal("different client or symlink changed the same workspace and thread")
 	}
 	second := testMCPConnect(t, ctx, configA)
-	if testMCPTeam(t, ctx, second, "example-a") != roots["example-a"] {
+	if testMCPTeam(t, ctx, second, "example-a", root) != roots["example-a"] {
 		t.Fatal("lost the thread on reconnect")
 	}
-	if testMCPTeam(t, ctx, second, "") == testMCPTeam(t, ctx, session, "") {
+	if testMCPTeam(t, ctx, second, "", root) == testMCPTeam(t, ctx, session, "", root) {
 		t.Fatal("unidentified sessions shared a team")
 	}
 	t.Run("plan review over the shared MCP connection", func(t *testing.T) {
@@ -324,7 +333,7 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 			t.Helper()
 			res, err := session.CallTool(ctx, &protocol.CallToolParams{
 				Name: "agenta", Meta: protocol.Meta{"threadId": thread},
-				Arguments: map[string]any{"method": method, "params": params},
+				Arguments: map[string]any{"workspace": root, "method": method, "params": params},
 			})
 			if err != nil || res.IsError != wantError || len(res.Content) != 1 {
 				t.Fatalf("%s: %+v, %v", method, res, err)
@@ -354,7 +363,7 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 			t.Fatalf("approval failed: %s", approved)
 		}
 	})
-	for _, method := range []string{"stop", "event", "next", "offline", "mcp.config", "mcp.revoke", "mcp.endpoint"} {
+	for _, method := range []string{"stop", "event", "next", "offline", "mcp.setup", "mcp.endpoint"} {
 		result, err := session.CallTool(ctx, &protocol.CallToolParams{
 			Name: "agenta", Arguments: map[string]string{"method": method},
 		})
@@ -362,13 +371,9 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 			t.Fatalf("MCP control method %s was not blocked: %+v, %v", method, result, err)
 		}
 	}
-	if _, err := run(ctx, "mcp", "revoke"); err != nil {
-		t.Fatal(err)
+	if out, err := run(ctx, "call", "mcp.setup"); err == nil || !bytes.Contains(out, []byte("reserved")) {
+		t.Fatal("generic CLI exposed credential issuance")
 	}
-	if _, err := session.ListTools(ctx, nil); err == nil {
-		t.Fatal("revoked workspace credential still grants access to an established session")
-	}
-	teamB := testMCPTeam(t, ctx, other, "example-a")
 	if out, err := run(ctx, "stop"); err != nil || !strings.Contains(string(out), "acknowledged") {
 		t.Fatalf("owner stop did not acknowledge: %v\n%s", err, out)
 	}
@@ -379,7 +384,7 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 		t.Fatalf("restart after stopping: %v\n%s\n%s", err, out, log)
 	}
 	configB.URL = credentials(data).URL
-	if got := testMCPTeam(t, ctx, testMCPConnect(t, ctx, configB), "example-a"); got != teamB {
+	if got := testMCPTeam(t, ctx, testMCPConnect(t, ctx, configB), "example-a", data); got != teamB {
 		t.Fatal("restart lost workspace access or thread identity")
 	}
 	if _, err := transport.Call(ctx, paths.socket, transport.Request{Method: "stop", Token: string(first)}); err == nil {
@@ -505,14 +510,34 @@ func TestRestartWaitsForServiceLockAfterSocketRemoval(t *testing.T) {
 
 type mcpTestConfig struct{ URL, Token string }
 
-func testMCPConfig(t testing.TB, cmd *exec.Cmd) mcpTestConfig {
+func testMCPSetup(t testing.TB, cmd *exec.Cmd, dir string) mcpTestConfig {
 	t.Helper()
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("configure HTTP MCP: %v", err)
+	cmd.Env = append(cmd.Env, "CLAUDE_CONFIG_DIR="+dir)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("set up HTTP MCP: %v", err)
 	}
-	var c mcpTestConfig
-	if json.Unmarshal(out, &c) != nil || len(c.Token) < 24 {
+	return readClaudeConfig(t, dir)
+}
+
+func readClaudeConfig(t testing.TB, dir string) mcpTestConfig {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, ".claude.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		MCPServers map[string]struct {
+			URL     string
+			Headers map[string]string
+		}
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	s := doc.MCPServers["agenta"]
+	token, ok := strings.CutPrefix(s.Headers["Authorization"], "Bearer ")
+	c := mcpTestConfig{URL: s.URL, Token: token}
+	if !ok || len(c.Token) < 24 {
 		t.Fatal("no HTTP MCP credentials")
 	}
 	u, err := url.Parse(c.URL)
@@ -547,46 +572,80 @@ func testMCPConnect(t *testing.T, ctx context.Context, c mcpTestConfig) *protoco
 	return session
 }
 
-func testMCPTeam(t *testing.T, ctx context.Context, s *protocol.ClientSession, thread string) string {
+func testMCPTeam(t *testing.T, ctx context.Context, s *protocol.ClientSession, thread, workspace string) string {
 	t.Helper()
-	result, err := s.CallTool(ctx, &protocol.CallToolParams{Name: "agenta", Meta: protocol.Meta{"threadId": thread}, Arguments: json.RawMessage(`{"method":"read","params":{"ref":"self"}}`)})
+	result, err := s.CallTool(ctx, &protocol.CallToolParams{
+		Name: "agenta", Meta: protocol.Meta{"threadId": thread},
+		Arguments: map[string]any{"method": "read", "workspace": workspace, "params": map[string]string{"ref": "team"}},
+	})
 	if err != nil || result.IsError || len(result.Content) != 1 {
 		t.Fatal(result, err)
 	}
-	var identity struct{ Team, Self string }
+	var identity struct {
+		Team, Self string
+		Members    []struct{ Directory string }
+	}
 	if err = json.Unmarshal([]byte(result.Content[0].(*protocol.TextContent).Text), &identity); err != nil || identity.Team == "" || identity.Self == "" {
 		t.Fatal(result, err)
+	}
+	canonical, err := filepath.EvalSymlinks(workspace)
+	if err != nil || len(identity.Members) == 0 || identity.Members[0].Directory != canonical {
+		t.Fatalf("unexpected team workspace: %+v, want %s, %v", identity.Members, canonical, err)
 	}
 	return identity.Team
 }
 
 func TestMCPRejectsWorkerProvisioning(t *testing.T) {
-	t.Setenv("AGENTA_HOME", filepath.Join(t.TempDir(), "home"))
-	t.Setenv("AGENTA_TOKEN", "managed-worker")
-	for _, op := range []string{"config", "revoke"} {
-		var output bytes.Buffer
-		err := run(t.Context(), []string{"mcp", op}, nil, &output)
-		if err == nil || !strings.Contains(err.Error(), "worker") || output.Len() != 0 {
-			t.Fatalf("%s: unexpected result: %v", op, err)
-		}
+	req := transport.Request{Method: "mcp.setup", Token: "worker"}
+	if _, err := handleMCPControl(t.Context(), nil, "", req); err == nil {
+		t.Fatal("worker was allowed to provision a desktop credential")
 	}
 }
 
-func TestDesktopConfigDoesNotPinTheProvisioningTerminal(t *testing.T) {
+func TestMCPOriginRespectsCredentialScope(t *testing.T) {
+	workspace := t.TempDir()
+	legacy := bus.Access{Directory: workspace, Session: "session:desktop"}
+	call := mcp.Call{Method: "read", SessionID: "test"}
+	if got, err := mcpOrigin(legacy, call); err != nil || got.directory != workspace || got.fallback != legacy.Session {
+		t.Fatalf("lost the original scope: %+v, %v", got, err)
+	}
+	call.Workspace = t.TempDir()
+	if _, err := mcpOrigin(legacy, call); err == nil {
+		t.Fatal("legacy credential accessed a different workspace")
+	}
+	worker := bus.Access{Token: "worker"}
+	if got, err := mcpOrigin(worker, call); err != nil || got != (requestOrigin{token: worker.Token}) {
+		t.Fatalf("worker identity changed with the caller's workspace: %+v, %v", got, err)
+	}
+	if _, err := mcpOrigin(bus.Access{}, mcp.Call{Method: "help"}); err != nil {
+		t.Fatalf("help required a workspace: %v", err)
+	}
+}
+
+func TestDesktopSetupDoesNotPromoteScopedCredentials(t *testing.T) {
 	dir := t.TempDir()
 	b, err := bus.Open(filepath.Join(dir, "test.db"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = b.Close() }()
-	req := transport.Request{Method: configMethod, Root: "session:desktop", Directory: dir, Anchor: "block:temporary"}
+	legacy := bus.Access{Directory: dir, Session: "session:desktop"}
+	old, err := b.Grant(t.Context(), legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous, _ := json.Marshal(old)
+	req := transport.Request{Method: "mcp.setup", Root: legacy.Session, Directory: dir, Anchor: "block:temporary", Params: previous}
 	v, err := handleMCPControl(t.Context(), b, "http://127.0.0.1:2200/mcp", req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	access, ok := b.Resolve(t.Context(), v.(map[string]string)["token"])
-	if !ok || access != (bus.Access{Directory: dir, Session: req.Root}) {
-		t.Fatal("desktop credentials should outlive the Rex block used for provisioning")
+	if access, ok := b.Resolve(t.Context(), old); !ok || access != legacy {
+		t.Fatal("setup changed the scope of an existing credential")
+	}
+	token := v.(map[string]string)["token"]
+	if access, ok := b.Resolve(t.Context(), token); !ok || access != (bus.Access{Session: req.Root}) {
+		t.Fatal("new credential was not global")
 	}
 }
 

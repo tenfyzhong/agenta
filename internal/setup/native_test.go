@@ -88,7 +88,7 @@ func runNativeMCP(t *testing.T, name, workerToken string, args ...string) []byte
 			return nil
 		}
 		authorized.Store(true)
-		return func(context.Context, string, string, string, string, json.RawMessage) (any, error) {
+		return func(context.Context, mcp.Call) (any, error) {
 			return map[string]string{"status": "ok"}, nil
 		}
 	})

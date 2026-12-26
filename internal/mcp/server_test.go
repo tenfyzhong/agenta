@@ -46,11 +46,11 @@ func TestStreamableHTTPTool(t *testing.T) {
 		if token != validToken {
 			return nil
 		}
-		return func(_ context.Context, sessionID, thread, requestID, method string, params json.RawMessage) (any, error) {
-			if method == "test.fail" {
+		return func(_ context.Context, call Call) (any, error) {
+			if call.Method == "test.fail" {
 				return nil, errors.New("worker is unavailable")
 			}
-			return []any{sessionID, thread, requestID, method, params}, nil
+			return []any{call.SessionID, call.ThreadID, call.RequestID, call.Method, call.Params}, nil
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -77,7 +77,7 @@ func TestStreamableHTTPTool(t *testing.T) {
 	if len(definition) > 400 {
 		t.Fatalf("tool description grew to %d bytes", len(definition))
 	}
-	for _, part := range []string{"Write tasks", "approved plan", `help {topic:"plan"}`} {
+	for _, part := range []string{"workspace", "absolute", "Write tasks", "approved plan", `help {topic:"plan"}`} {
 		if !strings.Contains(result.Tools[0].Description, part) {
 			t.Errorf("tool description is missing %q", part)
 		}
@@ -127,6 +127,11 @@ func TestStreamableHTTPTool(t *testing.T) {
 			meta: protocol.Meta{"threadId": 42, "callId": []any{"fake"}, "sessionId": "unbound"},
 			args: `{"method":"help","params":{"threadId":"fake","callId":"fake"}}`,
 			want: `["","","help",{"threadId":"fake","callId":"fake"}]`,
+		},
+		{
+			name: "workspace is separate from method params",
+			args: `{"workspace":"/example","method":"read","params":{"ref":"team"}}`,
+			want: `["","","read",{"ref":"team"}]`,
 		},
 		{
 			name:      "reject extra envelope field",
@@ -216,8 +221,8 @@ func TestHTTPTrustBoundary(t *testing.T) {
 		}
 		switch token {
 		case validToken, "different-test-token":
-			return func(_ context.Context, sessionID, _, _, _ string, _ json.RawMessage) (any, error) {
-				return sessionID, nil
+			return func(_ context.Context, call Call) (any, error) {
+				return call.SessionID, nil
 			}
 		}
 		return nil
@@ -317,14 +322,14 @@ func TestCloseCancelsPendingToolCalls(t *testing.T) {
 		if token != validToken {
 			return nil
 		}
-		return func(ctx context.Context, sessionID, _, _, method string, _ json.RawMessage) (any, error) {
-			if method == "receive" {
+		return func(ctx context.Context, call Call) (any, error) {
+			if call.Method == "receive" {
 				started <- struct{}{}
 				<-ctx.Done()
 				ended <- struct{}{}
 				return nil, ctx.Err()
 			}
-			return sessionID, nil
+			return call.SessionID, nil
 		}
 	})
 	server := httptest.NewServer(handler)

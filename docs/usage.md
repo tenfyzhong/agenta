@@ -39,6 +39,9 @@ Configure the [HTTP endpoint](mcp.md). The shared service advertises
 only `agenta`. No Skill or global prompt is needed. The CLI accepts the same
 method and params, either as one JSON argument or via stdin.
 
+For desktop MCP calls, pass the project's absolute path in the top-level
+[`workspace` field](mcp.md#workspace-and-conversation). You can omit it for `help`.
+
 | Method | Common params | Behavior |
 | --- | --- | --- |
 | `delegate` | `agent`, `task` or `tasks`, `plan_ref` or `plan` for writes | Reserve a new queue, or append to an owned `queue`. |
@@ -81,6 +84,7 @@ instead of copying the Markdown into another plan.
 
 ```json
 {
+  "workspace": "/absolute/path/to/project",
   "method": "delegate",
   "params": {
     "agent": "codex",

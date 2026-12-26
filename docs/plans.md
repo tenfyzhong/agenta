@@ -28,6 +28,7 @@ For example, the root can send this MCP request before assigning any work.
 
 ```json
 {
+  "workspace": "/absolute/path/to/project",
   "method": "plan.create",
   "params": {
     "plan": "# Search\nKeep the current response shape. Add pagination with a stable ordering. Test duplicate timestamps."

@@ -31,7 +31,7 @@ setup to apply its active endpoint to clients.
 
 ## One-command setup
 
-Run these commands in the workspace you want the clients to use.
+Run setup from any directory. Each configured entry works across workspaces.
 
 | Command | Action |
 | --- | --- |
@@ -40,7 +40,7 @@ Run these commands in the workspace you want the clients to use.
 | `agenta mcp setup codex agy` | Configure only the named clients. |
 | `agenta mcp setup all` | Configure all six, even if their config files do not exist yet. |
 
-Setup replaces the `agenta` server entry in each selected user's settings.
+Setup replaces the `agenta` server entry in each selected client's settings.
 Other servers and unrelated settings are preserved. Setup checks the files
 before issuing credentials, refuses symlinks and malformed documents, and
 replaces each changed file atomically with owner-only permissions. Close
@@ -57,68 +57,39 @@ or restart the clients when done.
 | `pi` | `~/.pi/agent/mcp.json` |
 | `omp` | `~/.omp/agent/mcp.json` |
 
-User settings apply across projects. Running setup in a new directory
-repoints the selected entries to that workspace. Run the preview to check
-paths when using custom client directories. Keep the files private and
-out of source control, including dotfile repositories. If your settings
-are versioned, use an environment-based manual entry instead.
+Run the preview to check paths when using custom client directories. To
+upgrade an existing workspace-bound setup, restart the service with the new
+build, rerun setup and reload MCP settings in the clients.
 
 ## Credentials
 
-Setup issues separate credentials and reuses valid ones for the same
-workspace and named session. It prints the workspace, endpoint and client
-paths without printing the tokens. The service stores only token digests.
-Anyone holding a token can act as a parent in that workspace.
+Each configured client gets a global bearer token. Setup reuses a valid
+global token for the same session setting and prints the endpoint and client
+paths. The tokens stay in the client settings. The service stores only their
+digests. Existing workspace-bound tokens keep their original scope.
 
-To revoke all desktop tokens for a workspace, run `agenta mcp revoke` from
-that directory. This also blocks further requests on existing connections.
-Changing the target workspace in a client does not revoke earlier tokens.
-To remove the integration, revoke access and remove the `agenta` entry
-from the selected settings files. Rerun setup to grant access again.
-
-## Manual setup
-
-Run `agenta mcp config` to issue a new credential and print its `url` and
-`token`. Use the returned URL and send the token as a Bearer credential.
-
-### Codex App
-
-Set `AGENTA_MCP_TOKEN` in the environment that launches Codex. A desktop
-app can have a different environment from your terminal. Add this entry to
-[Codex configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-configtoml).
-
-```toml
-[mcp_servers.agenta]
-url = "http://127.0.0.1:2200/mcp"
-bearer_token_env_var = "AGENTA_MCP_TOKEN"
-```
-
-### Antigravity App
-
-Merge this entry into your private [Antigravity settings](https://antigravity.google/docs/mcp/).
-Replace `YOUR_WORKSPACE_TOKEN` and restart the server from the MCP Servers
-panel. See [managed Antigravity workers](native.md#antigravity-cli).
-
-```json
-{
-  "mcpServers": {
-    "agenta": {
-      "serverUrl": "http://127.0.0.1:2200/mcp",
-      "headers": {
-        "Authorization": "Bearer YOUR_WORKSPACE_TOKEN"
-      }
-    }
-  }
-}
-```
+Keep settings files private and out of source control, including dotfile
+repositories. A global token can act as a parent in any workspace the
+service account can access. Remove the `agenta` entry and reload the client
+to disconnect it. Any copies of its token remain valid.
 
 ## Workspace and conversation
 
-- Run provisioning and the service with the same [Agenta directories](usage.md#data-and-configuration). Check the resolved paths with `agenta paths`.
-- The token is bound to the canonical working directory at provisioning time. Set `AGENTA_WORKSPACE` when provisioning from another directory. Changing projects in the app does not change the token's scope.
-- A new desktop team starts its first worker in a dedicated Rex session. You can close the terminal where you issued the token.
-- A host thread ID takes precedence. For clients without thread IDs, set `AGENTA_SESSION` during provisioning to resume a named conversation across connections. Otherwise each MCP session starts a separate team. Idle sessions expire after one hour.
-- If a client reuses one connection for multiple conversations without supplying thread IDs, give each conversation its own client entry and a distinct session name.
+Run setup and the service with the same [Agenta directories](usage.md#data-and-configuration).
+Check the resolved paths with `agenta paths`. The `AGENTA_WORKSPACE`
+override applies to CLI calls. Setup ignores it.
+
+For each desktop call except `help`, pass your project's absolute directory
+as the top-level `workspace` field. When omitted, Agenta uses `cwd` from
+the client's call metadata, including `x-codex-turn-metadata.cwd`. When
+Agenta has neither path, it asks for one. Managed workers use their assigned
+identity and directory.
+
+Each team is scoped to the resolved workspace and the host thread ID. For
+clients without thread IDs, set `AGENTA_SESSION` when running setup to
+resume a named conversation across connections. Otherwise Agenta uses the
+MCP session ID, and idle MCP sessions expire after one hour. A new desktop
+team starts its first worker in a dedicated Rex session.
 
 ## Call the tool
 
@@ -131,6 +102,7 @@ Use `mode: "write"` with an approved `plan_ref` after
 
 ```json
 {
+  "workspace": "/absolute/path/to/project",
   "method": "delegate",
   "params": {
     "agent": "codex",
