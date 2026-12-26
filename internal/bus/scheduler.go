@@ -20,6 +20,8 @@ type spec struct {
 func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 	var p struct {
 		Agent, Task, Mode, Role, Queue string
+		Plan                           *string
+		PlanRef                        *string `json:"plan_ref"`
 		Count                          int
 		Review                         bool
 		Tasks                          []spec
@@ -88,8 +90,12 @@ func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 		}
 		keys[s.Key] = id("t")
 	}
+	ref, err := tx.preparePlan(p.Plan, p.PlanRef)
+	if err != nil {
+		return nil, err
+	}
 	for _, s := range p.Tasks {
-		j := &task{ID: keys[s.Key], Key: s.Key, Description: s.Task, Queue: p.Queue, Mode: p.Mode, Owner: tx.me.ID, State: "waiting", Priority: s.Priority, Review: p.Review}
+		j := &task{ID: keys[s.Key], Key: s.Key, Description: s.Task, PlanRef: ref, Queue: p.Queue, Mode: p.Mode, Owner: tx.me.ID, State: "waiting", Priority: s.Priority, Review: p.Review}
 		for _, d := range s.Depends {
 			target := keys[d]
 			if target == "" && tx.task(d) != nil {
@@ -126,10 +132,16 @@ func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 		}
 	}
 	tx.dirty = true
+	reply := object{"queue": p.Queue, "status": "queued"}
 	if len(keys) == 1 && len(workers) == 1 {
-		return object{"task": keys[p.Tasks[0].Key], "agent": workers[0], "queue": p.Queue, "status": "queued"}, nil
+		reply["task"], reply["agent"] = keys[p.Tasks[0].Key], workers[0]
+	} else {
+		reply["tasks"], reply["agents"] = keys, workers
 	}
-	return object{"agents": workers, "queue": p.Queue, "tasks": keys, "status": "queued"}, nil
+	if ref != "" {
+		reply["plan_ref"] = ref
+	}
+	return reply, nil
 }
 func (t *team) inputs(j *task) ([]version, bool) {
 	var versions []version
@@ -162,7 +174,7 @@ func (b *Broker) update(ctx context.Context, key string, fn func(*transaction) e
 	if e != nil {
 		return e
 	}
-	tx := &transaction{team: t, db: db, host: b.host}
+	tx := &transaction{team: t, db: db, host: b.host, home: b.home}
 	if e = fn(tx); e != nil {
 		return e
 	}
@@ -304,7 +316,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 				a.Online = true
 				a.Current = msg.ID
 				l.Token = id("credential") + id("")
-				l.Prompt = prompt(msg)
+				l.Prompt = tx.prompt(msg)
 				if _, err = tx.db.Exec("INSERT OR REPLACE INTO identities VALUES(?,?,?)", "member:"+hash(l.Token), k, a.ID); err != nil {
 					return err
 				}
@@ -343,19 +355,20 @@ func (b *Broker) Tick(ctx context.Context) error {
 	return nil
 }
 
-func prompt(m message) string {
+func (t *team) prompt(m message) string {
 	instructions := "Agenta delivery " + m.ID + ". Call the agenta tool with method receive (CLI: agenta call receive). For truncated text use read with ref and view full, following each cursor."
 	if m.Kind == "task.assign" {
+		if j := t.task(m.Task); j != nil && j.PlanRef != "" {
+			instructions += " Before starting, use read with ref set to plan_ref and view full. Follow each cursor and apply the plan to your task."
+		}
 		instructions += " Respect read mode. For write tasks make one signed-off commit after verification. Report evidence. If hooks are unavailable use method complete with text."
 	}
 	return instructions
 }
 
 func (b *Broker) wake(ctx context.Context, k string) error {
-	var pending []struct {
-		a member
-		m message
-	}
+	type delivery struct{ provider, session, id, prompt string }
+	var pending []delivery
 	err := b.update(ctx, k, func(tx *transaction) error {
 		for _, a := range tx.Members {
 			if a.Provider != "codex" || a.Session == "" {
@@ -372,10 +385,7 @@ func (b *Broker) wake(ctx context.Context, k string) error {
 				return e
 			}
 			a.Current = m.ID
-			pending = append(pending, struct {
-				a member
-				m message
-			}{*a, m})
+			pending = append(pending, delivery{a.Provider, a.Session, m.ID, tx.prompt(m)})
 		}
 		return nil
 	})
@@ -383,9 +393,9 @@ func (b *Broker) wake(ctx context.Context, k string) error {
 		return err
 	}
 	for _, w := range pending {
-		if err = b.host.Wake(ctx, w.a.Provider, w.a.Session, prompt(w.m)); err != nil {
+		if err = b.host.Wake(ctx, w.provider, w.session, w.prompt); err != nil {
 			if e := b.update(ctx, k, func(tx *transaction) error {
-				m, e := tx.message(w.m.ID)
+				m, e := tx.message(w.id)
 				if e != nil {
 					return e
 				}

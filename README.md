@@ -40,10 +40,10 @@ method and params, either as one JSON argument or via stdin.
 
 | Method | Common params | Behavior |
 | --- | --- | --- |
-| `delegate` | `agent`, `task` or `tasks` | Reserve a new queue, or append to an owned `queue`. |
+| `delegate` | `agent`, `task` or `tasks`, optional `plan` or `plan_ref` | Reserve a new queue, or append to an owned `queue`. |
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
-| `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, discussion, message or result. |
+| `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, plan, discussion, message or result. |
 | `help` | optional `topic` and `field` | Discover advanced operations or just one field. |
 
 ```sh
@@ -81,6 +81,7 @@ a queue and retain their own native sessions. A role is a display label.
     "count": 2,
     "role": "developer",
     "mode": "write",
+    "plan": "# Login\nUse the existing password library. Keep credentials out of logs. Include a failed-login test.",
     "tasks": [
       {
         "key": "model",
@@ -105,6 +106,30 @@ later calls. `review: true` adds a parent acceptance gate via `accept`.
 A worker may delegate within its permission level. The root is depth zero.
 The service allows two delegation levels and six simultaneous workers per
 team. Only the delegating parent can cancel its task.
+
+### Shared plans
+
+Pass the agreed Markdown as `plan` in a delegation (1 to 65,536 bytes).
+Agenta stores one snapshot for the submitted tasks and returns its
+`plan_ref`. Each worker receives that reference in `task.assign` with
+instructions to read the plan before starting. The worker retrieves the
+text through the bus, including across Git worktrees.
+
+```sh
+agenta call read '{"ref":"<plan-id>","view":"full"}'
+agenta call delegate '{"agent":"claude","plan_ref":"<plan-id>","task":"Review the login tests."}'
+```
+
+If a read returns a `cursor`, pass it as `after` until there is no cursor.
+Any member of the same team can read or reuse the plan. A new delegation
+can supply updated Markdown to get a new ID. Previously assigned tasks keep
+their original reference. Submitting a task without either field leaves it
+independent of earlier plans, even in a reused queue.
+
+Agenta stores the snapshot at `plans/<team-id>/<plan-id>/v1.md` under the
+data directory. SQLite records the reference and content digest. Editing
+or deleting the file makes the reference unreadable. Agenta only saves
+plans explicitly submitted by a caller.
 
 ### Git handoff
 
@@ -168,12 +193,12 @@ defaults. Relative XDG values are ignored.
 | --- | --- | --- |
 | Data directory | `~/.local/share/agenta` | `$XDG_DATA_HOME/agenta` |
 | Configuration directory | `~/.config/agenta` | `$XDG_CONFIG_HOME/agenta` |
-| Plan directory (reserved) | `~/.local/share/agenta/plans` | `plans/` under the data directory |
+| Plan directory | `~/.local/share/agenta/plans` | `plans/` under the data directory |
 
 `AGENTA_HOME` sets the exact data directory and takes precedence over
 `XDG_DATA_HOME`. The database (`bus.sqlite`), extension assets and local service
-files follow this setting. Configuration stays independent. The Plan directory
-is reserved for shared plans. Current task descriptions remain in SQLite.
+files follow this setting. Configuration stays independent. Back up
+[shared plans](#shared-plans) alongside the database.
 
 If neither data override is set and `~/.local/share/agenta/bus.sqlite` is
 absent, Agenta continues to use an existing `bus.sqlite` under the previous OS config

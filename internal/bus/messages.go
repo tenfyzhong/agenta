@@ -25,6 +25,7 @@ type message struct {
 	State     string    `json:"state"`
 	Context   []version `json:"context,omitempty"`
 	Ref       string    `json:"ref,omitempty"`
+	PlanRef   string    `json:"plan_ref,omitempty"`
 }
 
 const selectMsg = `SELECT m.seq,m.id,m.sender,m.recipient,m.thread,m.reply,m.task,m.execution,m.kind,m.body,m.depth,m.created,d.state FROM messages m JOIN deliveries d USING(seq) WHERE m.team=? `
@@ -194,6 +195,7 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 			j.State = "running"
 			m.Context = j.Snapshot
 			m.Mode = j.Mode
+			m.PlanRef = j.PlanRef
 		}
 		if m.Kind == "task.result" || m.Kind == "context.updated" {
 			m.Ref = m.Text
@@ -269,7 +271,18 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			}
 			delivery = m.State
 		}
-		return object{"id": t.ID, "key": t.Key, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}, nil
+		out := object{"id": t.ID, "key": t.Key, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
+		if t.PlanRef != "" {
+			out["plan_ref"] = t.PlanRef
+		}
+		return out, nil
+	}
+	if strings.HasPrefix(p.Ref, "p") {
+		text, err := tx.readPlan(p.Ref)
+		if err != nil {
+			return nil, err
+		}
+		return textPage(object{"ref": p.Ref}, text, p.View, p.After), nil
 	}
 	if strings.HasPrefix(p.Ref, "th") || p.View == "threads" {
 		column := "thread"
@@ -299,37 +312,40 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		if err := tx.db.QueryRow("SELECT body,git_sha,author,task FROM results WHERE team=? AND ref=?", tx.ID, p.Ref).Scan(&text, &sha, &author, &task); err != nil {
 			return nil, errors.New("unknown result")
 		}
-		limit := 480
-		if p.View == "full" {
-			limit = 4096
-		}
-		runes := []rune(text)
-		start := min(p.After, int64(len(runes)))
-		end := min(start+int64(limit), int64(len(runes)))
-		out := object{"text": string(runes[start:end]), "commit": sha, "from": author, "task": task}
-		if end < int64(len(runes)) {
-			out["cursor"] = end
-		}
-		return out, nil
+		return textPage(object{"commit": sha, "from": author, "task": task}, text, p.View, p.After), nil
 	}
 	m, err := tx.message(p.Ref)
 	allowed := m.From == tx.me.ID || m.To == tx.me.ID || m.Task != "" && strings.HasPrefix(m.Kind, "message.")
 	if err != nil || !allowed {
 		return nil, errors.New("unknown reference")
 	}
-	runes := []rune(m.Text)
-	limit := 480
-	if p.View == "full" {
-		limit = 4096
-	}
-	start := min(p.After, int64(len(runes)))
-	end := min(start+int64(limit), int64(len(runes)))
-	m.Text = string(runes[start:end])
-	if end < int64(len(runes)) {
-		m.Cursor = end
-	}
+	m.Text, m.Cursor = page(m.Text, p.View, p.After)
 	return m, nil
 }
+
+func textPage(out object, text, view string, after int64) object {
+	body, cursor := page(text, view, after)
+	out["text"] = body
+	if cursor != 0 {
+		out["cursor"] = cursor
+	}
+	return out
+}
+
+func page(text, view string, after int64) (string, int64) {
+	limit := int64(480)
+	if view == "full" {
+		limit = 4096
+	}
+	runes := []rune(text)
+	start := min(after, int64(len(runes)))
+	end := min(start+limit, int64(len(runes)))
+	if end < int64(len(runes)) {
+		return string(runes[start:end]), end
+	}
+	return string(runes[start:]), 0
+}
+
 func memberInfo(a *member) object {
 	return object{"id": a.ID, "parent": a.Parent, "provider": a.Provider, "role": a.Role, "directory": a.Dir, "queue": a.Queue, "online": a.Online, "held": a.Held, "active": a.Active}
 }

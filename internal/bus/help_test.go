@@ -55,7 +55,7 @@ func TestHelpTopicListsFieldsAndExample(t *testing.T) {
 	if reply.Topic != "delegate" || reply.Summary == "" || len(raw) > 800 {
 		t.Fatalf("unexpected topic response: %s", raw)
 	}
-	for _, name := range []string{"agent", "task", "tasks", "tasks.depends_on", "count", "mode", "role", "review", "queue"} {
+	for _, name := range []string{"agent", "task", "tasks", "tasks.depends_on", "count", "mode", "role", "review", "queue", "plan", "plan_ref"} {
 		if !slices.Contains(reply.Fields, name) {
 			t.Errorf("delegate topic is missing %q", name)
 		}
@@ -73,24 +73,43 @@ func TestHelpFieldReturnsOnlyRequestedDetails(t *testing.T) {
 	for _, tc := range []struct {
 		topic string
 		field string
-		want  string
+		want  []string
 	}{
-		{"receive", "wait_ms", "30000"},
-		{"receive", "limit", "50"},
-		{"delegate", "tasks.depends_on", "keys"},
-		{"send", "reply_to", "message ID"},
-		{"read", "view", "threads"},
+		{"receive", "wait_ms", []string{"30000"}},
+		{"receive", "limit", []string{"50"}},
+		{"delegate", "tasks.depends_on", []string{"keys"}},
+		{"delegate", "plan", []string{"Markdown", "65536 bytes", "nonblank", "all submitted tasks", "plan_ref"}},
+		{"delegate", "plan_ref", []string{"same team", "Omit plan"}},
+		{"send", "reply_to", []string{"message ID"}},
+		{"read", "ref", []string{"plan ID"}},
+		{"read", "view", []string{"threads", "full", "plan"}},
 	} {
 		t.Run(tc.topic+"/"+tc.field, func(t *testing.T) {
 			var reply map[string]any
 			query, _ := json.Marshal(map[string]string{"topic": tc.topic, "field": tc.field})
 			raw := decodeHelp(t, string(query), &reply)
 			description, _ := reply["description"].(string)
-			if len(reply) != 3 || reply["topic"] != tc.topic || reply["field"] != tc.field ||
-				!strings.Contains(description, tc.want) {
+			if len(reply) != 3 || reply["topic"] != tc.topic || reply["field"] != tc.field {
 				t.Fatalf("unexpected field response: %s", raw)
 			}
+			for _, part := range tc.want {
+				if !strings.Contains(description, part) {
+					t.Errorf("description %q is missing %q", description, part)
+				}
+			}
 		})
+	}
+}
+
+func TestReceiveHelpDescribesPlanReferences(t *testing.T) {
+	var reply struct {
+		Summary string
+	}
+	raw := decodeHelp(t, `{"topic":"receive"}`, &reply)
+	for _, part := range []string{"task.assign", "plan_ref", "read"} {
+		if !strings.Contains(reply.Summary, part) {
+			t.Errorf("receive help is missing %q: %s", part, raw)
+		}
 	}
 }
 

@@ -17,13 +17,15 @@ import (
 
 const (
 	rexIntegrationAssignment = "Read the integration fixture through the Agenta bus."
-	rexIntegrationResult     = "The fake Codex received the assignment and completed it."
+	rexIntegrationPlan       = "# Integration plan\n\nRead the fixture without changing it.\n"
+	rexIntegrationResult     = "The fake Codex received the assignment, read the plan, and completed the task."
 	rexIntegrationMarker     = ".agenta-rex-integration-workspace"
 )
 
 type rexIntegrationMessage struct {
 	Events []struct {
 		Type, Text, Task, Ref string
+		PlanRef               string `json:"plan_ref"`
 	}
 }
 
@@ -100,7 +102,33 @@ func runRexIntegrationCodex(workspace string) error {
 	if len(assignment.Events) != 1 || assignment.Events[0].Type != "task.assign" || assignment.Events[0].Text != rexIntegrationAssignment {
 		return fmt.Errorf("fake Codex received an unexpected worker assignment")
 	}
+	ref := assignment.Events[0].PlanRef
+	if ref == "" {
+		return fmt.Errorf("worker assignment is missing the shared plan reference")
+	}
+	if err := readRexIntegrationPlan(ctx, bin, ref); err != nil {
+		return err
+	}
 	return hook("Stop", "last_assistant_message", rexIntegrationResult)
+}
+
+func readRexIntegrationPlan(ctx context.Context, bin, ref string) error {
+	params, err := json.Marshal(map[string]string{"ref": ref, "view": "full"})
+	if err != nil {
+		return err
+	}
+	out, err := exec.CommandContext(ctx, bin, "call", "read", string(params)).Output()
+	if err != nil {
+		return fmt.Errorf("read the shared plan: %w", err)
+	}
+	var plan struct{ Text string }
+	if err := json.Unmarshal(out, &plan); err != nil {
+		return fmt.Errorf("decode the shared plan: %w", err)
+	}
+	if plan.Text != rexIntegrationPlan {
+		return fmt.Errorf("fake Codex received an unexpected shared plan: %q", plan.Text)
+	}
+	return nil
 }
 
 func TestRexDelegationEndToEnd(t *testing.T) {
@@ -119,11 +147,13 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	home := filepath.Join(root, "home")
+	data := filepath.Join(root, "data")
+	config := filepath.Join(root, "config")
+	home := filepath.Join(data, "agenta")
 	workspace := filepath.Join(root, "workspace")
 	fakeBin := filepath.Join(root, "bin")
-	for _, dir := range []string{home, workspace, fakeBin} {
-		if err := os.Mkdir(dir, 0o700); err != nil {
+	for _, dir := range []string{filepath.Join(config, "agenta"), workspace, fakeBin} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -135,6 +165,13 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 	rexBin, err := exec.LookPath("rex")
 	if err != nil || !filepath.IsAbs(rexBin) {
 		t.Fatalf("resolve real Rex CLI: %q, %v", rexBin, err)
+	}
+	cfg, err := json.Marshal(map[string]string{"rex_bin": rexBin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(config, "agenta", "config.json"), cfg, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil || !filepath.IsAbs(gitBin) {
@@ -151,14 +188,14 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 		"PATH=" + fakeBin,
 		"HOME=" + os.Getenv("HOME"),
 		"USER=" + os.Getenv("USER"),
-		"AGENTA_HOME=" + home,
-		"AGENTA_REX_BIN=" + rexBin,
+		"XDG_DATA_HOME=" + data,
+		"XDG_CONFIG_HOME=" + config,
 		"AGENTA_SESSION=fixture-root",
 	}
 	sessionLabel := "Agenta e2e " + filepath.Base(root)
 	anchor := createRexIntegrationAnchor(t, ctx, rexBin, env, sessionLabel, workspace)
 	logpath := filepath.Join(root, "serve.log")
-	startRexIntegrationDaemon(t, ctx, binary, logpath, workspace, env)
+	startRexIntegrationDaemon(t, ctx, binary, logpath, workspace, filepath.Join(home, "bus.sock"), env)
 
 	call := func(method, params string) []byte {
 		t.Helper()
@@ -167,21 +204,41 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 		cmd.Env = append(env, "REX_BLOCK="+anchor)
 		out, err := cmd.Output()
 		if err != nil {
-			t.Fatalf("call %s: %v%s", method, err, rexIntegrationLogs(logpath, filepath.Join(fakeBin, "codex-error.log")))
+			stderr := ""
+			if exit, ok := err.(*exec.ExitError); ok {
+				stderr = string(exit.Stderr)
+			}
+			t.Fatalf("call %s: %v\n%s%s", method, err, stderr, rexIntegrationLogs(logpath, filepath.Join(fakeBin, "codex-error.log")))
 		}
 		return out
 	}
-	delegate := struct{ Agent, Task, Mode string }{"codex", rexIntegrationAssignment, "read"}
+	delegate := map[string]string{
+		"agent": "codex", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
+	}
 	params, err := json.Marshal(delegate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var assignment struct{ Agent, Task, Status string }
+	var assignment struct {
+		Agent, Task, Status string
+		PlanRef             string `json:"plan_ref"`
+	}
 	if err := json.Unmarshal(call("delegate", string(params)), &assignment); err != nil {
 		t.Fatal(err)
 	}
-	if assignment.Status != "queued" || assignment.Agent == "" || assignment.Task == "" {
+	if assignment.Status != "queued" || assignment.Agent == "" || assignment.Task == "" || assignment.PlanRef == "" {
 		t.Fatalf("invalid worker assignment: %+v", assignment)
+	}
+	var self struct{ Team string }
+	if err := json.Unmarshal(call("read", `{"ref":"self"}`), &self); err != nil {
+		t.Fatal(err)
+	}
+	if self.Team == "" {
+		t.Fatal("Agenta did not return the team ID")
+	}
+	planFile := filepath.Join(home, "plans", self.Team, assignment.PlanRef, "v1.md")
+	if body, err := os.ReadFile(planFile); err != nil || string(body) != rexIntegrationPlan {
+		t.Fatalf("unexpected shared plan at %s: %q, %v", planFile, body, err)
 	}
 	var results rexIntegrationMessage
 	if err := json.Unmarshal(call("receive", `{"wait_ms":20000}`), &results); err != nil {
@@ -273,7 +330,7 @@ func rexIntegrationAPI(ctx context.Context, rexBin string, env []string, method 
 	return json.Unmarshal(out, result)
 }
 
-func startRexIntegrationDaemon(t *testing.T, ctx context.Context, bin, logpath, dir string, env []string) {
+func startRexIntegrationDaemon(t *testing.T, ctx context.Context, bin, logpath, dir, socket string, env []string) {
 	t.Helper()
 	log, err := os.Create(logpath)
 	if err != nil {
@@ -306,7 +363,6 @@ func startRexIntegrationDaemon(t *testing.T, ctx context.Context, bin, logpath, 
 			}
 		}
 	})
-	socket := filepath.Join(filepath.Dir(logpath), "home", "bus.sock")
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		select {

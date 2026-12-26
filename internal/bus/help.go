@@ -32,6 +32,8 @@ var helpTopics = map[string]helpTopic{
 			"tasks.task":       "The instructions for this task.",
 			"tasks.depends_on": "Prerequisite keys from this submission or IDs of existing tasks.",
 			"tasks.priority":   "Higher integers give ready tasks priority. Defaults to 0.",
+			"plan":             "Optional nonblank Markdown up to 65536 bytes. Saves one snapshot for all submitted tasks and returns plan_ref. Omit plan_ref when supplying plan.",
+			"plan_ref":         "Optional ID of an existing plan in the same team. Reuses that snapshot for all submitted tasks. Omit plan when supplying plan_ref.",
 			"count":            "Number of workers to start, from 1 to 6. Defaults to 1. Omit when reusing a queue.",
 			"mode":             "read (default) uses a read workspace. write uses an independent Git worktree.",
 			"role":             "An optional display label for the workers.",
@@ -52,7 +54,7 @@ var helpTopics = map[string]helpTopic{
 		example: json.RawMessage(`{"reply_to":"m123","text":"Use the existing field name."}`),
 	},
 	"receive": {
-		summary: "Read queued events for your session and acknowledge them on return.",
+		summary: "Read and acknowledge queued events for your session. If task.assign includes plan_ref, fetch that plan with read.",
 		fields: map[string]string{
 			"wait_ms":  "Wait up to this many milliseconds if no events match. Range 0 to 30000. Defaults to 0.",
 			"task":     "Return events for this task ID.",
@@ -65,10 +67,10 @@ var helpTopics = map[string]helpTopic{
 		example: json.RawMessage(`{"type":"task.result","wait_ms":2000}`),
 	},
 	"read": {
-		summary: "Inspect the team, a member, a task, a thread, a message, or a result.",
+		summary: "Inspect the team, a member, a task, a thread, a message, a result, or a shared plan.",
 		fields: map[string]string{
-			"ref":   "Required. Use team, self, or a member, task, result, thread, or message ID.",
-			"view":  "Use threads with a task ID to list its discussion, or full with a result ID for a larger result page.",
+			"ref":   "Required. Use team, self, or a member, task, result, thread, message, or plan ID.",
+			"view":  "Use threads with a task ID for its discussion, or full with a plan or result ID for a larger text page.",
 			"after": "Continue with the nonnegative cursor returned by the preceding read.",
 		},
 		example: json.RawMessage(`{"ref":"team"}`),

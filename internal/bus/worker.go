@@ -153,7 +153,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			return nil, err
 		}
 		a.Current = m.ID
-		return object{"prompt": prompt(m)}, tx.setState(m.ID, "delivering")
+		return object{"prompt": tx.prompt(m)}, tx.setState(m.ID, "delivering")
 	case "complete":
 		return tx.finish(ctx, p.Text)
 	case "block", "fail":

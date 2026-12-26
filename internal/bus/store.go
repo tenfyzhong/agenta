@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -41,6 +42,7 @@ type Host interface {
 
 type Broker struct {
 	db      *sql.DB
+	home    string
 	host    Host
 	tick    sync.Mutex
 	mu      sync.Mutex
@@ -52,6 +54,7 @@ type team struct {
 	ID, Root, Anchor string
 	Members          []*member
 	Tasks            []*task
+	Plans            map[string]string `json:",omitempty"` // Reference to Markdown digest.
 }
 type member struct {
 	ID, Parent, Provider, Role, Mode, Queue                  string
@@ -61,6 +64,7 @@ type member struct {
 }
 type task struct {
 	ID, Key, Queue, Description, Owner, Worker, Mode, State, Reason string
+	PlanRef                                                         string `json:",omitempty"`
 	Dependencies                                                    []string
 	Snapshot                                                        []version
 	Execution, Base, Message                                        string
@@ -80,6 +84,8 @@ type transaction struct {
 	db    *sql.Tx
 	host  Host
 	dirty bool
+	home  string
+	plan  *pendingPlan
 }
 
 func id(prefix string) string {
@@ -125,7 +131,7 @@ func Open(path string, host Host) (*Broker, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	b := &Broker{db: db, host: host, signal: make(chan struct{})}
+	b := &Broker{db: db, home: filepath.Dir(path), host: host, signal: make(chan struct{})}
 	if err = b.recover(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -212,7 +218,7 @@ func (tx *transaction) commit(b *Broker) error {
 			return err
 		}
 	}
-	if err := tx.db.Commit(); err != nil {
+	if err := tx.commitWithPlan(); err != nil {
 		return err
 	}
 	if tx.dirty {
@@ -287,7 +293,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 		return nil, false, err
 	}
 	defer func() { _ = db.Rollback() }()
-	tx := &transaction{db: db, host: b.host}
+	tx := &transaction{db: db, host: b.host, home: b.home}
 	if err := tx.identify(r); err != nil {
 		return nil, false, err
 	}
