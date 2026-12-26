@@ -5,17 +5,39 @@ membership, a durable message bus, a dependency scheduler and per-agent
 mailboxes. A caller sends a message to a logical member ID. Only the service
 starts workers or requests delivery to an existing worker.
 
-## Quick start
+## Installation
 
-Use Go 1.25+, Git, a local Rex installation and at least one configured agent
-CLI. The service targets macOS and Linux. Run these commands from the checkout.
+Agenta runs on macOS and Linux. Build the checkout with Go 1.25+ and Make.
+Add `~/.local/bin` to your PATH if needed.
 
 ```sh
-go build -o ./bin/agenta ./cmd/agenta
-./bin/agenta call help
-./bin/agenta call delegate '{"agent":"codex","task":"Review the login flow. Report findings with file references."}'
-./bin/agenta call read '{"ref":"team"}'
-./bin/agenta call receive '{"wait_ms":30000}'
+make install
+agenta version
+agenta paths
+```
+
+`make update` rebuilds the checkout and replaces the local binary.
+`make uninstall` removes only that binary. Use the same `PREFIX` or
+`BINDIR` for each command when overriding the default `~/.local/bin`.
+`DESTDIR` stages the installation under a separate root. The installer
+leaves configuration, data and Homebrew symlinks alone.
+
+The [Homebrew tap](https://github.com/tenfyzhong/homebrew-tap) provides
+`brew install --HEAD tenfyzhong/tap/agenta` for the latest main branch.
+After the first stable formula update merges, use
+`brew install tenfyzhong/tap/agenta` or `brew upgrade tenfyzhong/tap/agenta`.
+Stable packages contain the compiled binary and need no Go toolchain.
+
+## Quick start
+
+Install Git, Rex and at least one configured agent CLI. Run these commands
+from the workspace you want to share.
+
+```sh
+agenta call help
+agenta call delegate '{"agent":"codex","task":"Review the login flow. Report findings with file references."}'
+agenta call read '{"ref":"team"}'
+agenta call receive '{"wait_ms":30000}'
 ```
 
 The first bus call starts the service on demand. For a predictable worker PATH,
@@ -219,11 +241,23 @@ Agenta searches the service PATH and then the native Rex installation.
 
 ## Development
 
+Use Node.js 24 and Make alongside Go. `make build` writes `bin/agenta`
+without installing it. `make check` runs formatting checks, vet, Go race
+tests and Node tests for extensions, installation and release packaging.
+
 ```sh
-go test -race ./...
-go vet ./...
-node --test internal/adapter/extensions/lifecycle_test.mjs
+make build
+make check
+make release TAG=1.2.3
 ```
+
+Pull requests run the same checks on Linux and macOS. The default integration
+test exercises the daemon, native worker launch, shared plan retrieval and
+result delivery with isolated Rex and Codex substitutes. A separate Linux job
+loads extensions in pinned Pi, OMP and OpenCode CLIs without model inference.
+
+See [Releasing Agenta](docs/releasing.md) for local archive checks, GitHub
+Releases, Homebrew credentials and retry instructions.
 
 Opt-in tests need installed local tools. The Rex test runs the built binary
 in a temporary session with a fixture provider, without model inference.

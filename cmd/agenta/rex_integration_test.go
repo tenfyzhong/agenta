@@ -29,15 +29,20 @@ type rexIntegrationMessage struct {
 	}
 }
 
-// The test copies its own executable to a private path named codex. This
-// entrypoint implements the provider fixture without invoking an agent.
+// The test copies its own executable to private paths named codex and rex
+// to exercise the real launcher with local fixture processes.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == "codex" {
+	program := filepath.Base(os.Args[0])
+	if program == "codex" || program == "rex" {
 		fixture := filepath.Dir(os.Args[0])
 		if workspace, err := os.ReadFile(filepath.Join(fixture, rexIntegrationMarker)); err == nil {
-			if err := runRexIntegrationCodex(string(workspace)); err != nil {
+			run := runRexIntegrationCodex
+			if program == "rex" {
+				run = runRexFixture
+			}
+			if err := run(string(workspace)); err != nil {
 				fmt.Fprintln(os.Stderr, err)
-				_ = os.WriteFile(filepath.Join(fixture, "codex-error.log"), []byte(err.Error()), 0o600)
+				_ = os.WriteFile(filepath.Join(fixture, program+"-error.log"), []byte(err.Error()), 0o600)
 				os.Exit(1)
 			}
 			os.Exit(0)
@@ -135,6 +140,19 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 	if os.Getenv("AGENTA_REX_INTEGRATION") != "1" {
 		t.Skip("set AGENTA_REX_INTEGRATION=1 to run against a local Rex server")
 	}
+	rexBin, err := exec.LookPath("rex")
+	if err != nil || !filepath.IsAbs(rexBin) {
+		t.Fatalf("resolve real Rex CLI: %q, %v", rexBin, err)
+	}
+	testRexDelegationEndToEnd(t, rexBin)
+}
+
+func TestRexFixtureDelegationEndToEnd(t *testing.T) {
+	testRexDelegationEndToEnd(t, "")
+}
+
+func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
 
@@ -162,9 +180,16 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build agenta executable: %v\n%s", err, out)
 	}
-	rexBin, err := exec.LookPath("rex")
-	if err != nil || !filepath.IsAbs(rexBin) {
-		t.Fatalf("resolve real Rex CLI: %q, %v", rexBin, err)
+	anchor := rexFixtureAnchor
+	userHome := os.Getenv("HOME")
+	simulated := rexBin == ""
+	if simulated {
+		rexBin = filepath.Join(fakeBin, "rex")
+		copyRexIntegrationExecutable(t, rexBin)
+		userHome = filepath.Join(root, "user")
+		if err := os.Mkdir(userHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cfg, err := json.Marshal(map[string]string{"rex_bin": rexBin})
 	if err != nil {
@@ -180,21 +205,25 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 	if err := os.Symlink(gitBin, filepath.Join(fakeBin, "git")); err != nil {
 		t.Fatal(err)
 	}
-	copyRexIntegrationProvider(t, filepath.Join(fakeBin, "codex"))
+	copyRexIntegrationExecutable(t, filepath.Join(fakeBin, "codex"))
 	if err := os.WriteFile(filepath.Join(fakeBin, rexIntegrationMarker), []byte(workspace), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	env := []string{
 		"PATH=" + fakeBin,
-		"HOME=" + os.Getenv("HOME"),
+		"HOME=" + userHome,
 		"USER=" + os.Getenv("USER"),
 		"XDG_DATA_HOME=" + data,
 		"XDG_CONFIG_HOME=" + config,
 		"AGENTA_SESSION=fixture-root",
+		"GORACE=atexit_sleep_ms=0",
 	}
-	sessionLabel := "Agenta e2e " + filepath.Base(root)
-	anchor := createRexIntegrationAnchor(t, ctx, rexBin, env, sessionLabel, workspace)
+	if !simulated {
+		sessionLabel := "Agenta e2e " + filepath.Base(root)
+		anchor = createRexIntegrationAnchor(t, ctx, rexBin, env, sessionLabel, workspace)
+	}
 	logpath := filepath.Join(root, "serve.log")
+	errorLogs := []string{logpath, filepath.Join(fakeBin, "codex-error.log"), filepath.Join(fakeBin, "rex-error.log")}
 	startRexIntegrationDaemon(t, ctx, binary, logpath, workspace, filepath.Join(home, "bus.sock"), env)
 
 	call := func(method, params string) []byte {
@@ -208,7 +237,7 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 			if exit, ok := err.(*exec.ExitError); ok {
 				stderr = string(exit.Stderr)
 			}
-			t.Fatalf("call %s: %v\n%s%s", method, err, stderr, rexIntegrationLogs(logpath, filepath.Join(fakeBin, "codex-error.log")))
+			t.Fatalf("call %s: %v\n%s%s", method, err, stderr, rexIntegrationLogs(errorLogs...))
 		}
 		return out
 	}
@@ -245,15 +274,15 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(results.Events) != 1 {
-		t.Fatalf("expected one result, got %+v%s", results, rexIntegrationLogs(logpath, filepath.Join(fakeBin, "codex-error.log")))
+		t.Fatalf("expected one result, got %+v%s", results, rexIntegrationLogs(errorLogs...))
 	}
 	result := results.Events[0]
 	if result.Type != "task.result" || result.Text != rexIntegrationResult || result.Task != assignment.Task || result.Ref == "" {
-		t.Fatalf("unexpected result %+v%s", result, rexIntegrationLogs(logpath, filepath.Join(fakeBin, "codex-error.log")))
+		t.Fatalf("unexpected result %+v%s", result, rexIntegrationLogs(errorLogs...))
 	}
 }
 
-func copyRexIntegrationProvider(t *testing.T, destination string) {
+func copyRexIntegrationExecutable(t *testing.T, destination string) {
 	t.Helper()
 	source, err := os.Executable()
 	if err != nil {
@@ -271,7 +300,7 @@ func copyRexIntegrationProvider(t *testing.T, destination string) {
 	_, writeErr := io.Copy(out, in)
 	closeErr := out.Close()
 	if writeErr != nil || closeErr != nil {
-		t.Fatalf("copy the fake Codex executable: %v, %v", writeErr, closeErr)
+		t.Fatalf("copy the fixture executable to %q: %v, %v", destination, writeErr, closeErr)
 	}
 }
 

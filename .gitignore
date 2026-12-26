@@ -35,4 +35,5 @@ go.work.sum
 
 # Local builds
 /bin/
+/dist/
 /agenta
