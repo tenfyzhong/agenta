@@ -18,11 +18,15 @@ import (
 
 // Handler receives a method call from an authenticated session. Thread and
 // request identifiers are host metadata and do not grant permissions.
-type Handler func(ctx context.Context, sessionID, threadID, requestID, method string, params json.RawMessage) (any, error)
+type Handler func(ctx context.Context, call Call) (any, error)
 
-type arguments struct {
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
+// Call separates the tool arguments from identifiers supplied by the host.
+type Call struct {
+	Method    string          `json:"method"`
+	Params    json.RawMessage `json:"params"`
+	Workspace string          `json:"workspace,omitempty"`
+
+	SessionID, ThreadID, RequestID string `json:"-"`
 }
 
 // HTTPHandler serves the Agenta tool and owns the SDK's MCP sessions.
@@ -43,11 +47,12 @@ func NewHandler(resolve func(context.Context, string) Handler) *HTTPHandler {
 	h.server = protocol.NewServer(&protocol.Implementation{Name: "agenta", Version: "0.1.0"}, nil)
 	protocol.AddTool(h.server, &protocol.Tool{
 		Name:        "agenta",
-		Description: `Coordinate agents via Agenta. Use delegate {agent, task}, send {to, text}, receive {}, read {ref}, or help {topic}. Write tasks need an approved plan. See help {topic:"plan"}.`,
+		Description: `Use an absolute workspace path. Try delegate {agent,task}, send {to,text}, receive, read {ref}. Write tasks need an approved plan. See help {topic:"plan"}.`,
 		InputSchema: json.RawMessage(`{
   "type": "object",
   "properties": {
     "method": {"type": "string", "minLength": 1},
+    "workspace": {"type": "string"},
     "params": {"type": "object", "default": {}}
   },
   "required": ["method"],
@@ -139,7 +144,7 @@ func (h *HTTPHandler) requestContext(parent context.Context) (context.Context, c
 	}
 }
 
-func (h *HTTPHandler) callTool(ctx context.Context, req *protocol.CallToolRequest, args arguments) (*protocol.CallToolResult, any, error) {
+func (h *HTTPHandler) callTool(ctx context.Context, req *protocol.CallToolRequest, call Call) (*protocol.CallToolResult, any, error) {
 	if req.Extra == nil || req.Extra.TokenInfo == nil {
 		return nil, nil, errors.New("missing MCP authentication")
 	}
@@ -150,16 +155,19 @@ func (h *HTTPHandler) callTool(ctx context.Context, req *protocol.CallToolReques
 	ctx, done := h.requestContext(ctx)
 	defer done()
 	meta := req.Params.Meta
-	requestID, _ := meta["callId"].(string)
-	result, err := handler(ctx, req.Session.ID(), threadID(meta), requestID, args.Method, args.Params)
-	return nil, result, err
-}
-
-func threadID(meta protocol.Meta) string {
-	if id, _ := meta["threadId"].(string); id != "" {
-		return id
-	}
 	turn, _ := meta["x-codex-turn-metadata"].(map[string]any)
-	id, _ := turn["thread_id"].(string)
-	return id
+	call.SessionID = req.Session.ID()
+	call.RequestID, _ = meta["callId"].(string)
+	call.ThreadID, _ = meta["threadId"].(string)
+	if call.ThreadID == "" {
+		call.ThreadID, _ = turn["thread_id"].(string)
+	}
+	if call.Workspace == "" {
+		call.Workspace, _ = meta["cwd"].(string)
+	}
+	if call.Workspace == "" {
+		call.Workspace, _ = turn["cwd"].(string)
+	}
+	result, err := handler(ctx, call)
+	return nil, result, err
 }

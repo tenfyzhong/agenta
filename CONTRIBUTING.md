@@ -30,8 +30,8 @@ agenta paths
 
 If Homebrew already manages the service, run
 `brew services restart tenfyzhong/tap/agenta` after switching builds.
-Run `agenta mcp setup --dry-run` in the target workspace to inspect client
-paths before applying changes.
+Run `agenta mcp setup --dry-run` from any directory to inspect the global
+client settings paths before applying changes.
 
 Both `make install` and `make update` default to `VERSION=local`. Homebrew
 installs the built executable into the Cellar and links it under its own

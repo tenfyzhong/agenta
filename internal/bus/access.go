@@ -4,13 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"maps"
 	"path/filepath"
 	"strings"
 )
 
-// Access binds a desktop client to a workspace or a worker to its existing
-// member identity. A worker never supplies a root directory or thread.
+// Access identifies a desktop client or a managed worker. Only legacy
+// desktop credentials have a fixed Directory. Workers always use Token.
 type Access struct {
 	Directory, Session, Token string
 }
@@ -22,7 +21,7 @@ const (
 
 func workerKey(token string) string { return "member:" + hash(token) }
 
-// Only the daemon holding the service lock can grant or revoke access.
+// Only the daemon holding the service lock can grant access.
 // Load the digest index once so authentication never queues behind scheduler
 // transactions on the single SQLite connection.
 func (b *Broker) loadClients() error {
@@ -42,10 +41,10 @@ func (b *Broker) loadClients() error {
 	return rows.Err()
 }
 
-// Grant issues a new workspace credential. Only the digest is stored.
+// Grant issues a desktop credential. Only the digest is stored.
 func (b *Broker) Grant(ctx context.Context, a Access) (string, error) {
-	if !filepath.IsAbs(a.Directory) || a.Token != "" {
-		return "", errors.New("expected a workspace for a desktop client")
+	if a.Token != "" || (a.Directory != "" && !filepath.IsAbs(a.Directory)) {
+		return "", errors.New("invalid desktop access")
 	}
 	token := clientPrefix + rand.Text()
 	key := hash(token)
@@ -57,17 +56,6 @@ func (b *Broker) Grant(ctx context.Context, a Access) (string, error) {
 	}
 	b.clients[key] = a
 	return token, nil
-}
-
-// Revoke removes all desktop credentials for one workspace.
-func (b *Broker) Revoke(ctx context.Context, directory string) error {
-	b.accessMu.Lock()
-	defer b.accessMu.Unlock()
-	if _, err := b.db.ExecContext(ctx, "DELETE FROM mcp_clients WHERE directory=?", directory); err != nil {
-		return err
-	}
-	maps.DeleteFunc(b.clients, func(_ string, a Access) bool { return a.Directory == directory })
-	return nil
 }
 
 // Resolve checks the current credential on every HTTP request, including

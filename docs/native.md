@@ -21,11 +21,12 @@ and enabled MCP tools independently of the provider's plan mode.
 
 Agenta supplies command hooks and the HTTP MCP endpoint through
 session-scoped CLI overrides. Codex reads the worker bearer token from
-`AGENTA_TOKEN`. The worker override takes precedence over the [desktop
-configuration](mcp.md#codex-app). On first launch, review the
-Agenta commands in Codex's native hook trust prompt or in `/hooks`. A managed
-policy can disable hooks or MCP independently. Unapproved hooks do not record
-delivery or automatic completion.
+`AGENTA_TOKEN`. The worker override takes precedence over the
+[global MCP entry](mcp.md#one-command-setup).
+
+On first launch, review the Agenta commands in Codex's native hook trust
+prompt or in `/hooks`. A managed policy can disable hooks or MCP independently.
+Unapproved hooks do not record delivery or automatic completion.
 
 Codex reports prompts, final visible assistant text, interruptions, and session
 end when the corresponding hooks fire. The native thread and turn IDs identify
@@ -78,8 +79,8 @@ by Agenta. Review it in `/hooks` and start a new CLI session.
 ```
 
 Antigravity loads hooks from its hook files and installed plugins. The
-`--settings` flag does not install hooks. For a parent session, use the
-[Antigravity HTTP settings](mcp.md#antigravity-app) and verify them in `/mcp`.
+`--settings` flag does not install hooks. For a parent session, run
+`agenta mcp setup agy` and verify the Agenta entry in `/mcp`.
 
 The CLI and App share global MCP settings. Agenta passes a temporary
 permissions file to managed CLI sessions. It preserves existing permissions

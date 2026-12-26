@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/tenfyzhong/agenta/internal/paths"
 	"github.com/tenfyzhong/agenta/internal/setup"
+	"github.com/tenfyzhong/agenta/internal/transport"
 )
+
+const setupUsage = "agenta mcp setup [--dry-run] [all|CLIENT ...]"
 
 func setupMCP(ctx context.Context, args []string, out io.Writer) error {
 	var names []string
@@ -19,16 +23,16 @@ func setupMCP(ctx context.Context, args []string, out io.Writer) error {
 		case "--dry-run":
 			dry = true
 		case "-h", "--help":
-			_, err := fmt.Fprintln(out, "Usage: agenta mcp setup [--dry-run] [all|CLIENT ...]\nConfigure user settings for this workspace. Omit names to detect clients.\nSupported clients: codex, claude, agy, opencode, pi, omp.")
+			_, err := fmt.Fprintln(out, "Usage: "+setupUsage+"\nConfigure global MCP settings for this user. Omit names to detect clients.\nSupported clients: codex, claude, agy, opencode, pi, omp.")
 			return err
 		default:
 			names = append(names, arg)
 		}
 	}
-	q, err := controlRequest(configMethod)
-	if err != nil {
-		return err
+	if os.Getenv("AGENTA_TOKEN") != "" {
+		return errors.New("managed workers cannot configure desktop MCP access")
 	}
+	q := transport.Request{Method: setupMethod, Root: namedSession()}
 	var endpoint string
 	files, err := setup.Configure(names, dry, func(previous string) (setup.Credential, error) {
 		var c setup.Credential
@@ -61,9 +65,8 @@ func setupMCP(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	return json.NewEncoder(out).Encode(struct {
-		Workspace string         `json:"workspace"`
-		URL       string         `json:"url,omitempty"`
-		DryRun    bool           `json:"dry_run"`
-		Clients   []setup.Result `json:"clients"`
-	}{q.Directory, endpoint, dry, files})
+		URL     string         `json:"url,omitempty"`
+		DryRun  bool           `json:"dry_run"`
+		Clients []setup.Result `json:"clients"`
+	}{endpoint, dry, files})
 }

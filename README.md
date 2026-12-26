@@ -23,9 +23,9 @@ Use `brew services stop tenfyzhong/tap/agenta` to stop it.
 
 ## Configure MCP
 
-Run setup **from the project you want to delegate**. It saves bearer tokens
-in your clients' user settings. Preview the paths with `agenta mcp setup --dry-run`
-and keep those files out of version control.
+Run setup once from any directory. It saves the global Agenta MCP entry and
+its bearer token in each selected client's user settings. Preview the paths
+with `agenta mcp setup --dry-run` and keep those files out of version control.
 
 If you previously configured Agenta in the project, remove the old `agenta`
 entry from files such as `.codex/config.toml` or `.agents/mcp_config.json`.
@@ -36,10 +36,9 @@ agenta mcp setup
 ```
 
 Agenta detects Codex, Claude Code, Antigravity, OpenCode, Pi and OMP.
-It updates the `agenta` entry in each detected client's user settings.
-Codex and Antigravity desktop apps share their CLI settings. Each entry
-points to this project even when you open another directory in the app.
-Run setup again from a different project to switch.
+Codex and Antigravity desktop apps share their CLI settings. The same
+configuration works across projects. Agenta selects the workspace when the
+client calls the tool.
 
 To configure only selected clients, specify their names.
 
@@ -55,15 +54,15 @@ set `mcp_port` in `~/.config/agenta/config.toml` (or
 mcp_port = 3200
 ```
 
-Then restart the service and update the clients from the same project.
+Then restart the service and rerun setup to update the clients.
 
 ```sh
 brew services restart tenfyzhong/tap/agenta
 agenta mcp setup
 ```
 
-See [MCP configuration](docs/mcp.md)
-for manual setup, credential revocation and workspace isolation.
+See the [MCP guide](docs/mcp.md) for upgrades, credentials and workspace
+selection.
 
 ## Quick start
 
@@ -72,8 +71,9 @@ tool is available.
 
 Try a read-only task in chat. Replace Codex with the CLI you configured.
 
-> Use Agenta to ask Codex how this project loads its configuration.
-> Report the relevant files and tests without changing anything.
+> Use Agenta to ask Codex how this project loads its configuration. Pass the
+> current project's absolute path as `workspace`. Report the relevant files
+> and tests without changing anything.
 
 Continue in the same session.
 

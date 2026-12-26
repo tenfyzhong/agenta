@@ -26,10 +26,8 @@ var version = "dev"
 const usage = `Usage: agenta <command>
 
   agenta call <method> [JSON]  Call a bus method. Omit JSON to read piped input.
-  agenta mcp setup [--dry-run] [all|CLIENT ...]
-                               Configure detected clients or select codex, claude, agy, opencode, pi, omp.
-  agenta mcp config            Start the service and issue a workspace HTTP URL and bearer token.
-  agenta mcp revoke            Revoke desktop MCP tokens for this workspace.
+  ` + setupUsage + `
+                               Configure global MCP settings for detected or selected clients.
   agenta start                 Start the local service and print its MCP URL.
   agenta serve                 Run the bus and Streamable HTTP MCP service in the foreground.
   agenta stop                  Stop the local message bus.
@@ -79,10 +77,12 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 		return json.NewEncoder(stdout).Encode(map[string]string{
 			"data": data, "config": config, "plans": filepath.Join(data, "plans"),
 		})
-	case "serve", "start", "stop", "mcp", "worker", "hook", "call":
-		if args[0] == "mcp" && len(args) > 1 && args[1] == "setup" {
-			return setupMCP(ctx, args[2:], stdout)
+	case "mcp":
+		if len(args) < 2 || args[1] != "setup" {
+			return errors.New("usage: " + setupUsage)
 		}
+		return setupMCP(ctx, args[2:], stdout)
+	case "serve", "start", "stop", "worker", "hook", "call":
 		return runLocal(ctx, args, stdin, stdout)
 	default:
 		return fmt.Errorf("unknown command %q. Run agenta help for usage", args[0])
@@ -113,12 +113,7 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		if len(args) != 1 {
 			return errors.New("usage: agenta start")
 		}
-		return local.mcpControl(ctx, endpointMethod, stdout)
-	case "mcp":
-		if len(args) != 2 || (args[1] != "config" && args[1] != "revoke") {
-			return errors.New("usage: agenta mcp <setup|config|revoke>")
-		}
-		return local.mcpControl(ctx, "mcp."+args[1], stdout)
+		return local.callAndPrint(ctx, transport.Request{Method: endpointMethod}, stdout)
 	case "worker":
 		if len(args) != 2 || args[1] == "" {
 			return errors.New("usage: agenta worker <ticket>")
@@ -151,12 +146,7 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		if err != nil {
 			return err
 		}
-		result, err := local.call(ctx, origin.request("", os.Getenv("AGENTA_REQUEST_ID"), args[1], params))
-		if err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(stdout, string(result))
-		return err
+		return local.callAndPrint(ctx, origin.request("", os.Getenv("AGENTA_REQUEST_ID"), args[1], params), stdout)
 	default:
 		return fmt.Errorf("unknown local command %q", args[0])
 	}
@@ -199,6 +189,13 @@ type requestOrigin struct {
 	token, fallback, directory, anchor string
 }
 
+func namedSession() string {
+	if session := os.Getenv("AGENTA_SESSION"); session != "" {
+		return "session:" + session
+	}
+	return ""
+}
+
 func readOrigin() (requestOrigin, error) {
 	if token := os.Getenv("AGENTA_TOKEN"); token != "" {
 		return requestOrigin{token: token}, nil
@@ -211,28 +208,34 @@ func readOrigin() (requestOrigin, error) {
 	if err != nil {
 		return requestOrigin{}, fmt.Errorf("resolve workspace: %w", err)
 	}
-	directory, err = filepath.EvalSymlinks(directory)
+	directory, err = canonicalWorkspace(directory)
 	if err != nil {
-		return requestOrigin{}, fmt.Errorf("resolve workspace: %w", err)
+		return requestOrigin{}, err
+	}
+	anchor := os.Getenv("REX_BLOCK")
+	fallback := namedSession()
+	if fallback == "" {
+		fallback = "workspace"
+		if anchor != "" {
+			fallback = "rex:" + anchor
+		}
+	}
+	return requestOrigin{fallback: fallback, directory: directory, anchor: anchor}, nil
+}
+
+func canonicalWorkspace(directory string) (string, error) {
+	directory, err := filepath.EvalSymlinks(directory)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace: %w", err)
 	}
 	info, err := os.Stat(directory)
 	if err != nil {
-		return requestOrigin{}, fmt.Errorf("inspect workspace: %w", err)
+		return "", fmt.Errorf("inspect workspace: %w", err)
 	}
 	if !info.IsDir() {
-		return requestOrigin{}, errors.New("workspace must be a directory")
+		return "", errors.New("workspace must be a directory")
 	}
-	anchor := os.Getenv("REX_BLOCK")
-	var fallback string
-	switch session := os.Getenv("AGENTA_SESSION"); {
-	case session != "":
-		fallback = "session:" + session
-	case anchor != "":
-		fallback = "rex:" + anchor
-	default:
-		fallback = "workspace"
-	}
-	return requestOrigin{fallback: fallback, directory: directory, anchor: anchor}, nil
+	return directory, nil
 }
 
 func (o requestOrigin) request(thread, requestID, method string, params json.RawMessage) transport.Request {
@@ -301,6 +304,15 @@ func privateOwner(info os.FileInfo) bool {
 
 func (p localPaths) call(ctx context.Context, request transport.Request) (json.RawMessage, error) {
 	return callWithAutostart(ctx, p.socket, request, p.start)
+}
+
+func (p localPaths) callAndPrint(ctx context.Context, request transport.Request, output io.Writer) error {
+	raw, err := p.call(ctx, request)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(output, string(raw))
+	return err
 }
 
 func callWithAutostart(ctx context.Context, socket string, request transport.Request, start func() error) (json.RawMessage, error) {

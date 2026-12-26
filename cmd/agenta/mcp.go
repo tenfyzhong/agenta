@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,64 +19,30 @@ import (
 
 const (
 	endpointMethod = "mcp.endpoint"
-	configMethod   = "mcp.config"
-	revokeMethod   = "mcp.revoke"
+	setupMethod    = "mcp.setup"
 )
 
 func ownerMethod(method string) bool {
-	switch method {
-	case stopMethod, endpointMethod, configMethod, revokeMethod:
-		return true
-	}
-	return false
-}
-
-func controlRequest(method string) (transport.Request, error) {
-	q := transport.Request{Method: method}
-	if method != endpointMethod {
-		o, err := readOrigin()
-		if err != nil {
-			return q, err
-		}
-		if o.token != "" {
-			return q, errors.New("managed workers cannot configure desktop MCP access")
-		}
-		// The terminal issuing a credential can close before the client connects.
-		q.Directory = o.directory
-		if strings.HasPrefix(o.fallback, "session:") {
-			q.Root = o.fallback
-		}
-	}
-	return q, nil
+	return method == stopMethod || strings.HasPrefix(method, "mcp.")
 }
 
 // Credentials are provisioned only through the private Unix socket.
-func (p localPaths) mcpControl(ctx context.Context, method string, output io.Writer) error {
-	q, err := controlRequest(method)
-	if err != nil {
-		return err
-	}
-	raw, err := p.call(ctx, q)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(output, string(raw))
-	return err
-}
-
 func handleMCPControl(ctx context.Context, b *bus.Broker, url string, q transport.Request) (any, error) {
 	if q.Token != "" {
 		return nil, errors.New("worker credentials do not grant access to MCP configuration")
 	}
 	switch q.Method {
-	case configMethod:
-		access := bus.Access{Directory: q.Directory, Session: q.Root}
+	case endpointMethod:
+		return map[string]string{"url": url}, nil
+	case setupMethod:
+		access := bus.Access{Session: q.Root}
 		var previous string
 		if len(q.Params) > 0 {
 			if err := json.Unmarshal(q.Params, &previous); err != nil {
 				return nil, errors.New("invalid credential request")
 			}
-			if a, ok := b.Resolve(ctx, previous); ok && a == access && a.Token == "" {
+			// Never promote a previously issued workspace credential to global access.
+			if a, ok := b.Resolve(ctx, previous); ok && a == access {
 				return map[string]string{"url": url, "token": previous}, nil
 			}
 		}
@@ -85,10 +51,8 @@ func handleMCPControl(ctx context.Context, b *bus.Broker, url string, q transpor
 			return nil, err
 		}
 		return map[string]string{"url": url, "token": token}, nil
-	case revokeMethod:
-		return map[string]string{"status": "revoked"}, b.Revoke(ctx, q.Directory)
 	default:
-		return map[string]string{"url": url}, nil
+		return nil, fmt.Errorf("unknown MCP control method %q", q.Method)
 	}
 }
 
@@ -104,23 +68,49 @@ func listenMCP() (net.Listener, error) {
 	return listener, nil
 }
 
+func mcpOrigin(access bus.Access, call mcptool.Call) (requestOrigin, error) {
+	if access.Token != "" {
+		return requestOrigin{token: access.Token}, nil
+	}
+	o := requestOrigin{directory: access.Directory, fallback: access.Session}
+	if o.fallback == "" {
+		o.fallback = "http:" + call.SessionID
+	}
+	if call.Method == "help" || (o.directory != "" && call.Workspace == "") {
+		return o, nil
+	}
+	if !filepath.IsAbs(call.Workspace) {
+		return requestOrigin{}, errors.New("set the top-level workspace field to the absolute path of the project directory")
+	}
+	directory, err := canonicalWorkspace(call.Workspace)
+	if err != nil {
+		return requestOrigin{}, err
+	}
+	if o.directory != "" && o.directory != directory {
+		return requestOrigin{}, errors.New("this credential is restricted to another workspace. Run agenta mcp setup to configure global access")
+	}
+	o.directory = directory
+	return o, nil
+}
+
 func serveMCP(ctx context.Context, listener net.Listener, b *bus.Broker) error {
 	handler := mcptool.NewHandler(func(ctx context.Context, token string) mcptool.Handler {
 		access, ok := b.Resolve(ctx, token)
 		if !ok {
 			return nil
 		}
-		return func(ctx context.Context, sessionID, thread, requestID, method string, params json.RawMessage) (any, error) {
+		return func(ctx context.Context, call mcptool.Call) (any, error) {
+			method := call.Method
 			if ownerMethod(method) || method == "event" || method == "offline" || method == "next" {
 				return nil, fmt.Errorf("%q is reserved for local control operations", method)
 			}
-			o := requestOrigin{token: access.Token, directory: access.Directory, fallback: access.Session}
-			if o.token == "" && o.fallback == "" {
-				o.fallback = "http:" + sessionID
+			o, err := mcpOrigin(access, call)
+			if err != nil {
+				return nil, err
 			}
 			ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 			defer cancel()
-			return dispatch(ctx, b, o.request(thread, requestID, method, params))
+			return dispatch(ctx, b, o.request(call.ThreadID, call.RequestID, method, call.Params))
 		}
 	})
 	server := &http.Server{

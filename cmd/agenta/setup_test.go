@@ -10,7 +10,51 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestMCPCommands(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "data")
+	t.Setenv("AGENTA_HOME", home)
+	t.Setenv("AGENTA_TOKEN", "")
+	t.Setenv("AGENTA_WORKSPACE", filepath.Join(home, "missing"))
+	for _, args := range [][]string{{"help"}, {"mcp", "setup", "--help"}} {
+		var out bytes.Buffer
+		if err := run(t.Context(), args, nil, &out); err != nil {
+			t.Fatal(err)
+		}
+		help := strings.ToLower(out.String())
+		if !strings.Contains(help, "agenta mcp setup") || !strings.Contains(help, "global") ||
+			strings.Contains(help, "mcp config") || strings.Contains(help, "mcp revoke") {
+			t.Errorf("unexpected help for %v: %s", args, help)
+		}
+	}
+	for _, op := range []string{"config", "revoke", "unknown"} {
+		var out bytes.Buffer
+		err := run(t.Context(), []string{"mcp", op}, nil, &out)
+		if err == nil || !strings.Contains(err.Error(), "agenta mcp setup") || out.Len() != 0 {
+			t.Errorf("mcp %s should only suggest setup, got %v", op, err)
+		}
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatal("MCP usage created service state")
+	}
+}
+
+func TestSetupDryRunIgnoresWorkspace(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("AGENTA_WORKSPACE", filepath.Join(root, "missing"))
+	t.Setenv("AGENTA_TOKEN", "")
+	t.Setenv("CODEX_HOME", root)
+	var out bytes.Buffer
+	if err := run(t.Context(), []string{"mcp", "setup", "--dry-run", "codex"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(out.Bytes()) || strings.Contains(out.String(), `"workspace"`) {
+		t.Fatalf("unexpected preview: %s", out.String())
+	}
+}
 
 func TestSetupDesktopClients(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -44,54 +88,64 @@ func TestSetupDesktopClients(t *testing.T) {
 			t.Fatalf("dry run touched %s", name)
 		}
 	}
-	setup := func() []byte {
+	setup := func(dir string) {
 		t.Helper()
-		out, err := command(ctx, "mcp", "setup", "all").CombinedOutput()
+		cmd := command(ctx, "mcp", "setup", "all")
+		cmd.Dir = dir
+		cmd.Env = append(cmd.Env, "AGENTA_WORKSPACE="+filepath.Join(dir, "missing"))
+		out, err := cmd.CombinedOutput()
 		if err != nil || bytes.Contains(out, []byte("client_")) || !bytes.Contains(out, []byte(root)) {
 			t.Fatalf("setup failed or disclosed credentials: %v", err)
 		}
-		return out
-	}
-	setup()
-	file := filepath.Join(root, ".claude.json")
-	client := func() mcpTestConfig {
-		t.Helper()
-		data, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatal(err)
+		var result struct {
+			Workspace json.RawMessage
+			Clients   []struct{ Changed bool }
 		}
-		var doc struct {
-			MCPServers map[string]struct {
-				URL     string
-				Headers map[string]string
+		if err := json.Unmarshal(out, &result); err != nil || result.Workspace != nil || len(result.Clients) != 6 {
+			t.Fatalf("invalid global setup result: %s", out)
+		}
+		for _, client := range result.Clients {
+			if client.Changed != (dir == root) {
+				t.Errorf("unexpected setup changes: %s", out)
 			}
 		}
-		if err = json.Unmarshal(data, &doc); err != nil {
-			t.Fatal(err)
-		}
-		s := doc.MCPServers["agenta"]
-		return mcpTestConfig{URL: s.URL, Token: strings.TrimPrefix(s.Headers["Authorization"], "Bearer ")}
 	}
-	first := client()
+	setup(root)
+	first := readClaudeConfig(t, root)
+	other := t.TempDir()
+	setup(other)
+	if readClaudeConfig(t, root) != first {
+		t.Error("setup rotated an active token when switching directories")
+	}
 	parent := testMCPConnect(t, ctx, first)
-	team := testMCPTeam(t, ctx, parent, "")
+	team := testMCPTeam(t, ctx, parent, "", root)
 	out, err := command(ctx, "call", "read", `{"ref":"self"}`).Output()
 	if err != nil || !bytes.Contains(out, []byte(team)) {
 		t.Fatalf("wrong workspace or named session: %v", err)
 	}
-	setup()
-	if client() != first {
-		t.Fatal("setup unnecessarily rotated an active token")
+	if testMCPTeam(t, ctx, parent, "", other) == team {
+		t.Fatal("two workspaces shared a team on a single connection")
 	}
-	if err := command(ctx, "mcp", "revoke").Run(); err != nil {
-		t.Fatal(err)
+	if got := testMCPTeam(t, ctx, testMCPConnect(t, ctx, first), "", root); got != team {
+		t.Fatal("lost the named team across connections")
 	}
-	setup()
-	if client().Token == first.Token {
-		t.Fatal("setup did not replace revoked credential")
+	for _, path := range []string{"", ".", binary, filepath.Join(root, "missing")} {
+		args := map[string]any{"method": "read", "params": map[string]string{"ref": "self"}}
+		if path != "" {
+			args["workspace"] = path
+		}
+		res, err := parent.CallTool(ctx, &protocol.CallToolParams{Name: "agenta", Arguments: args})
+		if err != nil || !res.IsError || !strings.Contains(res.Content[0].(*protocol.TextContent).Text, "workspace") {
+			t.Errorf("expected a workspace error for %q, got %+v, %v", path, res, err)
+		}
 	}
-	if got := testMCPTeam(t, ctx, testMCPConnect(t, ctx, client()), ""); got != team {
-		t.Fatal("lost the named team after token rotation")
+	for _, meta := range []protocol.Meta{{"cwd": root}, {"x-codex-turn-metadata": map[string]string{"cwd": root}}} {
+		res, err := parent.CallTool(ctx, &protocol.CallToolParams{
+			Name: "agenta", Meta: meta, Arguments: json.RawMessage(`{"method":"read","params":{"ref":"self"}}`),
+		})
+		if err != nil || res.IsError || !strings.Contains(res.Content[0].(*protocol.TextContent).Text, team) {
+			t.Errorf("client cwd did not select the workspace: %+v, %v", res, err)
+		}
 	}
 }
 
