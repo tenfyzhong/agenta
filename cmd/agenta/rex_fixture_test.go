@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"time"
 )
@@ -53,8 +54,9 @@ func launchRexFixtureWorker(workspace string) error {
 			Block struct {
 				Flavor  string
 				Options struct {
-					Command    []string
-					CWD, Shell string
+					Command            []string
+					CWD, Shell         string
+					Login, Interactive bool
 				}
 			}
 		}
@@ -67,7 +69,7 @@ func launchRexFixtureWorker(workspace string) error {
 	}
 	block := req.Layout.Block
 	opts := block.Options
-	if block.Flavor != "com.superlogical.terminal.shell" || opts.Shell != "none" || opts.CWD != workspace || len(opts.Command) == 0 {
+	if block.Flavor != "com.superlogical.terminal.shell" || opts.CWD != workspace || len(opts.Command) == 0 {
 		return fmt.Errorf("unexpected Rex fixture terminal configuration")
 	}
 
@@ -75,7 +77,12 @@ func launchRexFixtureWorker(workspace string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, opts.Command[0], opts.Command[1:]...)
 	cmd.Dir = workspace
-	cmd.Env = append(os.Environ(), "REX_BLOCK="+rexFixtureWorker)
+	// Model a GUI server whose hook tools and exported variables are only
+	// available after the user's login and interactive startup files run.
+	cmd.Env = append(os.Environ(), "PATH=/usr/bin:/bin", "REX_BLOCK="+rexFixtureWorker)
+	if opts.Shell == "" && opts.Login && opts.Interactive {
+		cmd.Env = append(cmd.Env, "PATH="+filepath.Dir(os.Args[0])+":/usr/bin:/bin", "FIXTURE_SHELL_READY=1")
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("run Agenta fixture worker: %w\n%s", err, out)
 	}

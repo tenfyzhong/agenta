@@ -19,12 +19,19 @@ agenta call receive '{"wait_ms":30000}'
 Use [Homebrew services](../README.md#install-with-homebrew) to start Agenta at
 login. To run without a registered service, use `agenta start` before opening
 a desktop client. The first CLI bus call can also start Agenta on demand.
-For a predictable worker PATH,
-start `agenta serve` in a separate terminal first. Use a stable absolute path
-to the executable for long-running workers. `agenta stop` requests shutdown
-without terminating the workers or removing their worktrees. Clients, including
-active worker extensions, may start the service again. When Homebrew manages
-Agenta, use `brew services stop tenfyzhong/tap/agenta` to stop it.
+Use a stable absolute path to the executable for long-running workers.
+`agenta stop` requests shutdown without terminating the workers or removing
+their worktrees. Clients, including active worker extensions, may start the
+service again. When Homebrew manages Agenta, use
+`brew services stop tenfyzhong/tap/agenta` to stop it.
+
+Rex loads your default shell's login and interactive startup files before
+starting each worker. Export variables and add hook tools such as `node` to
+`PATH` there. Start a new worker after changing your shell configuration.
+Agenta pins the agent CLI when the service can find it. Otherwise the worker
+looks it up on the shell's `PATH`. Use an executable for the CLI, since shell
+functions and aliases are local to the shell. For automatic Codex follow-ups,
+the service also needs access to `codex queue` and the same `CODEX_HOME`.
 
 Read-only is the default. Launching a real provider can use its own credentials
 and model quota. Check its native approval prompts in Rex.

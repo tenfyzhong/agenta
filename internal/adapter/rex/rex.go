@@ -153,10 +153,13 @@ func workerLayout(l Launch) map[string]any {
 			"flavor": "com.superlogical.terminal.shell",
 			"label":  rexLabel(l.Member),
 			"options": map[string]any{
-				"command": l.Argv,
-				"cwd":     l.Dir,
-				"shell":   "none",
-				"exit":    map[string]any{"on_completion": false},
+				// Let Rex initialize the user's normal prompt environment before
+				// launching the worker, including tools used by provider hooks.
+				"login":       true,
+				"interactive": true,
+				"command":     l.Argv,
+				"cwd":         l.Dir,
+				"exit":        map[string]any{"on_completion": false},
 			},
 		},
 	}

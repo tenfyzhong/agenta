@@ -224,5 +224,11 @@ func assertWorkerOptions(t *testing.T, raw any, l Launch) {
 	if !strings.Contains(block["label"].(string), l.Member) {
 		t.Fatalf("block label = %q, want %q", block["label"], l.Member)
 	}
-	assertRequest(t, options, map[string]any{"command": argv, "cwd": l.Dir, "shell": "none", "exit": map[string]any{"on_completion": false}})
+	if shell, ok := options["shell"]; ok && shell != "" {
+		t.Fatalf("worker overrides the user's default shell with %q", shell)
+	}
+	assertRequest(t, options, map[string]any{
+		"command": argv, "cwd": l.Dir, "login": true, "interactive": true,
+		"exit": map[string]any{"on_completion": false},
+	})
 }

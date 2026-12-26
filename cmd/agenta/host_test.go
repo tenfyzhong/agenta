@@ -43,6 +43,30 @@ func TestPrivateOneShotTicket(t *testing.T) {
 		t.Fatal("unsafe path")
 	}
 }
+
+func TestWorkerResolvesUnpinnedProviderInShellPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
+	t.Setenv("PATH", dir)
+	ticket := ticketData{Provider: "codex", Mode: "read", Prompt: "Agenta delivery m1."}
+	if _, err := workerCommand(ticket, "/test/agenta"); err == nil {
+		t.Fatal("missing provider accepted")
+	}
+	bin := filepath.Join(dir, "codex")
+	if err := os.Symlink("/bin/sh", bin); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := workerCommand(ticket, "/test/agenta")
+	if err != nil || cmd.Path != bin {
+		t.Fatalf("provider from the login shell = %v, %v", cmd, err)
+	}
+	t.Chdir(dir)
+	t.Setenv("PATH", ".")
+	if _, err := workerCommand(ticket, "/test/agenta"); err == nil {
+		t.Fatal("accepted a provider from the current directory")
+	}
+}
+
 func TestHooksOnlyDispatchPublicOutput(t *testing.T) {
 	t.Setenv("AGENTA_TOKEN", "credential")
 	var got map[string]any

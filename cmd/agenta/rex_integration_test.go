@@ -78,9 +78,15 @@ func runRexIntegrationCodex(workspace string) error {
 	if !strings.HasPrefix(os.Getenv("REX_BLOCK"), "block:") {
 		return fmt.Errorf("fake Codex was launched outside a Rex block")
 	}
+	if os.Getenv("REX_BLOCK") == rexFixtureWorker && os.Getenv("FIXTURE_SHELL_READY") != "1" {
+		return fmt.Errorf("missing interactive shell environment")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	if err := exec.CommandContext(ctx, "node", "--version").Run(); err != nil {
+		return fmt.Errorf("run hook runtime in login shell: %w", err)
+	}
 	hook := func(name, field, text string) error {
 		req, err := json.Marshal(map[string]string{
 			"hook_event_name": name, "session_id": "agenta-integration-fake-codex",
@@ -203,7 +209,14 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 	anchor := rexFixtureAnchor
 	userHome := os.Getenv("HOME")
 	simulated := rexBin == ""
+	// Real Rex must use the pinned fixture binary, never the installed Codex.
+	serviceBin := fakeBin
 	if simulated {
+		// Only the simulated user's shell can find Codex and its hook runtime.
+		serviceBin = root
+		if err := os.Symlink(binary, filepath.Join(fakeBin, "node")); err != nil {
+			t.Fatal(err)
+		}
 		rexBin = filepath.Join(fakeBin, "rex")
 		copyRexIntegrationExecutable(t, rexBin)
 		userHome = filepath.Join(root, "user")
@@ -222,7 +235,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 	if err != nil || !filepath.IsAbs(gitBin) {
 		t.Fatalf("resolve Git CLI: %q, %v", gitBin, err)
 	}
-	if err := os.Symlink(gitBin, filepath.Join(fakeBin, "git")); err != nil {
+	if err := os.Symlink(gitBin, filepath.Join(serviceBin, "git")); err != nil {
 		t.Fatal(err)
 	}
 	copyRexIntegrationExecutable(t, filepath.Join(fakeBin, "codex"))
@@ -230,7 +243,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 		t.Fatal(err)
 	}
 	env := []string{
-		"PATH=" + fakeBin,
+		"PATH=" + serviceBin,
 		"HOME=" + userHome,
 		"USER=" + os.Getenv("USER"),
 		"XDG_DATA_HOME=" + data,

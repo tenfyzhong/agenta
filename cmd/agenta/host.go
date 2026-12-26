@@ -77,15 +77,25 @@ type ticketData struct {
 	Provider, Executable, Mode, Token, Prompt, Socket, Dir, MCPURL string
 }
 
-// Transfer a credential once through a private file. Neither the terminal
-// command nor the provider's prompt contains a token or the task body.
-func (h host) Start(ctx context.Context, l bus.Launch) (string, error) {
-	program, err := exec.LookPath(l.Provider)
+func providerExecutable(provider string) (string, error) {
+	program, err := exec.LookPath(provider)
 	if err != nil {
 		return "", err
 	}
 	if !filepath.IsAbs(program) {
 		return "", errors.New("provider executable must have an absolute path")
+	}
+	return program, nil
+}
+
+// Transfer a credential once through a private file. Neither the terminal
+// command nor the provider's prompt contains a token or the task body.
+func (h host) Start(ctx context.Context, l bus.Launch) (string, error) {
+	// Keep a resolved CLI pinned. A GUI service may lack the provider until
+	// Rex loads the user's shell, so defer only a missing executable.
+	program, err := providerExecutable(l.Provider)
+	if err != nil && !errors.Is(err, exec.ErrNotFound) {
+		return "", err
 	}
 	data, err := json.Marshal(ticketData{
 		Provider: l.Provider, Executable: program, Mode: l.Mode, Token: l.Token,
@@ -204,6 +214,12 @@ func prepareWorkerSettings(cmd *exec.Cmd, home, provider string) (func(), error)
 func workerCommand(t ticketData, binary string) (*exec.Cmd, error) {
 	var args []string
 	var err error
+	if t.Executable == "" {
+		t.Executable, err = providerExecutable(t.Provider)
+		if err != nil {
+			return nil, err
+		}
+	}
 	switch t.Provider {
 	case "pi", "omp", "opencode":
 		args, err = extensions.Command(t.Provider, t.Executable, t.Prompt, t.Mode)
