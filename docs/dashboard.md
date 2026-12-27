@@ -27,6 +27,10 @@ completed, cancelled, and failed teams. Press `h` again to show active teams.
 Use `--all` to start in the history view. Use `--team` with a full team ID
 to open a specific team, including one whose worker panes have closed.
 
+The team list keeps names, IDs, progress and directories in separate columns.
+Long names are shortened to fit. Narrow windows hide the directory first and
+then the ID. The last line always shows the shortcuts for the current view.
+
 `agenta status` prints a single snapshot. If it cannot identify one team,
 run `agenta status --all` and copy the full ID. With `--json`, a single
 team returns an object with `team`, `tasks`, `workers` and `events`.

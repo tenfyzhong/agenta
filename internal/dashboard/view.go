@@ -67,12 +67,18 @@ func (m *model) View() string {
 			body = append(body, windowRows(doc, m.scroll, max(0, room-1))...)
 		}
 	}
-	lines := append(header, body...)
-	lines = append(lines, footer...)
+	// Reserve the last row for controls even when the terminal is too short
+	// to show the full header, search prompt and notice.
+	lines := make([]string, height)
+	footer = footer[max(0, len(footer)-height):]
+	content := lines[:height-len(footer)]
+	n := copy(content, header)
+	copy(content[n:], body)
+	copy(lines[len(content):], footer)
 	for i := range lines {
 		lines[i] = ansi.Truncate(lines[i], width, "…")
 	}
-	return strings.Join(lines[:min(len(lines), height)], "\n")
+	return strings.Join(lines, "\n")
 }
 
 func (m *model) connection() string {
@@ -152,7 +158,6 @@ func (m *model) pickerRows(room int) []string {
 	if m.showHistory {
 		title = "ALL TEAMS"
 	}
-	rows := []string{accent.Render(title)}
 	if len(m.pickerTeams) == 0 {
 		msg := "No active teams"
 		switch {
@@ -163,8 +168,9 @@ func (m *model) pickerRows(room int) []string {
 		case m.showHistory:
 			msg = "No Agenta teams yet"
 		}
-		return append(rows, msg)
+		return []string{accent.Render(title), msg}
 	}
+	rows := []string{accent.Render(teamRow(m.width, title, "ID", "PROGRESS", "DIRECTORY"))}
 	start, end := rowRange(len(m.pickerTeams), m.picker, room-1)
 	for i := start; i < end; i++ {
 		team := m.pickerTeams[i]
@@ -175,15 +181,29 @@ func (m *model) pickerRows(room int) []string {
 		} else if team.Failed > 0 {
 			count += fmt.Sprintf("  %d failed", team.Failed)
 		}
-		key := shortID(team.ID)
-		label := fitText(team.DisplayTitle(), max(8, m.width-30))
-		path := ""
-		if m.width >= 78 && team.Directory != "" {
-			path = "  " + muted.Render(CleanText(team.Directory))
-		}
-		rows = append(rows, arrow(i == m.picker)+label+"  "+muted.Render(key+"  "+count)+path)
+		name := arrow(i == m.picker) + CleanText(team.DisplayTitle())
+		rows = append(rows, teamRow(m.width, name, muted.Render(shortID(team.ID)),
+			muted.Render(count), muted.Render(CleanText(team.Directory))))
 	}
 	return rows
+}
+
+// Use the same terminal cell boundaries for headings, short names and wide glyphs.
+// On narrow screens drop the directory first, then the ID.
+func teamRow(width int, name, id, progress, directory string) string {
+	if width < 26 {
+		return name
+	}
+	if width < 44 {
+		return pad(name, width/2) + "  " + progress
+	}
+	const idWidth, progressWidth = 8, 22
+	nameWidth := max(14, width-idWidth-progressWidth-4)
+	if width >= 78 {
+		nameWidth = min(54, width/3+2)
+		progress = pad(progress, progressWidth) + "  " + directory
+	}
+	return pad(name, nameWidth) + "  " + pad(id, idWidth) + "  " + progress
 }
 
 func (m *model) overview(width, room int) []string {
@@ -257,22 +277,20 @@ func (m *model) taskRows(width, room int) []string {
 
 func (m *model) taskRow(task board.Task, width int) string {
 	active := task.ID == m.task && m.list == tasksPanel
-	state := taskStyle(task).Render(fitText(stateLabel(task.State), max(8, width/3)))
+	state := taskStyle(task).Render(CleanText(stateLabel(task.State)))
 	title := m.taskLabel(task.ID)
 	if task.Hold && task.State != "paused" {
 		state = notice.Render("Held") + " " + state
 	}
 	if width < 54 {
-		return columns(arrow(active)+CleanText(title), state, width, ansi.StringWidth(state))
+		stateWidth := max(8, width/3)
+		return columns(arrow(active)+CleanText(title), pad(state, stateWidth), width, stateWidth)
 	}
-	time := durationLabel(unixTime(task.Started), unixTime(task.Finished), m.now)
-	worker := m.findWorker(task.Worker)
-	meta := state
-	switch {
-	case width >= 65:
-		meta = pad(state, 21) + pad(fitText(m.workerName(worker), 12), 13) + muted.Render(time)
-	case width >= 54:
-		meta = pad(state, 19) + muted.Render(time)
+	elapsed := muted.Render(pad(durationLabel(unixTime(task.Started), unixTime(task.Finished), m.now), 9))
+	meta := pad(state, 19) + elapsed
+	if width >= 65 {
+		worker := m.findWorker(task.Worker)
+		meta = pad(state, 21) + pad(fitText(m.workerName(worker), 12), 13) + elapsed
 	}
 	return columns(arrow(active)+CleanText(title), meta, width, ansi.StringWidth(meta))
 }
@@ -304,6 +322,7 @@ func (m *model) workerRow(worker board.Worker, width int) string {
 	if worker.Online && m.terminalStates[worker.Block] == "blocked" {
 		right = notice.Render("Rex blocked") + " · " + right
 	}
+	right = pad(right, min(22, max(8, width/2)))
 	label := m.workerName(worker)
 	role := worker.Role
 	if width >= 46 && role != "" {
@@ -312,7 +331,7 @@ func (m *model) workerRow(worker board.Worker, width int) string {
 	if width >= 24 {
 		label += " · " + m.taskLabel(worker.Active)
 	}
-	if width >= 61 && worker.Model != "" {
+	if width >= 61 {
 		right = muted.Render(pad(fitText(worker.Model, 16), 18)) + right
 	}
 	return columns(arrow(active)+CleanText(label), right, width, ansi.StringWidth(right))

@@ -1,0 +1,86 @@
+package dashboard
+
+import (
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/tenfyzhong/agenta/internal/board"
+)
+
+func TestTeamColumnsUseDisplayCellsAndStayAligned(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	m.key('h')
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{
+		{ID: "g1234", Title: "meshx", Directory: "/work/one", Total: 2, Cancelled: 2},
+		{ID: "g987654321", Title: strings.Repeat("导入📁", 28), Directory: "/work/two", Total: 17, Done: 10, Failed: 2},
+	}})
+	for _, width := range []int{156, 80, 56, 36} {
+		m.send(tea.WindowSizeMsg{Width: width, Height: 10})
+		rows := strings.Split(ansi.Strip(m.View()), "\n")
+		var first, second string
+		for _, row := range rows {
+			switch {
+			case strings.Contains(row, "meshx"):
+				first = row
+			case strings.Contains(row, "导入"):
+				second = row
+			}
+		}
+		if !strings.Contains(second, "…") || !strings.Contains(second, "导入") {
+			t.Fatalf("long team name should be truncated in its column at %d: %q", width, second)
+		}
+		assertColumn(t, first, "Cancelled", second, "10/17")
+		if width >= 56 {
+			assertColumn(t, first, "g1234", second, "g9876543")
+		}
+		if width >= 80 {
+			assertColumn(t, first, "/work/one", second, "/work/two")
+		}
+	}
+}
+
+func TestControlsStayOnLastTerminalLine(t *testing.T) {
+	for _, panel := range []string{"empty", "history", "overview", "details", "search", "notice"} {
+		t.Run(panel, func(t *testing.T) {
+			m := fixtureModel(t)
+			switch panel {
+			case "empty", "history":
+				m.key('a')
+				m.send(listMsg{generation: m.generation, teams: []board.Summary{{ID: "one", Total: 1, Done: 1}}})
+				if panel == "history" {
+					m.key('h')
+				}
+			case "details":
+				m.key('d')
+			case "search":
+				m.key('/')
+				m.key('x')
+			case "notice":
+				m.notice = "Window unavailable"
+			}
+			for _, size := range []tea.WindowSizeMsg{
+				{Width: 156, Height: 63}, {Width: 45, Height: 9},
+				{Width: 28, Height: 3}, {Width: 10, Height: 1}, {Width: 96, Height: 31},
+			} {
+				m.send(size)
+				rows := strings.Split(ansi.Strip(m.View()), "\n")
+				want := ansi.Truncate(m.controls(), size.Width, "…")
+				if len(rows) != size.Height || rows[len(rows)-1] != want {
+					t.Fatalf("wanted %q on line %d at width %d, got %q on line %d", want, size.Height,
+						size.Width, rows[len(rows)-1], len(rows))
+				}
+				for _, row := range rows {
+					if ansi.StringWidth(row) > size.Width {
+						t.Fatalf("row overflows terminal: %q", row)
+					}
+				}
+				if panel == "notice" && size.Height > 2 && !strings.Contains(rows[len(rows)-2], m.notice) {
+					t.Fatalf("notice should be immediately above controls: %q", rows[len(rows)-2])
+				}
+			}
+		})
+	}
+}
