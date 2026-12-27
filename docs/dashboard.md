@@ -2,8 +2,10 @@
 
 Open **Agenta Dashboard** in Rex. The first successful worker launch for a
 new team opens this tab in the background. It leaves the current focus and
-the three-worker tab layout intact. Press `q` to close the dashboard. Workers
-continue running, and you can reopen the view at any time.
+the three-worker tab layout intact. Press `q` to go back one level. From
+the team list, `q` closes the dashboard. Press Ctrl+D or Ctrl+C to exit
+immediately from any view. Workers continue running, and you can reopen
+the dashboard at any time.
 
 ## Find a team
 
@@ -93,7 +95,8 @@ workspace directory remains available as `directory` in JSON.
 | `a` | Choose a different team |
 | `h` | Show or hide past teams in the team picker |
 | `?` | Show help |
-| `q`, `Ctrl+C` | Exit the viewer |
+| `q` | Return from a detail, graph, event or help page to the team overview. From the overview, return to the team list. From the list, exit. |
+| `Ctrl+D` or `Ctrl+C` | Exit immediately, including during search |
 
 Rex navigation targets the worker's current pane by ID. A worker can
 already be on a later assignment. Check the task details for the current

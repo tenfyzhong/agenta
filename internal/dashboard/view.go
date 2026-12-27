@@ -158,25 +158,30 @@ func (m *model) progress(width int) string {
 }
 
 func (m *model) controls() string {
+	var keys string
 	switch {
 	case m.editing:
-		return "Enter Apply   Esc Clear"
+		keys = "Enter Apply   Esc Clear"
 	case m.team == "":
 		action := "Show history"
 		if m.showHistory {
 			action = "Active only"
 		}
 		return "h " + action + "   ↑↓ Move   o/Enter Open   q Quit"
+	case m.panel == m.list && m.width < 62:
+		keys = "q Back  Tab Switch  ↵ Open  ? Help"
 	case m.width < 62:
-		if m.panel == tasksPanel || m.panel == workersPanel {
-			return "Tab Switch  ↵ Open  a Teams  ? Help"
-		}
-		return "↑↓ Scroll  Esc Back  ? Help  q Quit"
-	case m.panel == tasksPanel || m.panel == workersPanel:
-		return "↑↓ Move   Tab Switch   a Teams   Enter Open   d Details   g Graph   e Events   ? Help"
+		keys = "q Back  ↑↓ Scroll  a Teams  ? Help"
+	case m.panel == m.list:
+		keys = "q Back   ↑↓ Move   Tab Switch   Enter Open   d Details   g Graph   e Events   ? Help"
 	default:
-		return "↑↓ Scroll   Esc Back   d Details   g Graph   e Events   ? Help   q Quit"
+		keys = "q Back   ↑↓ Scroll   a Teams   d Details   g Graph   e Events   ? Help"
 	}
+	const quit = "   Ctrl+D/Ctrl+C Quit"
+	if ansi.StringWidth(keys)+len(quit) <= m.width {
+		keys += quit
+	}
+	return keys
 }
 
 func (m *model) pickerRows(table teamTable, room int) []string {

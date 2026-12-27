@@ -101,9 +101,13 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	if status.Team.Running != 1 || workerBlock == "" {
 		t.Fatalf("expected a running task and worker pane: %+v", status)
 	}
-	if _, err := dashboardRexCommand(ctx, rexBin, env, "send-key", "--session", session, "--block", boardBlock, "enter"); err != nil {
-		t.Fatal(err)
+	sendKey := func(key string) {
+		t.Helper()
+		if _, err := dashboardRexCommand(ctx, rexBin, env, "send-key", "--session", session, "--block", boardBlock, key); err != nil {
+			t.Fatal(err)
+		}
 	}
+	sendKey("enter")
 	waitRexDashboard(t, ctx, "dashboard jump to worker", func(ctx context.Context) (bool, error) {
 		var view dashboardRexView
 		if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {
@@ -116,9 +120,12 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 		}
 		return false, nil
 	})
-	if _, err := dashboardRexCommand(ctx, rexBin, env, "send-key", "--session", session, "--block", boardBlock, "q"); err != nil {
-		t.Fatal(err)
-	}
+	sendKey("q")
+	waitRexDashboard(t, ctx, "q returns to the team picker", func(ctx context.Context) (bool, error) {
+		screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", boardBlock, "--trim")
+		return strings.Contains(screen, "Agenta / Active teams") && strings.Contains(screen, "PROGRESS"), err
+	})
+	sendKey("q")
 	waitRexDashboard(t, ctx, "dashboard quit closes its tab", func(ctx context.Context) (bool, error) {
 		var view dashboardRexView
 		if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {

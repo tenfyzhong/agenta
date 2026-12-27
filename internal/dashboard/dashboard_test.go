@@ -150,7 +150,7 @@ func TestReconnectKeepsSnapshotAndRestartsWithFullVersion(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("no watch request")
 	}
-	m.key('q')
+	m.send(tea.KeyMsg{Type: tea.KeyCtrlD})
 	select {
 	case <-finished:
 	case <-time.After(time.Second):

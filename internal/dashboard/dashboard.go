@@ -252,7 +252,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	k := key.String()
 	m.notice = ""
-	if k == "ctrl+c" {
+	if k == "ctrl+c" || k == "ctrl+d" || (k == "q" && m.team == "") {
 		m.cancel()
 		return tea.Quit
 	}
@@ -260,15 +260,15 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		m.handleSearch(key)
 		return nil
 	}
-	if k == "q" {
-		m.cancel()
-		return tea.Quit
-	}
 	if m.team == "" {
 		return m.handlePicker(k)
 	}
 	switch k {
-	case "a":
+	case "a", "q":
+		if k == "q" && m.panel != m.list {
+			m.switchView(m.list)
+			break
+		}
 		m.setTeam("")
 		return m.refresh()
 	case "tab", "shift+tab":

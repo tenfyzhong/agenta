@@ -295,6 +295,7 @@ func helpRows() []string {
 		detail("/", "Search the task and worker lists"),
 		detail("Esc", "Return to the list or clear search"),
 		detail("a", "Choose another team"),
-		detail("q / Ctrl+C", "Exit the dashboard"),
+		detail("q", "Go back one level or quit from the team list"),
+		detail("Ctrl+D / Ctrl+C", "Exit the dashboard from any view"),
 	}
 }
