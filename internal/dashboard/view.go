@@ -41,7 +41,7 @@ func (m *model) View() string {
 	header := []string{line}
 	var table teamTable
 	if m.team == "" {
-		table = newTeamTable(width, m.showHistory)
+		table = newTeamTable(width, m.showHistory, m.pickerWidths)
 		header = append(header, accent.Render(table.row(teamCells{
 			name: "  TITLE", agent: "MAIN AGENT", session: "SESSION", id: "ID",
 			progress: "PROGRESS", created: "CREATED", finished: "FINISHED",
@@ -64,9 +64,13 @@ func (m *model) View() string {
 		header = append(header, status)
 	}
 	if m.team != "" && m.loaded {
-		// Leave room for progress, the table heading and at least one item.
+		// Reserve progress, a panel heading and one item, plus table columns.
 		rows := m.teamDetails(width)
-		limit := max(0, height-len(header)-len(footer)-3)
+		reserved := 3
+		if m.panel == tasksPanel || m.panel == workersPanel {
+			reserved++
+		}
+		limit := max(0, height-len(header)-len(footer)-reserved)
 		header = append(header, rows[:min(limit, len(rows))]...)
 		header = append(header, m.progress(width))
 	}
@@ -188,15 +192,9 @@ func (m *model) pickerRows(table teamTable, room int) []string {
 			return nil
 		}
 	}
-	var main string
-	if table.sessionWidth == 0 && room >= 2 {
-		main = MainSessionLabel(m.pickerTeams[m.picker])
-		if main != "" {
-			room--
-		}
-	}
-	start, end := rowRange(len(m.pickerTeams), m.picker, room)
-	rows := make([]string, 0, end-start+1)
+	main := table.selectedSession(m.pickerTeams[m.picker], room-1)
+	start, end := rowRange(len(m.pickerTeams), m.picker, room-len(main))
+	rows := make([]string, 0, end-start+len(main))
 	for i := start; i < end; i++ {
 		team := m.pickerTeams[i]
 		name := CleanText(team.DisplayTitle())
@@ -213,10 +211,37 @@ func (m *model) pickerRows(table teamTable, room int) []string {
 			finished: formatTime(team.Finished, table.timeFormat),
 		}))
 	}
-	if main != "" {
-		rows = append(rows, muted.Render(main))
+	for _, line := range main {
+		rows = append(rows, muted.Render(line))
 	}
 	return rows
+}
+
+// Keep the selected session readable when it cannot fit in the table.
+func (t teamTable) selectedSession(team board.Summary, room int) []string {
+	session := CleanText(team.MainSession)
+	if room <= 0 || (t.sessionWidth > 0 && ansi.StringWidth(session) <= t.sessionWidth) {
+		return nil
+	}
+	if t.sessionWidth == 0 {
+		label := MainSessionLabel(team)
+		if label == "" {
+			return nil
+		}
+		if ansi.StringWidth(label) <= t.width || session == "" {
+			return []string{label}
+		}
+	}
+	var lines []string
+	if ansi.StringWidth(session)+len("Session  ") <= t.width {
+		lines = []string{"Session  " + session}
+	} else {
+		lines = strings.Split(ansi.Hardwrap(session, t.width, true), "\n")
+	}
+	if t.sessionWidth == 0 && len(lines) < room {
+		lines = append([]string{"Main agent  " + fallback(CleanText(team.MainAgent), "—")}, lines...)
+	}
+	return lines[:min(room, len(lines))]
 }
 
 type teamCells struct {
@@ -229,22 +254,50 @@ type teamTable struct {
 	timeFormat, gap                    string
 }
 
-func newTeamTable(width int, history bool) teamTable {
-	t := teamTable{width: width, history: history, progressWidth: 22, timeFormat: "01-02 15:04", gap: " "}
-	switch {
-	case width >= 124:
-		t.sessionWidth, t.gap, t.timeFormat = 16, "  ", time.DateTime
-	case width >= 106:
-		t.sessionWidth, t.gap = 12, "  "
-	case width >= 96:
-		t.sessionWidth = 10
-	case width >= 80:
-		t.sessionWidth, t.progressWidth = 8, 12
+const (
+	teamIDWidth    = 8
+	teamAgentWidth = 11
+	minTeamTitle   = 12
+	minProgress    = 12
+)
+
+type teamWidths struct {
+	session, progress int
+}
+
+// Measure both filters together once per refresh so scrolling and switching
+// views keep the same column positions.
+func measureTeams(teams []board.Summary) teamWidths {
+	var sizes teamWidths
+	for _, team := range teams {
+		sizes.session = max(sizes.session, ansi.StringWidth(CleanText(team.MainSession)))
+		sizes.progress = max(sizes.progress, len(teamProgress(team)))
 	}
+	return sizes
+}
+
+func newTeamTable(width int, history bool, sizes teamWidths) teamTable {
+	t := teamTable{width: width, history: history, progressWidth: 22, timeFormat: "01-02 15:04", gap: " "}
+	if width < 80 {
+		return t
+	}
+	if width >= 124 {
+		t.timeFormat = time.DateTime
+	}
+	// Reserve both timestamps before widening gaps or expanding progress.
+	const gaps = 6
+	available := width - minTeamTitle - teamAgentWidth - teamIDWidth - 2*len(t.timeFormat)
+	session := max(8, sizes.session)
+	if width >= 106 && available >= session+minProgress+2*gaps {
+		t.gap = "  "
+	}
+	available -= gaps * len(t.gap)
+	t.sessionWidth = min(session, available-minProgress)
+	t.progressWidth = min(max(minProgress, sizes.progress), available-t.sessionWidth)
 	return t
 }
 
-func (t teamTable) progress(team board.Summary) string {
+func teamProgress(team board.Summary) string {
 	_, total := team.Progress()
 	if total == 0 && team.Cancelled > 0 {
 		return "Cancelled"
@@ -252,10 +305,16 @@ func (t teamTable) progress(team board.Summary) string {
 	if team.Failed == 0 {
 		return fmt.Sprintf("%d/%d done", team.Done, total)
 	}
-	if t.progressWidth < 22 {
+	return fmt.Sprintf("%d/%d done  %d failed", team.Done, total, team.Failed)
+}
+
+func (t teamTable) progress(team board.Summary) string {
+	full := teamProgress(team)
+	if team.Failed > 0 && len(full) > t.progressWidth {
+		_, total := team.Progress()
 		return fmt.Sprintf("%d/%d %d fail", team.Done, total, team.Failed)
 	}
-	return fmt.Sprintf("%d/%d done  %d failed", team.Done, total, team.Failed)
+	return full
 }
 
 // Reserve fixed columns for the creator and progress before allocating space
@@ -267,7 +326,6 @@ func (t teamTable) row(r teamCells) string {
 	if t.width < 44 {
 		return pad(r.name, t.width/2) + "  " + r.progress
 	}
-	const idWidth, agentWidth, minName = 8, 11, 12
 	nameWidth := t.width
 	var fields string
 	add := func(value string, width int) {
@@ -275,16 +333,16 @@ func (t teamTable) row(r teamCells) string {
 		nameWidth -= len(t.gap) + width
 	}
 	if t.sessionWidth > 0 {
-		add(r.agent, agentWidth)
+		add(r.agent, teamAgentWidth)
 		add(r.session, t.sessionWidth)
 	}
-	add(r.id, idWidth)
+	add(r.id, teamIDWidth)
 	add(r.progress, t.progressWidth)
 	timeWidth := len(t.timeFormat)
-	if nameWidth >= minName+len(t.gap)+timeWidth {
+	if nameWidth >= minTeamTitle+len(t.gap)+timeWidth {
 		add(r.created, timeWidth)
 	}
-	if reserved := len(t.gap) + timeWidth; nameWidth >= minName+reserved {
+	if reserved := len(t.gap) + timeWidth; nameWidth >= minTeamTitle+reserved {
 		if t.history {
 			add(r.finished, timeWidth)
 		} else {
@@ -347,17 +405,29 @@ func windowRows(rows []string, start, room int) []string {
 	return rows[start:min(len(rows), start+room)]
 }
 
+func tableHeadings(room int, title, columnNames string) []string {
+	switch {
+	case room >= 3:
+		return []string{title, primary.Render(columnNames)}
+	case room == 2:
+		return []string{primary.Render(columnNames)}
+	default:
+		return nil
+	}
+}
+
 func (m *model) taskRows(width, room int) []string {
 	tasks := m.visibleTasks()
 	all := " · All"
 	if m.attention {
 		all = " · Attention"
 	}
-	rows := []string{viewHeading("TASKS", m.list == tasksPanel, len(tasks), all)}
-	if len(tasks) == 0 && room > 1 {
+	heading := viewHeading("TASKS", m.list == tasksPanel, len(tasks), all)
+	rows := tableHeadings(room, heading, taskColumns(width, "  TASK", "STATUS", "WORKER", "ELAPSED"))
+	if len(tasks) == 0 && len(rows) < room {
 		return append(rows, muted.Render("No matching tasks"))
 	}
-	start, end := rowRange(len(tasks), indexOfTask(tasks, m.task), room-1)
+	start, end := rowRange(len(tasks), indexOfTask(tasks, m.task), room-len(rows))
 	for _, task := range tasks[start:end] {
 		rows = append(rows, m.taskRow(task, width))
 	}
@@ -371,17 +441,21 @@ func (m *model) taskRow(task board.Task, width int) string {
 	if task.Hold && task.State != "paused" {
 		state = notice.Render("Held") + " " + state
 	}
+	elapsed := muted.Render(durationLabel(unixTime(task.Started), unixTime(task.Finished), m.now))
+	worker := m.workerNames[task.Worker]
+	return taskColumns(width, arrow(active)+CleanText(title), state, worker, elapsed)
+}
+
+func taskColumns(width int, task, state, worker, elapsed string) string {
 	if width < 54 {
 		stateWidth := max(8, width/3)
-		return columns(arrow(active)+CleanText(title), pad(state, stateWidth), width, stateWidth)
+		return columns(task, pad(state, stateWidth), width, stateWidth)
 	}
-	elapsed := muted.Render(pad(durationLabel(unixTime(task.Started), unixTime(task.Finished), m.now), 9))
-	meta := pad(state, 19) + elapsed
+	meta := pad(state, 19) + pad(elapsed, 9)
 	if width >= 65 {
-		worker := m.findWorker(task.Worker)
-		meta = pad(state, 21) + pad(fitText(m.workerName(worker), 12), 13) + elapsed
+		meta = pad(state, 21) + pad(fitText(worker, 12), 13) + pad(elapsed, 9)
 	}
-	return columns(arrow(active)+CleanText(title), meta, width, ansi.StringWidth(meta))
+	return columns(task, meta, width, ansi.StringWidth(meta))
 }
 
 func (m *model) workerRows(width, room int) []string {
@@ -393,11 +467,16 @@ func (m *model) workerRows(width, room int) []string {
 		}
 	}
 	meta := fmt.Sprintf(" · %d working", working)
-	rows := []string{viewHeading("WORKERS", m.list == workersPanel, len(workers), meta)}
-	if len(workers) == 0 && room > 1 {
+	heading := viewHeading("WORKERS", m.list == workersPanel, len(workers), meta)
+	nameHeading := "  WORKER"
+	if width >= 33 {
+		nameHeading += " / TASK"
+	}
+	rows := tableHeadings(room, heading, workerColumns(width, nameHeading, "MODEL", "ACTIVITY"))
+	if len(workers) == 0 && len(rows) < room {
 		return append(rows, muted.Render("No matching workers"))
 	}
-	start, end := rowRange(len(workers), indexOfWorker(workers, m.worker), room-1)
+	start, end := rowRange(len(workers), indexOfWorker(workers, m.worker), room-len(rows))
 	for _, worker := range workers[start:end] {
 		rows = append(rows, m.workerRow(worker, width))
 	}
@@ -407,11 +486,10 @@ func (m *model) workerRows(width, room int) []string {
 func (m *model) workerRow(worker board.Worker, width int) string {
 	active := worker.ID == m.worker && m.list == workersPanel
 	activity := worker.Activity()
-	right := workerStyle(activity).Render(activity)
+	status := workerStyle(activity).Render(activity)
 	if worker.Online && m.terminalStates[worker.Block] == "blocked" {
-		right = notice.Render("Rex blocked") + " · " + right
+		status = notice.Render("Rex blocked") + " · " + status
 	}
-	right = pad(right, min(22, max(8, width/2)))
 	label := m.workerName(worker)
 	role := worker.Role
 	if width >= 46 && role != "" {
@@ -420,10 +498,15 @@ func (m *model) workerRow(worker board.Worker, width int) string {
 	if width >= 24 {
 		label += " · " + m.taskLabel(worker.Active)
 	}
+	return workerColumns(width, arrow(active)+CleanText(label), muted.Render(fitText(worker.Model, 16)), status)
+}
+
+func workerColumns(width int, worker, model, activity string) string {
+	meta := pad(activity, min(22, max(8, width/2)))
 	if width >= 61 {
-		right = muted.Render(pad(fitText(worker.Model, 16), 18)) + right
+		meta = pad(model, 18) + meta
 	}
-	return columns(arrow(active)+CleanText(label), right, width, ansi.StringWidth(right))
+	return columns(worker, meta, width, ansi.StringWidth(meta))
 }
 
 func viewHeading(label string, active bool, count int, note string) string {

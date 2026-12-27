@@ -124,6 +124,65 @@ func TestTeamColumnsUseDisplayCellsAndStayAligned(t *testing.T) {
 	}
 }
 
+func TestTeamPickerMakesRoomForFullSessionIDs(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	const uuid = "12345678-abcd-4321-8765-123456789abc"
+	const longer = "thread-12345678-abcd-4321-8765-fedcba987654"
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{
+		{ID: "ga1234567", Title: strings.Repeat("Import 📁 ", 28), MainAgent: "Antigravity", MainSession: uuid, Total: 3, Running: 1, Done: 2},
+		{ID: "gb1234567", Title: "History", MainAgent: "Codex", MainSession: longer, Total: 1, Cancelled: 1},
+	}})
+	for _, width := range []int{156, 120, 108, 124, 132, 156} {
+		m.send(tea.WindowSizeMsg{Width: width, Height: 9})
+		active := strings.Split(ansi.Strip(m.View()), "\n")
+		assertColumn(t, active[1], "SESSION", active[3], uuid)
+		m.key('h')
+		rows := strings.Split(ansi.Strip(m.View()), "\n")
+		for _, heading := range []string{"SESSION", "ID", "PROGRESS", "CREATED"} {
+			assertColumn(t, active[1], heading, rows[1], heading)
+		}
+		assertColumn(t, rows[1], "SESSION", rows[3], uuid)
+		assertColumn(t, rows[1], "ID", rows[3], "ga123456")
+		assertColumn(t, rows[1], "PROGRESS", rows[3], "2/3 done")
+		assertColumn(t, rows[1], "PROGRESS", rows[4], "Cancelled")
+		if width >= 156 {
+			assertColumn(t, rows[1], "SESSION", rows[4], longer)
+		}
+		if !strings.Contains(rows[1], "FINISHED") || !strings.Contains(rows[3], "Import") ||
+			!strings.Contains(rows[3], "…") || strings.Count(strings.Join(rows, "\n"), uuid) != 1 {
+			t.Fatalf("unexpected columns or duplicate selected ID at width %d: %q", width, rows)
+		}
+		m.key('h')
+	}
+}
+
+func TestTeamPickerNarrowSelectionKeepsTheFullSessionID(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	const first = "12345678-abcd-4321-8765-123456789abc"
+	const second = "12345678-abcd-4321-8765-fedcba987654"
+	teams := []board.Summary{
+		{ID: "first", Title: "Build", MainAgent: "Antigravity", MainSession: first, Total: 1, Running: 1},
+		{ID: "second", Title: "Test", MainAgent: "Codex", MainSession: second, Total: 1, Running: 1},
+	}
+	m.send(listMsg{generation: m.generation, teams: teams})
+	for _, width := range []int{100, 80, 56, 42} {
+		m.send(tea.WindowSizeMsg{Width: width, Height: 9})
+		for i, team := range teams {
+			if i > 0 {
+				m.key('j')
+			}
+			view := ansi.Strip(m.View())
+			if !strings.Contains(view, team.MainSession) || !strings.Contains(view, team.MainAgent) ||
+				!strings.Contains(view, "› "+team.Title) || strings.Contains(view, teams[1-i].MainSession) {
+				t.Fatalf("wrong selected session at width %d:\n%s", width, view)
+			}
+		}
+		m.key('k')
+	}
+}
+
 func TestTeamPickerNarrowSelectionIdentifiesCreator(t *testing.T) {
 	m := fixtureModel(t)
 	m.key('a')

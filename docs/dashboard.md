@@ -31,16 +31,24 @@ The top line reads **Agenta / Active teams** or **Agenta / All teams**.
 The column headings stay on the next line as you scroll and remain visible
 when there are no active teams. **Title** shows the main conversation's title.
 **Main agent** identifies the client that created the team, such as Codex or
-Antigravity. **Session** identifies that conversation.
+Antigravity. **Session** shows the main conversation ID. Its column expands
+to fit the longest ID across both views, moving **ID** and **Progress** to
+the right. If a session ID is too long for the column, select the team to
+see its full session ID below the list.
 
-Press Enter to open the team. The header shows
-the conversation title, full **Team ID**, **Main agent**, **Main session ID**,
+Press Enter to open the team. The header shows the conversation title,
+full **Team ID**, **Main agent**, **Main session ID**,
 creation time and progress. The main session ID belongs to the conversation
 that created the team. The workers can run in a different Rex session.
 
 The header also shows **Finished** for past teams and when you open a team
 from the history view. Timestamps in the team view include the date and
 seconds. Long IDs move to a separate line when needed.
+
+The task table shows the task, status, assigned worker and elapsed time.
+The worker table shows each worker and its task, model and activity.
+Column headings stay visible while you scroll. Narrow windows hide optional
+columns and show one table at a time. Press Tab to switch tables.
 
 Agenta uses the conversation ID provided by the host when available. For
 local commands it can also show a named `AGENTA_SESSION` or the originating
@@ -115,8 +123,14 @@ in the user configuration and restart the service.
 
 ## Read the numbers
 
-Only `done` counts as completed. The denominator excludes cancelled tasks
-and includes failed tasks. An entirely cancelled team shows **Cancelled**.
+**Progress** counts tasks in `done` without a hold. The denominator excludes
+cancelled tasks and includes failed tasks. For example, two completed tasks,
+one failed task and one cancelled task give **2/3 done**. An entirely
+cancelled team shows **Cancelled**. The delegating agent can cancel a task.
+Cancellation also stops unfinished children of that execution.
+**Finished** records when all tasks have reached a final state, even if
+some failed or were cancelled.
+
 Adding tasks can lower the percentage. A retry reuses the task. A write
 under review, waiting for integration or being rebased counts as unfinished
 until integration succeeds.

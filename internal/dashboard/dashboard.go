@@ -53,9 +53,10 @@ type model struct {
 	lastGood   time.Time
 	now        time.Time
 
-	teams       []board.Summary
-	pickerTeams []board.Summary
-	showHistory bool
+	teams        []board.Summary
+	pickerTeams  []board.Summary
+	pickerWidths teamWidths
+	showHistory  bool
 
 	width, height  int
 	panel, list    panel
@@ -220,6 +221,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		selected := m.selectedTeam()
 		m.teams = msg.teams
+		m.pickerWidths = measureTeams(msg.teams)
 		m.updateTeamPicker(selected)
 		m.connected()
 		return m, m.scheduleRefresh(2 * time.Second)
