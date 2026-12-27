@@ -281,3 +281,20 @@ func TestStatusEscapesTerminalControls(t *testing.T) {
 		t.Fatal(buf.String())
 	}
 }
+
+func TestStatusIdentifiesMainSession(t *testing.T) {
+	var out bytes.Buffer
+	summary := board.Summary{ID: "team-1", Title: "Build", MainAgent: "Codex", MainSession: "thread-42", Session: "session:workers", Directory: "/path/private"}
+	if err := printSummary(&out, summary); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "Codex") || !strings.Contains(got, "thread-42") || strings.Contains(got, "session:workers") || strings.Contains(got, "private") {
+		t.Fatal(got)
+	}
+	out.Reset()
+	summary.Title = ""
+	if err := printSummary(&out, summary); err != nil || strings.Count(out.String(), summary.ID) != 1 || strings.Contains(out.String(), "private") {
+		t.Fatalf("untitled team: %s, %v", out.String(), err)
+	}
+}

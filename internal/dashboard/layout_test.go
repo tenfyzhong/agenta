@@ -16,8 +16,8 @@ func TestTeamPickerTimesFollowHistoryAndResize(t *testing.T) {
 	created := time.Date(2026, 12, 27, 9, 8, 7, 0, time.Local).Unix()
 	finished := time.Date(2026, 12, 28, 10, 11, 12, 0, time.Local).Unix()
 	m.send(listMsg{generation: m.generation, teams: []board.Summary{
-		{ID: "live", Title: "Active", Total: 1, Running: 1, Created: created, Directory: "/work/one"},
-		{ID: "done", Title: strings.Repeat("导入📁", 28), Total: 1, Done: 1, Created: created, Finished: finished, Directory: "/work/two"},
+		{ID: "live", Title: "Active", MainAgent: "Codex", MainSession: "thread-A", Total: 1, Running: 1, Created: created, Directory: "/work/one"},
+		{ID: "done", Title: strings.Repeat("导入📁", 28), MainAgent: "Antigravity", MainSession: "thread-B", Total: 1, Done: 1, Created: created, Finished: finished, Directory: "/work/two"},
 		{ID: "old", Title: "Legacy", Total: 1, Cancelled: 1, Updated: finished},
 	}})
 	for _, tc := range []struct {
@@ -31,6 +31,8 @@ func TestTeamPickerTimesFollowHistoryAndResize(t *testing.T) {
 		m.send(tea.WindowSizeMsg{Width: tc.width, Height: 10})
 		rows := strings.Split(ansi.Strip(m.View()), "\n")
 		assertColumn(t, rows[2], "CREATED", rows[3], tc.created)
+		assertColumn(t, rows[2], "MAIN AGENT", rows[3], "Codex")
+		assertColumn(t, rows[2], "SESSION", rows[3], "thread-A")
 		if strings.Contains(rows[2], "FINISHED") || strings.Contains(rows[3], "—") {
 			t.Fatalf("active view shows a finish column: %q", rows)
 		}
@@ -41,9 +43,13 @@ func TestTeamPickerTimesFollowHistoryAndResize(t *testing.T) {
 		assertColumn(t, rows[2], "CREATED", rows[4], tc.created)
 		assertColumn(t, rows[2], "FINISHED", rows[3], "—")
 		assertColumn(t, rows[2], "FINISHED", rows[4], tc.finished)
-		assertColumn(t, rows[2], "DIRECTORY", rows[4], "/work/two")
-		if strings.Count(rows[5], "—") != 2 {
-			t.Fatalf("missing timestamps should both be unknown: %q", rows[5])
+		assertColumn(t, rows[2], "MAIN AGENT", rows[4], "Antigravity")
+		assertColumn(t, rows[2], "SESSION", rows[4], "thread-B")
+		if strings.Contains(m.View(), "DIRECTORY") || strings.Contains(m.View(), "/work/") {
+			t.Fatalf("team list exposed a workspace path: %q", rows)
+		}
+		if strings.Count(rows[5], "—") != 4 {
+			t.Fatalf("missing agent, session and timestamps should be unknown: %q", rows[5])
 		}
 		m.key('h')
 	}
@@ -54,8 +60,8 @@ func TestTeamColumnsUseDisplayCellsAndStayAligned(t *testing.T) {
 	m.key('a')
 	m.key('h')
 	m.send(listMsg{generation: m.generation, teams: []board.Summary{
-		{ID: "g1234", Title: "meshx", Directory: "/work/one", Total: 2, Cancelled: 2},
-		{ID: "g987654321", Title: strings.Repeat("导入📁", 28), Directory: "/work/two", Total: 17, Done: 10, Failed: 2},
+		{ID: "g1234", Title: "meshx", MainAgent: "Claude Code", MainSession: "sessionA", Total: 2, Cancelled: 2},
+		{ID: "g987654321", Title: strings.Repeat("导入📁", 28), MainAgent: "Pi", MainSession: "sessionB", Total: 17, Done: 10, Failed: 2},
 	}})
 	for _, width := range []int{156, 80, 56, 36} {
 		m.send(tea.WindowSizeMsg{Width: width, Height: 10})
@@ -77,8 +83,26 @@ func TestTeamColumnsUseDisplayCellsAndStayAligned(t *testing.T) {
 			assertColumn(t, first, "g1234", second, "g9876543")
 		}
 		if width >= 80 {
-			assertColumn(t, first, "/work/one", second, "/work/two")
+			assertColumn(t, first, "Claude Code", second, "Pi")
+			assertColumn(t, first, "sessionA", second, "sessionB")
 		}
+	}
+}
+
+func TestTeamPickerNarrowSelectionIdentifiesCreator(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	m.send(tea.WindowSizeMsg{Width: 60, Height: 10})
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{
+		{ID: "first", MainAgent: "Codex", MainSession: "a", Total: 1, Running: 1},
+		{ID: "second", MainAgent: "Pi", MainSession: "b", Total: 1, Running: 1},
+	}})
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Main agent  Codex   Session  a") {
+		t.Fatal(view)
+	}
+	m.key('j')
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Main agent  Pi   Session  b") || strings.Contains(view, "Codex") {
+		t.Fatal(view)
 	}
 }
 

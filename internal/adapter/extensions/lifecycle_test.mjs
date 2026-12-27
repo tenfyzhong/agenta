@@ -7,7 +7,7 @@ import { attach } from './files/native.mjs';
 import { openCodeLifecycle } from './files/opencode/index.mjs';
 import { deliveryID, run } from './files/process.mjs';
 
-async function commandFixture(t) {
+async function commandFixture(t, body = 'cat >/dev/null\ncat "$0.stderr" >&2\nexit 1\n') {
     const directory = await mkdtemp(join(tmpdir(), 'agenta-command-'));
     const binary = join(directory, 'agenta');
     const previous = process.env.AGENTA_BIN;
@@ -16,7 +16,7 @@ async function commandFixture(t) {
         else process.env.AGENTA_BIN = previous;
         await rm(directory, { recursive: true, force: true });
     });
-    await writeFile(binary, '#!/bin/sh\ncat >/dev/null\ncat "$0.stderr" >&2\nexit 1\n', { mode: 0o700 });
+    await writeFile(binary, '#!/bin/sh\n' + body, { mode: 0o700 });
     process.env.AGENTA_BIN = binary;
     return async (args, stderr) => {
         await writeFile(binary + '.stderr', stderr);
@@ -62,12 +62,25 @@ test('the native command keeps hook failures and unexpected diagnostics generic'
     await assert.rejects(call(['hook', 'event'], JSON.stringify(problem)), { message: 'Agenta command failed (1)' });
 });
 
+test('the native command passes root metadata only to its own child', async (t) => {
+    await commandFixture(t, [
+        'cat >/dev/null',
+        'printf \'{"agent":"%s","session":"%s","title":"%s"}\\n\' "$AGENTA_MAIN_AGENT" "$AGENTA_MAIN_SESSION" "$AGENTA_SESSION_TITLE"',
+    ].join('\n'));
+    const origin = { agent: 'pi', session: 'native-session', title: 'Review Changes' };
+    assert.deepEqual(await run(['call', 'delegate'], {}, undefined, origin), origin);
+    const legacyTitle = { ...origin, title: 'legacy\0title' };
+    assert.deepEqual(await run(['call', 'delegate'], {}, undefined, legacyTitle), { ...origin, title: '' });
+    assert.deepEqual(await run(['call', 'delegate'], {}), { agent: '', session: '', title: '' });
+});
+
 function fixture(provider, managed = true, options = {}) {
     const events = new Map();
     const reported = [];
     const sent = [];
     const names = [];
     const toolCalls = [];
+    const toolOrigins = [];
     const notices = [];
     const ctx = {
         sessionManager: { getSessionId: () => 'native-session' },
@@ -87,14 +100,35 @@ function fixture(provider, managed = true, options = {}) {
         },
         setSessionName(title) { names.push(title); },
     };
-    const run = async (args, params) => {
+    const run = async (args, params, _signal, origin) => {
         if (args[0] === 'hook') reported.push(params);
-        if (args[0] === 'call') toolCalls.push([args[1], params]);
+        if (args[0] === 'call') {
+            toolCalls.push([args[1], params]);
+            toolOrigins.push(origin);
+        }
         return { prompt: 'Validate access checks\nAgenta delivery next2. Read the task.' };
     };
     const worker = attach(api, provider, run, { polling: false, managed, ...options });
-    return { api, ctx, reported, sent, names, notices, toolCalls, worker, tool: api.tool, emit: (name, event) => events.get(name)?.(event, ctx) };
+    return { api, ctx, reported, sent, names, notices, toolCalls, toolOrigins, worker, tool: api.tool, emit: (name, event) => events.get(name)?.(event, ctx) };
 }
+
+test('Pi and OMP attach native origin metadata only to root calls', async () => {
+    for (const agent of ['pi', 'omp']) {
+        const root = fixture(agent, false);
+        root.api.getSessionName = () => 'Review Changes';
+        await root.emit('session_start', {});
+        const params = { title: 'Inspect requests', main_agent: 'spoofed', main_session: 'untrusted' };
+        await root.tool.execute('root-call', { method: 'delegate', params });
+        assert.deepEqual(root.toolCalls, [['delegate', params]]);
+        assert.deepEqual(root.toolOrigins, [{ agent, session: 'native-session', title: 'Review Changes' }]);
+
+        const worker = fixture(agent);
+        worker.api.getSessionName = root.api.getSessionName;
+        await worker.emit('session_start', {});
+        await worker.tool.execute('worker-call', { method: 'delegate', params });
+        assert.deepEqual(worker.toolOrigins, [undefined]);
+    }
+});
 
 test('Pi blocks a marked initial delivery when its active model or level changed', async () => {
     const host = fixture('pi', true, { expectedModel: 'openai/intended', expectedEffort: 'high' });

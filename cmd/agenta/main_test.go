@@ -123,6 +123,65 @@ func TestRequestOrigin(t *testing.T) {
 	}
 }
 
+func TestLocalMainSessionMetadata(t *testing.T) {
+	t.Setenv("AGENTA_WORKSPACE", t.TempDir())
+	t.Setenv("REX_BLOCK", "")
+	const codexThread = "abc12345-1234-1234-abcd-abc123456789"
+	cases := []struct {
+		name, agent, session, title, named, codexThread, token string
+		wantAgent, wantSession, wantTitle, wantRoot            string
+	}{
+		{
+			name: "native host metadata", agent: "pi", session: "pi-session", title: "Review models",
+			named: "configured", codexThread: codexThread, wantAgent: "Pi", wantSession: "pi-session",
+			wantTitle: "Review models", wantRoot: "session:configured",
+		},
+		{
+			name: "codex shell", codexThread: codexThread,
+			wantAgent: "Codex", wantSession: codexThread, wantRoot: "workspace",
+		},
+		{
+			name: "named CLI session", named: "manual-session",
+			wantSession: "manual-session", wantRoot: "session:manual-session",
+		},
+		{
+			name: "unknown host and non-session values", agent: "unknown", session: "never-played",
+			title: "Unrelated title", codexThread: "request\ninvalid", wantRoot: "workspace",
+		},
+		{
+			name: "worker capability", token: "worker-capability", agent: "omp", session: "worker-session",
+			title: "Worker task", codexThread: codexThread,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGENTA_MAIN_AGENT", tc.agent)
+			t.Setenv("AGENTA_MAIN_SESSION", tc.session)
+			t.Setenv("AGENTA_SESSION_TITLE", tc.title)
+			t.Setenv("AGENTA_SESSION", tc.named)
+			t.Setenv("CODEX_THREAD_ID", tc.codexThread)
+			t.Setenv("AGENTA_TOKEN", tc.token)
+			env, err := readOrigin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := env.request("", "call-id", "help", nil)
+			raw, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]string
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if fields["main_agent"] != tc.wantAgent || fields["main_session"] != tc.wantSession ||
+				fields["session_title"] != tc.wantTitle || req.Root != tc.wantRoot || req.Token != tc.token {
+				t.Errorf("unexpected local request: %s", raw)
+			}
+		})
+	}
+}
+
 func TestAntigravityOriginHook(t *testing.T) {
 	userDir := t.TempDir()
 	agentaDir := filepath.Join(userDir, "data")

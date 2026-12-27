@@ -333,12 +333,28 @@ func TestOverviewShowsTaskNumbersAndBlockedTerminal(t *testing.T) {
 	}
 }
 
-func TestSummaryUsesWorkspaceWhenConversationTitleIsMissing(t *testing.T) {
+func TestTeamHeaderIdentifiesMainSessionWithoutWorkspace(t *testing.T) {
 	m := fixtureModel(t)
-	m.snapshot.Team.Title = ""
+	m.send(tea.WindowSizeMsg{Width: 120, Height: 20})
+	m.snapshot.Team.Title = "Review the release"
+	m.snapshot.Team.MainAgent = "Codex"
+	m.snapshot.Team.MainSession = "12345678-abcd-4321-8765-123456789abc"
+	m.snapshot.Team.Session = "session:rex-workers"
 	m.snapshot.Team.Directory = "/src/meshx"
-	if !strings.Contains(ansi.Strip(m.View()), "Agenta / meshx") {
-		t.Fatal(m.View())
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"Review the release", "Codex", m.snapshot.Team.MainSession} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q in %s", want, view)
+		}
+	}
+	m.send(tea.WindowSizeMsg{Width: 56, Height: 16})
+	if narrow := ansi.Strip(m.View()); !strings.Contains(narrow, m.snapshot.Team.MainSession) {
+		t.Fatalf("main ID truncated in the team view: %s", narrow)
+	}
+	m.snapshot.Team.Title = ""
+	view = ansi.Strip(m.View())
+	if strings.Contains(view, "meshx") || strings.Contains(view, "session:rex-workers") || !strings.Contains(view, m.snapshot.Team.ID) {
+		t.Fatalf("missing title must fall back to team ID: %s", view)
 	}
 }
 

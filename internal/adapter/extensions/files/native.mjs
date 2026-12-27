@@ -165,7 +165,12 @@ export function attach(api, provider, invoke = run, {
                 throw new Error('Invalid Agenta method');
             }
             if (['event', 'offline', 'next'].includes(method)) throw new Error(`${method} is a reserved Agenta lifecycle method`);
-            const result = await invoke(['call', method], params, signal);
+            const origin = managed ? undefined : {
+                agent: provider,
+                session,
+                title: api.getSessionName?.() ?? context?.sessionManager?.getSessionName?.(),
+            };
+            const result = await invoke(['call', method], params, signal, origin);
             return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
         },
     });

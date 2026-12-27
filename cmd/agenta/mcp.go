@@ -125,14 +125,10 @@ func mcpRequest(ctx context.Context, access bus.Access, call mcptool.Call, recei
 			thread = id
 		}
 	}
-	req := busRequest(o.request(thread, call.RequestID, call.Method, call.Params))
+	q := o.request(thread, call.RequestID, call.Method, call.Params)
+	q.MainAgent, q.MainSession, q.SessionTitle = call.MainAgent, thread, call.SessionTitle
+	req := busRequest(ctx, q)
 	req.RequireTitle = true
-	if o.token == "" {
-		req.SessionTitle = call.SessionTitle
-		if req.SessionTitle == "" && call.Method == "delegate" {
-			req.SessionTitle = origin.Title(ctx, thread, o.directory)
-		}
-	}
 	return req, nil
 }
 
@@ -172,9 +168,16 @@ func serveMCP(ctx context.Context, listener net.Listener, b *bus.Broker, receipt
 	return err
 }
 
-func busRequest(q transport.Request) bus.Request {
-	return bus.Request{
+func busRequest(ctx context.Context, q transport.Request) bus.Request {
+	req := bus.Request{
 		Token: q.Token, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
 		Method: q.Method, RequestID: q.RequestID, Params: q.Params,
 	}
+	if q.Token == "" {
+		req.MainAgent, req.MainSession, req.SessionTitle = q.MainAgent, q.MainSession, q.SessionTitle
+		if req.SessionTitle == "" && q.Method == "delegate" && (q.MainAgent == "Codex" || strings.HasPrefix(q.Root, "thread:")) {
+			req.SessionTitle = origin.Title(ctx, q.MainSession, q.Directory)
+		}
+	}
+	return req
 }

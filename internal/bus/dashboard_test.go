@@ -3,11 +3,128 @@ package bus
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/tenfyzhong/agenta/internal/board"
 )
+
+func TestDashboardMainSessionUsesStableRootIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, root, want string
+	}{
+		{"host conversation", "thread:018f354f-6714-7450-836f-09fd8daabd82", "018f354f-6714-7450-836f-09fd8daabd82"},
+		{"named CLI session", "session:review-one", "review-one"},
+		{"Rex origin", "rex:block:source", "block:source"},
+		{"workspace only", "workspace", ""},
+		{"MCP connection", "http:transport-session-id", ""},
+		{"empty identity", "session:", ""},
+		{"control sequences", "thread:invalid\x1b[0m", ""},
+		{"oversized identity", "thread:" + strings.Repeat("x", 121), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, host, _ := setup(t)
+			root.r.Root = tc.root
+			root.call("delegate", obj{"agent": "codex", "task": "Inspect the log"})
+			root.tick()
+
+			summaries, err := root.b.ListDashboard(t.Context())
+			if err != nil || len(summaries) != 1 {
+				t.Fatalf("team list = %+v, %v", summaries, err)
+			}
+			snapshot := dashboardSnapshot(t, root.b, host.launches[0].Team)
+			for _, team := range []board.Summary{summaries[0], snapshot.Team} {
+				if team.MainSession != tc.want {
+					t.Errorf("main_session = %q, want %q", team.MainSession, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestDashboardMainIdentityOnlyRecordsRootMetadata(t *testing.T) {
+	root, host, path := setup(t)
+	root.r.Root = "workspace"
+	root.call("delegate", obj{"agent": "codex", "task": "Read old records"})
+	root.tick()
+	launch := host.launches[0]
+
+	worker := root.worker(launch)
+	worker.r.Root = "thread:wrong"
+	worker.r.MainSession = "worker-session"
+	worker.r.MainAgent = "codex"
+	worker.call("read", obj{"ref": "self"})
+	legacy := dashboardSnapshot(t, root.b, launch.Team).Team
+	if legacy.MainAgent != "" || legacy.MainSession != "" {
+		t.Fatalf("worker supplied main identity: %q, %q", legacy.MainAgent, legacy.MainSession)
+	}
+
+	root.r.MainAgent, root.r.MainSession = "claude", "native-session-id"
+	root.r.SessionTitle = "Review the dashboard"
+	root.call("read", obj{"ref": "self"})
+	root.r.MainAgent, root.r.MainSession = "codex", "unrelated"
+	root.call("read", obj{"ref": "self"})
+	if err := root.b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := Open(path, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+
+	summaries, err := restarted.ListDashboard(t.Context())
+	if err != nil || len(summaries) != 1 {
+		t.Fatalf("team list = %+v, %v", summaries, err)
+	}
+	snap := dashboardSnapshot(t, restarted, launch.Team)
+	for _, team := range []board.Summary{summaries[0], snap.Team} {
+		if team.MainAgent != "claude" || team.MainSession != "native-session-id" || team.Title != root.r.SessionTitle {
+			t.Fatalf("main identity was not preserved: %+v", team)
+		}
+		if team.Session != "session:"+launch.Team {
+			t.Fatalf("Rex navigation session = %q", team.Session)
+		}
+	}
+}
+
+func TestDashboardMainIdentityRejectsConflictingPartialUpdate(t *testing.T) {
+	root, host, _ := setup(t)
+	root.r.Root = "session:label"
+	root.r.MainAgent = "codex\x1b[0m"
+	root.r.MainSession = "native-session"
+	root.call("delegate", obj{"agent": "codex", "task": "Check the label"})
+	root.tick()
+	root.r.MainAgent, root.r.MainSession = "claude", "some-other-session"
+	root.r.SessionTitle = "Wrong conversation"
+	root.call("read", obj{"ref": "self"})
+	root.r.SessionTitle = ""
+	root.call("delegate", obj{"agent": "codex", "task": "Check again", "session_title": "Unrelated fallback"})
+	team := dashboardSnapshot(t, root.b, host.launches[0].Team).Team
+	if team.MainAgent != "" || team.MainSession != "native-session" || team.Title != "" {
+		t.Fatalf("conflicting identity caused an update: %q, %q, %q", team.MainAgent, team.MainSession, team.Title)
+	}
+}
+
+func TestDashboardNativeSessionTakesPrecedenceOverLocalFallback(t *testing.T) {
+	for _, key := range []string{"rex:block:root", "session:project"} {
+		t.Run(key, func(t *testing.T) {
+			root, host, _ := setup(t)
+			root.r.Root = key
+			root.call("read", obj{"ref": "self"})
+			root.r.MainAgent, root.r.MainSession = "Pi", "native-id"
+			root.call("delegate", obj{"agent": "codex", "task": "Investigate"})
+			root.tick()
+			root.r.MainAgent, root.r.MainSession = "", ""
+			root.call("delegate", obj{"agent": "codex", "task": "Report", "session_title": "Main conversation"})
+			got := dashboardSnapshot(t, root.b, host.launches[0].Team).Team
+			if got.MainAgent != "Pi" || got.MainSession != "native-id" || got.Title != "Main conversation" {
+				t.Fatalf("native identity lost after plain CLI call: %+v", got)
+			}
+		})
+	}
+}
 
 func TestDashboardSnapshotUsesTeamStateAndPersistsHistory(t *testing.T) {
 	root, host, path := setup(t)

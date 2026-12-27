@@ -30,6 +30,7 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 		}
 		var t struct {
 			ID, Root, OriginBlock, SessionTitle, RexSession                         string
+			MainAgent, MainSession                                                  string
 			DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 			Tasks                                                                   []struct {
 				State string
@@ -44,6 +45,7 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 		}
 		summary := board.Summary{
 			ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
+			MainAgent: t.MainAgent, MainSession: t.MainSession,
 			Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 		}
 		for _, j := range t.Tasks {
@@ -137,6 +139,7 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 func (t *team) dashboardSnapshot() board.Snapshot {
 	snapshot := board.Snapshot{Team: board.Summary{
 		ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
+		MainAgent: t.MainAgent, MainSession: t.MainSession,
 		Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 	}}
 	index := make(map[string]*task, len(t.Tasks))

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ type Call struct {
 
 	SessionID, ThreadID, RequestID string `json:"-"`
 	SessionTitle                   string `json:"-"`
+	MainAgent                      string `json:"-"`
 	Antigravity                    bool   `json:"-"`
 }
 
@@ -146,6 +148,36 @@ func (h *HTTPHandler) requestContext(parent context.Context) (context.Context, c
 	}
 }
 
+func mainAgent(antigravity, codexTurn bool, session *protocol.ServerSession) string {
+	switch {
+	case antigravity:
+		return "Antigravity"
+	case codexTurn:
+		return "Codex"
+	}
+	params := session.InitializeParams()
+	if params == nil || params.ClientInfo == nil {
+		return ""
+	}
+	// Display known host labels without exposing arbitrary client names.
+	switch strings.ToLower(strings.TrimSpace(params.ClientInfo.Name)) {
+	case "codex", "codex-cli", "codex-app", "codex-mcp-client":
+		return "Codex"
+	case "antigravity", "antigravity-cli", "agy":
+		return "Antigravity"
+	case "claude", "claude-code", "claude code":
+		return "Claude Code"
+	case "opencode", "open code":
+		return "OpenCode"
+	case "pi", "pi-coding-agent":
+		return "Pi"
+	case "omp", "oh-my-pi":
+		return "OMP"
+	default:
+		return ""
+	}
+}
+
 func (h *HTTPHandler) callTool(ctx context.Context, req *protocol.CallToolRequest, call Call) (*protocol.CallToolResult, any, error) {
 	if req.Extra == nil || req.Extra.TokenInfo == nil {
 		return nil, nil, errors.New("missing MCP authentication")
@@ -158,28 +190,32 @@ func (h *HTTPHandler) callTool(ctx context.Context, req *protocol.CallToolReques
 	defer done()
 	meta := req.Params.Meta
 	turn, _ := meta["x-codex-turn-metadata"].(map[string]any)
+	codexThread, _ := turn["thread_id"].(string)
+	codexTitle, _ := turn["thread_title"].(string)
+	codexWorkspace, _ := turn["cwd"].(string)
 	call.SessionID = req.Session.ID()
 	call.RequestID, _ = meta["callId"].(string)
 	call.Antigravity = req.Extra.Header.Get("X-Agenta-Host") == "antigravity"
+	call.MainAgent = mainAgent(call.Antigravity, codexThread != "" || codexTitle != "" || codexWorkspace != "", req.Session)
 	call.ThreadID, _ = meta["threadId"].(string)
 	if call.ThreadID == "" {
 		call.ThreadID, _ = meta["conversationId"].(string)
 	}
 	if call.ThreadID == "" {
-		call.ThreadID, _ = turn["thread_id"].(string)
+		call.ThreadID = codexThread
 	}
 	call.SessionTitle, _ = meta["threadTitle"].(string)
 	if call.SessionTitle == "" {
 		call.SessionTitle, _ = meta["conversationTitle"].(string)
 	}
 	if call.SessionTitle == "" {
-		call.SessionTitle, _ = turn["thread_title"].(string)
+		call.SessionTitle = codexTitle
 	}
 	if call.Workspace == "" {
 		call.Workspace, _ = meta["cwd"].(string)
 	}
 	if call.Workspace == "" {
-		call.Workspace, _ = turn["cwd"].(string)
+		call.Workspace = codexWorkspace
 	}
 	result, err := handler(ctx, call)
 	return nil, result, err

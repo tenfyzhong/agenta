@@ -69,7 +69,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		if tx.me.Depth != 0 || sessionTitle(p.SessionTitle) == "" {
 			return nil, errors.New("only the root may supply a single-line session_title of up to 120 characters")
 		}
-		if tx.SessionTitle == "" {
+		if tx.SessionTitle == "" && !tx.mainConflict {
 			tx.SessionTitle = sessionTitle(p.SessionTitle)
 		}
 	}

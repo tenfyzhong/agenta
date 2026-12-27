@@ -35,6 +35,9 @@ func (m *model) View() string {
 		header = append(header, status)
 	}
 	if m.team != "" && m.loaded {
+		if main := MainSessionLabel(m.snapshot.Team, width); main != "" {
+			header = append(header, strings.Split(muted.Render(main), "\n")...)
+		}
 		header = append(header, m.progress(width))
 	}
 	var footer []string
@@ -173,67 +176,107 @@ func (m *model) pickerRows(room int) []string {
 		}
 		return []string{accent.Render(title), msg}
 	}
-	table := teamTable{width: m.width, history: m.showHistory, timeFormat: "01-02 15:04"}
-	if m.width >= 110 {
-		table.timeFormat = time.DateTime
+	table := newTeamTable(m.width, m.showHistory)
+	rows := []string{accent.Render(table.row(teamCells{title, "MAIN AGENT", "SESSION", "ID", "PROGRESS", "CREATED", "FINISHED"}))}
+	var main string
+	if table.sessionWidth == 0 && room >= 3 {
+		main = MainSessionLabel(m.pickerTeams[m.picker], 0)
+		if main != "" {
+			room--
+		}
 	}
-	rows := []string{accent.Render(table.row(title, "ID", "PROGRESS", "CREATED", "FINISHED", "DIRECTORY"))}
 	start, end := rowRange(len(m.pickerTeams), m.picker, room-1)
 	for i := start; i < end; i++ {
 		team := m.pickerTeams[i]
-		_, total := team.Progress()
-		count := fmt.Sprintf("%d/%d done", team.Done, total)
-		if total == 0 && team.Cancelled > 0 {
-			count = "Cancelled"
-		} else if team.Failed > 0 {
-			count += fmt.Sprintf("  %d failed", team.Failed)
+		name := fallback(CleanText(team.Title), "—")
+		if m.width < 44 && team.Title == "" {
+			name = shortID(team.ID)
 		}
-		name := arrow(i == m.picker) + CleanText(team.DisplayTitle())
-		rows = append(rows, table.row(name, muted.Render(shortID(team.ID)), muted.Render(count),
-			formatTime(team.Created, table.timeFormat), formatTime(team.Finished, table.timeFormat),
-			muted.Render(CleanText(team.Directory))))
+		rows = append(rows, table.row(teamCells{
+			name:     arrow(i == m.picker) + name,
+			agent:    fallback(CleanText(team.MainAgent), "—"),
+			session:  muted.Render(fallback(CleanText(team.MainSession), "—")),
+			id:       muted.Render(shortID(team.ID)),
+			progress: muted.Render(table.progress(team)),
+			created:  formatTime(team.Created, table.timeFormat),
+			finished: formatTime(team.Finished, table.timeFormat),
+		}))
+	}
+	if main != "" {
+		rows = append(rows, muted.Render(main))
 	}
 	return rows
 }
 
-type teamTable struct {
-	width      int
-	history    bool
-	timeFormat string
+type teamCells struct {
+	name, agent, session, id, progress, created, finished string
 }
 
-// Reserve whole timestamp columns before giving the remaining cells to paths.
-// The numeric time layouts use one terminal cell per byte.
-func (t teamTable) row(name, id, progress, created, finished, directory string) string {
+type teamTable struct {
+	width, sessionWidth, progressWidth int
+	history                            bool
+	timeFormat, gap                    string
+}
+
+func newTeamTable(width int, history bool) teamTable {
+	t := teamTable{width: width, history: history, progressWidth: 22, timeFormat: "01-02 15:04", gap: " "}
+	switch {
+	case width >= 124:
+		t.sessionWidth, t.gap, t.timeFormat = 16, "  ", time.DateTime
+	case width >= 106:
+		t.sessionWidth, t.gap = 12, "  "
+	case width >= 96:
+		t.sessionWidth = 10
+	case width >= 80:
+		t.sessionWidth, t.progressWidth = 8, 12
+	}
+	return t
+}
+
+func (t teamTable) progress(team board.Summary) string {
+	_, total := team.Progress()
+	if total == 0 && team.Cancelled > 0 {
+		return "Cancelled"
+	}
+	if team.Failed == 0 {
+		return fmt.Sprintf("%d/%d done", team.Done, total)
+	}
+	if t.progressWidth < 22 {
+		return fmt.Sprintf("%d/%d %d fail", team.Done, total, team.Failed)
+	}
+	return fmt.Sprintf("%d/%d done  %d failed", team.Done, total, team.Failed)
+}
+
+// Reserve fixed columns for the creator and progress before allocating space
+// to the title. Timestamps are either visible in full or omitted.
+func (t teamTable) row(r teamCells) string {
 	if t.width < 26 {
-		return name
+		return r.name
 	}
 	if t.width < 44 {
-		return pad(name, t.width/2) + "  " + progress
+		return pad(r.name, t.width/2) + "  " + r.progress
 	}
-	gap := " "
-	if t.width >= 84 {
-		gap = "  "
+	const idWidth, agentWidth, minName = 8, 11, 12
+	nameWidth := t.width
+	var fields string
+	add := func(value string, width int) {
+		fields += t.gap + pad(value, width)
+		nameWidth -= len(t.gap) + width
 	}
-	const idWidth, progressWidth, minName = 8, 22, 12
-	nameWidth := t.width - idWidth - progressWidth - 2*len(gap)
-	fields := pad(id, idWidth) + gap + pad(progress, progressWidth)
+	if t.sessionWidth > 0 {
+		add(r.agent, agentWidth)
+		add(r.session, t.sessionWidth)
+	}
+	add(r.id, idWidth)
+	add(r.progress, t.progressWidth)
 	timeWidth := len(t.timeFormat)
-	addTime := func(value string) {
-		if nameWidth >= minName+len(gap)+timeWidth {
-			fields += gap + pad(value, timeWidth)
-			nameWidth -= len(gap) + timeWidth
-		}
+	if nameWidth >= minName+len(t.gap)+timeWidth {
+		add(r.created, timeWidth)
 	}
-	addTime(created)
-	if t.history {
-		addTime(finished)
+	if t.history && nameWidth >= minName+len(t.gap)+timeWidth {
+		add(r.finished, timeWidth)
 	}
-	if t.width >= 78 {
-		nameWidth = min(54, t.width/3+2, nameWidth-len(gap)-9)
-		fields += gap + directory
-	}
-	return pad(name, nameWidth) + gap + fields
+	return pad(r.name, nameWidth) + fields
 }
 
 func (m *model) overview(width, room int) []string {

@@ -449,6 +449,9 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool)
 		t.Fatalf("unexpected result %+v%s", result, rexIntegrationLogs(errorLogs...))
 	}
 	status := dashboardFixtureStatus(t, ctx, binary, workspace, env, self.Team)
+	if status.Team.Title != "Fixture Parent" || status.Team.MainSession != "fixture-root" {
+		t.Fatalf("dashboard lost the creating session: %+v", status.Team)
+	}
 	if status.Team.ID != self.Team || status.Team.Total != 1 || status.Team.Done != 1 ||
 		len(status.Tasks) != 1 || status.Tasks[0].ID != assignment.Task ||
 		status.Tasks[0].State != "done" || status.Tasks[0].Worker != assignment.Agent {

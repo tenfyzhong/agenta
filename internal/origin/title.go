@@ -20,11 +20,16 @@ var nativeID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}
 
 const titleLookupTimeout = 150 * time.Millisecond
 
+// IsNativeID reports whether id has the UUID form of a native host thread ID.
+func IsNativeID(id string) bool {
+	return nativeID.MatchString(id)
+}
+
 // Title returns the saved name of a host thread in the supplied workspace.
 // Missing names, inaccessible storage, and conflicting names are treated as
 // absent. No conversation content or generated preview is used.
 func Title(ctx context.Context, threadID, workspace string) string {
-	if !nativeID.MatchString(threadID) || !filepath.IsAbs(workspace) {
+	if !IsNativeID(threadID) || !filepath.IsAbs(workspace) {
 		return ""
 	}
 	workspace, err := filepath.EvalSymlinks(workspace)

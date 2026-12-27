@@ -369,7 +369,7 @@ func serve(ctx context.Context, home, socket string) error {
 		if ownerMethod(q.Method) {
 			return handleMCPControl(ctx, engine, endpoint, q)
 		}
-		return engine.Handle(ctx, busRequest(q))
+		return engine.Handle(ctx, busRequest(ctx, q))
 	})
 	cancel()
 	<-stopped

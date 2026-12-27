@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/tenfyzhong/agenta/internal/board"
 )
 
 // CleanText makes external text safe to display on a single terminal line.
@@ -58,6 +59,21 @@ func unixTime(seconds int64) time.Time {
 
 func fullTime(seconds int64) string {
 	return formatTime(seconds, time.DateTime)
+}
+
+// MainSessionLabel identifies the originating conversation, independently of
+// the Rex session where the workers run. A zero width requests a single line.
+func MainSessionLabel(team board.Summary, width int) string {
+	if team.MainAgent == "" && team.MainSession == "" {
+		return ""
+	}
+	agent := "Main agent  " + fallback(CleanText(team.MainAgent), "—")
+	session := "Session  " + fallback(CleanText(team.MainSession), "—")
+	line := agent + "   " + session
+	if width > 0 && ansi.StringWidth(line) > width {
+		return agent + "\n" + ansi.Wrap(session, width, "")
+	}
+	return line
 }
 
 func formatTime(seconds int64, layout string) string {

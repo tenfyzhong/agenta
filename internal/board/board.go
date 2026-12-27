@@ -1,8 +1,6 @@
 // Package board defines the local, read-only progress protocol.
 package board
 
-import "path/filepath"
-
 type Snapshot struct {
 	Team    Summary  `json:"team"`
 	Tasks   []Task   `json:"tasks"`
@@ -12,22 +10,24 @@ type Snapshot struct {
 
 // Times in the protocol are Unix seconds. Zero means unknown.
 type Summary struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Directory string `json:"directory"`
-	Session   string `json:"session"`
-	Origin    string `json:"origin"`
-	Version   int64  `json:"version"`
-	Created   int64  `json:"created"`
-	Updated   int64  `json:"updated"`
-	Finished  int64  `json:"finished"`
-	Total     int    `json:"total"`
-	Done      int    `json:"done"`
-	Running   int    `json:"running"`
-	Blocked   int    `json:"blocked"`
-	Waiting   int    `json:"waiting"`
-	Cancelled int    `json:"cancelled"`
-	Failed    int    `json:"failed"`
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	MainAgent   string `json:"main_agent"`
+	MainSession string `json:"main_session"`
+	Directory   string `json:"directory"`
+	Session     string `json:"session"`
+	Origin      string `json:"origin"`
+	Version     int64  `json:"version"`
+	Created     int64  `json:"created"`
+	Updated     int64  `json:"updated"`
+	Finished    int64  `json:"finished"`
+	Total       int    `json:"total"`
+	Done        int    `json:"done"`
+	Running     int    `json:"running"`
+	Blocked     int    `json:"blocked"`
+	Waiting     int    `json:"waiting"`
+	Cancelled   int    `json:"cancelled"`
+	Failed      int    `json:"failed"`
 }
 
 type Task struct {
@@ -97,9 +97,6 @@ func (s Summary) Active() bool {
 func (s Summary) DisplayTitle() string {
 	if s.Title != "" {
 		return s.Title
-	}
-	if s.Directory != "" {
-		return filepath.Base(s.Directory)
 	}
 	return s.ID
 }

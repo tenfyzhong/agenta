@@ -29,7 +29,12 @@ func (token bearerTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 func connect(t *testing.T, ctx context.Context, endpoint, token string) *protocol.ClientSession {
 	t.Helper()
-	client := protocol.NewClient(&protocol.Implementation{Name: "agenta-test", Version: "test"}, nil)
+	return connectAs(t, ctx, endpoint, token, "agenta-test")
+}
+
+func connectAs(t *testing.T, ctx context.Context, endpoint, token, clientName string) *protocol.ClientSession {
+	t.Helper()
+	client := protocol.NewClient(&protocol.Implementation{Name: clientName, Version: "test"}, nil)
 	session, err := client.Connect(ctx, &protocol.StreamableClientTransport{
 		Endpoint:   endpoint,
 		HTTPClient: &http.Client{Transport: bearerTransport(token)},
@@ -219,6 +224,60 @@ func TestStreamableHTTPTool(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertJSON(t, string(structured), want)
+		})
+	}
+}
+
+func TestMainAgentFromMCPHost(t *testing.T) {
+	handler := NewHandler(func(_ context.Context, token string) Handler {
+		if token != validToken {
+			return nil
+		}
+		return func(_ context.Context, call Call) (any, error) {
+			return map[string]string{"agent": call.MainAgent}, nil
+		}
+	})
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	t.Cleanup(handler.Close)
+
+	codexMeta := protocol.Meta{"x-codex-turn-metadata": map[string]any{"thread_id": "codex-thread"}}
+	for _, tc := range []struct {
+		name, client, host, want string
+		meta                     protocol.Meta
+	}{
+		{name: "Antigravity header takes priority", client: "codex", host: "antigravity", meta: codexMeta, want: "Antigravity"},
+		{name: "Codex turn takes priority", client: "claude-code", meta: codexMeta, want: "Codex"},
+		{name: "Codex client", client: "codex-cli", want: "Codex"},
+		{name: "Antigravity client", client: "Antigravity", want: "Antigravity"},
+		{name: "Claude Code client", client: "Claude Code", want: "Claude Code"},
+		{name: "OpenCode client", client: "opencode", want: "OpenCode"},
+		{name: "Pi client", client: "pi-coding-agent", want: "Pi"},
+		{name: "OMP client", client: "oh-my-pi", want: "OMP"},
+		{name: "unknown client", client: "codex-wrapper", meta: protocol.Meta{"threadId": "unrelated-thread"}},
+		{name: "invalid turn metadata", client: "unrelated", meta: protocol.Meta{"x-codex-turn-metadata": map[string]any{"thread_id": 42}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			session := connectAs(t, ctx, server.URL+"/mcp", validToken, tc.client)
+			result, err := session.CallTool(context.WithValue(ctx, testHostHeader{}, tc.host), &protocol.CallToolParams{
+				Name:      "agenta",
+				Meta:      tc.meta,
+				Arguments: json.RawMessage(`{"method":"read","params":{"ref":"team","main_agent":"forged"}}`),
+			})
+			if err != nil || result.IsError {
+				t.Fatalf("call failed: %+v, %v", result, err)
+			}
+			if len(result.Content) != 1 {
+				t.Fatalf("content = %+v, want one result", result.Content)
+			}
+			got, ok := result.Content[0].(*protocol.TextContent)
+			if !ok {
+				t.Fatalf("content type = %T, want TextContent", result.Content[0])
+			}
+			want, _ := json.Marshal(map[string]string{"agent": tc.want})
+			assertJSON(t, got.Text, string(want))
 		})
 	}
 }

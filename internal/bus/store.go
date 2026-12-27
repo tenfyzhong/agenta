@@ -16,8 +16,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/workspace"
 	_ "modernc.org/sqlite"
@@ -27,6 +30,7 @@ type object = map[string]any
 
 type Request struct {
 	Token, Root, Directory, Anchor, Method, RequestID string
+	MainAgent, MainSession                            string
 	SessionTitle                                      string
 	RequireTitle                                      bool
 	Params                                            json.RawMessage
@@ -65,6 +69,7 @@ type Broker struct {
 type team struct {
 	ID, Root, Anchor, OriginBlock string
 	SessionTitle, RexSession      string
+	MainAgent, MainSession        string
 	Members                       []*member
 	Tasks                         []*task
 	Plans                         map[string]string       `json:",omitempty"` // Reference to Markdown digest.
@@ -115,6 +120,7 @@ type transaction struct {
 	home         string
 	plan         *pendingPlan
 	requireTitle bool
+	mainConflict bool
 	previousTeam []byte
 }
 
@@ -229,8 +235,9 @@ func (tx *transaction) identify(r Request) error {
 	err := tx.db.QueryRow("SELECT team,actor FROM identities WHERE key=?", key).Scan(&teamID, &actor)
 	if errors.Is(err, sql.ErrNoRows) && r.Token == "" {
 		tx.me = &member{ID: id("a"), Online: true, Dir: r.Directory}
-		tx.team = &team{ID: id("g"), Root: r.Directory, Anchor: r.Anchor, OriginBlock: r.Anchor, Members: []*member{tx.me}, SessionTitle: sessionTitle(r.SessionTitle)}
+		tx.team = &team{ID: id("g"), Root: r.Directory, Anchor: r.Anchor, OriginBlock: r.Anchor, Members: []*member{tx.me}}
 		tx.dirty = true
+		tx.rememberMainIdentity(r)
 		_, err = tx.db.Exec("INSERT INTO identities VALUES(?,?,?)", key, tx.ID, tx.me.ID)
 		return err
 	}
@@ -247,12 +254,66 @@ func (tx *transaction) identify(r Request) error {
 	if tx.me == nil {
 		return errors.New("unknown member")
 	}
-	if r.Token == "" && tx.SessionTitle == "" {
-		tx.SessionTitle = sessionTitle(r.SessionTitle)
-		tx.dirty = tx.SessionTitle != ""
+	if r.Token == "" {
+		tx.rememberMainIdentity(r)
 	}
 	return nil
 }
+
+// rememberMainIdentity is called only for the authenticated root. Requests
+// from managed workers cannot alter the metadata of the team they join.
+func (tx *transaction) rememberMainIdentity(r Request) {
+	agent := mainIdentityLabel(r.MainAgent)
+	session := mainIdentityLabel(r.MainSession)
+	kind, value, _ := strings.Cut(r.Root, ":")
+	var fallback string
+	switch kind {
+	case "thread":
+		if session == "" {
+			session = mainIdentityLabel(value)
+		}
+	case "session", "rex":
+		// A shell call can arrive before the native extension in the same pane.
+		// Prefer the native ID whenever it becomes available.
+		fallback = mainIdentityLabel(value)
+		if session == fallback {
+			session = ""
+		}
+	}
+	// Preserve the original agent/session pair and fill missing metadata on
+	// subsequent calls only if the values we do know agree.
+	if agent != "" && tx.MainAgent != "" && tx.MainAgent != agent ||
+		session != "" && tx.MainSession != "" && tx.MainSession != fallback && tx.MainSession != session {
+		tx.mainConflict = true
+		return
+	}
+	if title := sessionTitle(r.SessionTitle); tx.SessionTitle == "" && title != "" {
+		tx.SessionTitle = title
+		tx.dirty = true
+	}
+	if tx.MainAgent == "" && agent != "" {
+		tx.MainAgent = agent
+		tx.dirty = true
+	}
+	if session == "" && tx.MainSession == "" {
+		session = fallback
+	}
+	if session != "" && session != tx.MainSession {
+		tx.MainSession = session
+		tx.dirty = true
+	}
+}
+
+func mainIdentityLabel(value string) string {
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > 120 ||
+		strings.ContainsFunc(value, func(r rune) bool {
+			return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029'
+		}) {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
 func (tx *transaction) commit(b *Broker) error {
 	if tx.dirty {
 		if err := tx.recordDashboardChanges(); err != nil {
