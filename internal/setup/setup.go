@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -95,11 +96,17 @@ func patch(name string, data []byte, c Credential) ([]byte, string, error) {
 	return patchJSON(name, data, c)
 }
 
+// Clients returns the canonical client names in setup order.
+func Clients() []string {
+	return []string{"codex", "claude", "agy", "opencode", "pi", "omp"}
+}
+
 func selectClients(names []string) ([]target, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || !filepath.IsAbs(home) {
 		return nil, errors.New("HOME must be an absolute path")
 	}
+	clients := Clients()
 	selected := map[string]bool{}
 	all := len(names) == 1 && names[0] == "all"
 	if !all {
@@ -109,8 +116,8 @@ func selectClients(names []string) ([]target, error) {
 				name = "claude"
 			case "antigravity":
 				name = "agy"
-			case "codex", "claude", "agy", "opencode", "pi", "omp":
-			default:
+			}
+			if !slices.Contains(clients, name) {
 				return nil, fmt.Errorf("unknown MCP client %q", name)
 			}
 			selected[name] = true
@@ -118,7 +125,7 @@ func selectClients(names []string) ([]target, error) {
 	}
 	var files []target
 	seen := map[string]string{}
-	for _, name := range []string{"codex", "claude", "agy", "opencode", "pi", "omp"} {
+	for _, name := range clients {
 		if len(names) > 0 && !all && !selected[name] {
 			continue
 		}

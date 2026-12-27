@@ -3,7 +3,8 @@
 ## Build from source
 
 Use Git, Go 1.25 or later and Make on macOS or Linux. Install Node.js 24,
-Ruby, tar and gzip for the full test suite.
+Ruby, tar, gzip, Bash, Zsh and Fish for the full test suite. The completion
+tests skip shells that are absent from `PATH`.
 
 ```sh
 git clone https://github.com/tenfyzhong/agenta.git

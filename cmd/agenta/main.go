@@ -28,6 +28,8 @@ var version = "dev"
 const usage = `Usage: agenta <command>
 
   agenta call <method> [JSON]  Call a bus method. Omit JSON to read piped input.
+  ` + completionUsage + `
+                               Print a shell completion script.
   agenta dashboard [--team ID | --all]
                                Watch an active team. Use --all to include team history.
   agenta status [--team ID | --all] [--json]
@@ -69,6 +71,15 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 	case "version", "-v", "--version":
 		_, err := fmt.Fprintln(stdout, version)
 		return err
+	case "completion":
+		return writeCompletion(args[1:], stdout)
+	case "__complete":
+		for _, word := range completionWords(args[1:]) {
+			if _, err := fmt.Fprintln(stdout, word); err != nil {
+				return err
+			}
+		}
+		return nil
 	case "paths":
 		if len(args) != 1 {
 			return errors.New("usage: agenta paths")

@@ -1,0 +1,13 @@
+#compdef agenta
+
+_agenta() {
+    local -a candidates
+    candidates=("${(@f)$(command agenta __complete "${(@)words[2,CURRENT-1]}")}")
+    [[ -n $candidates[1] ]] && compadd -- "${candidates[@]}"
+}
+
+if [[ $funcstack[1] == _agenta ]]; then
+    _agenta
+else
+    compdef _agenta agenta
+fi
