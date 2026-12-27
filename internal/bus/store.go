@@ -19,9 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
+	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/workspace"
 	_ "modernc.org/sqlite"
 )
@@ -55,6 +54,7 @@ type Host interface {
 }
 
 type Broker struct {
+	origins  origin.Resolver
 	db       *sql.DB
 	home     string
 	host     Host
@@ -130,7 +130,8 @@ func id(prefix string) string {
 	rand.Read(buf[:])
 	return prefix + hex.EncodeToString(buf[:])
 }
-func hash(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+func hash(s string) string                  { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+func rootKey(root, directory string) string { return "root:" + hash(root+"\x00"+directory) }
 
 func Open(path string, host Host) (*Broker, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
@@ -229,7 +230,7 @@ func (tx *transaction) identify(r Request) error {
 	if r.Token != "" {
 		key = workerKey(r.Token)
 	} else if r.Root != "" && r.Directory != "" {
-		key = "root:" + hash(r.Root+"\x00"+r.Directory)
+		key = rootKey(r.Root, r.Directory)
 	} else {
 		return errors.New("missing session identity")
 	}
@@ -306,13 +307,7 @@ func (tx *transaction) rememberMainIdentity(r Request) {
 }
 
 func mainIdentityLabel(value string) string {
-	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > 120 ||
-		strings.ContainsFunc(value, func(r rune) bool {
-			return unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029'
-		}) {
-		return ""
-	}
-	return strings.TrimSpace(value)
+	return origin.DisplayText(value)
 }
 
 func (tx *transaction) commit(b *Broker) error {

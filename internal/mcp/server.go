@@ -15,6 +15,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
 // Handler receives a method call from an authenticated session. Thread and
@@ -28,6 +29,7 @@ type Call struct {
 	Workspace string          `json:"workspace,omitempty"`
 
 	SessionID, ThreadID, RequestID string `json:"-"`
+	NativeSession                  string `json:"-"` // Additional display metadata, independent of thread routing.
 	SessionTitle                   string `json:"-"`
 	MainAgent                      string `json:"-"`
 	Antigravity                    bool   `json:"-"`
@@ -203,6 +205,10 @@ func (h *HTTPHandler) callTool(ctx context.Context, req *protocol.CallToolReques
 	}
 	if call.ThreadID == "" {
 		call.ThreadID = codexThread
+	}
+	if id, _ := meta["ai.opencode/sessionID"].(string); call.ThreadID == "" && origin.ValidOpenCodeID(id) &&
+		(call.MainAgent == "" || call.MainAgent == "OpenCode") {
+		call.MainAgent, call.NativeSession = "OpenCode", id
 	}
 	call.SessionTitle, _ = meta["threadTitle"].(string)
 	if call.SessionTitle == "" {

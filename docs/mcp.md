@@ -41,7 +41,6 @@ Run setup from any directory. Each configured entry works across workspaces.
 | `agenta mcp setup all` | Configure all six, even if their config files do not exist yet. |
 
 Setup replaces the `agenta` server entry in each selected client's settings.
-For Antigravity it also installs a [conversation hook](#antigravity-conversation-titles).
 Other servers, hooks and unrelated settings are preserved. Setup checks the files
 before issuing credentials, refuses symlinks and malformed documents, and
 replaces each changed file atomically with owner-only permissions. Close
@@ -76,24 +75,15 @@ to disconnect it. Any copies of its token remain valid.
 
 ## Antigravity conversation titles
 
-After updating Agenta and restarting its service, run `agenta mcp setup agy`,
-then reload Antigravity App or restart it. Approve the `agenta-origin` hook
-if prompted. Setup adds the `X-Agenta-Host` header to the Agenta MCP entry
-and adds the `agenta-origin` group with a `PreToolUse` hook to
-`~/.gemini/config/hooks.json`.
+`agenta mcp setup` only configures MCP. The [dashboard](dashboard.md#native-conversations)
+can find the parent conversation from a saved delegation result. No setup
+change is needed for clients that already use the local MCP endpoint.
 
-For an Agenta call in the active project, the hook gives the local service the
-conversation UUID and a digest of the exact workspace, method and arguments.
-The service matches the call once within 20 seconds and looks up the saved
-title by UUID and workspace in the desktop conversation database. Retries
-with the same MCP session ID, call ID and arguments use the original
-conversation within that interval. Ambiguous matches are rejected. Unrelated
-calls are skipped. The association is held in memory, and the title lookup
-uses metadata only. It does not open the transcript.
-
-To turn off this association, remove only the `agenta-origin` group and
-remove `X-Agenta-Host` from the Agenta MCP entry's headers, then reload the app.
-This keeps the MCP connection and any separate worker lifecycle hooks.
+`agenta mcp setup agy` configures the MCP endpoint and includes
+`X-Agenta-Host` to identify Antigravity. Earlier versions also installed
+an `agenta-origin` group in `~/.gemini/config/hooks.json`. You can remove
+that group and reload Antigravity. Keep the MCP entry and any separate worker
+lifecycle hook groups.
 
 ## Workspace and conversation
 
@@ -108,10 +98,14 @@ Agenta has neither path, it asks for one. Managed workers use their assigned
 identity and directory.
 
 Each team is scoped to the resolved workspace and the host conversation ID
-when available. For clients without conversation IDs, set `AGENTA_SESSION`
+when provided for routing. For clients without routing IDs, set `AGENTA_SESSION`
 when running setup to resume a named conversation across connections.
 Otherwise Agenta uses the MCP session ID, and idle MCP sessions expire after
 one hour.
+
+Host titles and native conversation IDs found later in local storage only
+update the dashboard and status views. They cannot reassign a team or
+change its Rex session name.
 
 On the first delegation, the root agent should set `params.team_title` to a
 short public summary of the team's goal. Use the language of the conversation

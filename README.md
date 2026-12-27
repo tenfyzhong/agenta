@@ -67,9 +67,7 @@ selection.
 ## Quick start
 
 Open Rex and reload the MCP servers in your app. Check that the `agenta`
-tool is available. After upgrading, rerun `agenta mcp setup agy` to enable
-automatic conversation titles in Antigravity App. Reload the app and approve
-the `agenta-origin` hook if prompted. See the [MCP guide](docs/mcp.md#antigravity-conversation-titles).
+tool is available. For Antigravity setup, see the [MCP guide](docs/mcp.md#one-command-setup).
 
 Try a read-only task in chat. Replace Codex with the CLI you configured.
 

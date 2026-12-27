@@ -67,7 +67,7 @@ func TestTitleUsesExactAntigravityConversationAndWorkspace(t *testing.T) {
 		{"invalid ID", "../" + antigravityID, workspace, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Title(t.Context(), tc.id, tc.workspace); got != tc.want {
+			if got := Title(t.Context(), "", tc.id, tc.workspace); got != tc.want {
 				t.Fatalf("Title() = %q, want %q", got, tc.want)
 			}
 		})
@@ -88,13 +88,13 @@ func TestTitleReadsOnlyTheCodexThreadName(t *testing.T) {
 	insert(t, db, "PRAGMA journal_mode=WAL")
 	insert(t, db, "INSERT INTO threads VALUES(?, ?, ?, ?, ?)", codexID, workspace, "Fix directory indexes", "Generated summary", "Private prompt")
 	insert(t, db, "INSERT INTO threads VALUES(?, ?, NULL, ?, ?)", unnamedID, workspace, "Generated summary", "Private prompt")
-	if got := Title(t.Context(), codexID, workspace); got != "Fix directory indexes" {
+	if got := Title(t.Context(), "", codexID, workspace); got != "Fix directory indexes" {
 		t.Fatalf("Codex title = %q", got)
 	}
-	if got := Title(t.Context(), codexID, testHome); got != "" {
+	if got := Title(t.Context(), "", codexID, testHome); got != "" {
 		t.Fatalf("matched a Codex title in the wrong workspace: %q", got)
 	}
-	if got := Title(t.Context(), unnamedID, workspace); got != "" {
+	if got := Title(t.Context(), "", unnamedID, workspace); got != "" {
 		t.Fatalf("read an informal Codex title: %q", got)
 	}
 }
@@ -111,11 +111,11 @@ func TestTitleRejectsConflictingHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	insert(t, cli, "INSERT INTO conversation_summaries VALUES(?, ?, ?)", antigravityID, "CLI title", workspaces)
-	if got := Title(t.Context(), antigravityID, workspace); got != "CLI title" {
+	if got := Title(t.Context(), "", antigravityID, workspace); got != "CLI title" {
 		t.Fatalf("Antigravity CLI title = %q", got)
 	}
 	insert(t, app, "INSERT INTO conversation_summaries VALUES(?, ?, ?)", antigravityID, "Desktop title", workspaces)
-	if got := Title(t.Context(), antigravityID, workspace); got != "" {
+	if got := Title(t.Context(), "", antigravityID, workspace); got != "" {
 		t.Fatalf("matched ambiguous conversation title: %q", got)
 	}
 }
@@ -124,7 +124,7 @@ func TestTitleDoesNotCreateMissingHostDatabases(t *testing.T) {
 	testHome, workspace := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", testHome)
 	t.Setenv("CODEX_HOME", "")
-	if got := Title(t.Context(), antigravityID, workspace); got != "" {
+	if got := Title(t.Context(), "", antigravityID, workspace); got != "" {
 		t.Fatalf("title from missing storage = %q", got)
 	}
 	entries, err := os.ReadDir(testHome)

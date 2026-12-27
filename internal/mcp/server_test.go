@@ -140,6 +140,12 @@ func TestStreamableHTTPTool(t *testing.T) {
 			want: `["","","help",{}]`,
 		},
 		{
+			name: "OpenCode metadata leaves routing unchanged",
+			meta: protocol.Meta{"ai.opencode/sessionID": "ses_123abc"},
+			args: `{"method":"read","params":{"ref":"team"}}`,
+			want: `["","","read",{"ref":"team"}]`,
+		},
+		{
 			name: "read nested thread metadata",
 			meta: protocol.Meta{
 				"x-codex-turn-metadata": map[string]any{"thread_id": "nested-thread", "thread_title": "Saved Codex title"},
@@ -234,7 +240,7 @@ func TestMainAgentFromMCPHost(t *testing.T) {
 			return nil
 		}
 		return func(_ context.Context, call Call) (any, error) {
-			return map[string]string{"agent": call.MainAgent}, nil
+			return map[string]string{"agent": call.MainAgent, "native": call.NativeSession}, nil
 		}
 	})
 	server := httptest.NewServer(handler)
@@ -243,8 +249,8 @@ func TestMainAgentFromMCPHost(t *testing.T) {
 
 	codexMeta := protocol.Meta{"x-codex-turn-metadata": map[string]any{"thread_id": "codex-thread"}}
 	for _, tc := range []struct {
-		name, client, host, want string
-		meta                     protocol.Meta
+		name, client, host, want, native string
+		meta                             protocol.Meta
 	}{
 		{name: "Antigravity header takes priority", client: "codex", host: "antigravity", meta: codexMeta, want: "Antigravity"},
 		{name: "Codex turn takes priority", client: "claude-code", meta: codexMeta, want: "Codex"},
@@ -252,6 +258,8 @@ func TestMainAgentFromMCPHost(t *testing.T) {
 		{name: "Antigravity client", client: "Antigravity", want: "Antigravity"},
 		{name: "Claude Code client", client: "Claude Code", want: "Claude Code"},
 		{name: "OpenCode client", client: "opencode", want: "OpenCode"},
+		{name: "OpenCode client metadata", client: "generic", meta: protocol.Meta{"ai.opencode/sessionID": "ses_123abc"}, want: "OpenCode", native: "ses_123abc"},
+		{name: "unrelated metadata", client: "generic", meta: protocol.Meta{"ai.opencode/sessionID": "../other"}},
 		{name: "Pi client", client: "pi-coding-agent", want: "Pi"},
 		{name: "OMP client", client: "oh-my-pi", want: "OMP"},
 		{name: "unknown client", client: "codex-wrapper", meta: protocol.Meta{"threadId": "unrelated-thread"}},
@@ -276,7 +284,7 @@ func TestMainAgentFromMCPHost(t *testing.T) {
 			if !ok {
 				t.Fatalf("content type = %T, want TextContent", result.Content[0])
 			}
-			want, _ := json.Marshal(map[string]string{"agent": tc.want})
+			want, _ := json.Marshal(map[string]string{"agent": tc.want, "native": tc.native})
 			assertJSON(t, got.Text, string(want))
 		})
 	}

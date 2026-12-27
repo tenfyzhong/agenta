@@ -47,7 +47,7 @@ see its full session ID below the list.
 
 Press Enter to open the team. The header shows the team title,
 full **Team ID**, **Main agent**, **Main session ID**,
-creation time and progress. **Main session title** shows the original
+creation time and progress. **Main session title** shows the saved
 conversation title when it differs. The main session ID belongs to the
 conversation that created the team. The workers can run in a different Rex session.
 
@@ -60,11 +60,7 @@ The worker table shows each worker and its task, model and activity.
 Column headings stay visible while you scroll. Narrow windows hide optional
 columns and show one table at a time. Press Tab to switch tables.
 
-Agenta uses the conversation ID provided by the host when available. For
-local commands it can also show a named `AGENTA_SESSION` or the originating
-Rex block. If a host does not supply a title, the main agent can pass
-`params.session_title` when delegating. Older teams can lack these fields.
-Missing values appear as `—`. The team ID still identifies the record.
+See [Native conversations](#native-conversations) for ID and title lookup.
 
 The team list shows **Created** in local time, starting when the team's first
 task was created. Press `h` to also see **Finished**, when all tasks finished,
@@ -85,6 +81,37 @@ includes `team_title` for the team (or the first task's public title),
 and `title`, `main_agent` and `main_session` for the main conversation.
 The `session` field is the workers' Rex session, used for navigation. The
 workspace directory remains available as `directory` in JSON.
+
+## Native conversations
+
+Agenta uses the parent client's MCP metadata first. If a conversation ID
+is available, it can retrieve the saved title directly. OpenCode supplies
+`ai.opencode/sessionID`. Native Pi and OMP extensions can also supply the
+name and ID directly.
+
+| Client | Local source for the native ID and title |
+| --- | --- |
+| Codex App and CLI | Codex thread ID, saved `name` in `state_5.sqlite` and rollout records |
+| Antigravity App and CLI | Conversation directory, `transcript_full.jsonl` and `conversation_summaries.db` |
+| Pi | Session header and `session_info` entries in the session log |
+| OMP | Session header, saved title and `title_change` entries in the session log |
+| OpenCode v2 | Session and tool records in `opencode.db` |
+| Claude Code | Project session logs, custom titles and AI-generated titles |
+
+When the ID is missing, the local service can read structured tool results
+in the client's saved sessions. It looks for a successful Agenta delegation
+matching the first root task ID, queue ID and workspace. A directory or
+timestamp alone cannot identify a conversation. An ambiguous result leaves
+the native ID unknown. The dashboard can still show a named `AGENTA_SESSION`
+or originating Rex block as a fallback.
+
+Lookup runs on dashboard and status reads. Results are cached in memory
+and refreshed, so names and IDs may appear after the client saves its log.
+The service needs read access to the local client's session data. No
+conversation hook is required. Agenta never uses the first prompt as a
+title. If there is no saved name, the root can provide `params.session_title`
+on delegation. Missing fields appear as `—`. Native title changes leave
+the team label and Rex session name intact.
 
 ## Navigate
 

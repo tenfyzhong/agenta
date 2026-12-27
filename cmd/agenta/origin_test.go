@@ -203,6 +203,34 @@ func TestLocalCodexDelegateReadsSavedConversationTitle(t *testing.T) {
 	}
 }
 
+func TestOpenCodeRootReadsNativeTitleOnDelegate(t *testing.T) {
+	home, workspace := t.TempDir(), t.TempDir()
+	path := filepath.Join(home, "opencode.db")
+	t.Setenv("OPENCODE_DB", path)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE session_v2(id TEXT, title TEXT, directory TEXT); INSERT INTO session_v2 VALUES ('ses_root', 'Native planning', ?)", workspace); err != nil {
+		t.Fatal(err)
+	}
+	call := mcptool.Call{Method: "delegate", Workspace: workspace, MainAgent: "OpenCode", NativeSession: "ses_root", SessionID: "transport"}
+	req, err := mcpRequest(t.Context(), bus.Access{}, call, &origin.Receipts{})
+	if err != nil || req.Root != "http:transport" || req.MainSession != "ses_root" || req.SessionTitle != "Native planning" {
+		t.Fatalf("native delegate = %+v, %v", req, err)
+	}
+	req, err = mcpRequest(t.Context(), bus.Access{Session: "session:named"}, call, &origin.Receipts{})
+	if err != nil || req.Root != "session:named" || req.MainSession != "ses_root" {
+		t.Fatalf("named route lost: %+v, %v", req, err)
+	}
+	call.SessionTitle = "Newer metadata"
+	req, err = mcpRequest(t.Context(), bus.Access{}, call, &origin.Receipts{})
+	if err != nil || req.SessionTitle != call.SessionTitle {
+		t.Fatalf("host title lost: %+v, %v", req, err)
+	}
+}
+
 func TestHostMetadataPreservesWorkerIdentity(t *testing.T) {
 	call := mcptool.Call{Workspace: t.TempDir(), Method: "delegate", ThreadID: "thread", SessionTitle: "Source Conversation", MainAgent: "Codex"}
 	var receipts origin.Receipts

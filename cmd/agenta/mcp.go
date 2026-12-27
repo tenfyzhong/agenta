@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -126,7 +127,7 @@ func mcpRequest(ctx context.Context, access bus.Access, call mcptool.Call, recei
 		}
 	}
 	q := o.request(thread, call.RequestID, call.Method, call.Params)
-	q.MainAgent, q.MainSession, q.SessionTitle = call.MainAgent, thread, call.SessionTitle
+	q.MainAgent, q.MainSession, q.SessionTitle = call.MainAgent, cmp.Or(thread, call.NativeSession), call.SessionTitle
 	req := busRequest(ctx, q)
 	req.RequireTitle = true
 	return req, nil
@@ -175,8 +176,8 @@ func busRequest(ctx context.Context, q transport.Request) bus.Request {
 	}
 	if q.Token == "" {
 		req.MainAgent, req.MainSession, req.SessionTitle = q.MainAgent, q.MainSession, q.SessionTitle
-		if req.SessionTitle == "" && q.Method == "delegate" && (q.MainAgent == "Codex" || strings.HasPrefix(q.Root, "thread:")) {
-			req.SessionTitle = origin.Title(ctx, q.MainSession, q.Directory)
+		if req.SessionTitle == "" && q.Method == "delegate" && q.MainSession != "" && (q.MainAgent != "" || strings.HasPrefix(q.Root, "thread:")) {
+			req.SessionTitle = origin.Title(ctx, q.MainAgent, q.MainSession, q.Directory)
 		}
 	}
 	return req

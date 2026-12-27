@@ -10,22 +10,32 @@ import (
 	"time"
 
 	"github.com/tenfyzhong/agenta/internal/board"
+	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
 const dashboardEventLimit = 200
 
+// Look up the root key only to distinguish a stored fallback label from a
+// native session ID, including teams created by previous service versions.
+const dashboardTeams = `SELECT t.state, coalesce(i.key,'') FROM teams t
+    LEFT JOIN identities i ON i.team=t.id AND i.key LIKE 'root:%'`
+
+type originRef struct{ task, queue, key string }
+
 // ListDashboard returns all existing teams with tasks, ordered by most recent
 // activity. It deliberately avoids actor resolution, which can create a team.
 func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
-	rows, err := b.db.QueryContext(ctx, "SELECT state FROM teams")
+	rows, err := b.db.QueryContext(ctx, dashboardTeams)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	var summaries []board.Summary
+	receipts := make(map[string]originRef)
 	for rows.Next() {
 		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
+		var key string
+		if err := rows.Scan(&raw, &key); err != nil {
 			return nil, err
 		}
 		var t struct {
@@ -33,8 +43,8 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 			TeamTitle, MainAgent, MainSession                                       string
 			DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 			Tasks                                                                   []struct {
-				State, Title string
-				Hold         bool
+				ID, Queue, State, Title string
+				Hold                    bool
 			}
 		}
 		if err := json.Unmarshal(raw, &t); err != nil {
@@ -52,11 +62,43 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 			countDashboardTask(&summary, j.State, j.Hold)
 		}
 		summaries = append(summaries, summary)
+		receipts[t.ID] = originRef{t.Tasks[0].ID, t.Tasks[0].Queue, key}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	slices.SortFunc(summaries, func(a, b board.Summary) int {
 		return cmp.Or(cmp.Compare(b.Updated, a.Updated), cmp.Compare(a.ID, b.ID))
 	})
-	return summaries, rows.Err()
+	// The connection is released. Prioritize live work within the lookup
+	// budget without changing the user's list order.
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	for _, active := range []bool{true, false} {
+		for i, s := range summaries {
+			if s.Active() == active {
+				b.resolveOrigin(ctx, &summaries[i], receipts[s.ID])
+			}
+		}
+	}
+	return summaries, nil
+}
+
+// The first assignment is always owned by the team root. Only decorate the
+// read-only view, never the broker's routing identity or the Rex session.
+func (b *Broker) resolveOrigin(ctx context.Context, s *board.Summary, ref originRef) {
+	session := s.MainSession
+	if session != "" && (ref.key == rootKey("session:"+session, s.Directory) || ref.key == rootKey("rex:"+session, s.Directory)) {
+		session = ""
+	}
+	id := b.origins.Resolve(ctx, origin.Query{
+		Agent: s.MainAgent, Session: session, Workspace: s.Directory,
+		Task: ref.task, Queue: ref.queue, Since: s.Created,
+	})
+	if id.Session != "" {
+		s.MainAgent, s.MainSession = id.Agent, id.Session
+		s.Title = cmp.Or(id.Title, s.Title)
+	}
 }
 
 // WatchDashboard waits for a different revision, or returns the current
@@ -103,7 +145,8 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	}
 	defer func() { _ = db.Rollback() }()
 	var raw []byte
-	if err := db.QueryRowContext(ctx, "SELECT state FROM teams WHERE id=?", teamID).Scan(&raw); err != nil {
+	var key string
+	if err := db.QueryRowContext(ctx, dashboardTeams+" WHERE t.id=?", teamID).Scan(&raw, &key); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return board.Snapshot{}, errors.New("unknown dashboard team")
 		}
@@ -133,7 +176,11 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := rows.Err(); err != nil {
 		return board.Snapshot{}, err
 	}
-	return snapshot, db.Commit()
+	if err := db.Commit(); err != nil {
+		return board.Snapshot{}, err
+	}
+	b.resolveOrigin(ctx, &snapshot.Team, originRef{t.Tasks[0].ID, t.Tasks[0].Queue, key})
+	return snapshot, nil
 }
 
 func (t *team) dashboardSnapshot() board.Snapshot {

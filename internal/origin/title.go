@@ -9,9 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"time"
-	"unicode"
 
 	_ "modernc.org/sqlite"
 )
@@ -25,54 +23,20 @@ func IsNativeID(id string) bool {
 	return nativeID.MatchString(id)
 }
 
-// Title returns the saved name of a host thread in the supplied workspace.
-// Missing names, inaccessible storage, and conflicting names are treated as
-// absent. No conversation content or generated preview is used.
-func Title(ctx context.Context, threadID, workspace string) string {
-	if !IsNativeID(threadID) || !filepath.IsAbs(workspace) {
+// Title reads a saved host label for a known session at delegation time.
+// Transcript discovery is deferred to the read-only dashboard.
+func Title(ctx context.Context, agent, threadID, workspace string) string {
+	if threadID == "" || !filepath.IsAbs(workspace) {
 		return ""
 	}
-	workspace, err := filepath.EvalSymlinks(workspace)
-	if err != nil {
-		return ""
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(home) {
-		return ""
-	}
-	codexHome := os.Getenv("CODEX_HOME")
-	if codexHome == "" {
-		codexHome = filepath.Join(home, ".codex")
-	}
-
 	ctx, cancel := context.WithTimeout(ctx, titleLookupTimeout)
 	defer cancel()
-	const antigravity = `SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?`
-	const codex = `SELECT name, cwd FROM threads WHERE id = ?`
-	var title string
-	for _, source := range []struct {
-		path, query string
-		workspace   func(string, string) bool
-	}{
-		{filepath.Join(home, ".gemini", "antigravity", "conversation_summaries.db"), antigravity, matchesWorkspaceURI},
-		{filepath.Join(home, ".gemini", "antigravity-cli", "conversation_summaries.db"), antigravity, matchesWorkspaceURI},
-		{filepath.Join(codexHome, "state_5.sqlite"), codex, matchesPath},
-	} {
-		name, location := readTitle(ctx, source.path, source.query, threadID)
-		if name == "" || !source.workspace(location, workspace) {
-			continue
-		}
-		if title != "" && title != name {
-			return ""
-		}
-		title = name
-	}
-	return title
+	return resolve(ctx, Query{Agent: agent, Session: threadID, Workspace: workspace}).Title
 }
 
-func readTitle(ctx context.Context, file, query, threadID string) (string, string) {
+func openDB(file string) (*sql.DB, error) {
 	if !filepath.IsAbs(file) || !regularFile(file) {
-		return "", ""
+		return nil, os.ErrNotExist
 	}
 	// Use the existing WAL to see recent titles in an active host. With no
 	// sidecars, read the checkpointed database without creating any.
@@ -80,7 +44,11 @@ func readTitle(ctx context.Context, file, query, threadID string) (string, strin
 	if !regularFile(file+"-wal") || !regularFile(file+"-shm") {
 		dsn.RawQuery += "&immutable=1"
 	}
-	db, err := sql.Open("sqlite", dsn.String())
+	return sql.Open("sqlite", dsn.String())
+}
+
+func readTitle(ctx context.Context, file, query, threadID string) (string, string) {
+	db, err := openDB(file)
 	if err != nil {
 		return "", ""
 	}
@@ -89,11 +57,7 @@ func readTitle(ctx context.Context, file, query, threadID string) (string, strin
 	if err := db.QueryRowContext(ctx, query, threadID).Scan(&name, &location); err != nil {
 		return "", ""
 	}
-	name.String = strings.TrimSpace(name.String)
-	if len(name.String) > 512 || strings.ContainsFunc(name.String, unicode.IsControl) {
-		return "", ""
-	}
-	return name.String, location.String
+	return DisplayText(name.String), location.String
 }
 
 func regularFile(file string) bool {
@@ -119,6 +83,10 @@ func matchesWorkspaceURI(locations, workspace string) bool {
 func matchesPath(path, workspace string) bool {
 	if !filepath.IsAbs(path) {
 		return false
+	}
+	// A historical team's canonical directory can have been removed.
+	if path == workspace {
+		return true
 	}
 	path, err := filepath.EvalSymlinks(path)
 	return err == nil && path == workspace

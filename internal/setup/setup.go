@@ -19,16 +19,15 @@ type Credential struct {
 }
 
 type Result struct {
-	Name     string `json:"agent"`
-	Path     string `json:"path"`
-	HookPath string `json:"hook_path,omitempty"`
-	Changed  bool   `json:"changed"`
+	Name    string `json:"agent"`
+	Path    string `json:"path"`
+	Changed bool   `json:"changed"`
 }
 
 type target struct {
 	Result
-	config, hooks fileEdit
-	previous      string
+	config   fileEdit
+	previous string
 }
 
 type fileEdit struct {
@@ -54,12 +53,6 @@ func Configure(names []string, dryRun bool, issue func(string) (Credential, erro
 		if err != nil {
 			return nil, fmt.Errorf("check %s: %w", f.Path, err)
 		}
-		if f.HookPath != "" {
-			f.hooks, err = prepareAGYHooks(f.HookPath)
-			if err != nil {
-				return nil, fmt.Errorf("check %s: %w", f.HookPath, err)
-			}
-		}
 	}
 	var results []Result
 	for i := range files {
@@ -76,21 +69,14 @@ func Configure(names []string, dryRun bool, issue func(string) (Credential, erro
 			if err != nil {
 				return nil, fmt.Errorf("configure %s: %w", f.Path, err)
 			}
-			f.Changed = f.config.changed() || f.HookPath != "" && f.hooks.changed()
+			f.Changed = f.config.changed()
 		}
 		results = append(results, f.Result)
 	}
 	for i := range files {
 		if f := &files[i]; f.Changed {
-			if f.HookPath != "" && f.hooks.changed() {
-				if err := f.hooks.save(f.HookPath); err != nil {
-					return nil, err
-				}
-			}
-			if f.config.changed() {
-				if err := f.config.save(f.Path); err != nil {
-					return nil, err
-				}
+			if err := f.config.save(f.Path); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -144,22 +130,14 @@ func selectClients(names []string) ([]target, error) {
 				continue
 			}
 		}
-		res := Result{Name: name, Path: path}
-		paths := []string{path}
-		if name == "agy" {
-			res.HookPath = filepath.Join(filepath.Dir(path), "hooks.json")
-			paths = append(paths, res.HookPath)
+		if !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("%s config path must be absolute", name)
 		}
-		for _, configPath := range paths {
-			if !filepath.IsAbs(configPath) {
-				return nil, fmt.Errorf("%s config path must be absolute", name)
-			}
-			if prior := seen[configPath]; prior != "" {
-				return nil, fmt.Errorf("%s and %s share %s. Select a single client or use separate configuration directories", prior, name, configPath)
-			}
-			seen[configPath] = name
+		if prior := seen[path]; prior != "" {
+			return nil, fmt.Errorf("%s and %s share %s. Select a single client or use separate configuration directories", prior, name, path)
 		}
-		files = append(files, target{Result: res})
+		seen[path] = name
+		files = append(files, target{Result: Result{Name: name, Path: path}})
 	}
 	if len(files) == 0 {
 		return nil, errors.New("no supported clients detected. Specify client names or run agenta mcp setup all")
