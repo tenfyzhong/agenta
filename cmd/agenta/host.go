@@ -58,14 +58,19 @@ func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (stri
 		}
 		return dir, baseline, nil
 	}
+	if l.SyncFrom != "" {
+		if err := workspace.SyncWorker(ctx, l.Root, dir, l.SyncBranch, l.SyncFrom, l.SyncTo); err != nil {
+			return "", "", err
+		}
+	}
 	base, err := workspace.Check(ctx, dir, l.Mode, commits)
 	return dir, base, err
 }
 func (host) Target(ctx context.Context, dir string) (string, string, error) {
 	return workspace.WriteTarget(ctx, dir)
 }
-func (host) Integrate(ctx context.Context, dir, branch, base string, commits []string) (string, error) {
-	return workspace.Integrate(ctx, dir, branch, base, commits)
+func (host) Integrate(ctx context.Context, dir, branch, base string, commits []string) (workspace.Integration, error) {
+	return workspace.Rebase(ctx, dir, branch, base, commits)
 }
 func (host) Contains(ctx context.Context, dir, branch, base, commit string) error {
 	return workspace.Contains(ctx, dir, branch, base, commit)

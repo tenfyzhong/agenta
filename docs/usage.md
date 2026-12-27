@@ -191,34 +191,61 @@ preserves its assignment. After resolving the child writes, use `retry` to
 redeliver it to the same worker. Cancelling a parent also cancels unfinished
 child writes from that execution.
 
-After active worker assignments settle, the scheduler merges the verified
-commits as a batch into the root agent's working branch captured at
-delegation. Integration requires that branch to remain checked out and
-clean, with the expected ancestry. Use a working branch other than `main`
-or `master`. Agenta rejects write delegation on these protected branches
-and on a detached HEAD. Merges stay local. Worker branches and worktrees
-remain available for inspection.
+After active worker assignments settle, Agenta rebases each verified commit
+onto the tip of the root's working branch in a separate linked worktree.
+The target branch is captured at delegation and must remain checked out,
+clean and on the expected ancestry. Use a working branch other than
+`main` or `master`. A detached HEAD is ineligible. After the entire batch
+rebases, Agenta fast-forwards the target branch locally, with no merge
+commit.
 
-After integration the root receives `task.result`. Use `read` with
-`ref: "team"` or a task ID to see progress and fields such as
-`target_branch`, `integration_head` and `reason`. A task in
-`integration_blocked` needs attention. Fix the reported issue or merge
-manually while preserving the original worker commits. Then retry the saved
-batch without rerunning workers.
+After integration the root receives `task.result`. The original worker SHA
+remains in `result.commit`. The task and result event report the rebased
+SHA in `applied_commit`, and `integration_head` is the final batch tip.
+Dependencies use the applied SHA. Use `read` with `ref: "team"` or a task ID
+to inspect these fields, `target_branch`, `reason` and any active conflict.
+
+#### Resolve a rebase conflict
+
+Agenta pauses the batch and emits `task.rebase_conflict` with
+`task_state: "integration_blocked"` and `conflict.dir`, `conflict.files`
+and `conflict.commit`. Tasks with the same `integration_batch` share
+one resolution. The root agent needs permission to edit and stage changes
+in `conflict.dir`, the isolated checkout under the repository's Git
+directory. Inspect the common base, Git's *ours* (the root tip and commits
+already rebased) and *theirs* (the worker commit being applied).
+Reconcile both changes, run the relevant tests there and stage only paths
+in `conflict.files`. Remove any untracked build artifacts you created there,
+including ignored files. Leave commit creation and `git rebase --continue`
+to Agenta.
+
+Call `integrate` once for the batch with a blocked task ID.
 
 ```sh
 agenta call integrate '{"task":"<task-id>"}'
 ```
 
-A squash changes commit identity and cannot satisfy that ancestry check. A
-replacement commit passed to `publish` must already be reachable from the
+Agenta checks the staged resolution and continues the rebase. If another
+commit advances the target in the meantime, Agenta replays the resolved
+changes onto the new tip. If another conflict appears, repeat with the
+newly reported directory and paths. Agenta advances the root branch only
+after the full batch succeeds. Other guards
+emit `task.integration_blocked`. Fix the reported condition and use
+`integrate` to retry the saved batch. When the root cancels a blocked task,
+Agenta preserves its conflict checkout for inspection and starts a new
+batch from the remaining approved commits.
+
+A replacement commit passed to `publish` must already be reachable from the
 root branch. Affected workers keep their snapshots until the parent confirms
 the revision with `refresh`.
 
 Agenta checks dependency commits in the assigned worker checkout before
-starting a task. If a worker has a stale checkout, inspect the task's
-`worker` and the member's `directory`. Fast-forward that checkout to the
-integrated root if possible, then use `retry` with the blocked task ID.
+starting a task. On reuse, Agenta can move a clean managed worker checkout
+to the integrated root after its commit has been rewritten. It preserves
+dirty worktrees and unexpected Git history. If a stale checkout blocks a
+task, inspect its `worker` and the member's `directory`. Bring that checkout
+up to date with the integrated root, then use `retry` with the blocked
+task ID.
 
 ## Operations and boundaries
 

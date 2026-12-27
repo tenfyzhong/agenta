@@ -77,6 +77,8 @@ func TestHelpFieldReturnsOnlyRequestedDetails(t *testing.T) {
 	}{
 		{"receive", "wait_ms", []string{"30000"}},
 		{"receive", "limit", []string{"50"}},
+		{"receive", "type", []string{"task.rebase_conflict"}},
+		{"delegate", "mode", []string{"rebase"}},
 		{"delegate", "tasks.depends_on", []string{"keys"}},
 		{"delegate", "mode", []string{"working branch", "automatically"}},
 		{"integrate", "task", []string{"integration_blocked", "root"}},

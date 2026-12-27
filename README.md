@@ -90,8 +90,9 @@ For code changes, start on a clean working branch and review the plan first.
 > Use Agenta to draft a plan for the missing tests. Wait for my approval,
 > then ask Codex to implement the plan in a separate Git worktree.
 
-Agenta verifies the worker's signed-off commit and merges it into the
-working branch that delegated the task. Merges stay local. Check the
-[integration status](docs/usage.md#automatic-integration) before pushing.
+Agenta verifies the worker's signed-off commit, rebases it onto the local
+working branch and fast-forwards that branch. If the rebase conflicts,
+the root agent resolves it in a separate worktree before Agenta
+continues. See [automatic integration](docs/usage.md#automatic-integration).
 
 [Usage guide](docs/usage.md) · [Contributing](CONTRIBUTING.md)

@@ -6,26 +6,39 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
 type integrationHost struct {
 	fakeHost
-	branch  string
-	batches [][]string
-	failure error
+	branch   string
+	batches  [][]string
+	failure  error
+	conflict *workspace.Conflict
+	partial  bool
+	prepared []Launch
+	checked  []string
 }
 
 func (h *integrationHost) Target(context.Context, string) (string, string, error) {
 	return h.branch, "initial", nil
 }
-func (h *integrationHost) Integrate(_ context.Context, dir, branch, base string, commits []string) (string, error) {
+func (h *integrationHost) Integrate(_ context.Context, dir, branch, base string, commits []string) (workspace.Integration, error) {
 	if branch != "refs/heads/feature" || base != "initial" || dir == "" {
-		return "", errors.New("lost the original merge target")
+		return workspace.Integration{}, errors.New("lost the original rebase target")
 	}
 	h.batches = append(h.batches, slices.Clone(commits))
-	return "merged-head", h.failure
+	applied := make(map[string]string)
+	for _, c := range commits {
+		if !h.partial || c == commits[0] {
+			applied[c] = "rebased-" + c
+		}
+	}
+	return workspace.Integration{Head: "rebased-head", Applied: applied, Conflict: h.conflict}, h.failure
 }
 func (h *integrationHost) Contains(_ context.Context, dir, branch, base, commit string) error {
+	h.checked = append(h.checked, commit)
 	if commit == "unrelated" {
 		return errors.New("not an ancestor")
 	}
@@ -38,6 +51,7 @@ func (h *integrationHost) Verify(_ context.Context, dir, mode, base string) (str
 	return "commit-" + dir, nil
 }
 func (h *integrationHost) Prepare(_ context.Context, l Launch, _ []string) (string, string, error) {
+	h.prepared = append(h.prepared, l)
 	return l.Member, "base", nil
 }
 
@@ -58,8 +72,8 @@ func assignedWriter(root client, l Launch) client {
 func TestWriteReviewProtectsWorkerAndKeepsReviewSeparate(t *testing.T) {
 	root, h, _ := integrationSetup(t)
 	start := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "first", "plan": "approved", "review": true})
-	if start["target_branch"] != "refs/heads/feature" || start["integration"] != "automatic" {
-		t.Errorf("missing merge destination: %v", start)
+	if start["target_branch"] != "refs/heads/feature" || start["integration"] != "automatic" || start["strategy"] != "rebase" || !strings.Contains(start["next"].(string), "task.rebase_conflict") {
+		t.Errorf("missing rebase instructions: %v", start)
 	}
 	root.tick()
 	writer := assignedWriter(root, h.launches[0])
@@ -82,7 +96,7 @@ func TestWriteReviewProtectsWorkerAndKeepsReviewSeparate(t *testing.T) {
 	}
 }
 
-func TestWriteWaveWaitsForAllAndMergesBeforeSuccess(t *testing.T) {
+func TestWriteWaveWaitsForAllAndRebasesBeforeSuccess(t *testing.T) {
 	root, h, _ := integrationSetup(t)
 	root.call("delegate", obj{"agent": "codex", "mode": "write", "count": 2, "plan": "approved", "tasks": []obj{
 		{"key": "one", "task": "implement A"}, {"key": "two", "task": "implement B"},
@@ -111,17 +125,17 @@ func TestWriteWaveWaitsForAllAndMergesBeforeSuccess(t *testing.T) {
 	for _, v := range got {
 		msg := v.(obj)
 		task := root.call("read", obj{"ref": msg["task"]})
-		if msg["type"] != "task.result" || msg["integration_head"] != "merged-head" || task["state"] != "done" || task["target_branch"] != "refs/heads/feature" {
+		if msg["type"] != "task.result" || msg["applied_commit"] == nil || msg["applied_commit"] != task["applied_commit"] || msg["integration_head"] != "rebased-head" || task["state"] != "done" || task["target_branch"] != "refs/heads/feature" {
 			t.Fatal(msg, task)
 		}
 	}
 	root.tick()
 	if len(h.batches) != 1 {
-		t.Fatal("double merge")
+		t.Fatal("repeated rebase")
 	}
 }
 
-func TestReviewAndConflictRespectOriginalCommitAndRecovery(t *testing.T) {
+func TestReviewAndBlockedTargetRespectOriginalCommitAndRecovery(t *testing.T) {
 	root, h, path := integrationSetup(t)
 	resp := root.call("delegate", obj{"agent": "codex", "mode": "write", "task": "fix", "plan": "approved", "review": true})
 	root.tick()
@@ -136,17 +150,17 @@ func TestReviewAndConflictRespectOriginalCommitAndRecovery(t *testing.T) {
 	root.bad("publish", obj{"task": resp["task"], "text": "bypass", "commit": "unrelated"})
 	w.bad("accept", p)
 	root.call("accept", p)
-	h.failure = errors.New("merge conflict")
+	h.failure = errors.New("dirty target")
 	root.tick()
 	task := root.call("read", obj{"ref": resp["task"]})
-	if task["state"] != "integration_blocked" || !strings.Contains(task["reason"].(string), "merge conflict") || root.take()["type"] != "task.integration_blocked" {
+	if task["state"] != "integration_blocked" || !strings.Contains(task["reason"].(string), "dirty target") || root.take()["type"] != "task.integration_blocked" {
 		t.Fatal(task)
 	}
 	root.bad("retry", p)
 	root.bad("integrate", obj{"task": resp["task"], "commit": "unrelated"})
 	root.tick()
 	if len(h.batches) != 1 {
-		t.Fatal("conflict retry loop")
+		t.Fatal("automatic retry loop")
 	}
 	if err := root.b.Close(); err != nil {
 		t.Fatal(err)
@@ -160,11 +174,232 @@ func TestReviewAndConflictRespectOriginalCommitAndRecovery(t *testing.T) {
 	h.failure = nil
 	root.call("integrate", p)
 	root.tick()
-	if got := root.call("read", obj{"ref": resp["task"]}); got["state"] != "done" || got["integration_head"] != "merged-head" || len(h.batches) != 2 || len(h.launches) != 1 || !slices.Equal(h.batches[0], h.batches[1]) {
+	if got := root.call("read", obj{"ref": resp["task"]}); got["state"] != "done" || got["integration_head"] != "rebased-head" || len(h.batches) != 2 || len(h.launches) != 1 || !slices.Equal(h.batches[0], h.batches[1]) {
 		t.Fatal(got, h.batches)
 	}
 	root.bad("integrate", obj{"task": resp["task"], "commit": "unrelated"})
 	root.bad("publish", obj{"task": resp["task"], "text": "replace", "commit": "unrelated"})
+}
+
+func completePair(root client, h *integrationHost, deps ...string) (Launch, Launch) {
+	root.t.Helper()
+	start := len(h.launches)
+	root.call("delegate", obj{"agent": "pi", "mode": "write", "plan": "approved", "count": 2, "tasks": []obj{
+		{"key": "a", "task": "first", "depends_on": deps}, {"key": "b", "task": "second"},
+	}})
+	root.tick()
+	for _, l := range h.launches[start:] {
+		assignedWriter(root, l).call("complete", obj{"text": "verified"})
+	}
+	return h.launches[start], h.launches[start+1]
+}
+
+func (h *integrationHost) pauseRebase(root client, worker Launch) {
+	root.t.Helper()
+	h.failure = errors.New("conflict")
+	h.conflict = &workspace.Conflict{Dir: "/isolated", Files: []string{"file.go"}, Commit: "commit-" + worker.Member}
+	root.tick()
+}
+
+func TestRebaseConflictSurvivesRestartAndRetiresOldNotices(t *testing.T) {
+	root, h, path := integrationSetup(t)
+	first, second := completePair(root, h)
+	h.pauseRebase(root, second)
+	m := events(root.call("receive", obj{"task": first.Task}))[0].(obj)
+	if m["type"] != "task.rebase_conflict" || m["integration_batch"] == nil || !strings.Contains(m["text"].(string), "stage only conflict.files") {
+		t.Fatal("missing guidance", m)
+	}
+	if err := root.b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(path, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	root.b = b
+	root.tick()
+	info := root.call("read", obj{"ref": second.Task})
+	if len(h.batches) != 1 || info["integration_batch"] != m["integration_batch"] || asJSON(info["conflict"]) != asJSON(m["conflict"]) {
+		t.Fatal("lost paused rebase across reopen", info, h.batches)
+	}
+	h.failure, h.conflict = nil, nil
+	root.call("integrate", obj{"task": first.Task})
+	root.tick()
+	got := events(root.call("receive", nil))
+	if len(got) != 2 || len(h.batches) != 2 || !slices.Equal(h.batches[0], h.batches[1]) {
+		t.Fatal("received old conflict instructions after resolution", got, h.batches)
+	}
+	for _, e := range got {
+		v := e.(obj)
+		if v["type"] != "task.result" || v["conflict"] != nil || v["integration_batch"] != m["integration_batch"] {
+			t.Fatal(v)
+		}
+	}
+}
+
+func TestDirtyTargetDoesNotLoseConflictLocation(t *testing.T) {
+	root, h, _ := integrationSetup(t)
+	first, second := completePair(root, h)
+	h.pauseRebase(root, second)
+	paused := root.call("read", obj{"ref": first.Task})
+	h.failure, h.conflict = errors.New("target has uncommitted files"), nil
+	root.call("integrate", obj{"task": first.Task})
+	root.tick()
+	blocked := root.call("read", obj{"ref": first.Task})
+	if asJSON(blocked["conflict"]) != asJSON(paused["conflict"]) || blocked["reason"] != h.failure.Error() {
+		t.Fatal("could not recover paused worktree after target guard", blocked)
+	}
+	for _, e := range events(root.call("receive", nil)) {
+		if e.(obj)["type"] != "task.integration_blocked" {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestIncompleteRebaseReceiptStopsWholeBatch(t *testing.T) {
+	root, h, _ := integrationSetup(t)
+	completePair(root, h)
+	h.partial = true
+	root.tick()
+	for _, l := range h.launches {
+		info := root.call("read", obj{"ref": l.Task})
+		if info["state"] != "integration_blocked" || info["applied_commit"] != nil || !strings.Contains(info["reason"].(string), "missing rebased commit") {
+			t.Fatal("published partial batch", info)
+		}
+	}
+}
+
+func TestBlockedBatchCannotLoseAReviewedDependency(t *testing.T) {
+	root, h, _ := integrationSetup(t)
+	input := root.call("delegate", obj{"agent": "pi", "task": "read inputs"})
+	root.tick()
+	reader := root.worker(h.launches[0])
+	reader.take()
+	reader.call("complete", obj{"text": "prerequisite"})
+	root.take()
+	_, second := completePair(root, h, input["task"].(string))
+	h.pauseRebase(root, second)
+	root.bad("publish", obj{"task": input["task"], "text": "change frozen dependency"})
+}
+
+func TestCancelBlockedTaskRetiresConflictAndRebatchesRemainingWork(t *testing.T) {
+	root, h, _ := integrationSetup(t)
+	first, second := completePair(root, h)
+	h.pauseRebase(root, second)
+	initial := root.call("read", obj{"ref": first.Task})
+	root.call("cancel", obj{"task": second.Task})
+	h.failure, h.conflict = nil, nil
+	root.tick()
+	if len(h.batches) != 2 || !slices.Equal(h.batches[1], []string{"commit-" + first.Member}) {
+		t.Fatalf("cancel retained an obsolete conflict batch: %+v", h.batches)
+	}
+	if m := root.take(); m["type"] != "task.result" || m["integration_batch"] == initial["integration_batch"] || m["conflict"] != nil {
+		t.Fatal(m)
+	}
+	if info := root.call("read", obj{"ref": second.Task}); info["state"] != "cancelled" || info["conflict"] == nil {
+		t.Fatal("lost preserved conflict worktree on cancellation", info)
+	}
+}
+
+func TestPendingWriteCannotBeReusedAcrossTargets(t *testing.T) {
+	root, h, _ := integrationSetup(t)
+	work := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "first", "plan": "approved"})
+	root.call("delegate", obj{"agent": "pi", "task": "independent reader"})
+	root.tick()
+	writer := assignedWriter(root, h.launches[0])
+	reader := root.worker(h.launches[1])
+	reader.take()
+	writer.call("complete", obj{"text": "verified"})
+	h.branch = "refs/heads/other"
+	root.call("delegate", obj{"queue": work["queue"], "plan_ref": work["plan_ref"], "task": "on another target"})
+	root.tick()
+	if len(h.prepared) != 2 {
+		t.Fatal("worker reused on another branch before rebase")
+	}
+}
+
+func TestRebaseRetryReservesWorkerWhileReaderIsActive(t *testing.T) {
+	root, h, _ := integrationSetup(t)
+	job := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "first", "plan": "approved"})
+	root.tick()
+	writer := assignedWriter(root, h.launches[0])
+	writer.call("complete", obj{"text": "ready"})
+	h.pauseRebase(root, h.launches[0])
+	root.take()
+	root.call("delegate", obj{"agent": "pi", "task": "independent reader"})
+	root.tick()
+	reader := root.worker(h.launches[1])
+	reader.take()
+	root.call("delegate", obj{"queue": job["queue"], "plan_ref": job["plan_ref"], "task": "next"})
+	h.failure, h.conflict = nil, nil
+	root.call("integrate", obj{"task": job["task"]})
+	root.tick()
+	if len(h.prepared) != 2 || len(h.batches) != 1 {
+		t.Fatalf("reused a worker before its paused rebase could finish: attempts=%d batches=%v", len(h.prepared), h.batches)
+	}
+	reader.call("complete", obj{"text": "read only"})
+	root.tick()
+	if len(h.prepared) != 3 || h.prepared[2].SyncTo == "" || len(h.batches) != 2 {
+		t.Fatalf("worker did not resume on the rebased history: %+v", h.prepared)
+	}
+}
+
+func TestRebaseRetryKeepsOriginalBatchSeparate(t *testing.T) {
+	root, h, _ := integrationSetup(t)
+	root.call("delegate", obj{"agent": "codex", "mode": "write", "plan": "approved", "review": true, "count": 2, "tasks": []obj{
+		{"key": "a", "task": "first"}, {"key": "b", "task": "second"},
+	}})
+	root.tick()
+	first, second := h.launches[0], h.launches[1]
+	assignedWriter(root, first).call("complete", obj{"text": "A"})
+	assignedWriter(root, second).call("complete", obj{"text": "B"})
+	root.call("accept", obj{"task": second.Task})
+	h.failure = errors.New("blocked")
+	root.tick()
+	root.call("accept", obj{"task": first.Task})
+	h.failure = nil
+	root.call("integrate", obj{"task": second.Task})
+	root.tick()
+	if len(h.batches) != 3 || !slices.Equal(h.batches[0], h.batches[1]) || !slices.Equal(h.batches[2], []string{"commit-" + first.Member}) {
+		t.Fatalf("mixed new writes into a reserved rebase: %v", h.batches)
+	}
+}
+
+func TestAppliedCommitSurvivesResultRevision(t *testing.T) {
+	root, h, _ := integrationSetup(t)
+	r := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "implement", "plan": "approved"})
+	root.tick()
+	first := h.launches[0]
+	assignedWriter(root, first).call("complete", obj{"text": "verified"})
+	root.tick()
+	m := root.take()
+	original := "commit-" + first.Member
+	applied := "rebased-" + original
+	res := root.call("read", obj{"ref": m["ref"]})
+	if res["commit"] != original || res["applied_commit"] != applied {
+		t.Fatalf("lost original to applied mapping: %v", res)
+	}
+	root.call("publish", obj{"task": first.Task, "text": "updated evidence"})
+	root.call("integrate", obj{"task": first.Task})
+	if !slices.Equal(h.checked, []string{applied}) {
+		t.Fatalf("checked the wrong commit: %v", h.checked)
+	}
+	root.call("delegate", obj{"queue": r["queue"], "plan_ref": r["plan_ref"], "tasks": []obj{{"key": "follow", "task": "follow-up", "depends_on": []string{first.Task}}}})
+	root.tick()
+	w := root.worker(first)
+	m = w.take()
+	if reuse := h.prepared[1]; reuse.SyncBranch != h.branch || reuse.SyncFrom != original || reuse.SyncTo != applied {
+		t.Fatal("lost worker history on reuse", reuse)
+	}
+	if got := m["context"].([]any)[0].(obj)["commit"]; got != applied {
+		t.Fatal("stale dependency SHA", got)
+	}
+	root.call("publish", obj{"task": first.Task, "commit": "replacement", "text": "new reachable revision"})
+	task := root.call("read", obj{"ref": first.Task})
+	if task["applied_commit"] != "replacement" {
+		t.Fatal("stale applied SHA", task)
+	}
 }
 
 func TestNestedWritesTravelWithAcceptedParent(t *testing.T) {
@@ -181,7 +416,7 @@ func TestNestedWritesTravelWithAcceptedParent(t *testing.T) {
 	parent.call("accept", obj{"task": childTask["task"]})
 	root.tick()
 	if len(h.batches) != 0 {
-		t.Fatal("nested output merged before parent")
+		t.Fatal("nested output applied before parent")
 	}
 	parent.call("complete", obj{"text": "parent ready"})
 	root.tick()
@@ -194,7 +429,7 @@ func TestNestedWritesTravelWithAcceptedParent(t *testing.T) {
 		t.Fatal(h.batches)
 	}
 	for _, id := range []any{p["task"], childTask["task"]} {
-		if s := root.call("read", obj{"ref": id}); s["state"] != "done" || s["integration_head"] != "merged-head" {
+		if s := root.call("read", obj{"ref": id}); s["state"] != "done" || s["integration_head"] != "rebased-head" {
 			t.Fatal(s)
 		}
 	}
@@ -280,7 +515,7 @@ func TestRestartAfterGitUpdateReconcilesOriginalBatch(t *testing.T) {
 	root.b = b
 	root.tick()
 	root.tick()
-	if msg := root.take(); msg["integration_head"] != "merged-head" || len(h.batches) != 1 || len(h.launches) != 1 {
+	if msg := root.take(); msg["integration_head"] != "rebased-head" || len(h.batches) != 1 || len(h.launches) != 1 {
 		t.Fatal(msg, h.batches)
 	}
 }

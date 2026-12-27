@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tenfyzhong/agenta/internal/workspace"
 	_ "modernc.org/sqlite"
 )
 
@@ -33,12 +34,13 @@ type Request struct {
 
 type Launch struct {
 	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
+	SyncBranch, SyncFrom, SyncTo                                         string
 	SessionTitle, Title, RexSession                                      string
 	Index                                                                int
 }
 type Host interface {
 	Target(context.Context, string) (branch, head string, err error)
-	Integrate(ctx context.Context, dir, branch, base string, commits []string) (string, error)
+	Integrate(ctx context.Context, dir, branch, base string, commits []string) (workspace.Integration, error)
 	Contains(ctx context.Context, dir, branch, base, commit string) error
 	Prepare(context.Context, Launch, []string) (string, string, error)
 	Start(context.Context, Launch) (string, string, error)
@@ -68,6 +70,7 @@ type team struct {
 	PlanVersions             map[string]*planVersion `json:",omitempty"`
 }
 type member struct {
+	SyncBranch, SyncFrom, SyncTo                             string
 	ID, Parent, Provider, Role, Mode, Queue                  string
 	Title                                                    string
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
@@ -77,7 +80,8 @@ type member struct {
 }
 type task struct {
 	TargetBranch, TargetBase, ParentTask, ParentRun                 string
-	IntegrationHead, IntegrationBatch                               string
+	IntegrationHead, IntegrationBatch, AppliedCommit                string
+	Conflict                                                        *workspace.Conflict `json:",omitempty"`
 	ID, Key, Queue, Description, Owner, Worker, Mode, State, Reason string
 	Title                                                           string
 	PlanRef                                                         string `json:",omitempty"`
@@ -388,7 +392,7 @@ func (b *Broker) recover() error {
 	for _, k := range ids {
 		if err = b.update(context.Background(), k, func(tx *transaction) error {
 			// A crash after the Git update but before SQLite commit is safe to
-			// replay. The merge checks actual ancestry before moving the branch.
+			// replay. The rebase receipt identifies any already applied commits.
 			for _, j := range tx.Tasks {
 				if j.State == "integrating" {
 					j.State = "pending_integration"

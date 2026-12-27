@@ -49,7 +49,7 @@ func NewHandler(resolve func(context.Context, string) Handler) *HTTPHandler {
 	h.server = protocol.NewServer(&protocol.Implementation{Name: "agenta", Version: "0.1.0"}, nil)
 	protocol.AddTool(h.server, &protocol.Tool{
 		Name:        "agenta",
-		Description: `Use absolute workspace. delegate short English title/tasks[].title, session_title? Write tasks auto-merge with approved plan. help {topic:"plan"}.`,
+		Description: `Use absolute workspace. delegate short English title/tasks[].title, session_title? Write tasks auto-rebase with approved plan. help {topic:"plan"}.`,
 		InputSchema: json.RawMessage(`{
   "type": "object",
   "properties": {

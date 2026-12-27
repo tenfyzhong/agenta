@@ -53,7 +53,7 @@ func (tx *transaction) publish(j *task, text, commit string) error {
 				if !changed[in.Task] {
 					continue
 				}
-				if t.State == "integrating" {
+				if t.inFrozenBatch() {
 					return errors.New("wait for dependent work to finish integrating before revising its input")
 				}
 				changed[t.ID] = true
@@ -124,6 +124,9 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 		return nil, err
 	}
 	j.State = j.acceptedState()
+	// A worker can produce several pending results in one batch. Only its
+	// latest verified tip may be moved when the checkout is reused.
+	a.SyncFrom = commit
 	j.Reason = ""
 	if j.Review {
 		j.State = "review"
@@ -344,10 +347,13 @@ func (tx *transaction) cancelChildren(parent *task) error {
 }
 
 func (tx *transaction) cancelTask(j *task) error {
-	if j.State == "done" || j.State == "cancelled" || j.State == "integrating" {
+	if j.State == "done" || j.State == "cancelled" || j.State == "integrating" || j.State == "pending_integration" && j.IntegrationBatch != "" {
 		return errors.New("task is closed or integrating")
 	}
 	if err := tx.cancelChildren(j); err != nil {
+		return err
+	}
+	if err := tx.retireIntegrationNotice(j); err != nil {
 		return err
 	}
 	j.State = "cancelled"
@@ -380,8 +386,16 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 	a := tx.member(j.Worker)
 	switch method {
 	case "cancel":
+		if j.inFrozenBatch() && tx.me.Parent != "" {
+			return nil, errors.New("only the root can cancel a blocked integration")
+		}
 		if err := tx.cancelTask(j); err != nil {
 			return nil, err
+		}
+		if j.IntegrationBatch != "" {
+			if err := tx.resumeBatch(j.IntegrationBatch, true); err != nil {
+				return nil, err
+			}
 		}
 	case "retry":
 		if j.State == "awaiting_children" && !tx.childrenReady(j) {
@@ -422,7 +436,11 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			if err := tx.cancelChildren(j); err != nil {
 				return nil, err
 			}
-			j.IntegrationHead, j.IntegrationBatch = "", ""
+			if err := tx.retireIntegrationNotice(j); err != nil {
+				return nil, err
+			}
+			j.IntegrationHead, j.IntegrationBatch, j.AppliedCommit = "", "", ""
+			j.Conflict = nil
 			j.State = "waiting"
 			j.Hold = false
 			j.Reason = ""
@@ -483,6 +501,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			if err := tx.host.Contains(ctx, tx.Root, j.TargetBranch, j.TargetBase, p.Commit); err != nil {
 				return nil, err
 			}
+			j.AppliedCommit = p.Commit
 		}
 		if err := tx.publish(j, p.Text, p.Commit); err != nil {
 			return nil, err

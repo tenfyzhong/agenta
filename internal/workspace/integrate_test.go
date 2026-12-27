@@ -37,7 +37,7 @@ func assertIntegrationHead(t *testing.T, dir, want string) {
 	}
 }
 
-func TestIntegratePreservesWorkerCommitsAndIsIdempotent(t *testing.T) {
+func TestRebasePreservesWorkerHistoryAndIsIdempotent(t *testing.T) {
 	root, base := integrationRepo(t)
 	firstDir, first := integrationWorker(t, root, "first", map[string]string{"first": "one\n"})
 	secondDir, second := integrationWorker(t, root, "second", map[string]string{"second": "two\n"})
@@ -45,32 +45,44 @@ func TestIntegratePreservesWorkerCommitsAndIsIdempotent(t *testing.T) {
 	if err != nil || branch != integrationBranch || head != base {
 		t.Fatalf("Target = %q, %q, %v", branch, head, err)
 	}
-	merged, err := Integrate(t.Context(), root, branch, head, []string{first, second})
+	merged, err := Rebase(t.Context(), root, branch, head, []string{first, second})
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertIntegrationHead(t, root, merged)
+	assertIntegrationHead(t, root, merged.Head)
 	assertIntegrationHead(t, firstDir, first)
 	assertIntegrationHead(t, secondDir, second)
-	if got := runGit(t, root, "show", "-s", "--format=%P%n%(trailers:key=Signed-off-by,valueonly,unfold)", merged); got != first+" "+second+"\nAgenta Test <agenta@example.invalid>" {
-		t.Fatalf("merge parents or sign-off = %q", got)
+	if merged.Applied[first] != first || merged.Applied[second] != merged.Head || merged.Head == second {
+		t.Fatalf("incorrect applied commit mapping: %+v", merged)
+	}
+	if got := runGit(t, root, "show", "-s", "--format=%P%n%(trailers:key=Signed-off-by,valueonly,unfold)", merged.Head); got != first+"\nAgenta Test <agenta@example.invalid>" {
+		t.Fatalf("rebased parent or sign-off = %q", got)
 	}
 	for _, commit := range []string{first, second} {
-		if err := Contains(t.Context(), root, branch, base, commit); err != nil {
+		if err := Contains(t.Context(), root, branch, base, merged.Applied[commit]); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got, err := Integrate(t.Context(), root, branch, base, []string{first, second}); err != nil || got != merged {
-		t.Fatalf("retry HEAD = %q, %v, want %q", got, err, merged)
+	if worktrees := runGit(t, root, "worktree", "list", "--porcelain"); strings.Contains(worktrees, "agenta-rebases") {
+		t.Fatalf("temporary worktree remains after a clean rebase:\n%s", worktrees)
 	}
+	writeFixture(t, filepath.Join(root, "follow-up"), "new root work\n")
+	runGit(t, root, "add", "follow-up")
+	runGit(t, root, "commit", "-s", "-m", "Follow-up work after integration")
+	advanced := runGit(t, root, "rev-parse", "HEAD")
+	if got, err := Rebase(t.Context(), root, branch, base, []string{first, second}); err != nil || got.Head != merged.Head || got.Applied[second] != merged.Applied[second] {
+		t.Fatalf("retry result = %+v, %v, want %+v", got, err, merged)
+	}
+	assertIntegrationHead(t, root, advanced)
 }
 
 func TestIntegrateConflictLeavesEntireBatchUnapplied(t *testing.T) {
 	root, base := integrationRepo(t)
 	_, first := integrationWorker(t, root, "first", map[string]string{"tracked": "one\n", "first-only": "partial\n"})
 	_, second := integrationWorker(t, root, "second", map[string]string{"tracked": "two\n"})
-	if _, err := Integrate(t.Context(), root, integrationBranch, base, []string{first, second}); err == nil {
-		t.Fatal("integrated conflicting worker commits")
+	result, err := Rebase(t.Context(), root, integrationBranch, base, []string{first, second})
+	if err == nil || result.Conflict == nil || result.Conflict.Commit != second || strings.Join(result.Conflict.Files, ",") != "tracked" {
+		t.Fatalf("conflict result = %+v, %v", result, err)
 	}
 	assertIntegrationHead(t, root, base)
 	if got := runGit(t, root, "status", "--porcelain"); got != "" {
@@ -78,6 +90,114 @@ func TestIntegrateConflictLeavesEntireBatchUnapplied(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(root, ".git", "MERGE_HEAD")); !os.IsNotExist(err) {
 		t.Fatalf("conflict left merge state: %v", err)
+	}
+	conflictDir := result.Conflict.Dir
+	if got := runGit(t, conflictDir, "rev-parse", "REBASE_HEAD"); got != second {
+		t.Fatalf("conflict REBASE_HEAD = %q, want %q", got, second)
+	}
+	// Staging the unresolved file must not let conflict markers through.
+	runGit(t, conflictDir, "add", "tracked")
+	if refused, err := Rebase(t.Context(), root, integrationBranch, base, []string{first, second}); err == nil || refused.Conflict == nil {
+		t.Fatalf("accepted staged conflict markers: %+v, %v", refused, err)
+	}
+	writeFixture(t, filepath.Join(conflictDir, "tracked"), "resolved both changes\n")
+	runGit(t, conflictDir, "add", "tracked")
+	writeFixture(t, filepath.Join(conflictDir, "first-only"), "unrelated edit\n")
+	runGit(t, conflictDir, "add", "first-only")
+	if refused, err := Rebase(t.Context(), root, integrationBranch, base, []string{first, second}); err == nil || refused.Conflict == nil {
+		t.Fatalf("accepted unrelated staging: %+v, %v", refused, err)
+	}
+	assertIntegrationHead(t, root, base)
+	runGit(t, conflictDir, "restore", "--source=HEAD", "--staged", "--worktree", "--", "first-only")
+	resolved, err := Rebase(t.Context(), root, integrationBranch, base, []string{first, second})
+	if err != nil || resolved.Conflict != nil || resolved.Applied[second] != resolved.Head {
+		t.Fatalf("resolved batch = %+v, %v", resolved, err)
+	}
+	assertIntegrationHead(t, root, resolved.Head)
+	if got, err := os.ReadFile(filepath.Join(root, "tracked")); err != nil || string(got) != "resolved both changes\n" {
+		t.Fatalf("resolved checkout content = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(conflictDir); !os.IsNotExist(err) {
+		t.Fatalf("clean, resolved worktree still exists: %v", err)
+	}
+}
+
+func TestRebaseKeepsAnEmptyConflictResolution(t *testing.T) {
+	root, base := integrationRepo(t)
+	_, first := integrationWorker(t, root, "first", map[string]string{"tracked": "one\n"})
+	_, second := integrationWorker(t, root, "second", map[string]string{"tracked": "two\n"})
+	commits := []string{first, second}
+	blocked, err := Rebase(t.Context(), root, integrationBranch, base, commits)
+	if err == nil || blocked.Conflict == nil {
+		t.Fatalf("no Git conflict: %+v, %v", blocked, err)
+	}
+	writeFixture(t, filepath.Join(blocked.Conflict.Dir, "tracked"), "one\n")
+	runGit(t, blocked.Conflict.Dir, "add", "tracked")
+	resolved, err := Rebase(t.Context(), root, integrationBranch, base, commits)
+	if err != nil || resolved.Applied[second] != resolved.Head || resolved.Head == first {
+		t.Fatalf("resolved batch = %+v, %v", resolved, err)
+	}
+	if got := runGit(t, root, "show", "-s", "--format=%P%n%(trailers:key=Signed-off-by,valueonly,unfold)", resolved.Head); got != first+"\nAgenta Test <agenta@example.invalid>" {
+		t.Fatalf("empty resolution parent or sign-off = %q", got)
+	}
+}
+
+func TestRebaseRefusesToResumeAfterCheckoutMoves(t *testing.T) {
+	root, base := integrationRepo(t)
+	_, first := integrationWorker(t, root, "first", map[string]string{"tracked": "one\n"})
+	_, second := integrationWorker(t, root, "second", map[string]string{"tracked": "two\n"})
+	commits := []string{first, second}
+	blocked, err := Rebase(t.Context(), root, integrationBranch, base, commits)
+	if err == nil || blocked.Conflict == nil {
+		t.Fatalf("no Git conflict: %+v, %v", blocked, err)
+	}
+	moved := filepath.Join(tempDir(t), "relocated repo")
+	if err := os.Rename(root, moved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Rebase(t.Context(), moved, integrationBranch, base, commits); err == nil || !strings.Contains(err.Error(), "different path") {
+		t.Fatalf("rebase unexpectedly resumed from a moved target: %v", err)
+	}
+	assertIntegrationHead(t, moved, base)
+}
+
+func TestRebaseResumeTracksTargetFastForward(t *testing.T) {
+	root, base := integrationRepo(t)
+	_, first := integrationWorker(t, root, "first", map[string]string{"tracked": "first worker\n"})
+	_, second := integrationWorker(t, root, "second", map[string]string{"tracked": "second worker\n"})
+	commits := []string{first, second}
+	blocked, err := Rebase(t.Context(), root, integrationBranch, base, commits)
+	if err == nil || blocked.Conflict == nil || blocked.Conflict.Commit != second {
+		t.Fatalf("first conflict = %+v, %v", blocked, err)
+	}
+	writeFixture(t, filepath.Join(blocked.Conflict.Dir, "tracked"), "resolved old batch\n")
+	runGit(t, blocked.Conflict.Dir, "add", "tracked")
+	writeFixture(t, filepath.Join(root, "tracked"), "newly integrated\n")
+	runGit(t, root, "commit", "-as", "-m", "Advance the target during resolution")
+	advanced := runGit(t, root, "rev-parse", "HEAD")
+
+	rerouted, err := Rebase(t.Context(), root, integrationBranch, base, commits)
+	if err == nil || rerouted.Conflict == nil || rerouted.Conflict.Commit != first ||
+		rerouted.Conflict.Dir == blocked.Conflict.Dir {
+		t.Fatalf("conflict on newer target = %+v, %v", rerouted, err)
+	}
+	assertIntegrationHead(t, root, advanced)
+	writeFixture(t, filepath.Join(rerouted.Conflict.Dir, "tracked"), "first worker\n")
+	runGit(t, rerouted.Conflict.Dir, "add", "tracked")
+	merged, err := Rebase(t.Context(), root, integrationBranch, base, commits)
+	if err != nil || merged.Head == "" || merged.Applied[first] == first || merged.Applied[second] != merged.Head {
+		t.Fatalf("resolved rebased batch = %+v, %v", merged, err)
+	}
+	assertIntegrationHead(t, root, merged.Head)
+	if got := runGit(t, root, "rev-list", "--reverse", advanced+"..HEAD"); got != merged.Applied[first]+"\n"+merged.Applied[second] {
+		t.Fatalf("unexpected commits after newer target %q", got)
+	}
+	if got := runGit(t, root, "worktree", "list", "--porcelain"); strings.Contains(got, "agenta-rebases") {
+		t.Fatalf("rebasing left a completed integration worktree:\n%s", got)
+	}
+	if got, err := Rebase(t.Context(), root, integrationBranch, base, commits); err != nil ||
+		got.Head != merged.Head || got.Applied[first] != merged.Applied[first] || got.Applied[second] != merged.Applied[second] {
+		t.Fatalf("retry result = %+v, %v, want %+v", got, err, merged)
 	}
 }
 
@@ -88,12 +208,12 @@ func TestIntegrateRejectsUnreviewedAncestors(t *testing.T) {
 	runGit(t, dir, "add", "approved")
 	runGit(t, dir, "commit", "-s", "-m", "Approved change")
 	child := runGit(t, dir, "rev-parse", "HEAD")
-	if _, err := Integrate(t.Context(), root, integrationBranch, base, []string{child}); err == nil {
+	if _, err := Rebase(t.Context(), root, integrationBranch, base, []string{child}); err == nil {
 		t.Fatal("integrated an unreviewed ancestor")
 	}
 	assertIntegrationHead(t, root, base)
-	if got, err := Integrate(t.Context(), root, integrationBranch, base, []string{child, parent}); err != nil || got != child {
-		t.Fatalf("approved ancestry = %q, %v, want %q", got, err, child)
+	if got, err := Rebase(t.Context(), root, integrationBranch, base, []string{child, parent}); err != nil || got.Head != child || got.Applied[parent] != parent {
+		t.Fatalf("approved ancestry = %+v, %v, want %q", got, err, child)
 	}
 }
 
@@ -101,7 +221,7 @@ func TestIntegrateRechecksBranchAndTargetBase(t *testing.T) {
 	root, base := integrationRepo(t)
 	_, worker := integrationWorker(t, root, "first", map[string]string{"first": "one\n"})
 	runGit(t, root, "switch", "-c", "fix/wrong")
-	if _, err := Integrate(t.Context(), root, integrationBranch, base, []string{worker}); err == nil {
+	if _, err := Rebase(t.Context(), root, integrationBranch, base, []string{worker}); err == nil {
 		t.Fatal("integrated into the wrong branch")
 	}
 	assertIntegrationHead(t, root, base)
@@ -110,11 +230,11 @@ func TestIntegrateRechecksBranchAndTargetBase(t *testing.T) {
 	if err := Contains(t.Context(), root, integrationBranch, base, worker); err != nil {
 		t.Fatalf("manually merged commit is not recognized: %v", err)
 	}
-	if got, err := Integrate(t.Context(), root, integrationBranch, base, []string{worker}); err != nil || got != worker {
-		t.Fatalf("manual merge retry = %q, %v, want %q", got, err, worker)
+	if got, err := Rebase(t.Context(), root, integrationBranch, base, []string{worker}); err != nil || got.Head != worker || got.Applied[worker] != worker {
+		t.Fatalf("manual merge retry = %+v, %v, want %q", got, err, worker)
 	}
 	runGit(t, root, "reset", "--hard", base)
-	if _, err := Integrate(t.Context(), root, integrationBranch, worker, []string{worker}); err == nil {
+	if _, err := Rebase(t.Context(), root, integrationBranch, worker, []string{worker}); err == nil {
 		t.Fatal("integrated after the branch lost the recorded base")
 	}
 	if err := Contains(t.Context(), root, integrationBranch, worker, base); err == nil {
@@ -135,8 +255,8 @@ func TestIntegrateRecognizesManualMergeInLinkedTarget(t *testing.T) {
 	if err := Contains(t.Context(), linked, integrationBranch, base, worker); err != nil {
 		t.Fatalf("manual merge not recognized: %v", err)
 	}
-	if got, err := Integrate(t.Context(), linked, integrationBranch, base, []string{worker}); err != nil || got != merged {
-		t.Fatalf("manual merge retry = %q, %v, want %q", got, err, merged)
+	if got, err := Rebase(t.Context(), linked, integrationBranch, base, []string{worker}); err != nil || got.Head != merged || got.Applied[worker] != worker {
+		t.Fatalf("manual merge retry = %+v, %v, want %q", got, err, merged)
 	}
 	assertIntegrationHead(t, root, base)
 }
@@ -185,7 +305,7 @@ func TestIntegrateProtectsMainMasterAndDetached(t *testing.T) {
 			if err != nil || branch != test.branch || head != base {
 				t.Fatalf("Target = %q, %q, %v", branch, head, err)
 			}
-			if _, err := Integrate(t.Context(), root, branch, base, []string{worker}); err == nil {
+			if _, err := Rebase(t.Context(), root, branch, base, []string{worker}); err == nil {
 				t.Fatal("integrated into a protected checkout")
 			}
 			assertIntegrationHead(t, root, base)
@@ -228,7 +348,7 @@ func TestIntegrateRejectsDirtyOrInProgressCheckout(t *testing.T) {
 			_, worker := integrationWorker(t, root, "first", map[string]string{"first": "one\n"})
 			test.mutate(t, root, worker)
 			before := runGit(t, root, "status", "--porcelain")
-			if _, err := Integrate(t.Context(), root, integrationBranch, base, []string{worker}); err == nil {
+			if _, err := Rebase(t.Context(), root, integrationBranch, base, []string{worker}); err == nil {
 				t.Fatal("integrated into a blocked checkout")
 			}
 			assertIntegrationHead(t, root, base)
@@ -248,7 +368,7 @@ func TestIntegratePreservesIgnoredFileThatWouldBeOverwritten(t *testing.T) {
 	_, worker := integrationWorker(t, root, "first", map[string]string{"ignored-local": "worker\n"})
 	path := filepath.Join(root, "ignored-local")
 	writeFixture(t, path, "private local contents\n")
-	if _, err := Integrate(t.Context(), root, integrationBranch, base, []string{worker}); err == nil {
+	if _, err := Rebase(t.Context(), root, integrationBranch, base, []string{worker}); err == nil {
 		t.Fatal("integration overwrote an ignored local file")
 	}
 	assertIntegrationHead(t, root, base)

@@ -67,60 +67,21 @@ func Contains(ctx context.Context, dir, branch, base, commit string) error {
 	return checkTarget(ctx, dir, branch, head)
 }
 
-// Integrate stages the complete batch as Git objects before fast-forwarding
-// the target checkout once. Conflicts leave the checkout and refs unchanged.
-func Integrate(ctx context.Context, dir, branch, base string, commits []string) (string, error) {
-	if err := checkWorkingBranch(branch); err != nil {
-		return "", err
-	}
-	dir, err := canonicalDir(dir)
-	if err != nil {
-		return "", err
-	}
-	source, err := repositoryAt(ctx, dir)
-	if err != nil {
-		return "", err
-	}
-	lock, err := lockRepository(ctx, source.common)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = lock.Close() }()
-
-	head, err := integrationHead(ctx, source.root, branch, base)
-	if err != nil {
-		return "", err
-	}
-	if err := integrationCheckoutReady(ctx, source); err != nil {
-		return "", err
-	}
-	if err := checkBatchAncestry(ctx, source.root, head, commits); err != nil {
-		return "", err
-	}
-	result := head
-	for _, commit := range commits {
-		result, err = integrateCommit(ctx, source.root, result, commit)
-		if err != nil {
-			return "", err
-		}
-	}
-	if result == head {
-		return head, checkTarget(ctx, source.root, branch, head)
-	}
+func publishRebase(ctx context.Context, source checkout, branch, head, result string) error {
 	// Check for paths Git would overwrite, including ignored local files.
 	if _, err := git(ctx, source.root, "read-tree", "--dry-run", "-m", "-u", head, result); err != nil {
-		return "", fmt.Errorf("preflight integration: %w", err)
+		return fmt.Errorf("preflight integration: %w", err)
 	}
 	if err := integrationCheckoutReady(ctx, source); err != nil {
-		return "", err
+		return err
 	}
 	if err := checkTarget(ctx, source.root, branch, head); err != nil {
-		return "", err
+		return err
 	}
 	if _, err := git(ctx, source.root, "merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", "--no-edit", "--no-stat", "--", result); err != nil {
-		return "", err
+		return err
 	}
-	return result, checkTarget(ctx, source.root, branch, result)
+	return checkTarget(ctx, source.root, branch, result)
 }
 
 func integrationHead(ctx context.Context, dir, branch, base string) (string, error) {
@@ -222,34 +183,4 @@ func checkBatchAncestry(ctx context.Context, dir, head string, commits []string)
 		}
 	}
 	return nil
-}
-
-func integrateCommit(ctx context.Context, dir, head, worker string) (string, error) {
-	contained, err := isAncestor(ctx, dir, worker, head)
-	if err != nil || contained {
-		return head, err
-	}
-	fastForward, err := isAncestor(ctx, dir, head, worker)
-	if err != nil || fastForward {
-		return worker, err
-	}
-	tree, err := git(ctx, dir, "merge-tree", "--write-tree", "--no-messages", head, worker)
-	if gitExit(err, 1) {
-		return "", fmt.Errorf("worker commit %s conflicts with the target or another worker", worker)
-	} else if err != nil {
-		return "", err
-	}
-	if !commitID(tree) || len(tree) != len(head) {
-		return "", errors.New("unexpected Git merge tree")
-	}
-	ident, err := git(ctx, dir, "var", "GIT_COMMITTER_IDENT")
-	if err != nil {
-		return "", err
-	}
-	emailEnd := strings.LastIndex(ident, "> ")
-	if emailEnd < 0 || !validSignoff(ident[:emailEnd+1]) {
-		return "", errors.New("configure a Git committer name and email for automatic integration")
-	}
-	return git(ctx, dir, "commit-tree", tree, "-p", head, "-p", worker,
-		"-m", "Integrate Agenta worker commit "+worker[:12], "-m", "Signed-off-by: "+ident[:emailEnd+1])
 }

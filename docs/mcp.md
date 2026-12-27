@@ -133,9 +133,10 @@ Use `mode: "write"` with an approved `plan_ref` after
 `plan_required` with instructions before any worker starts.
 
 Submit write tasks from a clean working branch. Agenta verifies signed-off
-worker commits and integrates them locally into the branch captured at
-delegation. See [automatic integration](usage.md#automatic-integration) for
-parent review, status fields and retry instructions.
+worker commits, rebases them onto the local branch captured at delegation
+and fast-forwards that branch. See
+[automatic integration](usage.md#automatic-integration) for parent review,
+status fields and conflict resolution.
 
 For a single MCP task, supply `params.title`. Managed workers must also
 supply a title when delegating via the CLI. For a batch, supply a

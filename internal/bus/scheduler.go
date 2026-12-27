@@ -197,6 +197,10 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	if p.Mode == "write" {
 		reply["target_branch"] = branch
 		reply["integration"] = "automatic"
+		reply["strategy"] = "rebase"
+		if tx.me.Parent == "" {
+			reply["next"] = "Use receive until task.result for every task. Resolve task.rebase_conflict in the indicated worktree and call integrate. Review task.review before accept."
+		}
 	}
 	if len(keys) == 1 && len(workers) == 1 {
 		reply["task"], reply["agent"] = keys[p.Tasks[0].Key], workers[0]
@@ -217,7 +221,9 @@ func (t *team) inputs(j *task) ([]version, bool) {
 		if dep == nil || dep.Hold || (dep.State != "done" && !(dep.State == "pending_integration" && j.ParentRun != "" && j.ParentRun == dep.ParentRun)) {
 			return nil, false
 		}
-		versions = append(versions, dep.Result)
+		v := dep.Result
+		v.Commit = dep.effectiveCommit()
+		versions = append(versions, v)
 	}
 	return versions, true
 }
@@ -268,11 +274,15 @@ func (t *team) capacityUsed() int {
 func (t *team) nextTask() (*task, *member) {
 	var pick *task
 	var worker *member
-	// A subsequent commit on an unreviewed worktree would inherit its history.
+	// Do not build on an unreviewed result or a worker whose previous tip
+	// belongs to an already frozen rebase (including a queued retry).
 	reserved := map[string]bool{}
+	pending := map[string]*task{}
 	for _, j := range t.Tasks {
-		if j.Mode == "write" && (j.State == "review" || j.State == "integration_blocked" || j.State == "integrating") {
+		if j.Mode == "write" && (j.State == "review" || j.inFrozenBatch()) {
 			reserved[j.Worker] = true
+		} else if j.State == "pending_integration" {
+			pending[j.Worker] = j
 		}
 	}
 	live := 0
@@ -295,6 +305,12 @@ func (t *team) nextTask() (*task, *member) {
 			}
 		}
 		for _, a := range t.Members {
+			// A pending parent commit must travel in the same rebase as any
+			// new descendant. Other targets would inherit an unapproved SHA.
+			if prev := pending[a.ID]; prev != nil && (prev.TargetBranch != j.TargetBranch ||
+				prev.TargetBase != j.TargetBase || prev.ParentRun != j.ParentRun || prev.Hold) {
+				continue
+			}
 			if a.Queue == j.Queue && !reserved[a.ID] && (a.Online || live < 6) && a.Active == "" && !a.Busy && !a.Held && !a.Starting && a.Current == "" {
 				pick = j
 				worker = a
@@ -350,6 +366,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 					Team: k, Member: a.ID, Provider: a.Provider, Mode: a.Mode, Task: j.ID, Root: tx.Root, Anchor: tx.Anchor, Index: a.Index,
 					SessionTitle: tx.SessionTitle, Title: j.Title, RexSession: tx.RexSession,
 				}
+				if a.SyncTo != "" {
+					l.SyncBranch, l.SyncFrom, l.SyncTo = a.SyncBranch, a.SyncFrom, a.SyncTo
+				}
 				if l.SessionTitle == "" {
 					l.SessionTitle = filepath.Base(tx.Root)
 				}
@@ -389,6 +408,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 				j.State = "assigned"
 				j.Base = head
 				a.Dir = dir
+				a.SyncBranch, a.SyncFrom, a.SyncTo = "", "", ""
 				l.Dir = dir
 				snapshot, err := json.Marshal(j.Snapshot)
 				if err != nil {
@@ -479,7 +499,7 @@ func (t *team) prompt(m message) string {
 			}
 		}
 		if j != nil && j.Mode == "write" {
-			instructions += " Wait for delegated writes and accept reviewed child results before completing. Agenta merges verified commits into the root branch."
+			instructions += " Wait for delegated writes and accept reviewed child results before completing. Agenta rebases verified commits onto the root working branch."
 		}
 		if j != nil && j.PlanRef != "" {
 			if a == nil || !t.hasReadPlan(a, j.PlanRef) {

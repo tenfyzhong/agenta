@@ -5,9 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
 type message struct {
+	AppliedCommit    string              `json:"applied_commit,omitempty"`
+	IntegrationBatch string              `json:"integration_batch,omitempty"`
+	Conflict         *workspace.Conflict `json:"conflict,omitempty"`
+
 	TaskState        string    `json:"task_state,omitempty"`
 	IntegrationHead  string    `json:"integration_head,omitempty"`
 	Title            string    `json:"title,omitempty"`
@@ -211,9 +217,13 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 				m.PlanReadRequired = !tx.hasReadPlan(tx.me, j.PlanRef)
 			}
 		}
-		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "task.integration_blocked" {
+		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "task.integration_blocked" || m.Kind == "task.rebase_conflict" {
 			if j := tx.task(m.Task); j != nil && j.Execution == m.Execution {
 				m.TaskState, m.IntegrationHead = j.State, j.IntegrationHead
+				m.IntegrationBatch, m.Conflict = j.IntegrationBatch, j.Conflict
+				if m.Text == j.Result.Ref {
+					m.AppliedCommit = j.AppliedCommit
+				}
 			}
 		}
 		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
@@ -345,6 +355,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			return nil, errors.New("unknown result")
 		}
 		out := object{"commit": sha, "from": author, "task": task}
+		if j := tx.task(task); j != nil && j.Result.Ref == p.Ref && j.AppliedCommit != "" {
+			out["applied_commit"] = j.AppliedCommit
+		}
 		addTextPage(out, text, p.View, p.After)
 		return out, nil
 	}
@@ -385,6 +398,15 @@ func (t *task) addIntegrationInfo(out object) {
 		return
 	}
 	out["target_branch"], out["integration_head"], out["reason"] = t.TargetBranch, t.IntegrationHead, t.Reason
+	if t.AppliedCommit != "" {
+		out["applied_commit"] = t.AppliedCommit
+	}
+	if t.IntegrationBatch != "" {
+		out["integration_batch"] = t.IntegrationBatch
+	}
+	if t.Conflict != nil {
+		out["conflict"] = t.Conflict
+	}
 	if t.ParentTask != "" {
 		out["parent_task"] = t.ParentTask
 	}

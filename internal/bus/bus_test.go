@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
 type fakeHost struct {
@@ -42,8 +44,12 @@ func (f *fakeHost) Verify(_ context.Context, dir, mode, base string) (string, er
 func (*fakeHost) Target(context.Context, string) (string, string, error) {
 	return "refs/heads/test", "initial", nil
 }
-func (*fakeHost) Integrate(context.Context, string, string, string, []string) (string, error) {
-	return "integrated", nil
+func (*fakeHost) Integrate(_ context.Context, _, _, _ string, commits []string) (workspace.Integration, error) {
+	applied := make(map[string]string)
+	for _, c := range commits {
+		applied[c] = c
+	}
+	return workspace.Integration{Head: "integrated", Applied: applied}, nil
 }
 func (*fakeHost) Contains(context.Context, string, string, string, string) error { return nil }
 func (f *fakeHost) Wake(context.Context, string, string, string) error           { return errTest("unsupported") }
