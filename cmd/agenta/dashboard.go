@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -218,7 +219,14 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func printSummary(out io.Writer, s board.Summary) error {
+	return printStatusLine(out, s, false)
+}
+
+func printStatusLine(out io.Writer, s board.Summary, detailed bool) error {
 	title := s.DisplayTitle()
+	if detailed {
+		title = "Team title  " + title
+	}
 	percent, n := s.Progress()
 	progress := fmt.Sprintf("%d/%d (%d%%)", s.Done, n, percent)
 	if n == 0 {
@@ -227,15 +235,15 @@ func printSummary(out io.Writer, s board.Summary) error {
 	if main := dashboard.MainSessionLabel(s); main != "" {
 		title += "  " + main
 	}
-	if s.HasDistinctSessionTitle() {
-		title += "  Main session title  " + s.Title
+	if detailed || s.HasDistinctSessionTitle() {
+		title += "  Main session title  " + cmp.Or(s.Title, "—")
 	}
 	_, err := fmt.Fprintf(out, "%s  %s  %s  %d running  %d blocked  %d failed  %d cancelled\n", s.ID, dashboard.CleanText(title), progress, s.Running, s.Blocked, s.Failed, s.Cancelled)
 	return err
 }
 
 func printSnapshot(out io.Writer, s board.Snapshot) error {
-	if err := printSummary(out, s.Team); err != nil {
+	if err := printStatusLine(out, s.Team, true); err != nil {
 		return err
 	}
 	tab := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)

@@ -49,7 +49,7 @@ func detail(label, value string) string {
 }
 
 // Keep identifiers together when they fit on a line of their own.
-func (m *model) teamDetails(width int, titleClipped bool) []string {
+func (m *model) teamDetails(width int) []string {
 	team := m.snapshot.Team
 	var rows []string
 	var line string
@@ -74,18 +74,13 @@ func (m *model) teamDetails(width int, titleClipped bool) []string {
 		value = CleanText(fallback(value, "—"))
 		rows = append(rows, strings.Split(ansi.Hardwrap(value, width, true), "\n")...)
 	}
+	add("Team title", team.DisplayTitle())
+	add("Main session title", team.Title)
+	flush()
 	add("Team ID", team.ID)
 	add("Main agent", team.MainAgent)
 	add("Main session ID", team.MainSession)
 	flush()
-	if titleClipped {
-		add("Team title", team.DisplayTitle())
-		flush()
-	}
-	if team.HasDistinctSessionTitle() {
-		add("Main session title", team.Title)
-		flush()
-	}
 	add("Created", fullTime(team.Created))
 	if m.showHistory || !team.Active() {
 		add("Finished", fullTime(team.Finished))

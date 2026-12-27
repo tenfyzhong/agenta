@@ -66,7 +66,7 @@ func (m *model) frame(width, height int) (header, footer []string, table teamTab
 	}
 	if m.team != "" && m.loaded {
 		// Reserve progress, a panel heading and one item, plus table columns.
-		rows := m.teamDetails(width, ansi.StringWidth(title) > titleWidth)
+		rows := m.teamDetails(width)
 		reserved := 3
 		if m.panel == tasksPanel || m.panel == workersPanel {
 			reserved++

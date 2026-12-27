@@ -447,9 +447,35 @@ func TestTeamTitlesDistinguishWorkInOneConversation(t *testing.T) {
 	m.send(tea.KeyMsg{Type: tea.KeyEnter})
 	m.send(snapshotMsg{team: m.team, generation: m.generation, snapshot: board.Snapshot{Team: teams[0]}})
 	view := ansi.Strip(m.View())
-	for _, want := range []string{"Agenta / SQL tuning", "Main session title  Performance review", "Main session ID  same"} {
+	for _, want := range []string{"Agenta / SQL tuning", "Team title  SQL tuning", "Main session title  Performance review", "Main session ID  same"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("missing %q in team details:\n%s", want, view)
+		}
+	}
+}
+
+func TestTeamDetailsAlwaysLabelBothTitles(t *testing.T) {
+	m := fixtureModel(t)
+	for _, tc := range []struct {
+		team, session, wantTeam, wantSession string
+	}{
+		{"Check plans", "Release review", "Check plans", "Release review"},
+		{"Release", "Release", "Release", "Release"},
+		{"", "Parent only", "Parent only", "Parent only"},
+		{"Tasks only", "", "Tasks only", "—"},
+		{"", "", "—", "—"},
+	} {
+		snapshot := fixtureSnapshot()
+		snapshot.Team.TeamTitle, snapshot.Team.Title = tc.team, tc.session
+		m.send(snapshotMsg{generation: m.generation, team: m.team, snapshot: snapshot})
+		for _, width := range []int{156, 42} {
+			m.send(tea.WindowSizeMsg{Width: width, Height: 18})
+			view := ansi.Strip(m.View())
+			for _, field := range []string{"Team title  " + tc.wantTeam, "Main session title  " + tc.wantSession} {
+				if strings.Count(view, field) != 1 {
+					t.Fatalf("expected one %q at width %d:\n%s", field, width, view)
+				}
+			}
 		}
 	}
 }

@@ -45,11 +45,14 @@ to fit the longest ID across both views, moving **ID** and **Progress** to
 the right. If a session ID is too long for the column, select the team to
 see its full session ID below the list.
 
-Press Enter to open the team. The header shows the team title,
-full **Team ID**, **Main agent**, **Main session ID**,
-creation time and progress. **Main session title** shows the saved
-conversation title when it differs. The main session ID belongs to the
-conversation that created the team. The workers can run in a different Rex session.
+Press Enter to open the team. The header and `agenta status --team <team-id>`
+label both **Team title** and **Main session title**, even when they match.
+The team title follows the same fallback rules as the picker. The main
+session title shows the saved conversation name or `—` if unavailable.
+
+The header also shows the full **Team ID**, **Main agent**, **Main session ID**,
+creation time and progress. The main session ID belongs to the conversation
+that created the team. The workers can run in a different Rex session.
 
 The header also shows **Finished** for past teams and when you open a team
 from the history view. Timestamps in the team view include the date and

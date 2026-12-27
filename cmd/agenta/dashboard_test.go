@@ -275,6 +275,24 @@ func TestStatusDoesNotReportAnAssignedWorkerAsIdle(t *testing.T) {
 	}
 }
 
+func TestStatusDetailsLabelBothTitles(t *testing.T) {
+	for _, title := range []string{"Parent", "Shared", ""} {
+		var out bytes.Buffer
+		s := board.Summary{TeamTitle: "Shared", Title: title, Total: 1}
+		if err := printSnapshot(&out, board.Snapshot{Team: s}); err != nil {
+			t.Fatal(err)
+		}
+		if title == "" {
+			title = "—"
+		}
+		for _, field := range []string{"Team title  Shared", "Main session title  " + title} {
+			if strings.Count(out.String(), field) != 1 {
+				t.Fatalf("expected one %q in %s", field, out.String())
+			}
+		}
+	}
+}
+
 func TestStatusEscapesTerminalControls(t *testing.T) {
 	var buf bytes.Buffer
 	printSnapshot(&buf, board.Snapshot{Team: board.Summary{Title: "\x1b[2Jbad\nname", Total: 1, Cancelled: 1}, Tasks: []board.Task{{Title: "a\rb", Reason: "\x1b[2J"}}})
