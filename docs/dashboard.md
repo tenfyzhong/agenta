@@ -62,7 +62,8 @@ executable's absolute path if the Rex server cannot find it.
 dofile("/absolute/path/to/examples/rex/dashboard.lua")
 ```
 
-Press your prefix followed by `a` to return to the dashboard or open one.
+Press your prefix followed by `a` to switch to the dashboard immediately.
+If there is no dashboard in the session, the shortcut creates and selects a new tab.
 For a Ctrl+S prefix, press Ctrl+S, release, then press A without Shift.
 Remove the `dofile` line and reload Rex to remove the shortcut. To disable
 automatic tabs, set [`dashboard = false`](usage.md#data-and-configuration)

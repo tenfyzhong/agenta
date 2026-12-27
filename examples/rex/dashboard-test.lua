@@ -3,7 +3,8 @@ local action, selected, launched, focused
 local listed = {}
 local keys = {}
 local answer
-local context = {session_id = "session:team", block_id = "block:worker"}
+local commands = {}
+local context = {session_id = "session:team", block_id = "block:worker", client_id = "client:rex"}
 
 rex = {
     action = function(spec)
@@ -14,7 +15,11 @@ rex = {
     end,
     call = function(method, args)
         assert(args.session_id == context.session_id)
-        if method == "session.list_blocks" then
+        if method == "client.perform" then
+            assert(args.action == "session.refresh" and args.client_id == context.client_id)
+            commands[#commands + 1] = "refresh-complete"
+            return {}
+        elseif method == "session.list_blocks" then
             return {blocks = listed}
         elseif method == "session.new_window" then
             launched = args
@@ -31,6 +36,7 @@ rex = {
         return {foreground = {cwd = "/project"}}
     end},
     client = {queue = function(name, args)
+        commands[#commands + 1] = name
         assert(name == "session.select" and args.session_id == context.session_id)
         selected = args.window_id
     end},
@@ -47,6 +53,8 @@ assert(keys["terminal_prefix/a"] == "agenta_dashboard")
 
 action(context)
 assert(launched.window_label == "Agenta Dashboard")
+assert(launched.focus == true, "the shortcut must activate the new dashboard tab")
+assert(table.concat(commands, ",") == "refresh-complete,session.select")
 assert(launched.layout.block.options.cwd == "/project")
 assert(table.concat(launched.layout.block.options.command, " ") ==
     "/usr/bin/env -u AGENTA_TOKEN -u AGENTA_MCP_TOKEN agenta dashboard")

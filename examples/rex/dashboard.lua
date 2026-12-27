@@ -54,7 +54,7 @@ local function open_dashboard(ctx)
             options.cwd = process and process.foreground and process.foreground.cwd or nil
         end
         local created, create_err = rex.call("session.new_window", {
-            session_id = ctx.session_id, window_label = title, focus = false,
+            session_id = ctx.session_id, window_label = title, focus = true,
             layout = {block = {
                 flavor = "com.superlogical.terminal.shell",
                 label = prefix .. "Team picker",
@@ -63,6 +63,14 @@ local function open_dashboard(ctx)
         })
         assert(created, create_err)
         window = created.window_id
+        -- Wait for the invoking client to learn the new window ID before selecting it.
+        -- Still queue selection if the client declines the refresh or times out.
+        if ctx.client_id then
+            rex.call("client.perform", {
+                client_id = ctx.client_id, session_id = ctx.session_id,
+                action = "session.refresh", timeout_ms = 300,
+            })
+        end
     end
     if window then
         rex.client.queue("session.select", {session_id = ctx.session_id, window_id = window})
