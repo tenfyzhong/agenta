@@ -78,10 +78,11 @@ go test ./cmd/agenta -run '^$' -bench '^BenchmarkMCP$' -count=3
 
 ### Test against installed tools
 
-The Rex tests use temporary sessions and a fixture worker. Make sure your
-default shell in Rex can run `node --version` so the worker can check its
-hook environment. The native tests load the installed Codex, Claude Code,
-OpenCode, Pi and OMP integrations. These checks do not run model inference.
+The Rex delegation tests use an isolated server, temporary shell startup
+files, and stand-ins for Codex and Node. Install Fish to exercise function
+autoloading and wrapper precedence. Shell-specific tests skip missing shells.
+The native tests load the installed Codex, Claude Code, OpenCode, Pi and OMP
+integrations. These checks do not run model inference.
 
 ```sh
 env AGENTA_REX_INTEGRATION=1 AGENTA_TEST_NATIVE=1 go test -race -count=1 ./...

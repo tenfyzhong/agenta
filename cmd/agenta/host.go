@@ -11,7 +11,6 @@ import (
 	"log"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -90,35 +89,18 @@ func (h host) Wake(ctx context.Context, provider, session, prompt string) error 
 func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
 
 type ticketData struct {
-	Provider, Executable, Mode, Token, Prompt, Socket, Dir, MCPURL string
+	Provider, Mode, Token, Prompt, Socket, Dir, MCPURL string
 }
 
-func providerExecutable(provider string) (string, error) {
-	program, err := exec.LookPath(provider)
-	if err != nil {
-		return "", err
-	}
-	if !filepath.IsAbs(program) {
-		return "", errors.New("provider executable must have an absolute path")
-	}
-	return program, nil
-}
-
-// Transfer a credential once through a private file. Neither the terminal
-// command nor the provider's prompt contains a token or the task body.
 func (h host) Rename(ctx context.Context, block, title string) error {
 	return rex.Rename(ctx, block, title)
 }
 
+// Start transfers the provider name and credential in a one-shot ticket.
+// Let the worker's shell resolve the name, even when it is on the service PATH.
 func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
-	// Keep a resolved CLI pinned. A GUI service may lack the provider until
-	// Rex loads the user's shell, so defer only a missing executable.
-	program, err := providerExecutable(l.Provider)
-	if err != nil && !errors.Is(err, exec.ErrNotFound) {
-		return "", "", err
-	}
 	data, err := json.Marshal(ticketData{
-		Provider: l.Provider, Executable: program, Mode: l.Mode, Token: l.Token,
+		Provider: l.Provider, Mode: l.Mode, Token: l.Token,
 		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir, MCPURL: h.mcpURL,
 	})
 	if err != nil {
@@ -192,18 +174,9 @@ func runWorker(ctx context.Context, home, key string) error {
 	if err != nil {
 		return err
 	}
-	for k, v := range map[string]string{
-		"AGENTA_TOKEN": t.Token, "AGENTA_HOME": home, "AGENTA_BIN": binary,
-		"AGENTA_MCP_URL": t.MCPURL, "AGENTA_MCP_TOKEN": t.Token, "AGENTA_MCP_PORT": endpoint.Port(),
-	} {
-		if err = os.Setenv(k, v); err != nil {
-			return err
-		}
-	}
-	for _, k := range []string{"AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE"} {
-		if err := os.Unsetenv(k); err != nil {
-			return err
-		}
+	// Provider adapters need the managed endpoint to build their arguments.
+	if err := os.Setenv("AGENTA_MCP_URL", t.MCPURL); err != nil {
+		return err
 	}
 	cmd, err := workerCommand(t, binary)
 	if err != nil {
@@ -214,14 +187,10 @@ func runWorker(ctx context.Context, home, key string) error {
 		return err
 	}
 	defer cleanup()
-	cmd.Dir = t.Dir
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return runInShell(cmd, t, binary, home, endpoint.Port())
 }
 
-func prepareWorkerSettings(cmd *exec.Cmd, home, provider string) (func(), error) {
+func prepareWorkerSettings(cmd *providerCommand, home, provider string) (func(), error) {
 	if provider != "agy" && provider != "antigravity" {
 		return func() {}, nil
 	}
@@ -233,36 +202,23 @@ func prepareWorkerSettings(cmd *exec.Cmd, home, provider string) (func(), error)
 	return func() { _ = os.Remove(path) }, nil
 }
 
-func workerCommand(t ticketData, binary string) (*exec.Cmd, error) {
+type providerCommand struct {
+	Args []string
+}
+
+func workerCommand(t ticketData, binary string) (*providerCommand, error) {
 	var args []string
 	var err error
-	if t.Executable == "" {
-		t.Executable, err = providerExecutable(t.Provider)
-		if err != nil {
-			return nil, err
-		}
-	}
 	switch t.Provider {
 	case "pi", "omp", "opencode":
-		args, err = extensions.Command(t.Provider, t.Executable, t.Prompt, t.Mode)
+		args, err = extensions.Command(t.Provider, t.Provider, t.Prompt, t.Mode)
 	default:
 		args, err = native.Command(t.Provider, binary, t.Prompt, t.Mode)
 	}
 	if err != nil {
 		return nil, err
 	}
-	var env []string
-	if t.Provider == "opencode" {
-		// Do not expose inherited JSON configuration in terminal process arguments.
-		if len(args) < 4 || args[3] != t.Executable {
-			return nil, errors.New("invalid OpenCode command")
-		}
-		env = append(os.Environ(), args[1:3]...)
-		args = args[3:]
-	}
-	cmd := exec.Command(t.Executable, args[1:]...)
-	cmd.Env = env
-	return cmd, nil
+	return &providerCommand{Args: args}, nil
 }
 
 func hook(ctx context.Context, provider string, send func(string, json.RawMessage) error) error {

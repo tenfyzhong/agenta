@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tenfyzhong/agenta/internal/adapter/extensions"
 	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/paths"
 	"github.com/tenfyzhong/agenta/internal/transport"
@@ -150,6 +151,14 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		}
 		return local.callAndPrint(ctx, transport.Request{Method: endpointMethod}, stdout)
 	case "worker":
+		if len(args) == 3 && args[1] == "--opencode-config" {
+			cli, server, err := extensions.OpenCodeConfig(args[2])
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(stdout, cli+"\n"+server)
+			return err
+		}
 		if len(args) != 2 || args[1] == "" {
 			return errors.New("usage: agenta worker <ticket>")
 		}

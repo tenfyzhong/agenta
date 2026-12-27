@@ -39,7 +39,7 @@ func TestPrivateOneShotTicket(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if data.Token != v.Token || data.Executable != bin {
+	if data.Token != v.Token || data.Provider != v.Provider || data.Dir != home {
 		t.Fatal("wrong ticket")
 	}
 	if _, e = claim(home, ticket); e == nil {
@@ -47,29 +47,6 @@ func TestPrivateOneShotTicket(t *testing.T) {
 	}
 	if _, e = claim(home, "../outside"); e == nil {
 		t.Fatal("unsafe path")
-	}
-}
-
-func TestWorkerResolvesUnpinnedProviderInShellPath(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
-	t.Setenv("PATH", dir)
-	ticket := ticketData{Provider: "codex", Mode: "read", Prompt: "Agenta delivery m1."}
-	if _, err := workerCommand(ticket, "/test/agenta"); err == nil {
-		t.Fatal("missing provider accepted")
-	}
-	bin := filepath.Join(dir, "codex")
-	if err := os.Symlink("/bin/sh", bin); err != nil {
-		t.Fatal(err)
-	}
-	cmd, err := workerCommand(ticket, "/test/agenta")
-	if err != nil || cmd.Path != bin {
-		t.Fatalf("provider from the login shell = %v, %v", cmd, err)
-	}
-	t.Chdir(dir)
-	t.Setenv("PATH", ".")
-	if _, err := workerCommand(ticket, "/test/agenta"); err == nil {
-		t.Fatal("accepted a provider from the current directory")
 	}
 }
 
@@ -105,16 +82,15 @@ func TestIsolatedProviderExecutableAndConfig(t *testing.T) {
 			t.Setenv("AGENTA_HOME", t.TempDir())
 			t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
 			t.Setenv("OPENCODE_CONFIG_CONTENT", `{"env":{"secret":"private-value"}}`)
-			bin := "/pinned/" + provider
-			cmd, e := workerCommand(ticketData{Provider: provider, Executable: bin, Mode: "read", Prompt: "Agenta delivery m1."}, "/usr/bin/agenta")
+			cmd, e := workerCommand(ticketData{Provider: provider, Mode: "read", Prompt: "Agenta delivery m1."}, "/usr/bin/agenta")
 			if e != nil {
 				t.Fatal(e)
 			}
-			if cmd.Path != bin || strings.Contains(strings.Join(cmd.Args, " "), "private-value") {
-				t.Fatal(cmd.Path, cmd.Args)
+			if cmd.Args[0] != provider || strings.Contains(strings.Join(cmd.Args, " "), "private-value") {
+				t.Fatal(cmd.Args)
 			}
-			if provider == "opencode" && (!strings.Contains(strings.Join(cmd.Env, " "), "private-value") || cmd.Args[1] != "--standalone") {
-				t.Fatal("missing OpenCode config or standalone mode")
+			if provider == "opencode" && cmd.Args[1] != "--standalone" {
+				t.Fatal("missing OpenCode standalone mode")
 			}
 		})
 	}
@@ -161,7 +137,7 @@ func TestManagedAntigravityRestrictsDesktopTool(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
 	for _, provider := range []string{"agy", "antigravity"} {
-		cmd, err := workerCommand(ticketData{Provider: provider, Executable: "/test/agy", Mode: "read", Prompt: "Agenta delivery m1."}, "/test/agenta")
+		cmd, err := workerCommand(ticketData{Provider: provider, Mode: "read", Prompt: "Agenta delivery m1."}, "/test/agenta")
 		if err != nil {
 			t.Fatal(err)
 		}

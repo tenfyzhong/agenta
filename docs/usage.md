@@ -25,15 +25,22 @@ their worktrees. Clients, including active worker extensions, may start the
 service again. When Homebrew manages Agenta, use
 `brew services stop tenfyzhong/tap/agenta` to stop it.
 
-Rex loads your default shell's login and interactive startup files before
-starting each worker. Export variables and add hook tools such as `node` to
-`PATH` there. A read worker starts in the project directory, and a write
-worker starts in its assigned worktree. Start a new worker after changing
-your shell configuration.
-Agenta pins the agent CLI when the service can find it. Otherwise the worker
-looks it up on the shell's `PATH`. Use an executable for the CLI, since shell
-functions and aliases are local to the shell. For automatic Codex follow-ups,
-the service also needs access to `codex queue` and the same `CODEX_HOME`.
+Each new Rex worker runs the agent by name in a fresh interactive login
+shell. Agenta uses the account's login shell, falling back to `$SHELL`
+and then `/bin/sh` if the account lookup fails. To override it, set
+`AGENTA_LOGIN_SHELL` to an absolute shell path in the Rex environment.
+A read worker runs in the project directory and a write worker in
+its assigned worktree. Fish loads your `codex` function, including an
+autoloaded `functions/codex.fish`, before looking for a binary on `PATH`.
+A wrapper can add a profile and forward the worker's arguments with
+`command codex --profile "$CODEX_DEFAULT_PROFILE" $argv`.
+
+Export variables and add hook tools such as `node` to `PATH` in your shell
+startup files. The worker gets that environment plus its own Agenta
+credentials and endpoint. Changes made only in another terminal stay in
+that terminal. Start a new worker after changing your shell configuration.
+Automatic follow-ups to an existing Codex session use `codex queue` from
+the service, which needs access to the CLI and the same `CODEX_HOME`.
 
 Read-only is the default. Launching a real provider can use its own credentials
 and model quota. Check its native approval prompts in Rex.

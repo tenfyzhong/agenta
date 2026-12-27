@@ -39,7 +39,8 @@ func canonical(provider string) (string, error) {
 }
 
 // Command returns a native interactive launch command. binary is the absolute
-// path to Agenta. Callers must pass the returned arguments without a shell.
+// path to Agenta. Keep each argument separate and never interpolate user
+// input into shell source.
 func Command(provider, binary, prompt, mode string) ([]string, error) {
 	host, err := canonical(provider)
 	if err != nil {
