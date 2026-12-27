@@ -92,6 +92,7 @@ func TestFilterDetailsDependenciesAndTimeline(t *testing.T) {
 		t.Fatalf("missing task details in %s", got)
 	}
 	m.key('g')
+	m.send(m.pendingG)
 	if got := ansi.Strip(m.View()); !strings.Contains(got, "Design schema") || !strings.Contains(got, "Test query") {
 		t.Fatalf("missing dependencies in %s", got)
 	}

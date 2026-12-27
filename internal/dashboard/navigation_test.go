@@ -48,6 +48,9 @@ func TestDashboardBackFromSubpanels(t *testing.T) {
 		watch, task, worker := m.request, m.task, m.worker
 		for _, key := range "dge?" {
 			m.key(key)
+			if m.pendingG != nil {
+				m.send(m.pendingG)
+			}
 			if m.panel == list || !strings.Contains(m.controls(), "q Back") {
 				t.Errorf("missing back action on %c: %s", key, m.controls())
 			}

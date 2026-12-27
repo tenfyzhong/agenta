@@ -56,6 +56,7 @@ type model struct {
 	teams        []board.Summary
 	pickerTeams  []board.Summary
 	pickerWidths teamWidths
+	pickerQuery  []rune
 	showHistory  bool
 
 	width, height  int
@@ -63,6 +64,8 @@ type model struct {
 	task, worker   string
 	picker         int
 	scroll         int
+	count          int
+	pendingG       *graphDelay
 	attention      bool
 	editing        bool
 	query          []rune
@@ -197,6 +200,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 	case tea.KeyMsg:
 		return m, m.handleKey(msg)
+	case *graphDelay:
+		if msg != nil && m.pendingG == msg {
+			m.pendingG = nil
+			if m.team != "" && msg.count == 0 {
+				m.switchView(graphPanel)
+			}
+		}
 	case tickMsg:
 		m.now = time.Time(msg)
 		return m, tea.Batch(tick(), m.readTerminals())
@@ -250,9 +260,28 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
+	// Bubble Tea can deliver quick sequences such as gg or 12j in one event.
+	if key.Type == tea.KeyRunes && len(key.Runes) > 1 && !key.Paste && !key.Alt && !m.editing {
+		var cmds []tea.Cmd
+		for i, r := range key.Runes {
+			if m.editing {
+				key.Runes = key.Runes[i:]
+				m.handleSearch(key)
+				break
+			}
+			cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+			if m.ctx.Err() != nil {
+				return cmd
+			}
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		return tea.Batch(cmds...)
+	}
 	k := key.String()
 	m.notice = ""
-	if k == "ctrl+c" || k == "ctrl+d" || (k == "q" && m.team == "") {
+	if k == "ctrl+c" || k == "ctrl+d" || (k == "q" && m.team == "" && !m.editing) {
 		m.cancel()
 		return tea.Quit
 	}
@@ -260,12 +289,15 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		m.handleSearch(key)
 		return nil
 	}
+	if cmd, handled := m.handleMotion(k); handled {
+		return cmd
+	}
 	if m.team == "" {
 		return m.handlePicker(k)
 	}
 	switch k {
-	case "a", "q":
-		if k == "q" && m.panel != m.list {
+	case "a", "q", "h":
+		if k != "a" && m.panel != m.list {
 			m.switchView(m.list)
 			break
 		}
@@ -284,8 +316,12 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 			m.query = nil
 			m.syncSelection()
 		}
-	case "d", "g", "e", "?":
-		m.switchView(map[string]panel{"d": detailsPanel, "g": graphPanel, "e": eventsPanel, "?": helpPanel}[k])
+	case "l", "o", "d":
+		m.switchView(detailsPanel)
+	case "e":
+		m.switchView(eventsPanel)
+	case "?":
+		m.switchView(helpPanel)
 	case "b":
 		m.attention = !m.attention
 		m.switchView(tasksPanel)
@@ -293,14 +329,6 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	case "/":
 		m.editing = true
 		m.switchView(m.list)
-	case "up", "k":
-		m.move(-1)
-	case "down", "j":
-		m.move(1)
-	case "pgup":
-		m.move(-max(1, m.height-12))
-	case "pgdown":
-		m.move(max(1, m.height-12))
 	case "enter":
 		if m.panel == tasksPanel || m.panel == workersPanel || m.panel == detailsPanel {
 			return m.focus()
@@ -317,27 +345,6 @@ func (m *model) switchView(p panel) {
 	}
 }
 
-func (m *model) handleSearch(key tea.KeyMsg) {
-	switch key.Type {
-	case tea.KeyEsc:
-		m.query = nil
-		m.editing = false
-	case tea.KeyEnter:
-		m.editing = false
-	case tea.KeyBackspace, tea.KeyDelete:
-		if n := len(m.query); n > 0 {
-			m.query = m.query[:n-1]
-		}
-	case tea.KeyRunes, tea.KeySpace:
-		runes := key.Runes
-		if key.Type == tea.KeySpace {
-			runes = []rune{' '}
-		}
-		m.query = append(m.query, runes[:min(len(runes), max(0, 120-len(m.query)))]...)
-	}
-	m.syncSelection()
-}
-
 func (m *model) selectedTeam() string {
 	if m.picker < len(m.pickerTeams) && m.picker >= 0 {
 		return m.pickerTeams[m.picker].ID
@@ -346,14 +353,19 @@ func (m *model) selectedTeam() string {
 }
 
 func (m *model) updateTeamPicker(selected string) {
-	if m.showHistory {
+	query := strings.ToLower(strings.TrimSpace(string(m.pickerQuery)))
+	if m.showHistory && query == "" {
 		m.pickerTeams = m.teams
 	} else {
 		m.pickerTeams = nil
 		for _, team := range m.teams {
-			if team.Active() {
-				m.pickerTeams = append(m.pickerTeams, team)
+			if !m.showHistory && !team.Active() {
+				continue
 			}
+			if query != "" && !match(query, team.TeamTitle, team.Title, team.ID, team.MainAgent, team.MainSession) {
+				continue
+			}
+			m.pickerTeams = append(m.pickerTeams, team)
 		}
 	}
 	m.picker = max(0, min(m.picker, len(m.pickerTeams)-1))
@@ -367,21 +379,21 @@ func (m *model) updateTeamPicker(selected string) {
 
 func (m *model) handlePicker(k string) tea.Cmd {
 	switch k {
-	case "up", "k":
-		m.picker = max(0, m.picker-1)
-	case "down", "j":
-		m.picker = max(0, min(len(m.pickerTeams)-1, m.picker+1))
 	case "h":
 		selected := m.selectedTeam()
 		m.showHistory = !m.showHistory
 		m.updateTeamPicker(selected)
-	case "o", "enter":
+	case "/":
+		m.editing = true
+	case "esc":
+		m.clearPickerSearch()
+	case "l", "o", "enter":
 		if team := m.selectedTeam(); team != "" {
 			m.setTeam(team)
 			return m.refresh()
 		}
 	case "?":
-		m.notice = "Use j/k to choose a team, o or Enter to open it, or h to toggle history."
+		m.notice = "j/k move, gg/G first/last, Ctrl+F/B page, / search, n/N matches, l, o or Enter open, h history."
 	}
 	return nil
 }
@@ -421,23 +433,6 @@ func (m *model) focus() tea.Cmd {
 	}
 }
 
-func (m *model) move(delta int) {
-	switch m.panel {
-	case tasksPanel:
-		tasks := m.visibleTasks()
-		if len(tasks) > 0 {
-			m.task = tasks[moveIndex(indexOfTask(tasks, m.task), delta, len(tasks))].ID
-		}
-	case workersPanel:
-		workers := m.visibleWorkers()
-		if len(workers) > 0 {
-			m.worker = workers[moveIndex(indexOfWorker(workers, m.worker), delta, len(workers))].ID
-		}
-	default:
-		m.scroll = moveIndex(m.scroll, delta, len(m.document()))
-	}
-}
-
 func (m *model) syncSelection() {
 	tasks := m.visibleTasks()
 	workers := m.visibleWorkers()
@@ -447,10 +442,6 @@ func (m *model) syncSelection() {
 	if len(workers) > 0 && indexOfWorker(workers, m.worker) < 0 {
 		m.worker = workers[0].ID
 	}
-}
-
-func moveIndex(index, delta, length int) int {
-	return max(0, min(index+delta, length-1))
 }
 
 func indexOfTask(tasks []board.Task, id string) int {

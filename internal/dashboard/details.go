@@ -292,15 +292,19 @@ func (m *model) events() []string {
 
 func helpRows() []string {
 	return []string{
-		detail("↑ ↓ / j k", "Move selection or scroll"),
-		detail("Page Up / Page Down", "Move by one page"),
+		detail("j / k / ↑ / ↓", "Move down or up. Try 5j to move five rows"),
+		detail("gg / G", "First or last row. Try 12G to jump to row 12"),
+		detail("Ctrl+F / Ctrl+B", "Page down or up, like Page Down / Page Up"),
+		detail("l / o", "Open a team or inspect the selected task or worker"),
+		detail("h", "Go back inside a team. Toggle history in the team list"),
 		detail("Tab", "Switch between Tasks and Workers"),
 		detail("Enter", "Open the selected worker terminal"),
 		detail("d", "Show details"),
-		detail("g", "Show dependencies for the selected task"),
+		detail("g", "Press once to show task dependencies"),
 		detail("e", "Show recent activity"),
 		detail("b", "Toggle tasks requiring attention"),
-		detail("/", "Search the task and worker lists"),
+		detail("/", "Filter the team list or the task and worker lists"),
+		detail("n / N", "Next or previous match in the filtered list"),
 		detail("Esc", "Return to the list or clear search"),
 		detail("a", "Choose another team"),
 		detail("q", "Go back one level or quit from the team list"),

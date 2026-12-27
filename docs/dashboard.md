@@ -28,7 +28,7 @@ are active. In the picker, press `h` to show current and past teams, including
 completed, cancelled, and failed teams. Press `h` again to show active teams.
 Use `--all` to start in the history view. Use `--team` with a full team ID
 to open a specific team, including one whose worker panes have closed.
-In the picker, `o` also opens the selected team.
+In the picker, `l`, `o` and Enter all open the selected team.
 
 The top line reads **Agenta / Active teams** or **Agenta / All teams**.
 The column headings stay on the next line as you scroll and remain visible
@@ -88,23 +88,36 @@ workspace directory remains available as `directory` in JSON.
 
 ## Navigate
 
+Use Vim motions in the team, task and worker lists and on scrolling pages.
+For example, type `5j` to move down five rows or `12G` to jump to the twelfth
+row. Counts refer to the filtered list. Press Esc to cancel a pending count
+or the first `g` of a command.
+
 | Key | Action |
 | --- | --- |
-| `j`, `k`, arrow keys | Move the selection or scroll |
+| `j` / `k`, down / up | Move the selection or scroll down / up |
+| `gg` / `G`, Home / End | Jump to the first / last row |
+| `Ctrl+F` / `Ctrl+B`, Page Down / Page Up | Move forward / backward one visible page |
+| `l` or `o` | Open a team or inspect the selected task or worker |
+| `h` | Go back one level inside a team. In the team list, toggle history. |
 | `Tab` | Switch between tasks and workers. Wide terminals show both lists. |
-| `o` or `Enter` | Open the selected team in the team picker |
-| `Enter` | Jump to the selected worker's current Rex pane inside a team |
+| `Enter` | Open the selected team or focus the selected worker's Rex pane |
 | `d` | Inspect a task or worker, including reasons, timestamps and available results |
-| `g` | Trace upstream dependencies and downstream tasks for the selected task |
+| `g` | Show task dependencies after a short pause for a possible second `g` |
 | `e` | Show the latest 200 events, newest first |
 | `b` | Filter tasks that need attention, including failed and held tasks |
-| `/` | Search the lists. Press Enter to keep the filter. |
+| `/` | Filter the team list or the task and worker lists. Press Enter to keep the filter. |
+| `n` / `N` | Cycle forward / backward through matches in the filtered list |
 | `Esc` | Go back or clear search |
 | `a` | Choose a different team |
-| `h` | Show or hide past teams in the team picker |
 | `?` | Show help |
 | `q` | Return from a detail, graph, event or help page to the team overview. From the overview, return to the team list. From the list, exit. |
 | `Ctrl+D` or `Ctrl+C` | Exit immediately, including during search |
+
+Team search matches team and conversation titles, team ID, main agent and
+main session ID. It respects the history setting. Returning from a team
+restores the filtered list and selection when the team still matches.
+Typing in the search box inserts text, including `q` and `gg`.
 
 Rex navigation targets the worker's current pane by ID. A worker can
 already be on a later assignment. Check the task details for the current

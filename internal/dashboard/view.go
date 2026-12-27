@@ -19,8 +19,7 @@ var (
 	danger  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "124", Dark: "210"})
 )
 
-func (m *model) View() string {
-	width, height := max(1, m.width), max(1, m.height)
+func (m *model) frame(width, height int) (header, footer []string, table teamTable) {
 	title := "Agenta / Active teams"
 	switch {
 	case m.team == "" && m.showHistory:
@@ -42,8 +41,7 @@ func (m *model) View() string {
 	if inlineStatus {
 		line = columns(line, status, width, statusWidth)
 	}
-	header := []string{line}
-	var table teamTable
+	header = []string{line}
 	if m.team == "" {
 		table = newTeamTable(width, m.showHistory, m.pickerWidths)
 		header = append(header, accent.Render(table.row(teamCells{
@@ -52,13 +50,12 @@ func (m *model) View() string {
 		})))
 	}
 	header = append(header, muted.Render(strings.Repeat("─", width)))
-	var footer []string
-	if m.editing || len(m.query) > 0 {
+	if query := m.searchQuery(); m.editing || len(query) > 0 {
 		caret := ""
 		if m.editing {
 			caret = "▏"
 		}
-		footer = append(footer, accent.Render("Search ")+CleanText(string(m.query))+caret)
+		footer = append(footer, accent.Render("Search ")+CleanText(string(query))+caret)
 	}
 	if m.notice != "" {
 		footer = append(footer, notice.Render(CleanText(m.notice)))
@@ -78,6 +75,32 @@ func (m *model) View() string {
 		header = append(header, rows[:min(limit, len(rows))]...)
 		header = append(header, m.progress(width))
 	}
+	return header, footer, table
+}
+
+// Page movement uses the same layout as the rendered viewport, including
+// wrapped metadata, search, the selected session and the worker preview.
+func (m *model) pageSize() int {
+	width, height := max(1, m.width), max(1, m.height)
+	header, footer, table := m.frame(width, height)
+	room := max(1, height-len(header)-len(footer))
+	switch {
+	case m.team == "":
+		if len(m.pickerTeams) > 0 {
+			room -= len(table.selectedSession(m.pickerTeams[m.picker], room-1))
+		}
+	case m.panel == m.list:
+		room -= len(m.overviewPreview(width, room))
+		room -= tableHeadingCount(room)
+	default:
+		room--
+	}
+	return max(1, room)
+}
+
+func (m *model) View() string {
+	width, height := max(1, m.width), max(1, m.height)
+	header, footer, table := m.frame(width, height)
 	room := max(0, height-len(header)-len(footer))
 	var body []string
 	if room > 0 {
@@ -162,7 +185,24 @@ func (m *model) progress(width int) string {
 }
 
 func (m *model) controls() string {
+	if m.pendingG != nil {
+		if m.pendingG.count > 0 {
+			return fmt.Sprintf("%dg   g Go to row %d   Esc Cancel", m.pendingG.count, m.pendingG.count)
+		}
+		if m.team == "" {
+			return "g   g First team   Esc Cancel"
+		}
+		return "g   g Top   Wait for graph   Esc Cancel"
+	}
+	if m.count > 0 {
+		return fmt.Sprintf("%d   j/k Move   G Go to row   Esc Cancel", m.count)
+	}
 	var keys string
+	var hints []string
+	search := "/ Search"
+	if m.hasSearch() {
+		search = "n/N Matches   Esc Clear"
+	}
 	switch {
 	case m.editing:
 		keys = "Enter Apply   Esc Clear"
@@ -171,19 +211,22 @@ func (m *model) controls() string {
 		if m.showHistory {
 			action = "Active only"
 		}
-		return "h " + action + "   ↑↓ Move   o/Enter Open   q Quit"
-	case m.panel == m.list && m.width < 62:
-		keys = "q Back  Tab Switch  ↵ Open  ? Help"
-	case m.width < 62:
-		keys = "q Back  ↑↓ Scroll  a Teams  ? Help"
+		keys = "h " + action + "   j/k Move   l/o/Enter Open   q Quit"
+		hints = []string{search, "gg/G Top/End", "Ctrl+F/B Page", "? Help"}
 	case m.panel == m.list:
-		keys = "q Back   ↑↓ Move   Tab Switch   Enter Open   d Details   g Graph   e Events   ? Help"
+		keys = "h/q Back   j/k Move   l Details   Tab Switch"
+		hints = []string{"Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
 	default:
-		keys = "q Back   ↑↓ Scroll   a Teams   d Details   g Graph   e Events   ? Help"
+		keys = "h/q Back   j/k Scroll   gg/G Top/End"
+		hints = []string{"Ctrl+F/B Page", "? Help", "a Teams", "d Details", "g Graph", "e Events"}
 	}
-	const quit = "   Ctrl+D/Ctrl+C Quit"
-	if ansi.StringWidth(keys)+len(quit) <= m.width {
-		keys += quit
+	if m.team != "" || m.editing {
+		hints = append(hints, "Ctrl+D/Ctrl+C Quit")
+	}
+	for _, hint := range hints {
+		if len(keys)+3+len(hint) <= m.width {
+			keys += "   " + hint
+		}
 	}
 	return keys
 }
@@ -195,6 +238,8 @@ func (m *model) pickerRows(table teamTable, room int) []string {
 			return []string{CleanText(m.problem.Error())}
 		case !m.loaded:
 			return []string{"Waiting for the Agenta service"}
+		case m.hasSearch():
+			return []string{"No matching teams"}
 		case m.showHistory:
 			return []string{"No Agenta teams yet"}
 		default:
@@ -374,12 +419,8 @@ func (m *model) overview(width, room int) []string {
 	}
 	leftWidth := (width - 3) * 59 / 100
 	rightWidth := width - 3 - leftWidth
-	rowRoom := room
-	var preview []string
-	if room >= 13 {
-		preview = m.preview(width)
-		rowRoom = max(4, room-len(preview))
-	}
+	preview := m.overviewPreview(width, room)
+	rowRoom := room - len(preview)
 	tasks := m.taskRows(leftWidth, rowRoom)
 	workers := m.workerRows(rightWidth, rowRoom)
 	rows := make([]string, 0, room)
@@ -396,7 +437,10 @@ func (m *model) overview(width, room int) []string {
 	return append(rows, preview...)
 }
 
-func (m *model) preview(width int) []string {
+func (m *model) overviewPreview(width, room int) []string {
+	if width < 104 || room < 13 {
+		return nil
+	}
 	heading := accent.Render("SELECTED TASK")
 	lines := m.taskDetails(m.selectedTask())
 	if m.list == workersPanel {
@@ -413,15 +457,19 @@ func rowRange(length, selected, room int) (int, int) {
 }
 
 func windowRows(rows []string, start, room int) []string {
-	start = max(0, min(start, len(rows)-1))
+	start = max(0, min(start, len(rows)-room))
 	return rows[start:min(len(rows), start+room)]
 }
 
+func tableHeadingCount(room int) int {
+	return min(2, max(0, room-1))
+}
+
 func tableHeadings(room int, title, columnNames string) []string {
-	switch {
-	case room >= 3:
+	switch tableHeadingCount(room) {
+	case 2:
 		return []string{title, primary.Render(columnNames)}
-	case room == 2:
+	case 1:
 		return []string{primary.Render(columnNames)}
 	default:
 		return nil

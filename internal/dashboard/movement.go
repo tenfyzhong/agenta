@@ -1,0 +1,90 @@
+package dashboard
+
+import (
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+// The pending pointer identifies this specific g press. A timer for an earlier
+// sequence must never open the graph after a second g or another command.
+type graphDelay struct{ count int }
+
+func (m *model) handleMotion(key string) (tea.Cmd, bool) {
+	count, pending := m.count, m.pendingG
+	m.count, m.pendingG = 0, nil
+	if key == "esc" && (pending != nil || count > 0) {
+		return nil, true
+	}
+	if len(key) == 1 && key[0] >= '0' && key[0] <= '9' {
+		m.count = min(999999, count*10+int(key[0]-'0'))
+		return nil, true
+	}
+	step := max(1, count)
+	switch key {
+	case "g":
+		if pending == nil {
+			delay := &graphDelay{count: count}
+			m.pendingG = delay
+			return tea.Tick(350*time.Millisecond, func(time.Time) tea.Msg { return delay }), true
+		}
+		m.goToRow(max(1, pending.count))
+	case "home":
+		m.goToRow(1)
+	case "G", "end":
+		m.goToRow(count)
+	case "j", "down":
+		m.moveBy(step)
+	case "k", "up":
+		m.moveBy(-step)
+	case "ctrl+f", "pgdown":
+		m.moveBy(step * m.pageSize())
+	case "ctrl+b", "pgup":
+		m.moveBy(-step * m.pageSize())
+	case "n":
+		m.nextMatch(step)
+	case "N":
+		m.nextMatch(-step)
+	default:
+		return nil, false
+	}
+	return nil, true
+}
+
+// Row numbers start at one. An uncounted G goes to the last row.
+func (m *model) goToRow(row int) {
+	m.moveSelection(func(_, length int) int {
+		if row == 0 {
+			return length - 1
+		}
+		return min(row, length) - 1
+	})
+}
+
+func (m *model) moveBy(delta int) {
+	m.moveSelection(func(index, length int) int {
+		return max(0, min(index+delta, length-1))
+	})
+}
+
+func (m *model) moveSelection(update func(index, length int) int) {
+	switch {
+	case m.team == "":
+		if len(m.pickerTeams) > 0 {
+			m.picker = update(m.picker, len(m.pickerTeams))
+		}
+	case m.panel == tasksPanel:
+		tasks := m.visibleTasks()
+		if len(tasks) > 0 {
+			m.task = tasks[update(indexOfTask(tasks, m.task), len(tasks))].ID
+		}
+	case m.panel == workersPanel:
+		workers := m.visibleWorkers()
+		if len(workers) > 0 {
+			m.worker = workers[update(indexOfWorker(workers, m.worker), len(workers))].ID
+		}
+	default:
+		last := max(0, len(m.document())-m.pageSize())
+		m.scroll = update(min(m.scroll, last), last+1)
+	}
+}
