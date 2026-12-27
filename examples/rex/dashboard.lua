@@ -28,6 +28,23 @@ local function choose_dashboard(blocks)
     return by_label[choice], false
 end
 
+-- Rex can return a new window before the app knows its ID. Wait only on
+-- creation, and still try selection on older clients or a slow startup.
+local function wait_for_tab(ctx, block_id)
+    if not ctx.client_id or not block_id then return end
+    local target = {session_id = ctx.session_id, block_id = block_id}
+    for _, delay in ipairs({"0.01", "0.02", "0.04", "0.08", "0.16"}) do
+        local size = rex.block.call("com.superlogical.terminal", "size", target)
+        if size and size.owner == ctx.client_id then
+            local terminal = rex.block.call("com.superlogical.terminal", "title", target)
+            if terminal and terminal.title == title then return end
+        end
+        -- The configuration VM lacks the script-only rex.sleep function.
+        local pause = rex.exec({"/bin/sleep", delay})
+        if not pause or not pause.ok then return end
+    end
+end
+
 local function open_dashboard(ctx)
     if not ctx.session_id then return end
 
@@ -63,14 +80,7 @@ local function open_dashboard(ctx)
         })
         assert(created, create_err)
         window = created.window_id
-        -- Wait for the invoking client to learn the new window ID before selecting it.
-        -- Still queue selection if the client declines the refresh or times out.
-        if ctx.client_id then
-            rex.call("client.perform", {
-                client_id = ctx.client_id, session_id = ctx.session_id,
-                action = "session.refresh", timeout_ms = 300,
-            })
-        end
+        wait_for_tab(ctx, created.block_ids and created.block_ids[1])
     end
     if window then
         rex.client.queue("session.select", {session_id = ctx.session_id, window_id = window})
