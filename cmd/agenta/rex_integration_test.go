@@ -53,6 +53,22 @@ func TestMain(m *testing.M) {
 		return
 	}
 	program := filepath.Base(os.Args[0])
+	if root := os.Getenv("FIXTURE_TEAM"); root != "" {
+		var err error
+		switch {
+		case program == "rex":
+			err = recordE2ETerminal(root)
+		case slices.Contains(fixtureAgents, program):
+			err = fixtureProvider(program)
+		default:
+			os.Exit(m.Run())
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if program == rexIsolatedClient {
 		if err := runRexIsolatedClient(); err != nil {
 			fmt.Fprintln(os.Stderr, err)

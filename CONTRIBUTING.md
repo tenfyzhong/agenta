@@ -70,15 +70,32 @@ loads extensions in pinned Pi, OMP and OpenCode CLIs without model inference.
 ### Run the model-free end-to-end tests
 
 Run `make e2e` to reproduce the required `E2E (model-free)` check on pull
-requests. It builds Agenta and runs the tests without cached results.
-The suite checks plan approval and persistence across a daemon restart,
-direct and role-based delegation, and explicit review. The review case
-checks that the dashboard counts the task as complete only after the parent
-accepts the worker's result.
+requests. It builds Agenta and runs the tests without cached results. The
+suite uses temporary homes and Git repositories, the real daemon, CLI and
+loopback HTTP MCP. Local executables stand in for Rex and the six provider
+CLIs. No model requests, account credentials or agent installations are
+needed.
 
-The tests use temporary homes, a local daemon and loopback HTTP MCP.
-Local test executables stand in for Rex and Codex. No agent installation,
-provider credentials or model requests are needed.
+| Area | Scenarios |
+| --- | --- |
+| Service and MCP | Startup, shutdown, restart, owner permissions, setup preview and repeat setup, workspace and thread isolation, reserved operations |
+| Delegation | Codex, Claude, Antigravity, Pi, OMP and OpenCode launch, role and worker selection, overrides, nested delegation and permission limits |
+| Messages | Private notes, task discussions, replies, decisions, filtered and paginated delivery, acknowledgement, request replay across restarts |
+| Scheduling | Priorities, dependency cycles, queue reuse, hold and release, pause and resume, cancellation, retry after blocks, failures and worker exit |
+| Plans and results | Approval, revision history, reassignment, paginated reads, stale hooks, explicit review, publishing changed inputs and refreshing dependents |
+| Git | Read baselines, protected branches, worktree isolation, sign-off, parallel and nested writes, downstream synchronization, dirty targets and conflict recovery |
+| Dashboard | Automatic opening, worker and team state, review progress, cancellation, history and access restrictions |
+
+A full `TestCollaborationEndToEnd` run compares successful calls with the
+public methods listed by `agenta call help`. Add a scenario when introducing
+a method. To reproduce one failure, select the subtest by name.
+
+```sh
+go test -count=1 -v -run '^TestCollaborationEndToEnd$/^parallelWrites$' ./cmd/agenta
+```
+
+Use the installed-tool checks below for a real Rex server and native
+extension loading.
 
 ### Benchmark MCP
 
