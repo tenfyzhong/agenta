@@ -40,6 +40,11 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
+      - name: Install Fish for shell function tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fish
       - name: Verify dependencies and warm the non-race build for timed CLI tests
         run: |
           go mod download

@@ -11,6 +11,15 @@ import (
 	"testing"
 )
 
+func TestRexLabelCountsCharacters(t *testing.T) {
+	s := "Agenta " + strings.Repeat("测试", 60)
+	if got := rexLabel(s); got != s {
+		t.Fatalf("truncated title %q", got)
+	}
+	if got := rexLabel(strings.Repeat("a", 129)); got != strings.Repeat("a", 128) {
+		t.Fatal("title exceeds Rex limit")
+	}
+}
 func TestStartUsesAnchorAndGroupsTabs(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -40,6 +49,8 @@ func TestStartUsesAnchorAndGroupsTabs(t *testing.T) {
 					want := map[string]any{"session_id": "session:owned", "focus": false}
 					if method == "session.new_split" {
 						want["anchor_id"] = launch.Anchor
+					} else {
+						want["window_label"] = launch.Member
 					}
 					assertRequest(t, req, want)
 					assertWorkerOptions(t, req, launch)
@@ -49,8 +60,8 @@ func TestStartUsesAnchorAndGroupsTabs(t *testing.T) {
 					return nil
 				}
 			}}
-			if got, err := a.start(context.Background(), launch); got != "block:worker" || err != nil || calls != 2 {
-				t.Fatalf("Start returned %q, %v with %d calls", got, err, calls)
+			if block, session, err := a.start(context.Background(), launch); block != "block:worker" || session != "session:owned" || err != nil || calls != 2 {
+				t.Fatalf("Start returned %q, %q, %v with %d calls", block, session, err, calls)
 			}
 		})
 	}
@@ -63,17 +74,18 @@ func TestStartCreatesDedicatedSessionDespiteInheritedAnchor(t *testing.T) {
 		if method != "session.create" {
 			t.Fatalf("expected dedicated session creation, got %s", method)
 		}
-		assertRequest(t, req, map[string]any{"label": "Agenta · " + launch.Team})
+		assertRequest(t, req, map[string]any{"label": "Agenta " + launch.Team})
 		root := requestMap(t, req)
 		windows := root["initial_windows"].([]any)
 		if len(windows) != 1 {
 			t.Fatalf("initial windows = %#v", windows)
 		}
+		assertRequest(t, windows[0], map[string]any{"window_label": launch.Member})
 		assertWorkerOptions(t, windows[0], launch)
 		return json.Unmarshal([]byte(`{"session_id":"session:owned","initial_windows":[{"block_ids":["block:worker"]}]}`), out)
 	}}
-	if got, err := a.start(context.Background(), launch); got != "block:worker" || err != nil {
-		t.Fatalf("Start returned %q, %v", got, err)
+	if block, session, err := a.start(context.Background(), launch); block != "block:worker" || session != "session:owned" || err != nil {
+		t.Fatalf("Start returned %q, %q, %v", block, session, err)
 	}
 }
 
@@ -94,8 +106,124 @@ func TestStartWithExplicitSessionIgnoresInheritedAnchor(t *testing.T) {
 			return nil
 		}
 	}}
-	if got, err := a.start(context.Background(), launch); got != "block:worker" || err != nil {
-		t.Fatalf("Start returned %q, %v", got, err)
+	if block, session, err := a.start(context.Background(), launch); block != "block:worker" || session != launch.Session || err != nil {
+		t.Fatalf("Start returned %q, %q, %v", block, session, err)
+	}
+}
+
+func TestStartReopensTabInSavedSessionAfterAnchorCloses(t *testing.T) {
+	launch := validLaunch(t)
+	launch.Session = "session:owned"
+	launch.Anchor = "block:closed"
+	launch.Index = 2
+	calls := 0
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		calls++
+		switch method {
+		case "target.resolve":
+			queries := requestMap(t, req)["queries"]
+			if reflect.DeepEqual(queries, []any{launch.Anchor}) {
+				return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+			}
+			assertRequest(t, req, map[string]any{"kinds": []any{"session"}, "queries": []any{launch.Session}})
+			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:owned"}}]}`), out)
+		case "session.new_window":
+			assertRequest(t, req, map[string]any{"session_id": launch.Session, "focus": false, "window_label": launch.Member})
+			assertWorkerOptions(t, req, launch)
+			return json.Unmarshal([]byte(`{"block_ids":["block:worker"]}`), out)
+		default:
+			t.Fatalf("unexpected method %q", method)
+			return nil
+		}
+	}}
+	if block, session, err := a.start(t.Context(), launch); block != "block:worker" || session != launch.Session || err != nil || calls != 3 {
+		t.Fatalf("Start returned %q, %q, %v with %d calls", block, session, err, calls)
+	}
+}
+
+func TestStartRecreatesConfirmedMissingSavedSession(t *testing.T) {
+	launch := validLaunch(t)
+	launch.Session = "session:closed"
+	launch.Anchor = "block:closed"
+	launch.Index = 2
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		switch method {
+		case "target.resolve":
+			return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+		case "session.create":
+			assertRequest(t, req, map[string]any{"label": "Agenta " + launch.Team})
+			return json.Unmarshal([]byte(`{"session_id":"session:replacement","initial_windows":[{"block_ids":["block:worker"]}]}`), out)
+		default:
+			t.Fatalf("unexpected method %q", method)
+			return nil
+		}
+	}}
+	if block, session, err := a.start(t.Context(), launch); block != "block:worker" || session != "session:replacement" || err != nil {
+		t.Fatalf("Start returned %q, %q, %v", block, session, err)
+	}
+}
+
+func TestStartNeverUsesAnchorFromAnotherSession(t *testing.T) {
+	launch := validLaunch(t)
+	launch.Session = "session:owned"
+	launch.Anchor = "block:foreign"
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		if method != "target.resolve" {
+			t.Fatalf("unexpected method %q with a foreign anchor", method)
+		}
+		assertRequest(t, req, map[string]any{"queries": []any{launch.Anchor}})
+		return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:foreign","session_id":"session:foreign","window_id":"window:foreign"}}]}`), out)
+	}}
+	if block, session, err := a.start(t.Context(), launch); block != "" || session != "" || err == nil {
+		t.Fatalf("Start returned %q, %q, %v", block, session, err)
+	}
+}
+
+func TestStartDoesNotRecreateWhenSessionLookupFails(t *testing.T) {
+	launch := validLaunch(t)
+	launch.Session = "session:owned"
+	for _, tc := range []struct {
+		name, response string
+		err            error
+	}{
+		{"transport failure", "", errors.New("server unavailable")},
+		{"incomplete match", `{"results":[{"status":"resolved","target":{}}]}`, nil},
+		{"different session", `{"results":[{"status":"resolved","target":{"session_id":"session:foreign"}}]}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				if method != "target.resolve" {
+					t.Fatalf("unexpected method %q after lookup failure", method)
+				}
+				assertRequest(t, req, map[string]any{"queries": []any{launch.Session}})
+				if tc.err != nil {
+					return tc.err
+				}
+				return json.Unmarshal([]byte(tc.response), out)
+			}}
+			if block, session, err := a.start(t.Context(), launch); block != "" || session != "" || err == nil {
+				t.Fatalf("Start returned %q, %q, %v", block, session, err)
+			}
+		})
+	}
+}
+
+func TestRenameUpdatesTheExactWorkerLabel(t *testing.T) {
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		switch method {
+		case "target.resolve":
+			assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{"block:owned"}})
+			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:owned","session_id":"session:owned"}}]}`), out)
+		case "session.set_block_label":
+			assertRequest(t, req, map[string]any{"block_id": "block:owned", "session_id": "session:owned", "label": "Inspect Query Plans"})
+			return nil
+		default:
+			t.Fatalf("unexpected method %q", method)
+			return nil
+		}
+	}}
+	if err := a.rename(t.Context(), "block:owned", " Inspect\nQuery Plans "); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -109,6 +237,7 @@ func TestStartRejectsInvalidLaunchBeforeCallingRex(t *testing.T) {
 		{"missing directory", func(l *Launch) { l.Dir += "/missing" }},
 		{"focus alias", func(l *Launch) { l.Anchor = "current" }},
 		{"blank explicit session", func(l *Launch) { l.Session = " " }},
+		{"session label", func(l *Launch) { l.Session = "Agenta example" }},
 		{"no anchor for additional worker", func(l *Launch) { l.Index = 1 }},
 		{"negative index", func(l *Launch) { l.Index = -1 }},
 	} {
@@ -119,8 +248,8 @@ func TestStartRejectsInvalidLaunchBeforeCallingRex(t *testing.T) {
 				t.Fatalf("unexpected call to Rex method %s", method)
 				return nil
 			}}
-			if got, err := a.start(context.Background(), launch); got != "" || err == nil {
-				t.Fatalf("Start returned %q, %v", got, err)
+			if block, session, err := a.start(context.Background(), launch); block != "" || session != "" || err == nil {
+				t.Fatalf("Start returned %q, %q, %v", block, session, err)
 			}
 		})
 	}
@@ -184,7 +313,7 @@ func validLaunch(t *testing.T) Launch {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Launch{Team: "example", Member: "worker", Dir: t.TempDir(), Argv: []string{executable, "literal 'argument' \n $(not evaluated)"}}
+	return Launch{Team: "查询性能优化方案", Member: "Optimize Source Queries", Dir: t.TempDir(), Argv: []string{executable, "literal 'argument' \n $(not evaluated)"}}
 }
 
 func requestMap(t *testing.T, v any) map[string]any {
@@ -224,5 +353,11 @@ func assertWorkerOptions(t *testing.T, raw any, l Launch) {
 	if !strings.Contains(block["label"].(string), l.Member) {
 		t.Fatalf("block label = %q, want %q", block["label"], l.Member)
 	}
-	assertRequest(t, options, map[string]any{"command": argv, "cwd": l.Dir, "shell": "none", "exit": map[string]any{"on_completion": false}})
+	if options["login"] == true || options["interactive"] == true {
+		t.Fatal("Rex would initialize a second shell before the Agenta worker")
+	}
+	assertRequest(t, options, map[string]any{
+		"command": argv, "cwd": l.Dir, "shell": "none",
+		"exit": map[string]any{"on_completion": false},
+	})
 }

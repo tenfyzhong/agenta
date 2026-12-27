@@ -5,9 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
 type message struct {
+	AppliedCommit    string              `json:"applied_commit,omitempty"`
+	IntegrationBatch string              `json:"integration_batch,omitempty"`
+	Conflict         *workspace.Conflict `json:"conflict,omitempty"`
+
+	TaskState        string    `json:"task_state,omitempty"`
+	IntegrationHead  string    `json:"integration_head,omitempty"`
+	Title            string    `json:"title,omitempty"`
 	Cursor           int64     `json:"cursor,omitempty"`
 	Mode             string    `json:"mode,omitempty"`
 	Seq              int64     `json:"seq"`
@@ -200,6 +209,7 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 			tx.me.Current = m.ID
 			j.State = "running"
 			m.Context = j.Snapshot
+			m.Title = j.Title
 			m.Mode = j.Mode
 			m.PlanRef = j.PlanRef
 			if version := tx.PlanVersions[j.PlanRef]; version != nil {
@@ -207,7 +217,16 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 				m.PlanReadRequired = !tx.hasReadPlan(tx.me, j.PlanRef)
 			}
 		}
-		if m.Kind == "task.result" || m.Kind == "context.updated" {
+		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "task.integration_blocked" || m.Kind == "task.rebase_conflict" {
+			if j := tx.task(m.Task); j != nil && j.Execution == m.Execution {
+				m.TaskState, m.IntegrationHead = j.State, j.IntegrationHead
+				m.IntegrationBatch, m.Conflict = j.IntegrationBatch, j.Conflict
+				if m.Text == j.Result.Ref {
+					m.AppliedCommit = j.AppliedCommit
+				}
+			}
+		}
+		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
 			m.Ref = m.Text
 			m.Text = ""
 			var body string
@@ -250,14 +269,16 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		return nil, errors.New("invalid cursor")
 	}
 	if p.Ref == "team" || p.Ref == "self" {
-		out := object{"team": tx.ID, "self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current}
+		out := object{"team": tx.ID, "session_title": tx.SessionTitle, "rex_session": tx.RexSession, "self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current}
 		if p.Ref == "team" {
 			var members, tasks []object
 			for _, a := range tx.Members {
 				members = append(members, memberInfo(a))
 			}
 			for _, t := range tx.Tasks {
-				tasks = append(tasks, object{"id": t.ID, "key": t.Key, "state": t.State, "worker": t.Worker, "hold": t.Hold})
+				info := object{"id": t.ID, "key": t.Key, "title": t.Title, "state": t.State, "worker": t.Worker, "hold": t.Hold}
+				t.addIntegrationInfo(info)
+				tasks = append(tasks, info)
 			}
 			out["members"] = members
 			start := min(p.After, int64(len(tasks)))
@@ -281,7 +302,8 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			}
 			delivery = m.State
 		}
-		out := object{"id": t.ID, "key": t.Key, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
+		out := object{"id": t.ID, "key": t.Key, "title": t.Title, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
+		t.addIntegrationInfo(out)
 		if t.PlanRef != "" {
 			out["plan_ref"] = t.PlanRef
 			if v := tx.PlanVersions[t.PlanRef]; v != nil {
@@ -333,6 +355,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			return nil, errors.New("unknown result")
 		}
 		out := object{"commit": sha, "from": author, "task": task}
+		if j := tx.task(task); j != nil && j.Result.Ref == p.Ref && j.AppliedCommit != "" {
+			out["applied_commit"] = j.AppliedCommit
+		}
 		addTextPage(out, text, p.View, p.After)
 		return out, nil
 	}
@@ -368,8 +393,27 @@ func page(text, view string, after int64) (string, int64) {
 	return string(runes[start:]), 0
 }
 
+func (t *task) addIntegrationInfo(out object) {
+	if t.Mode != "write" {
+		return
+	}
+	out["target_branch"], out["integration_head"], out["reason"] = t.TargetBranch, t.IntegrationHead, t.Reason
+	if t.AppliedCommit != "" {
+		out["applied_commit"] = t.AppliedCommit
+	}
+	if t.IntegrationBatch != "" {
+		out["integration_batch"] = t.IntegrationBatch
+	}
+	if t.Conflict != nil {
+		out["conflict"] = t.Conflict
+	}
+	if t.ParentTask != "" {
+		out["parent_task"] = t.ParentTask
+	}
+}
+
 func memberInfo(a *member) object {
-	return object{"id": a.ID, "parent": a.Parent, "provider": a.Provider, "role": a.Role, "directory": a.Dir, "queue": a.Queue, "online": a.Online, "held": a.Held, "active": a.Active}
+	return object{"id": a.ID, "parent": a.Parent, "provider": a.Provider, "role": a.Role, "title": a.Title, "directory": a.Dir, "queue": a.Queue, "online": a.Online, "held": a.Held, "active": a.Active}
 }
 
 func (tx *transaction) pending(a *member) (message, error) {

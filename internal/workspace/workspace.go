@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/mail"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -186,7 +188,7 @@ func lockRepository(ctx context.Context, common string) (*os.File, error) {
 	}
 }
 
-func existingWorktree(ctx context.Context, dir, common, branch string) error {
+func existingWorktree(ctx context.Context, dir, common, branch, owner string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -215,6 +217,11 @@ func existingWorktree(ctx context.Context, dir, common, branch string) error {
 		return err
 	}
 	recordedBranch, recordedBase, ok := strings.Cut(strings.TrimSuffix(string(owned), "\n"), "\n")
+	if ok && owner != "" {
+		var recordedOwner string
+		recordedBase, recordedOwner, ok = strings.Cut(recordedBase, "\n")
+		ok = ok && recordedOwner == owner
+	}
 	if !ok || recordedBranch != branch || !commitID(recordedBase) {
 		return fmt.Errorf("existing worktree %q has a different Agenta ownership record", dir)
 	}
@@ -225,6 +232,164 @@ func existingWorktree(ctx context.Context, dir, common, branch string) error {
 // Prepare returns the shared read directory or creates a dedicated write worktree
 // rooted at the source checkout's current commit. It never moves an existing ref.
 func Prepare(ctx context.Context, root, team, member, mode string) (string, error) {
+	return prepare(ctx, root, team, member, mode, "")
+}
+
+// PrepareNamed uses a task title for a new write worktree. Existing worktrees
+// retain their paths when the worker takes a new task.
+func PrepareNamed(ctx context.Context, root, team, member, mode, title string) (string, error) {
+	return prepare(ctx, root, team, member, mode, titleSlug(title))
+}
+
+const maxWorktreeSlug = 36
+
+func titleSlug(title string) string {
+	words := strings.FieldsFunc(strings.ToLower(title), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	if len(words) == 0 {
+		return "worker"
+	}
+	if len(words[0]) > maxWorktreeSlug {
+		return words[0][:maxWorktreeSlug]
+	}
+	name := words[0]
+	for _, word := range words[1:] {
+		if len(name)+1+len(word) > maxWorktreeSlug {
+			break
+		}
+		name += "-" + word
+	}
+	return name
+}
+
+type worktreeLocation struct {
+	path, branch, owner string
+}
+
+func realDirectoryExists(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("worktree parent %q must be a real directory", path)
+	}
+	return true, nil
+}
+
+// workerLocation runs under the repository lock. A reservation ties the
+// readable name to the worker across retries, even when the next title differs.
+func workerLocation(ctx context.Context, source checkout, parent, team, member, name string) (worktreeLocation, error) {
+	legacyParent := filepath.Join(parent, team)
+	legacy := worktreeLocation{
+		path:   filepath.Join(legacyParent, member),
+		branch: "agenta/" + team + "/" + member,
+	}
+	exists, err := realDirectoryExists(legacyParent)
+	if err != nil {
+		return worktreeLocation{}, err
+	}
+	if exists {
+		if _, err := os.Lstat(legacy.path); !errors.Is(err, os.ErrNotExist) {
+			return legacy, err
+		}
+	}
+
+	const reservations = "agenta-workers"
+	reservationRoot := filepath.Join(source.common, reservations)
+	reservationDir := filepath.Join(reservationRoot, team)
+	index := filepath.Join(reservationDir, member)
+	location := func(slug string) worktreeLocation {
+		return worktreeLocation{path: filepath.Join(parent, slug), branch: "agenta/" + slug, owner: team + "/" + member}
+	}
+	slug, err := readReservation(reservationRoot, reservationDir, index)
+	if err != nil {
+		return worktreeLocation{}, err
+	}
+	if slug != "" {
+		return location(slug), nil
+	}
+	if name == "" {
+		_, err := physicalSubdirectory(parent, team)
+		return legacy, err
+	}
+	if _, err := physicalSubdirectory(source.common, reservations, team); err != nil {
+		return worktreeLocation{}, err
+	}
+	for n := 1; n <= 1000; n++ {
+		candidate := name
+		if n > 1 {
+			suffix := "-" + strconv.Itoa(n)
+			candidate = strings.TrimRight(name[:min(len(name), maxWorktreeSlug-len(suffix))], "-") + suffix
+		}
+		selected := location(candidate)
+		if _, err := os.Lstat(selected.path); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return worktreeLocation{}, err
+		}
+		// Also match child refs that conflict with creating this ref.
+		existing, err := git(ctx, source.root, "for-each-ref", "--count=1", "--format=%(refname)", "refs/heads/"+selected.branch)
+		if err != nil {
+			return worktreeLocation{}, err
+		}
+		if existing == "" {
+			return selected, writeReservation(index, candidate)
+		}
+	}
+	return worktreeLocation{}, fmt.Errorf("no free Agenta worktree name for %q", name)
+}
+
+func readReservation(root, dir, path string) (string, error) {
+	for _, parent := range []string{root, dir} {
+		if exists, err := realDirectoryExists(parent); err != nil || !exists {
+			return "", err
+		}
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("invalid Agenta worktree reservation")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxWorktreeSlug+2))
+	if err != nil {
+		return "", err
+	}
+	slug := strings.TrimSuffix(string(data), "\n")
+	if slug != titleSlug(slug) {
+		return "", errors.New("invalid Agenta worktree reservation name")
+	}
+	return slug, nil
+}
+
+func writeReservation(path, name string) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".worktree-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(temp.Name()) }()
+	_, writeErr := fmt.Fprintln(temp, name)
+	if err := errors.Join(writeErr, temp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), path)
+}
+
+func prepare(ctx context.Context, root, team, member, mode, name string) (string, error) {
 	if !validMode(mode) {
 		return "", fmt.Errorf("invalid workspace mode %q", mode)
 	}
@@ -245,14 +410,17 @@ func Prepare(ctx context.Context, root, team, member, mode string) (string, erro
 	}
 	defer func() { _ = lock.Close() }()
 
-	parent, err := physicalSubdirectory(source.common, "wtm", "agenta", team)
+	parent, err := physicalSubdirectory(source.common, "wtm", "agenta")
 	if err != nil {
 		return "", err
 	}
-	branch := "agenta/" + team + "/" + member
-	target := filepath.Join(parent, member)
+	location, err := workerLocation(ctx, source, parent, team, member, name)
+	if err != nil {
+		return "", err
+	}
+	target, branch := location.path, location.branch
 	if _, err := os.Lstat(target); err == nil {
-		if err := existingWorktree(ctx, target, source.common, branch); err != nil {
+		if err := existingWorktree(ctx, target, source.common, branch, location.owner); err != nil {
 			return "", err
 		}
 		return target, nil
@@ -275,7 +443,11 @@ func Prepare(ctx context.Context, root, team, member, mode string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	_, writeErr := fmt.Fprintln(marker, branch+"\n"+base)
+	record := branch + "\n" + base
+	if location.owner != "" {
+		record += "\n" + location.owner
+	}
+	_, writeErr := fmt.Fprintln(marker, record)
 	if err := errors.Join(writeErr, marker.Close()); err != nil {
 		return "", err
 	}
@@ -379,15 +551,19 @@ func Verify(ctx context.Context, dir, mode, base string) (string, error) {
 		return "", err
 	}
 	for _, trailer := range strings.Split(trailers, "\n") {
-		name, address, ok := strings.Cut(strings.TrimSpace(trailer), " <")
-		if !ok || name == "" || !strings.HasSuffix(address, ">") {
-			continue
-		}
-		email := strings.TrimSuffix(address, ">")
-		addr, err := mail.ParseAddress(email)
-		if err == nil && addr.Address == email {
+		if validSignoff(trailer) {
 			return head, nil
 		}
 	}
 	return "", fmt.Errorf("commit %s lacks a valid Signed-off-by trailer", head)
+}
+
+func validSignoff(value string) bool {
+	name, address, ok := strings.Cut(strings.TrimSpace(value), " <")
+	if !ok || name == "" || !strings.HasSuffix(address, ">") {
+		return false
+	}
+	email := strings.TrimSuffix(address, ">")
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr.Address == email
 }

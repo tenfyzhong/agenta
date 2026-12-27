@@ -11,9 +11,7 @@ import (
 	"log"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -21,17 +19,19 @@ import (
 	"github.com/tenfyzhong/agenta/internal/adapter/native"
 	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/delivery"
+	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/transport"
 	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
 type host struct {
 	home, binary, socket, mcpURL string
-	launch                       func(context.Context, rex.Launch) (string, error)
+	launch                       func(context.Context, rex.Launch) (string, string, error)
 }
 
 func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (string, string, error) {
-	dir, err := workspace.Prepare(ctx, l.Root, l.Team, l.Member, l.Mode)
+	dir, err := workspace.PrepareNamed(ctx, l.Root, l.Team, l.Member, l.Mode, l.Title)
 	if err != nil {
 		return "", "", err
 	}
@@ -57,9 +57,24 @@ func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (stri
 		}
 		return dir, baseline, nil
 	}
+	if l.SyncFrom != "" {
+		if err := workspace.SyncWorker(ctx, l.Root, dir, l.SyncBranch, l.SyncFrom, l.SyncTo); err != nil {
+			return "", "", err
+		}
+	}
 	base, err := workspace.Check(ctx, dir, l.Mode, commits)
 	return dir, base, err
 }
+func (host) Target(ctx context.Context, dir string) (string, string, error) {
+	return workspace.WriteTarget(ctx, dir)
+}
+func (host) Integrate(ctx context.Context, dir, branch, base string, commits []string) (workspace.Integration, error) {
+	return workspace.Rebase(ctx, dir, branch, base, commits)
+}
+func (host) Contains(ctx context.Context, dir, branch, base, commit string) error {
+	return workspace.Contains(ctx, dir, branch, base, commit)
+}
+
 func (h host) Verify(ctx context.Context, dir, mode, base string) (string, error) {
 	if mode == "read" {
 		return "", workspace.VerifyRead(ctx, dir, base)
@@ -74,25 +89,22 @@ func (h host) Wake(ctx context.Context, provider, session, prompt string) error 
 func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
 
 type ticketData struct {
-	Provider, Executable, Mode, Token, Prompt, Socket, Dir, MCPURL string
+	Provider, Mode, Token, Prompt, Socket, Dir, MCPURL string
 }
 
-// Transfer a credential once through a private file. Neither the terminal
-// command nor the provider's prompt contains a token or the task body.
-func (h host) Start(ctx context.Context, l bus.Launch) (string, error) {
-	program, err := exec.LookPath(l.Provider)
-	if err != nil {
-		return "", err
-	}
-	if !filepath.IsAbs(program) {
-		return "", errors.New("provider executable must have an absolute path")
-	}
+func (h host) Rename(ctx context.Context, block, title string) error {
+	return rex.Rename(ctx, block, title)
+}
+
+// Start transfers the provider name and credential in a one-shot ticket.
+// Let the worker's shell resolve the name, even when it is on the service PATH.
+func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	data, err := json.Marshal(ticketData{
-		Provider: l.Provider, Executable: program, Mode: l.Mode, Token: l.Token,
+		Provider: l.Provider, Mode: l.Mode, Token: l.Token,
 		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir, MCPURL: h.mcpURL,
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var nonce [16]byte
 	rand.Read(nonce[:])
@@ -100,22 +112,24 @@ func (h host) Start(ctx context.Context, l bus.Launch) (string, error) {
 	path := filepath.Join(h.home, "ticket-"+key)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	_, err = f.Write(data)
 	closeErr := f.Close()
 	if err = errors.Join(err, closeErr); err != nil {
 		_ = os.Remove(path)
-		return "", err
+		return "", "", err
 	}
 	args := []string{"/usr/bin/env", "AGENTA_HOME=" + h.home, h.binary, "worker", key}
 	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	block, err := h.launch(bounded, rex.Launch{Team: l.Team, Member: l.Member, Dir: l.Dir, Anchor: l.Anchor, Index: l.Index, Argv: args})
+	block, session, err := h.launch(bounded, rex.Launch{
+		Team: l.SessionTitle, Member: l.Title, Dir: l.Dir, Session: l.RexSession, Anchor: l.Anchor, Index: l.Index, Argv: args,
+	})
 	if err != nil {
 		_ = os.Remove(path)
 	}
-	return block, err
+	return block, session, err
 }
 
 func claim(home, key string) (ticketData, error) {
@@ -160,18 +174,9 @@ func runWorker(ctx context.Context, home, key string) error {
 	if err != nil {
 		return err
 	}
-	for k, v := range map[string]string{
-		"AGENTA_TOKEN": t.Token, "AGENTA_HOME": home, "AGENTA_BIN": binary,
-		"AGENTA_MCP_URL": t.MCPURL, "AGENTA_MCP_TOKEN": t.Token, "AGENTA_MCP_PORT": endpoint.Port(),
-	} {
-		if err = os.Setenv(k, v); err != nil {
-			return err
-		}
-	}
-	for _, k := range []string{"AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE"} {
-		if err := os.Unsetenv(k); err != nil {
-			return err
-		}
+	// Provider adapters need the managed endpoint to build their arguments.
+	if err := os.Setenv("AGENTA_MCP_URL", t.MCPURL); err != nil {
+		return err
 	}
 	cmd, err := workerCommand(t, binary)
 	if err != nil {
@@ -182,14 +187,10 @@ func runWorker(ctx context.Context, home, key string) error {
 		return err
 	}
 	defer cleanup()
-	cmd.Dir = t.Dir
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return runInShell(cmd, t, binary, home, endpoint.Port())
 }
 
-func prepareWorkerSettings(cmd *exec.Cmd, home, provider string) (func(), error) {
+func prepareWorkerSettings(cmd *providerCommand, home, provider string) (func(), error) {
 	if provider != "agy" && provider != "antigravity" {
 		return func() {}, nil
 	}
@@ -201,30 +202,23 @@ func prepareWorkerSettings(cmd *exec.Cmd, home, provider string) (func(), error)
 	return func() { _ = os.Remove(path) }, nil
 }
 
-func workerCommand(t ticketData, binary string) (*exec.Cmd, error) {
+type providerCommand struct {
+	Args []string
+}
+
+func workerCommand(t ticketData, binary string) (*providerCommand, error) {
 	var args []string
 	var err error
 	switch t.Provider {
 	case "pi", "omp", "opencode":
-		args, err = extensions.Command(t.Provider, t.Executable, t.Prompt, t.Mode)
+		args, err = extensions.Command(t.Provider, t.Provider, t.Prompt, t.Mode)
 	default:
 		args, err = native.Command(t.Provider, binary, t.Prompt, t.Mode)
 	}
 	if err != nil {
 		return nil, err
 	}
-	var env []string
-	if t.Provider == "opencode" {
-		// Do not expose inherited JSON configuration in terminal process arguments.
-		if len(args) < 4 || args[3] != t.Executable {
-			return nil, errors.New("invalid OpenCode command")
-		}
-		env = append(os.Environ(), args[1:3]...)
-		args = args[3:]
-	}
-	cmd := exec.Command(t.Executable, args[1:]...)
-	cmd.Env = env
-	return cmd, nil
+	return &providerCommand{Args: args}, nil
 }
 
 func hook(ctx context.Context, provider string, send func(string, json.RawMessage) error) error {
@@ -252,7 +246,7 @@ func relay(provider string, input io.Reader, send func(string, json.RawMessage) 
 		return nil
 	}
 	// No manual input, private transcript or unrelated hook fields are persisted.
-	if ev.Kind == "start" && !strings.HasPrefix(ev.Text, "Agenta delivery ") {
+	if id, _ := delivery.Parse(ev.Text); ev.Kind == "start" && id == "" {
 		ev.Text = ""
 	}
 	raw, err := json.Marshal(map[string]string{"kind": ev.Kind, "session": ev.Session, "turn": ev.Turn, "text": ev.Text})
@@ -321,9 +315,10 @@ func serve(ctx context.Context, home, socket string) error {
 	defer func() { _ = os.Remove(filepath.Join(home, stopTokenName)) }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	var receipts origin.Receipts
 	httpDone := make(chan error, 1)
 	go func() {
-		httpDone <- serveMCP(ctx, listener, engine)
+		httpDone <- serveMCP(ctx, listener, engine, &receipts)
 		cancel()
 	}()
 	stopped := make(chan struct{})
@@ -339,10 +334,13 @@ func serve(ctx context.Context, home, socket string) error {
 		if q.Method == stopMethod {
 			return authorizeStop(q.Token, stopToken, cancel)
 		}
+		if q.Method == originMethod {
+			return recordOrigin(&receipts, q)
+		}
 		if ownerMethod(q.Method) {
 			return handleMCPControl(ctx, engine, endpoint, q)
 		}
-		return dispatch(ctx, engine, q)
+		return engine.Handle(ctx, busRequest(q))
 	})
 	cancel()
 	<-stopped

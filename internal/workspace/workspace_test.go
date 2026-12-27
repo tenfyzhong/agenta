@@ -145,6 +145,124 @@ func TestPrepareConcurrentCreatesOnlyOneWorktree(t *testing.T) {
 	}
 }
 
+func TestPrepareNamedUsesTitleAndReusesWorker(t *testing.T) {
+	ctx := t.Context()
+	root, _ := repository(t)
+	title := "Add batch re-import tests"
+	dir, err := PrepareNamed(ctx, root, "team", "writer", "write", title)
+	want := filepath.Join(root, ".git", "wtm", "agenta", "add-batch-re-import-tests")
+	if err != nil || dir != want {
+		t.Fatalf("PrepareNamed = %q, %v, want %q", dir, err, want)
+	}
+	if got := runGit(t, dir, "branch", "--show-current"); got != "agenta/add-batch-re-import-tests" {
+		t.Fatalf("worker branch = %q", got)
+	}
+	got, err := PrepareNamed(ctx, root, "team", "writer", "write", "Fix the next feature")
+	if err != nil || got != dir {
+		t.Fatalf("repeat PrepareNamed = %q, %v, want %q", got, err, dir)
+	}
+	writeFixture(t, filepath.Join(dir, "untracked"), "preserve me")
+	if _, err := PrepareNamed(ctx, root, "team", "writer", "write", "Another title"); err == nil {
+		t.Fatal("repeat PrepareNamed accepted a dirty worktree")
+	}
+}
+
+func TestPrepareNamedDisambiguatesOccupiedPathsAndRefs(t *testing.T) {
+	ctx := t.Context()
+	root, head := repository(t)
+	// Git branch names can also be prefixes of existing references.
+	runGit(t, root, "branch", "agenta/optimize-storage/existing", head)
+	collision := filepath.Join(root, ".git", "wtm", "agenta", "optimize-storage-2")
+	if err := os.MkdirAll(collision, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(collision, "valuable"), "preserve me")
+
+	first, err := PrepareNamed(ctx, root, "team", "first", "write", "Optimize storage!")
+	if err != nil || filepath.Base(first) != "optimize-storage-3" {
+		t.Fatalf("first PrepareNamed = %q, %v", first, err)
+	}
+	second, err := PrepareNamed(ctx, root, "other-team", "second", "write", "Optimize storage")
+	if err != nil || filepath.Base(second) != "optimize-storage-4" {
+		t.Fatalf("second PrepareNamed = %q, %v", second, err)
+	}
+	if body, err := os.ReadFile(filepath.Join(collision, "valuable")); err != nil || string(body) != "preserve me" {
+		t.Fatalf("existing directory changed: %q, %v", body, err)
+	}
+	if got := runGit(t, root, "rev-parse", "refs/heads/agenta/optimize-storage/existing"); got != head {
+		t.Fatalf("existing ref changed to %q", got)
+	}
+}
+
+func TestPrepareNamedAcceptsLegacyWorktree(t *testing.T) {
+	ctx := t.Context()
+	root, _ := repository(t)
+	dir, err := Prepare(ctx, root, "team", "writer", "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := PrepareNamed(ctx, root, "team", "writer", "write", "Optimize retention")
+	if err != nil || got != dir {
+		t.Fatalf("PrepareNamed with legacy worktree = %q, %v, want %q", got, err, dir)
+	}
+}
+
+func TestPrepareNamedBoundsAndSanitizesTitle(t *testing.T) {
+	ctx := t.Context()
+	root, _ := repository(t)
+	title := "../" + strings.Repeat("Very long title ", 20) + "资料"
+	dir, err := PrepareNamed(ctx, root, "team", "writer", "write", title)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(dir)
+	parent := filepath.Join(root, ".git", "wtm", "agenta")
+	if len(name) > 36 || filepath.Dir(dir) != parent || !strings.HasPrefix(name, "very-long-title") || !validComponent(name) {
+		t.Fatalf("unexpected worktree path %q", dir)
+	}
+}
+
+func TestPrepareNamedRejectsAnotherWorkersOwnership(t *testing.T) {
+	ctx := t.Context()
+	root, _ := repository(t)
+	other, err := PrepareNamed(ctx, root, "other-team", "writer", "write", "Build archive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareNamed(ctx, root, "team", "writer", "write", "Optimize retention"); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(root, ".git", "agenta-workers", "team", "writer")
+	writeFixture(t, index, filepath.Base(other)+"\n")
+	if _, err := PrepareNamed(ctx, root, "team", "writer", "write", "Run migrations"); err == nil || !strings.Contains(err.Error(), "different Agenta ownership record") {
+		t.Fatalf("reuse of another worker's worktree returned %v", err)
+	}
+}
+
+func TestPrepareNamedConcurrentRetriesUseOneWorktree(t *testing.T) {
+	ctx := t.Context()
+	root, _ := repository(t)
+	type result struct {
+		dir string
+		err error
+	}
+	results := make(chan result, 2)
+	for _, title := range []string{"Build archive", "Run migrations"} {
+		go func() {
+			dir, err := PrepareNamed(ctx, root, "team", "writer", "write", title)
+			results <- result{dir, err}
+		}()
+	}
+	first, second := <-results, <-results
+	if first.err != nil || second.err != nil || first.dir == "" || first.dir != second.dir {
+		t.Fatalf("concurrent PrepareNamed returned %+v and %+v", first, second)
+	}
+	list := runGit(t, root, "worktree", "list", "--porcelain")
+	if strings.Count(list, "branch refs/heads/agenta/") != 1 {
+		t.Fatalf("unexpected worktrees:\n%s", list)
+	}
+}
+
 func TestPrepareRejectsUnownedOrDirtyWorktrees(t *testing.T) {
 	ctx := context.Background()
 	root, original := repository(t)

@@ -11,18 +11,18 @@ The CLI, the single MCP tool and the native extensions use the same methods.
 For an outline, call `help` with `{"topic":"plan"}`. For one argument, use
 `{"topic":"plan.revise","field":"plan_ref"}`.
 
-1. The root summarizes the conversation as Markdown, between 1 and 65,536
-   bytes. Agenta only sees content explicitly submitted to the bus.
+1. The root prepares a Markdown plan between 1 and 65,536 bytes and submits
+   that text to Agenta.
 2. Call `plan.create` with `plan`. It returns a draft without creating a queue,
    Git worktree or Rex session. Save the returned `plan_ref`.
 3. Show the user the exact revision and wait for their decision. For requested
    changes, use `plan.revise` with the latest `plan_ref` and the full replacement
    Markdown, then show the new draft. A read-only worker can review a draft
-   via `delegate` with its `plan_ref`.
+   via `delegate` with a short English `title` and the draft `plan_ref`.
 4. After the user explicitly agrees, call `plan.approve` with that revision's
    `plan_ref`. The team root records the decision. Workers cannot approve.
-5. Split the work into tasks and include the approved `plan_ref` in each write
-   batch. See [parallel implementation](usage.md#parallel-implementation).
+5. Give each task a short English title and include the approved `plan_ref`
+   in each write batch. See [parallel implementation](usage.md#parallel-implementation).
 
 For example, the root can send this MCP request before assigning any work.
 

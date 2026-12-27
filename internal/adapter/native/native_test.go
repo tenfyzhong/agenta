@@ -102,6 +102,44 @@ func TestCommandScopesNativeHooks(t *testing.T) {
 	}
 }
 
+func TestCommandPreservesTitledPrompt(t *testing.T) {
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
+	const title = "Optimize sources and governance (phase 1)"
+	const prompt = title + "\nAgenta delivery abc123. Read the task."
+	for _, provider := range []string{"codex", "claude", "claude-code", "agy"} {
+		t.Run(provider, func(t *testing.T) {
+			argv, err := Command(provider, "/bin/agenta", prompt, "read")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if argv[len(argv)-1] != prompt {
+				t.Fatalf("initial prompt changed in %q", argv)
+			}
+			name := slices.Index(argv, "--name")
+			if provider == "claude" || provider == "claude-code" {
+				if name < 0 || name+1 >= len(argv)-2 || argv[name+1] != title {
+					t.Fatalf("Claude session display name missing from %q", argv)
+				}
+			} else if name != -1 || slices.Contains(argv, "--title") {
+				t.Fatalf("unexpected display name argument for %s in %q", provider, argv)
+			}
+		})
+	}
+}
+
+func TestCommandLeavesUntitledClaudePromptUnnamed(t *testing.T) {
+	t.Setenv("AGENTA_MCP_URL", testMCPURL)
+	for _, prompt := range []string{"Agenta delivery abc123. Read the task.", "普通会话\nAgenta delivery abc123. Read the task.", "Review the sources"} {
+		argv, err := Command("claude", "/bin/agenta", prompt, "read")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(argv, "--name") || argv[len(argv)-1] != prompt {
+			t.Fatalf("untitled prompt changed in %q", argv)
+		}
+	}
+}
+
 func TestCommandUsesHTTPMCP(t *testing.T) {
 	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	t.Setenv("AGENTA_TOKEN", "test-only-worker-token")
@@ -227,7 +265,7 @@ func TestInstalledClaudeAuthenticatesWithInlineHTTPMCPConfig(t *testing.T) {
 	}
 	endpoint, authenticated, inherited, other := testMCPServer(t)
 	t.Setenv("AGENTA_MCP_URL", endpoint+"/worker")
-	argv, err := Command("claude", "/bin/agenta", "Agenta delivery a1.", "read")
+	argv, err := Command("claude", "/bin/agenta", "Check the worker transport\nAgenta delivery a1.", "read")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +280,11 @@ func TestInstalledClaudeAuthenticatesWithInlineHTTPMCPConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(ctx, binary, "-p", "--mcp-config", argv[i+1], "--", "/mcp")
+	name := slices.Index(argv, "--name")
+	if name < 0 || name+1 >= len(argv) {
+		t.Fatal("missing Claude session display name")
+	}
+	cmd := exec.CommandContext(ctx, binary, "-p", "--name", argv[name+1], "--mcp-config", argv[i+1], "--", "/mcp")
 	cmd.Dir = dir
 	cmd.Env = []string{
 		"HOME=" + dir, "PATH=" + os.Getenv("PATH"),

@@ -123,6 +123,136 @@ func TestRequestOrigin(t *testing.T) {
 	}
 }
 
+func TestAntigravityOriginHook(t *testing.T) {
+	userDir := t.TempDir()
+	agentaDir := filepath.Join(userDir, "data")
+	workspace := t.TempDir()
+	t.Setenv("HOME", userDir)
+	t.Setenv("AGENTA_HOME", agentaDir)
+	t.Setenv("AGENTA_TOKEN", "")
+	t.Setenv("AGENTA_WORKSPACE", filepath.Join(workspace, "missing"))
+	const conversation = "11111111-2222-4333-8444-555555555555"
+	transcript := filepath.Join(userDir, ".gemini", "antigravity", "brain", conversation, "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	event := map[string]any{
+		"hookEventName":  "PreToolUse",
+		"conversationId": conversation,
+		"workspacePaths": []string{workspace},
+		"transcriptPath": transcript,
+		"toolCall": map[string]any{
+			"name": "agenta",
+			"args": map[string]any{
+				"workspace": workspace,
+				"method":    "delegate",
+				"params":    map[string]string{"task": "private task text"},
+			},
+		},
+	}
+	runHook := func(t *testing.T) {
+		t.Helper()
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = reader.Close() }()
+		err = json.NewEncoder(writer).Encode(event)
+		if err = errors.Join(err, writer.Close()); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		err = run(t.Context(), []string{"hook", "agy-origin"}, reader, &out)
+		if err != nil || out.String() != "{}\n" {
+			t.Fatalf("origin hook output = %q, error = %v", out.String(), err)
+		}
+	}
+	t.Run("no existing service", func(t *testing.T) {
+		runHook(t)
+		if _, err := os.Stat(agentaDir); !os.IsNotExist(err) {
+			t.Fatalf("created state without a running service: %v", err)
+		}
+	})
+
+	local, err := resolveLocalPaths(agentaDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(local.socket) != local.home {
+		t.Cleanup(func() {
+			_ = os.Remove(local.socket + ".lock")
+			_ = os.Remove(filepath.Dir(local.socket))
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	requests := make(chan transport.Request, 8)
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	go func() {
+		done <- transport.Serve(ctx, local.socket, func(_ context.Context, request transport.Request) (any, error) {
+			if request.Method == "probe" {
+				return nil, nil
+			}
+			requests <- request
+			return map[string]string{"decision": "allow"}, nil
+		})
+	}()
+	startup, stopStartup := context.WithTimeout(ctx, 2*time.Second)
+	defer stopStartup()
+	for {
+		_, err := transport.Call(startup, local.socket, transport.Request{Method: "probe"})
+		if err == nil {
+			break
+		}
+		if startup.Err() != nil {
+			t.Fatalf("test transport did not start: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Run("forwards only a receipt", func(t *testing.T) {
+		runHook(t)
+		select {
+		case req := <-requests:
+			if req.Method != originMethod || req.Token != "" || req.Root != "" || req.Directory != "" || req.Anchor != "" {
+				t.Fatalf("unexpected request: %+v", req)
+			}
+			var receipt map[string]string
+			if err := json.Unmarshal(req.Params, &receipt); err != nil || len(receipt) != 2 || receipt["id"] != conversation || len(receipt["digest"]) != 64 {
+				t.Fatalf("unexpected receipt: %s, %v", req.Params, err)
+			}
+		default:
+			t.Fatal("did not forward the origin receipt")
+		}
+	})
+	t.Run("ignores managed workers", func(t *testing.T) {
+		t.Setenv("AGENTA_TOKEN", "worker-capability")
+		runHook(t)
+		select {
+		case req := <-requests:
+			t.Fatalf("forwarded a managed worker hook: %s", req.Method)
+		default:
+		}
+	})
+	t.Run("ignores other hooks", func(t *testing.T) {
+		event["hookEventName"] = "Stop"
+		runHook(t)
+		select {
+		case req := <-requests:
+			t.Fatalf("forwarded an unrelated hook: %s", req.Method)
+		default:
+		}
+	})
+}
+
 func TestResolveLocalPaths(t *testing.T) {
 	parent, err := os.MkdirTemp("/tmp", "agenta-cli-test-")
 	if err != nil {
@@ -297,6 +427,9 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 		t.Fatalf("generic tool call could stop the daemon: %s", out)
 	}
 	session := testMCPConnect(t, ctx, configA)
+	t.Run("Antigravity hook and HTTP client share the same conversation", func(t *testing.T) {
+		testAntigravityHTTP(t, ctx, binary, home, root, session)
+	})
 	// Check the same caller thread across requests on one HTTP session.
 	roots := map[string]string{}
 	for _, thread := range []string{"example-a", "example-b", "example-a"} {

@@ -47,9 +47,22 @@ func TestSetUpSupportedAgents(t *testing.T) {
 	openCode := filepath.Join(home, ".config/opencode/opencode.jsonc")
 	writeConfig(t, openCode, "{\n  // keep my server\n  \"mcp\": {\"servers\": {\"other\": {\"url\": \"https://example.org\"},}},\n  \"n\": 9007199254740993,\n}\n")
 	writeConfig(t, filepath.Join(home, ".claude.json"), `{"mcpServers":{"other":{"type":"http","url":"https://example.org"}},"key":42}`)
-	results, err := Configure([]string{"all"}, false, issue)
-	if err != nil || len(results) != 6 {
-		t.Fatalf("setup: %d reports, %v", len(results), err)
+	issued := 0
+	results, err := Configure([]string{"all"}, false, func(previous string) (Credential, error) {
+		issued++
+		return issue(previous)
+	})
+	if err != nil || len(results) != 6 || issued != 6 {
+		t.Fatalf("setup: %d reports, %d credentials, %v", len(results), issued, err)
+	}
+	for _, result := range results {
+		want := ""
+		if result.Name == "agy" {
+			want = filepath.Join(home, ".gemini/config/hooks.json")
+		}
+		if result.HookPath != want {
+			t.Errorf("unexpected hooks path for %s: %q", result.Name, result.HookPath)
+		}
 	}
 	for _, tc := range []struct{ name, path, kind, url string }{
 		{"codex", ".codex/config.toml", "", ""},

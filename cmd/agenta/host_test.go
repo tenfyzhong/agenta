@@ -20,10 +20,16 @@ func TestPrivateOneShotTicket(t *testing.T) {
 	}
 	t.Setenv("PATH", home)
 	var argv []string
-	h := host{home: home, binary: "/fake/agenta", launch: func(_ context.Context, l rex.Launch) (string, error) { argv = l.Argv; return "b1", nil }}
-	v := bus.Launch{Member: "a1", Team: "g1", Dir: home, Provider: "codex", Mode: "read", Token: "secret", Prompt: "Agenta delivery m1."}
-	if _, e := h.Start(context.Background(), v); e != nil {
-		t.Fatal(e)
+	h := host{home: home, binary: "/fake/agenta", launch: func(_ context.Context, l rex.Launch) (string, string, error) {
+		if l.Session != "session:1" || l.Team != "查询性能优化方案" || l.Member != "Optimize Uploads" || l.Dir != home {
+			t.Fatal("wrong Rex placement", l)
+		}
+		argv = l.Argv
+		return "b1", "session:1", nil
+	}}
+	v := bus.Launch{Member: "a1", Team: "g1", Dir: home, Provider: "codex", Mode: "read", Token: "secret", Prompt: "Agenta delivery m1.", Title: "Optimize Uploads", SessionTitle: "查询性能优化方案", RexSession: "session:1"}
+	if _, session, e := h.Start(context.Background(), v); e != nil || session != "session:1" {
+		t.Fatal(e, session)
 	}
 	if strings.Contains(strings.Join(argv, " "), "secret") {
 		t.Fatal("secret exposed in Rex argv")
@@ -33,7 +39,7 @@ func TestPrivateOneShotTicket(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if data.Token != v.Token || data.Executable != bin {
+	if data.Token != v.Token || data.Provider != v.Provider || data.Dir != home {
 		t.Fatal("wrong ticket")
 	}
 	if _, e = claim(home, ticket); e == nil {
@@ -43,6 +49,7 @@ func TestPrivateOneShotTicket(t *testing.T) {
 		t.Fatal("unsafe path")
 	}
 }
+
 func TestHooksOnlyDispatchPublicOutput(t *testing.T) {
 	t.Setenv("AGENTA_TOKEN", "credential")
 	var got map[string]any
@@ -58,22 +65,32 @@ func TestHooksOnlyDispatchPublicOutput(t *testing.T) {
 	}
 }
 
+func TestTitledHookDelivery(t *testing.T) {
+	for _, text := range []string{"Optimize SQL\nAgenta delivery m13. Call receive.", "private input\nUnrelated"} {
+		var got map[string]string
+		raw, _ := json.Marshal(map[string]string{"kind": "start", "text": text})
+		err := relay("event", strings.NewReader(string(raw)), func(_ string, p json.RawMessage) error { return json.Unmarshal(p, &got) })
+		if err != nil || (strings.HasPrefix(text, "Optimize") && got["text"] != text) || (strings.HasPrefix(text, "private") && got["text"] != "") {
+			t.Fatal(err, got)
+		}
+	}
+}
+
 func TestIsolatedProviderExecutableAndConfig(t *testing.T) {
 	for _, provider := range []string{"codex", "claude", "agy", "opencode", "pi", "omp"} {
 		t.Run(provider, func(t *testing.T) {
 			t.Setenv("AGENTA_HOME", t.TempDir())
 			t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
 			t.Setenv("OPENCODE_CONFIG_CONTENT", `{"env":{"secret":"private-value"}}`)
-			bin := "/pinned/" + provider
-			cmd, e := workerCommand(ticketData{Provider: provider, Executable: bin, Mode: "read", Prompt: "Agenta delivery m1."}, "/usr/bin/agenta")
+			cmd, e := workerCommand(ticketData{Provider: provider, Mode: "read", Prompt: "Agenta delivery m1."}, "/usr/bin/agenta")
 			if e != nil {
 				t.Fatal(e)
 			}
-			if cmd.Path != bin || strings.Contains(strings.Join(cmd.Args, " "), "private-value") {
-				t.Fatal(cmd.Path, cmd.Args)
+			if cmd.Args[0] != provider || strings.Contains(strings.Join(cmd.Args, " "), "private-value") {
+				t.Fatal(cmd.Args)
 			}
-			if provider == "opencode" && (!strings.Contains(strings.Join(cmd.Env, " "), "private-value") || cmd.Args[1] != "--standalone") {
-				t.Fatal("missing OpenCode config or standalone mode")
+			if provider == "opencode" && cmd.Args[1] != "--standalone" {
+				t.Fatal("missing OpenCode standalone mode")
 			}
 		})
 	}
@@ -120,7 +137,7 @@ func TestManagedAntigravityRestrictsDesktopTool(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
 	for _, provider := range []string{"agy", "antigravity"} {
-		cmd, err := workerCommand(ticketData{Provider: provider, Executable: "/test/agy", Mode: "read", Prompt: "Agenta delivery m1."}, "/test/agenta")
+		cmd, err := workerCommand(ticketData{Provider: provider, Mode: "read", Prompt: "Agenta delivery m1."}, "/test/agenta")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -10,16 +10,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
+	"github.com/tenfyzhong/agenta/internal/delivery"
 	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
 //go:embed files
 var assets embed.FS
-
-var bootstrap = regexp.MustCompile(`^Agenta delivery [A-Za-z0-9]+\.`)
 
 // Command returns the executable and arguments for a worker. The bootstrap must
 // contain the delivery ID and may include fixed instructions.
@@ -29,7 +27,8 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("unsupported agent extension %q", provider)
 	}
-	if strings.TrimSpace(binary) == "" || !bootstrap.MatchString(prompt) {
+	id, _ := delivery.Parse(prompt)
+	if strings.TrimSpace(binary) == "" || id == "" {
 		return nil, errors.New("agent executable and a valid Agenta bootstrap prompt are required")
 	}
 	if mode == "" {
@@ -38,12 +37,14 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 	if mode != "read" && mode != "write" {
 		return nil, fmt.Errorf("unsupported agent access mode %q", mode)
 	}
+	if provider == "opencode" {
+		return []string{binary, "--standalone", "--prompt", prompt}, nil
+	}
 	dir, err := installAssets()
 	if err != nil {
 		return nil, err
 	}
-	switch provider {
-	case "pi":
+	if provider == "pi" {
 		argv := []string{binary, "-e", filepath.Join(dir, "pi.ts")}
 		if mode == "read" {
 			argv = append(argv, "--no-mcp", "--tools", "read,grep,find,ls,agenta")
@@ -53,21 +54,28 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 			argv = append(argv, "--exclude-tools", "mcp__agenta__*")
 		}
 		return append(argv, prompt), nil
-	case "omp":
-		argv := []string{binary, "--trusted-extension", filepath.Join(dir, "omp.ts")}
-		if mode == "read" {
-			argv = append(argv, "--tools", "read,grep,glob,agenta")
-		}
-		return append(argv, prompt), nil
-	default:
-		return openCodeCommand(binary, prompt, mode, filepath.Join(dir, "opencode"))
 	}
+	argv := []string{binary, "--trusted-extension", filepath.Join(dir, "omp.ts")}
+	if mode == "read" {
+		argv = append(argv, "--tools", "read,grep,glob,agenta")
+	}
+	return append(argv, prompt), nil
 }
 
-func openCodeCommand(binary, prompt, mode, plugin string) ([]string, error) {
+// OpenCodeConfig merges the user's exported settings after login. Return
+// compact JSON values so the shell can read them without evaluating code.
+func OpenCodeConfig(mode string) (string, string, error) {
+	if mode != "read" && mode != "write" {
+		return "", "", errors.New("invalid OpenCode mode")
+	}
+	dir, err := installAssets()
+	if err != nil {
+		return "", "", err
+	}
+	plugin := filepath.Join(dir, "opencode")
 	mcpURL := os.Getenv("AGENTA_MCP_URL")
 	if mcpURL == "" {
-		return nil, errors.New("missing Agenta MCP endpoint")
+		return "", "", errors.New("missing Agenta MCP endpoint")
 	}
 	cli, err := mergeConfig("OPENCODE_CLI_CONFIG_CONTENT", "plugins", func(config map[string]any) error {
 		plugins, ok := config["plugins"].([]any)
@@ -78,7 +86,7 @@ func openCodeCommand(binary, prompt, mode, plugin string) ([]string, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 	server, err := mergeConfig("OPENCODE_CONFIG_CONTENT", "mcp", func(config map[string]any) error {
 		mcp, ok := config["mcp"].(map[string]any)
@@ -115,9 +123,9 @@ func openCodeCommand(binary, prompt, mode, plugin string) ([]string, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
-	return []string{"/usr/bin/env", cli, server, binary, "--standalone", "--prompt", prompt}, nil
+	return cli, server, nil
 }
 
 func mergeConfig(name, field string, update func(map[string]any) error) (string, error) {
@@ -131,7 +139,7 @@ func mergeConfig(name, field string, update func(map[string]any) error) (string,
 		return "", fmt.Errorf("%s: %w", name, err)
 	}
 	body, err := json.Marshal(config)
-	return name + "=" + string(body), err
+	return string(body), err
 }
 
 func installAssets() (string, error) {

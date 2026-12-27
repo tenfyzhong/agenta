@@ -6,31 +6,71 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/tenfyzhong/agenta/internal/delivery"
 )
 
 type spec struct {
-	Key, Task string
-	Depends   []string `json:"depends_on"`
-	Priority  int
+	Key, Task, Title string
+	Depends          []string `json:"depends_on"`
+	Priority         int
 }
 
-func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
+func sessionTitle(title string) string {
+	if strings.IndexFunc(title, unicode.IsControl) >= 0 || utf8.RuneCountInString(title) > 120 {
+		return ""
+	}
+	return strings.TrimSpace(title)
+}
+
+// Older clients did not supply a public summary. Never put task bodies in
+// process arguments, terminal labels or Git paths.
+func (j *task) displayTitle(a *member) string {
+	if j.Title != "" {
+		return j.Title
+	}
+	if delivery.ValidTitle(a.Role) {
+		return a.Role
+	}
+	if j.Key != "task" && delivery.ValidTitle(j.Key) {
+		return j.Key
+	}
+	if j.Mode == "write" {
+		return "Implement Changes"
+	}
+	return "Review Project"
+}
+
+func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
-		Agent, Task, Mode, Role, Queue string
-		Plan                           *string
-		PlanRef                        *string `json:"plan_ref"`
-		Count                          int
-		Review                         bool
-		Tasks                          []spec
+		Agent, Task, Mode, Role, Queue, Title string
+		SessionTitle                          string `json:"session_title"`
+		Plan                                  *string
+		PlanRef                               *string `json:"plan_ref"`
+		Count                                 int
+		Review                                bool
+		Tasks                                 []spec
 	}
 	if e := decode(raw, &p); e != nil {
 		return nil, e
 	}
 	if tx.me.Depth >= 2 {
 		return nil, errors.New("delegation depth exceeded")
+	}
+	if p.SessionTitle != "" {
+		if tx.me.Depth != 0 || sessionTitle(p.SessionTitle) == "" {
+			return nil, errors.New("only the root may supply a single-line session_title of up to 120 characters")
+		}
+		if tx.SessionTitle == "" {
+			tx.SessionTitle = sessionTitle(p.SessionTitle)
+		}
 	}
 	var workers []string
 	if p.Queue != "" {
@@ -78,7 +118,9 @@ func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 		if len(p.Tasks) != 0 {
 			return nil, errors.New("specify task or tasks, not both")
 		}
-		p.Tasks = []spec{{Task: p.Task, Key: "task"}}
+		p.Tasks = []spec{{Task: p.Task, Key: "task", Title: p.Title}}
+	} else if p.Title != "" {
+		return nil, errors.New("supply a title for each entry in tasks")
 	}
 	if len(p.Tasks) == 0 || len(p.Tasks) > 128 {
 		return nil, errors.New("provide a task or 1 to 128 tasks")
@@ -94,8 +136,27 @@ func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var branch, base, parent, run string
+	if p.Mode == "write" {
+		if tx.me.Parent == "" {
+			branch, base, err = tx.host.Target(ctx, tx.Root)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			j := tx.task(tx.me.Active)
+			if j == nil || j.State != "running" || j.Worker != tx.me.ID || j.Hold || j.Mode != "write" || j.TargetBase == "" {
+				return nil, errors.New("a nested write requires an active parent write assignment")
+			}
+			branch, base, parent, run = j.TargetBranch, j.TargetBase, j.ID, j.Execution
+		}
+	}
 	for _, s := range p.Tasks {
-		j := &task{ID: keys[s.Key], Key: s.Key, Description: s.Task, PlanRef: ref, Queue: p.Queue, Mode: p.Mode, Owner: tx.me.ID, State: "waiting", Priority: s.Priority, Review: p.Review}
+		if (tx.requireTitle || s.Title != "") && !delivery.ValidTitle(s.Title) {
+			return nil, errors.New("supply title (or tasks[].title) as a short public English summary of the work, 1-72 ASCII characters starting with a letter or digit")
+		}
+		j := &task{Title: s.Title, ID: keys[s.Key], Key: s.Key, Description: s.Task, PlanRef: ref, Queue: p.Queue, Mode: p.Mode, Owner: tx.me.ID, State: "waiting", Priority: s.Priority, Review: p.Review}
+		j.TargetBranch, j.TargetBase, j.ParentTask, j.ParentRun = branch, base, parent, run
 		for _, d := range s.Depends {
 			target := keys[d]
 			if target == "" && tx.task(d) != nil {
@@ -133,6 +194,14 @@ func (tx *transaction) delegate(raw json.RawMessage) (any, error) {
 	}
 	tx.dirty = true
 	reply := object{"queue": p.Queue, "status": "queued"}
+	if p.Mode == "write" {
+		reply["target_branch"] = branch
+		reply["integration"] = "automatic"
+		reply["strategy"] = "rebase"
+		if tx.me.Parent == "" {
+			reply["next"] = "Use receive until task.result for every task. Resolve task.rebase_conflict in the indicated worktree and call integrate. Review task.review before accept."
+		}
+	}
 	if len(keys) == 1 && len(workers) == 1 {
 		reply["task"], reply["agent"] = keys[p.Tasks[0].Key], workers[0]
 	} else {
@@ -149,10 +218,12 @@ func (t *team) inputs(j *task) ([]version, bool) {
 	var versions []version
 	for _, k := range j.Dependencies {
 		dep := t.task(k)
-		if dep == nil || dep.State != "done" || dep.Hold {
+		if dep == nil || dep.Hold || (dep.State != "done" && !(dep.State == "pending_integration" && j.ParentRun != "" && j.ParentRun == dep.ParentRun)) {
 			return nil, false
 		}
-		versions = append(versions, dep.Result)
+		v := dep.Result
+		v.Commit = dep.effectiveCommit()
+		versions = append(versions, v)
 	}
 	return versions, true
 }
@@ -203,6 +274,17 @@ func (t *team) capacityUsed() int {
 func (t *team) nextTask() (*task, *member) {
 	var pick *task
 	var worker *member
+	// Do not build on an unreviewed result or a worker whose previous tip
+	// belongs to an already frozen rebase (including a queued retry).
+	reserved := map[string]bool{}
+	pending := map[string]*task{}
+	for _, j := range t.Tasks {
+		if j.Mode == "write" && (j.State == "review" || j.inFrozenBatch()) {
+			reserved[j.Worker] = true
+		} else if j.State == "pending_integration" {
+			pending[j.Worker] = j
+		}
+	}
 	live := 0
 	for _, a := range t.Members {
 		if a.Online && a.Parent != "" {
@@ -216,8 +298,20 @@ func (t *team) nextTask() (*task, *member) {
 		if _, ok := t.inputs(j); !ok {
 			continue
 		}
+		if j.ParentTask != "" {
+			p := t.task(j.ParentTask)
+			if p == nil || p.Execution != j.ParentRun || (p.State != "running" && p.State != "awaiting_children") || p.Hold {
+				continue
+			}
+		}
 		for _, a := range t.Members {
-			if a.Queue == j.Queue && (a.Online || live < 6) && a.Active == "" && !a.Busy && !a.Held && !a.Starting && a.Current == "" {
+			// A pending parent commit must travel in the same rebase as any
+			// new descendant. Other targets would inherit an unapproved SHA.
+			if prev := pending[a.ID]; prev != nil && (prev.TargetBranch != j.TargetBranch ||
+				prev.TargetBase != j.TargetBase || prev.ParentRun != j.ParentRun || prev.Hold) {
+				continue
+			}
+			if a.Queue == j.Queue && !reserved[a.ID] && (a.Online || live < 6) && a.Active == "" && !a.Busy && !a.Held && !a.Starting && a.Current == "" {
 				pick = j
 				worker = a
 				break
@@ -237,9 +331,12 @@ func (b *Broker) Tick(ctx context.Context) error {
 		return e
 	}
 	for _, k := range keys {
+		if err := b.integrateReady(ctx, k); err != nil {
+			return err
+		}
 		for i := 0; i < 6; i++ {
 			var l Launch
-			var run string
+			var run, renameBlock string
 			var deps []string
 			e = b.update(ctx, k, func(tx *transaction) error {
 				j, a := tx.nextTask()
@@ -264,7 +361,17 @@ func (b *Broker) Tick(ctx context.Context) error {
 				a.Active = j.ID
 				j.Snapshot, _ = tx.inputs(j)
 				deps = commits(j.Snapshot)
-				l = Launch{Team: k, Member: a.ID, Provider: a.Provider, Mode: a.Mode, Task: j.ID, Root: tx.Root, Anchor: tx.Anchor, Index: a.Index}
+				j.Title = j.displayTitle(a)
+				l = Launch{
+					Team: k, Member: a.ID, Provider: a.Provider, Mode: a.Mode, Task: j.ID, Root: tx.Root, Anchor: tx.Anchor, Index: a.Index,
+					SessionTitle: tx.SessionTitle, Title: j.Title, RexSession: tx.RexSession,
+				}
+				if a.SyncTo != "" {
+					l.SyncBranch, l.SyncFrom, l.SyncTo = a.SyncBranch, a.SyncFrom, a.SyncTo
+				}
+				if l.SessionTitle == "" {
+					l.SessionTitle = filepath.Base(tx.Root)
+				}
 				tx.dirty = true
 				return nil
 			})
@@ -301,6 +408,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 				j.State = "assigned"
 				j.Base = head
 				a.Dir = dir
+				a.SyncBranch, a.SyncFrom, a.SyncTo = "", "", ""
 				l.Dir = dir
 				snapshot, err := json.Marshal(j.Snapshot)
 				if err != nil {
@@ -314,7 +422,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return err
 				}
 				j.Message = msg.ID
+				a.Title = l.Title
 				if a.Online {
+					renameBlock = a.Block
 					return nil
 				}
 				a.Starting = true
@@ -331,10 +441,17 @@ func (b *Broker) Tick(ctx context.Context) error {
 			if e != nil {
 				return e
 			}
+			if renameBlock != "" {
+				bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+				if err := b.host.Rename(bounded, renameBlock, l.Title); err != nil {
+					log.Printf("refresh worker label: %v", err)
+				}
+				cancel()
+			}
 			if l.Token == "" {
 				continue
 			}
-			block, startErr := b.host.Start(ctx, l)
+			block, session, startErr := b.host.Start(ctx, l)
 			if e = b.update(ctx, k, func(tx *transaction) error {
 				a := tx.member(l.Member)
 				a.Starting = false
@@ -347,8 +464,11 @@ func (b *Broker) Tick(ctx context.Context) error {
 					}
 					return tx.failTask(tx.task(l.Task), a, "blocked", startErr.Error())
 				}
-				a.Block = block
-				tx.Anchor = block
+				tx.RexSession = session
+				if a.Online {
+					a.Block = block
+					tx.Anchor = block
+				}
 				return nil
 			}); e != nil {
 				return e
@@ -363,15 +483,26 @@ func (b *Broker) Tick(ctx context.Context) error {
 
 func (t *team) prompt(m message) string {
 	receive := "Call the agenta tool with method receive (CLI: agenta call receive)."
-	if a := t.member(m.To); a != nil && (a.Provider == "agy" || a.Provider == "antigravity") {
+	a := t.member(m.To)
+	if a != nil && (a.Provider == "agy" || a.Provider == "antigravity") {
 		// Antigravity shares its MCP settings with the desktop app. Only
 		// the managed CLI environment has this worker's identity.
 		receive = "Use only agenta call for Agenta operations in this worker. Run agenta call receive first."
 	}
 	instructions := "Agenta delivery " + m.ID + ". " + receive + " For truncated text use read with ref and view full, following each cursor."
 	if m.Kind == "task.assign" {
-		if j := t.task(m.Task); j != nil && j.PlanRef != "" {
-			if a := t.member(m.To); a == nil || !t.hasReadPlan(a, j.PlanRef) {
+		j := t.task(m.Task)
+		if j != nil && j.Title != "" {
+			instructions = j.Title + "\n" + instructions + " Use the first line verbatim as your English session title."
+			if a != nil && a.Provider == "codex" {
+				instructions += " If available, call mcp__codex_tui__set_thread_title with that title and omit threadId to rename only this thread. Continue if unavailable."
+			}
+		}
+		if j != nil && j.Mode == "write" {
+			instructions += " Wait for delegated writes and accept reviewed child results before completing. Agenta rebases verified commits onto the root working branch."
+		}
+		if j != nil && j.PlanRef != "" {
+			if a == nil || !t.hasReadPlan(a, j.PlanRef) {
 				instructions += " Before starting, use read with ref set to plan_ref and view full. Follow each cursor and apply the plan to your task."
 			} else {
 				instructions += " Follow the plan_ref already read in this session."

@@ -32,8 +32,11 @@ func TestInstalledOpenCodeReadsInlineMCPConfig(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 	defer cancel()
-	args := append(argv[1:4:4], "debug", "config", "--standalone")
-	cmd := exec.CommandContext(ctx, argv[0], args...)
+	cli, server, err := OpenCodeConfig("read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, argv[0], "debug", "config", argv[1])
 	cmd.Dir = dir
 	cmd.Env = []string{
 		"HOME=" + dir, "PATH=" + os.Getenv("PATH"),
@@ -43,6 +46,7 @@ func TestInstalledOpenCodeReadsInlineMCPConfig(t *testing.T) {
 		"XDG_STATE_HOME=" + filepath.Join(dir, "state"),
 		"OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_AUTOUPDATE=true",
 		"AGENTA_TOKEN=test-only-worker-token",
+		"OPENCODE_CLI_CONFIG_CONTENT=" + cli, "OPENCODE_CONFIG_CONTENT=" + server,
 	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -60,7 +64,7 @@ func TestInteractiveCommands(t *testing.T) {
 	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
-	prompt := "Agenta delivery example42. Read the task."
+	prompt := "Build source index (phase 1)\nAgenta delivery example42. Read the task."
 
 	for _, provider := range []string{"pi", "omp", "opencode"} {
 		t.Run(provider, func(t *testing.T) {
@@ -73,12 +77,12 @@ func TestInteractiveCommands(t *testing.T) {
 				t.Fatalf("expected the prompt passed as one argument, got %q", argv)
 			}
 			if provider == "opencode" {
-				if argv[0] != "/usr/bin/env" || argv[3] != binary || argv[4] != "--standalone" {
-					t.Fatalf("expected a process-local config and standalone OpenCode, got %q", argv)
+				if argv[0] != binary || argv[1] != "--standalone" {
+					t.Fatalf("expected standalone OpenCode, got %q", argv)
 				}
-				config, ok := strings.CutPrefix(argv[1], "OPENCODE_CLI_CONFIG_CONTENT=")
-				if !ok || !json.Valid([]byte(config)) {
-					t.Fatalf("expected JSON for OpenCode CLI plugins, got %q", argv[1])
+				cli, _, err := OpenCodeConfig("write")
+				if err != nil || !json.Valid([]byte(cli)) {
+					t.Fatalf("expected JSON for OpenCode CLI plugins, got %q: %v", cli, err)
 				}
 			} else {
 				flag := "-e"
@@ -109,7 +113,13 @@ func TestOpenCodeUsesHTTPMCP(t *testing.T) {
 	if strings.Contains(strings.Join(argv, " "), "test-only-worker-token") {
 		t.Fatal("worker token included in command arguments")
 	}
-	raw := strings.TrimPrefix(argv[2], "OPENCODE_CONFIG_CONTENT=")
+	_, raw, err := OpenCodeConfig("read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(raw, "test-only-worker-token") {
+		t.Fatal("worker token included in config")
+	}
 	var config struct {
 		MCP struct {
 			Servers map[string]struct {
@@ -192,8 +202,11 @@ func TestReadModeRestrictsNativeTools(t *testing.T) {
 				t.Errorf("%s passed an approval override in %q", provider, args)
 			}
 		}
-		if provider == "opencode" && !strings.Contains(args, `"effect":"deny"`) {
-			t.Errorf("missing OpenCode read profile in %q", args)
+		if provider == "opencode" {
+			_, config, err := OpenCodeConfig("read")
+			if err != nil || !strings.Contains(config, `"effect":"deny"`) {
+				t.Errorf("missing OpenCode read profile in %q: %v", config, err)
+			}
 		}
 		if provider != "opencode" && !strings.Contains(args, "--tools") {
 			t.Errorf("missing %s tool allowlist in %q", provider, args)
@@ -219,6 +232,8 @@ func TestCommandRejectsInvalidInput(t *testing.T) {
 		{"unknown", "/bin/example", "Agenta delivery 42."},
 		{"pi", "", "Agenta delivery 42."},
 		{"omp", "/bin/example", ""},
+		{"omp", "/bin/example", "Build source index\nExtra line\nAgenta delivery 42."},
+		{"pi", "/bin/example", "索引\nAgenta delivery 42."},
 		{"opencode", "/bin/example", "--dangerous"},
 	} {
 		if argv, err := Command(test.provider, test.binary, test.prompt, "write"); err == nil {

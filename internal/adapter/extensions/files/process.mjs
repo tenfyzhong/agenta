@@ -1,6 +1,26 @@
 import { spawn } from 'node:child_process';
 
-export const deliveryID = (text) => /^Agenta delivery ([a-zA-Z0-9]+)\./.exec(text)?.[1];
+const deliveryMarker = /^Agenta delivery ([A-Za-z0-9]+)\./;
+const titledDelivery = /^([A-Za-z0-9][A-Za-z0-9 .,+&()_:\/#-]{0,71})\nAgenta delivery ([A-Za-z0-9]+)\./;
+
+export function parseDelivery(text) {
+    if (typeof text !== 'string') return;
+    const titled = titledDelivery.exec(text);
+    if (titled && /[A-Za-z]/.test(titled[1])) return { id: titled[2], title: titled[1] };
+    const legacy = deliveryMarker.exec(text);
+    if (legacy) return { id: legacy[1] };
+}
+
+export const deliveryID = (text) => parseDelivery(text)?.id;
+
+export async function setDeliveryTitle(title, setName) {
+    if (!title) return;
+    try {
+        await setName(title);
+    } catch {
+        // A host without a working title setter can still deliver the task.
+    }
+}
 
 const maxErrorBytes = 4096;
 const planErrors = new Set([

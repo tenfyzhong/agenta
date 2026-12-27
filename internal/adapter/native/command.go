@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/tenfyzhong/agenta/internal/delivery"
 )
 
 const (
@@ -37,7 +39,8 @@ func canonical(provider string) (string, error) {
 }
 
 // Command returns a native interactive launch command. binary is the absolute
-// path to Agenta. Callers must pass the returned arguments without a shell.
+// path to Agenta. Keep each argument separate and never interpolate user
+// input into shell source.
 func Command(provider, binary, prompt, mode string) ([]string, error) {
 	host, err := canonical(provider)
 	if err != nil {
@@ -128,7 +131,11 @@ func claudeCommand(binary, mcpURL, prompt, permission string) ([]string, error) 
 	if err != nil {
 		return nil, fmt.Errorf("encode Claude Code MCP settings: %w", err)
 	}
-	return []string{claude, "--permission-mode", permission, "--settings", string(hooks), "--mcp-config", string(config), "--", prompt}, nil
+	args := []string{claude, "--permission-mode", permission, "--settings", string(hooks), "--mcp-config", string(config)}
+	if _, title := delivery.Parse(prompt); title != "" {
+		args = append(args, "--name", title)
+	}
+	return append(args, "--", prompt), nil
 }
 
 func shellHook(binary, provider string) string {

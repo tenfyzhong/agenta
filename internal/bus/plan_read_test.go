@@ -80,7 +80,7 @@ func TestPlanReadRequiresConsecutiveFullPages(t *testing.T) {
 	if first["text"].(string)+second["text"].(string)+last["text"].(string) != body {
 		t.Fatal("plan pagination changed its contents")
 	}
-	if result := worker.call("complete", obj{"text": "Verified"}); result["status"] != "done" {
+	if result := worker.call("complete", obj{"text": "Verified"}); result["status"] != "pending_integration" {
 		t.Fatalf("read plan did not unlock completion: %v", result)
 	}
 }

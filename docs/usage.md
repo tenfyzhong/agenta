@@ -11,7 +11,7 @@ from the workspace you want to share.
 
 ```sh
 agenta call help
-agenta call delegate '{"agent":"codex","task":"Review the login flow. Report findings with file references."}'
+agenta call delegate '{"agent":"codex","title":"Review the Login Flow","task":"Review the login flow. Report findings with file references."}'
 agenta call read '{"ref":"team"}'
 agenta call receive '{"wait_ms":30000}'
 ```
@@ -19,12 +19,28 @@ agenta call receive '{"wait_ms":30000}'
 Use [Homebrew services](../README.md#install-with-homebrew) to start Agenta at
 login. To run without a registered service, use `agenta start` before opening
 a desktop client. The first CLI bus call can also start Agenta on demand.
-For a predictable worker PATH,
-start `agenta serve` in a separate terminal first. Use a stable absolute path
-to the executable for long-running workers. `agenta stop` requests shutdown
-without terminating the workers or removing their worktrees. Clients, including
-active worker extensions, may start the service again. When Homebrew manages
-Agenta, use `brew services stop tenfyzhong/tap/agenta` to stop it.
+Use a stable absolute path to the executable for long-running workers.
+`agenta stop` requests shutdown without terminating the workers or removing
+their worktrees. Clients, including active worker extensions, may start the
+service again. When Homebrew manages Agenta, use
+`brew services stop tenfyzhong/tap/agenta` to stop it.
+
+Each new Rex worker runs the agent by name in a fresh interactive login
+shell. Agenta uses the account's login shell, falling back to `$SHELL`
+and then `/bin/sh` if the account lookup fails. To override it, set
+`AGENTA_LOGIN_SHELL` to an absolute shell path in the Rex environment.
+A read worker runs in the project directory and a write worker in
+its assigned worktree. Fish loads your `codex` function, including an
+autoloaded `functions/codex.fish`, before looking for a binary on `PATH`.
+A wrapper can add a profile and forward the worker's arguments with
+`command codex --profile "$CODEX_DEFAULT_PROFILE" $argv`.
+
+Export variables and add hook tools such as `node` to `PATH` in your shell
+startup files. The worker gets that environment plus its own Agenta
+credentials and endpoint. Changes made only in another terminal stay in
+that terminal. Start a new worker after changing your shell configuration.
+Automatic follow-ups to an existing Codex session use `codex queue` from
+the service, which needs access to the CLI and the same `CODEX_HOME`.
 
 Read-only is the default. Launching a real provider can use its own credentials
 and model quota. Check its native approval prompts in Rex.
@@ -41,10 +57,13 @@ method and params, either as one JSON argument or via stdin.
 
 For desktop MCP calls, pass the project's absolute path in the top-level
 [`workspace` field](mcp.md#workspace-and-conversation). You can omit it for `help`.
+Give each task a [short English title](mcp.md#call-the-tool) when delegating
+through MCP or from a managed worker. Root CLI calls can omit the title for
+compatibility.
 
 | Method | Common params | Behavior |
 | --- | --- | --- |
-| `delegate` | `agent`, `task` or `tasks`, `plan_ref` or `plan` for writes | Reserve a new queue, or append to an owned `queue`. |
+| `delegate` | `agent`, `task` and `title` or titled `tasks`, `plan_ref` or `plan` for writes | Reserve a new queue, or append to an owned `queue`. |
 | `plan.create`, `plan.approve`, `plan.revise` | `plan` for Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
@@ -95,14 +114,17 @@ instead of copying the Markdown into another plan.
     "tasks": [
       {
         "key": "model",
+        "title": "Implement the User Model",
         "task": "Implement and test the user model."
       },
       {
         "key": "password",
+        "title": "Verify Passwords",
         "task": "Implement and test password verification."
       },
       {
         "key": "login",
+        "title": "Implement the Login Handler",
         "task": "Implement and test the login handler.",
         "depends_on": ["model", "password"]
       }
@@ -112,7 +134,8 @@ instead of copying the Markdown into another plan.
 ```
 
 The response maps submission keys to persistent task IDs. Use those IDs for
-later calls. `review: true` adds a parent acceptance gate via `accept`.
+later calls. `review: true` requires parent acceptance via `accept` before
+integration.
 A worker may delegate within its permission level. The root is depth zero.
 The service allows two delegation levels and six simultaneous workers per
 team. Only the delegating parent can cancel its task.
@@ -132,8 +155,8 @@ After the user agrees, record approval and reuse the returned reference.
 
 ```sh
 agenta call plan.approve '{"plan_ref":"<plan-ref>"}'
-agenta call delegate '{"agent":"codex","mode":"write","plan_ref":"<plan-ref>","task":"Implement login."}'
-agenta call delegate '{"queue":"<queue-id>","plan_ref":"<plan-ref>","task":"Add regression tests."}'
+agenta call delegate '{"agent":"codex","mode":"write","plan_ref":"<plan-ref>","title":"Implement Login","task":"Implement login."}'
+agenta call delegate '{"queue":"<queue-id>","plan_ref":"<plan-ref>","title":"Cover Login Regressions","task":"Add regression tests."}'
 ```
 
 Write tasks require an approved revision. Read-only tasks may omit the plan
@@ -152,21 +175,84 @@ boundary, version history and recovery.
 1. A read worker uses the shared directory. Agenta fingerprints tracked Git
    state before and after the task. Existing edits are allowed. Untracked
    files and non-Git directories have no content-level verification.
-2. A write worker uses a locked worktree under the Git common directory at
-   `wtm/agenta/<team>/<member>`. The branch starts at the source commit.
-   Leave one signed-off commit directly on the recorded base and a clean
-   checkout per task. Agenta never stages files or merges code.
-3. The scheduler checks all required commits against the actual target HEAD.
-   Cross-worktree joins can block until the parent integrates both changes
-   into that worker's branch. Inspect the task's `worker` and read the
-   member's `directory`. After integration, use `retry` with the blocked
-   task ID. For a reviewed squash, use `integrate` to record an equivalent
-   full commit SHA on the prerequisite first.
-4. `publish` revises an upstream result. Affected workers keep their snapshot
-   until the parent confirms the new state via `refresh`. Delivery remains
-   on hold until then. A running worker must check the revised evidence.
-5. After closing a worker and preserving its changes, the repository owner can
+2. A write worker uses a locked worktree under the Git common directory. For
+   example, `Implement Login` becomes `wtm/agenta/implement-login` on branch
+   `agenta/implement-login`. Agenta keeps these names short and adds numeric
+   suffixes when necessary. Each worker reuses its original worktree for later
+   tasks, including worktrees created by earlier versions.
+   Each task ends with one signed-off commit directly on its recorded base
+   and a clean worker checkout.
+3. After closing a worker and preserving its changes, the repository owner can
    run `git worktree unlock <directory>`. Closing a pane does not delete work.
+
+### Automatic integration
+
+Write tasks require an approved plan. When a worker reports completion,
+Agenta verifies its commit. The task becomes `pending_integration`, or
+`review` if the parent requested `review: true`. The `task.review` event carries
+the preliminary result. After reviewing it, use `accept` with the task ID to
+release it for integration. A worker must wait until its child write tasks
+are verified and accepted before completing its own write task. Their
+commits are included with the accepted parent. If a native turn stops early, `awaiting_children`
+preserves its assignment. After resolving the child writes, use `retry` to
+redeliver it to the same worker. Cancelling a parent also cancels unfinished
+child writes from that execution.
+
+After active worker assignments settle, Agenta rebases each verified commit
+onto the tip of the root's working branch in a separate linked worktree.
+The target branch is captured at delegation and must remain checked out,
+clean and on the expected ancestry. Use a working branch other than
+`main` or `master`. A detached HEAD is ineligible. After the entire batch
+rebases, Agenta fast-forwards the target branch locally, with no merge
+commit.
+
+After integration the root receives `task.result`. The original worker SHA
+remains in `result.commit`. The task and result event report the rebased
+SHA in `applied_commit`, and `integration_head` is the final batch tip.
+Dependencies use the applied SHA. Use `read` with `ref: "team"` or a task ID
+to inspect these fields, `target_branch`, `reason` and any active conflict.
+
+#### Resolve a rebase conflict
+
+Agenta pauses the batch and emits `task.rebase_conflict` with
+`task_state: "integration_blocked"` and `conflict.dir`, `conflict.files`
+and `conflict.commit`. Tasks with the same `integration_batch` share
+one resolution. The root agent needs permission to edit and stage changes
+in `conflict.dir`, the isolated checkout under the repository's Git
+directory. Inspect the common base, Git's *ours* (the root tip and commits
+already rebased) and *theirs* (the worker commit being applied).
+Reconcile both changes, run the relevant tests there and stage only paths
+in `conflict.files`. Remove any untracked build artifacts you created there,
+including ignored files. Leave commit creation and `git rebase --continue`
+to Agenta.
+
+Call `integrate` once for the batch with a blocked task ID.
+
+```sh
+agenta call integrate '{"task":"<task-id>"}'
+```
+
+Agenta checks the staged resolution and continues the rebase. If another
+commit advances the target in the meantime, Agenta replays the resolved
+changes onto the new tip. If another conflict appears, repeat with the
+newly reported directory and paths. Agenta advances the root branch only
+after the full batch succeeds. Other guards
+emit `task.integration_blocked`. Fix the reported condition and use
+`integrate` to retry the saved batch. When the root cancels a blocked task,
+Agenta preserves its conflict checkout for inspection and starts a new
+batch from the remaining approved commits.
+
+A replacement commit passed to `publish` must already be reachable from the
+root branch. Affected workers keep their snapshots until the parent confirms
+the revision with `refresh`.
+
+Agenta checks dependency commits in the assigned worker checkout before
+starting a task. On reuse, Agenta can move a clean managed worker checkout
+to the integrated root after its commit has been rewritten. It preserves
+dirty worktrees and unexpected Git history. If a stale checkout blocks a
+task, inspect its `worker` and the member's `directory`. Bring that checkout
+up to date with the integrated root, then use `retry` with the blocked
+task ID.
 
 ## Operations and boundaries
 

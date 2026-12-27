@@ -65,6 +65,7 @@ func patchJSON(name string, data []byte, c Credential) ([]byte, string, error) {
 		delete(entry, "url")
 		entry["serverUrl"] = c.URL
 		entry["disabled"] = false
+		headers["X-Agenta-Host"] = "antigravity"
 	case "pi":
 		entry["exposure"] = "direct"
 	case "opencode":

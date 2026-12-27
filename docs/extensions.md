@@ -12,7 +12,10 @@ visible during execution.
 | OpenCode 2 | Load a TUI plugin with inline CLI configuration and run a standalone server | Use `/agenta-inbox` or **Receive next Agenta task** from the command palette in the worker session |
 
 OpenCode runs in standalone mode so it can use the managed worker's HTTP
-credentials. The OpenCode adapter waits for an explicit command
+credentials. After shell startup, Agenta merges its plugin, MCP endpoint
+and mode permissions into the exported `OPENCODE_CLI_CONFIG_CONTENT` and
+`OPENCODE_CONFIG_CONTENT` settings for that worker.
+The OpenCode adapter waits for an explicit command
 before submitting a follow-up because its TUI plugin interface does not expose
 a supported draft check. The adapter does not edit the native composer.
 [OpenCode CLI plugins](https://opencode.ai/docs/build/plugins/cli/) ·
@@ -28,6 +31,8 @@ OMP expands the worker's `AGENTA_TOKEN` in the HTTP header when present
 and uses its configured desktop token otherwise. Each adapter invokes the bundled
 Agenta executable for lifecycle observations. The worker receives the task
 instructions through Agenta using a short delivery ID.
+The extensions set the native session title when the provider exposes a
+supported title API. This also applies when a reused worker takes a new task.
 
 Agenta requires an [approved plan](plans.md) before dispatching write tasks.
 Pi and OMP accept the same `plan.*` method names as MCP. Workers inherit

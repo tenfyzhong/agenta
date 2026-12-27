@@ -11,12 +11,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pelletier/go-toml/v2"
+	"github.com/tenfyzhong/agenta/internal/adapter/native"
 )
 
 const (
@@ -24,6 +26,7 @@ const (
 	rexIntegrationPlan       = "# Integration plan\n\nRead the fixture without changing it.\n"
 	rexIntegrationResult     = "The fake Codex received the assignment, read the plan, and completed the task."
 	rexIntegrationMarker     = ".agenta-rex-integration-workspace"
+	rexIsolatedClient        = "rex-isolated-test-client"
 )
 
 type rexIntegrationMessage struct {
@@ -36,9 +39,26 @@ type rexIntegrationMessage struct {
 // The test copies its own executable to private paths named codex and rex
 // to exercise the real launcher with local fixture processes.
 func TestMain(m *testing.M) {
+	// runWorker uses the current executable for the post-login config helper.
+	if len(os.Args) == 4 && os.Args[1] == "worker" && os.Args[2] == "--opencode-config" {
+		main()
+		return
+	}
 	program := filepath.Base(os.Args[0])
+	if program == rexIsolatedClient {
+		if err := runRexIsolatedClient(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if program == "codex" || program == "rex" {
-		fixture := filepath.Dir(os.Args[0])
+		executable, err := os.Executable()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fixture := filepath.Dir(executable)
 		if workspace, err := os.ReadFile(filepath.Join(fixture, rexIntegrationMarker)); err == nil {
 			run := runRexIntegrationCodex
 			if program == "rex" {
@@ -68,7 +88,7 @@ func runRexIntegrationCodex(workspace string) error {
 		return fmt.Errorf("fake Codex requires read-only sandbox arguments")
 	}
 	prompt := os.Args[len(os.Args)-1]
-	if !strings.HasPrefix(prompt, "Agenta delivery ") {
+	if !strings.HasPrefix(prompt, "Review Fixture Plan\nAgenta delivery ") {
 		return fmt.Errorf("fake Codex did not receive an Agenta delivery prompt")
 	}
 	bin := os.Getenv("AGENTA_BIN")
@@ -78,9 +98,36 @@ func runRexIntegrationCodex(workspace string) error {
 	if !strings.HasPrefix(os.Getenv("REX_BLOCK"), "block:") {
 		return fmt.Errorf("fake Codex was launched outside a Rex block")
 	}
+	if os.Getenv("FIXTURE_SHELL_WRAPPED") != "1" {
+		return fmt.Errorf("Agenta bypassed the fixture's codex shell function")
+	}
+	if os.Getenv("HOME") != filepath.Join(filepath.Dir(workspace), "user") {
+		return fmt.Errorf("fixture codex did not inherit its isolated HOME")
+	}
+	if os.Getenv("FIXTURE_SHELL_READY") != "1" || os.Getenv("FIXTURE_LOGIN_READY") != "1" {
+		return fmt.Errorf("fixture codex did not inherit the interactive login shell environment")
+	}
+	if os.Getenv("FIXTURE_SHELL_STARTS") != "1" {
+		return fmt.Errorf("fixture codex should run after a single shell initialization")
+	}
+	expected, err := native.Command("codex", bin, prompt, "read")
+	if err != nil {
+		return fmt.Errorf("prepare expected provider arguments: %w", err)
+	}
+	if !slices.Equal(os.Args[1:], expected[1:]) {
+		return fmt.Errorf("shell changed provider argument boundaries")
+	}
+	for _, arg := range os.Args[1:] {
+		if strings.Contains(arg, os.Getenv("AGENTA_TOKEN")) {
+			return fmt.Errorf("worker token exposed in provider arguments")
+		}
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	if err := exec.CommandContext(ctx, "node", "--version").Run(); err != nil {
+		return fmt.Errorf("run hook runtime in login shell: %w", err)
+	}
 	hook := func(name, field, text string) error {
 		req, err := json.Marshal(map[string]string{
 			"hook_event_name": name, "session_id": "agenta-integration-fake-codex",
@@ -157,6 +204,20 @@ func readRexIntegrationPlan(ctx context.Context, bin, ref string) error {
 }
 
 func TestRexDelegationEndToEnd(t *testing.T) {
+	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash")
+}
+
+func TestRexFishFunctionDelegationEndToEnd(t *testing.T) {
+	rexBin := installedRexForIntegration(t)
+	fish, err := exec.LookPath("fish")
+	if err != nil || !filepath.IsAbs(fish) {
+		t.Skipf("the isolated Fish fixture requires fish: %v", err)
+	}
+	testRexDelegationEndToEnd(t, rexBin, fish)
+}
+
+func installedRexForIntegration(t *testing.T) string {
+	t.Helper()
 	if os.Getenv("AGENTA_REX_INTEGRATION") != "1" {
 		t.Skip("set AGENTA_REX_INTEGRATION=1 to run against a local Rex server")
 	}
@@ -164,14 +225,14 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 	if err != nil || !filepath.IsAbs(rexBin) {
 		t.Fatalf("resolve real Rex CLI: %q, %v", rexBin, err)
 	}
-	testRexDelegationEndToEnd(t, rexBin)
+	return rexBin
 }
 
 func TestRexFixtureDelegationEndToEnd(t *testing.T) {
-	testRexDelegationEndToEnd(t, "")
+	testRexDelegationEndToEnd(t, "", "/bin/bash")
 }
 
-func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
+func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
@@ -188,9 +249,10 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 	data := filepath.Join(root, "data")
 	config := filepath.Join(root, "config")
 	home := filepath.Join(data, "agenta")
-	workspace := filepath.Join(root, "workspace")
+	workspace := filepath.Join(root, "workspace with 'quotes'")
 	fakeBin := filepath.Join(root, "bin")
-	for _, dir := range []string{filepath.Join(config, "agenta"), workspace, fakeBin} {
+	userHome := filepath.Join(root, "user")
+	for _, dir := range []string{filepath.Join(config, "agenta"), workspace, fakeBin, userHome} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -201,15 +263,55 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 		t.Fatalf("build agenta executable: %v\n%s", err, out)
 	}
 	anchor := rexFixtureAnchor
-	userHome := os.Getenv("HOME")
 	simulated := rexBin == ""
+	// Give the service a codex executable for the real fixture. The shell
+	// function wraps the same stub so neither path invokes an installed CLI.
+	serviceBin := fakeBin
+	if err := os.Symlink(binary, filepath.Join(fakeBin, "node")); err != nil {
+		t.Fatal(err)
+	}
+	writeRexFixtureShell(t, shell, userHome, config)
 	if simulated {
+		// Only the simulated user's shell can find Codex and its hook runtime.
+		serviceBin = root
 		rexBin = filepath.Join(fakeBin, "rex")
 		copyRexIntegrationExecutable(t, rexBin)
-		userHome = filepath.Join(root, "user")
-		if err := os.Mkdir(userHome, 0o700); err != nil {
-			t.Fatal(err)
-		}
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil || !filepath.IsAbs(gitBin) {
+		t.Fatalf("resolve Git CLI: %q, %v", gitBin, err)
+	}
+	if err := os.Symlink(gitBin, filepath.Join(serviceBin, "git")); err != nil {
+		t.Fatal(err)
+	}
+	copyRexIntegrationExecutable(t, filepath.Join(fakeBin, "codex"))
+	if err := os.WriteFile(filepath.Join(fakeBin, rexIntegrationMarker), []byte(workspace), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"PATH=" + serviceBin,
+		"HOME=" + userHome,
+		"USER=" + os.Getenv("USER"),
+		"XDG_DATA_HOME=" + data,
+		"XDG_CONFIG_HOME=" + config,
+		"AGENTA_SESSION=fixture-root",
+		"AGENTA_MCP_PORT=0",
+		"GORACE=atexit_sleep_ms=0",
+		"FIXTURE_BIN=" + fakeBin,
+		"FIXTURE_SHELL=" + shell,
+	}
+	logpath := filepath.Join(root, "serve.log")
+	errorLogs := []string{logpath, filepath.Join(fakeBin, "codex-error.log"), filepath.Join(fakeBin, "rex-error.log")}
+	if !simulated {
+		rexLog := filepath.Join(root, "rex-server.log")
+		socket := filepath.Join(root, "rex.sock")
+		startIsolatedRexServer(t, ctx, rexBin, root, socket, rexLog, env)
+		env = append(env, "FIXTURE_REX_BIN="+rexBin, "FIXTURE_REX_SOCKET="+socket)
+		rexBin = filepath.Join(fakeBin, rexIsolatedClient)
+		copyRexIntegrationExecutable(t, rexBin)
+		errorLogs = append(errorLogs, rexLog)
+		sessionLabel := "Agenta e2e " + filepath.Base(root)
+		anchor = createRexIntegrationAnchor(t, ctx, rexBin, env, sessionLabel, workspace)
 	}
 	cfg, err := toml.Marshal(map[string]string{"rex_bin": rexBin})
 	if err != nil {
@@ -218,34 +320,9 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 	if err := os.WriteFile(filepath.Join(config, "agenta", "config.toml"), cfg, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gitBin, err := exec.LookPath("git")
-	if err != nil || !filepath.IsAbs(gitBin) {
-		t.Fatalf("resolve Git CLI: %q, %v", gitBin, err)
-	}
-	if err := os.Symlink(gitBin, filepath.Join(fakeBin, "git")); err != nil {
-		t.Fatal(err)
-	}
-	copyRexIntegrationExecutable(t, filepath.Join(fakeBin, "codex"))
-	if err := os.WriteFile(filepath.Join(fakeBin, rexIntegrationMarker), []byte(workspace), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	env := []string{
-		"PATH=" + fakeBin,
-		"HOME=" + userHome,
-		"USER=" + os.Getenv("USER"),
-		"XDG_DATA_HOME=" + data,
-		"XDG_CONFIG_HOME=" + config,
-		"AGENTA_SESSION=fixture-root",
-		"AGENTA_MCP_PORT=0",
-		"GORACE=atexit_sleep_ms=0",
-	}
-	if !simulated {
-		sessionLabel := "Agenta e2e " + filepath.Base(root)
-		anchor = createRexIntegrationAnchor(t, ctx, rexBin, env, sessionLabel, workspace)
-	}
-	logpath := filepath.Join(root, "serve.log")
-	errorLogs := []string{logpath, filepath.Join(fakeBin, "codex-error.log"), filepath.Join(fakeBin, "rex-error.log")}
-	startRexIntegrationDaemon(t, ctx, binary, logpath, workspace, filepath.Join(home, "bus.sock"), env)
+	serve := exec.CommandContext(ctx, binary, "serve")
+	serve.Dir, serve.Env = workspace, env
+	startRexIntegrationProcess(t, ctx, serve, "Agenta", logpath, filepath.Join(home, "bus.sock"))
 
 	call := func(method, params string) []byte {
 		t.Helper()
@@ -263,7 +340,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin string) {
 		return out
 	}
 	delegate := map[string]string{
-		"agent": "codex", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
+		"agent": "codex", "title": "Review Fixture Plan", "session_title": "Fixture Parent", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
 	}
 	params, err := json.Marshal(delegate)
 	if err != nil {
@@ -380,36 +457,33 @@ func rexIntegrationAPI(ctx context.Context, rexBin string, env []string, method 
 	return json.Unmarshal(out, result)
 }
 
-func startRexIntegrationDaemon(t *testing.T, ctx context.Context, bin, logpath, dir, socket string, env []string) {
+func startRexIntegrationProcess(t *testing.T, ctx context.Context, cmd *exec.Cmd, name, logpath, socket string) {
 	t.Helper()
 	log, err := os.Create(logpath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = log.Close() }()
-	cmd := exec.CommandContext(ctx, bin, "serve")
-	cmd.Dir, cmd.Env = dir, env
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+		t.Fatalf("start %s: %v", name, err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	exited := false
+	go func() {
+		defer close(done)
+		done <- cmd.Wait()
+	}()
 	t.Cleanup(func() {
-		if exited {
-			return
-		}
 		_ = cmd.Process.Signal(os.Interrupt)
 		select {
 		case err := <-done:
 			if err != nil {
-				t.Logf("daemon shutdown: %v", err)
+				t.Logf("%s shutdown: %v", name, err)
 			}
 		case <-time.After(3 * time.Second):
 			_ = cmd.Process.Kill()
 			if err := <-done; err != nil {
-				t.Logf("forced daemon shutdown: %v", err)
+				t.Logf("forced %s shutdown: %v", name, err)
 			}
 		}
 	})
@@ -417,8 +491,7 @@ func startRexIntegrationDaemon(t *testing.T, ctx context.Context, bin, logpath, 
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-done:
-			exited = true
-			t.Fatalf("agenta serve exited before startup: %v%s", err, rexIntegrationLogs(logpath))
+			t.Fatalf("%s exited before startup: %v%s", name, err, rexIntegrationLogs(logpath))
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		default:
@@ -430,7 +503,7 @@ func startRexIntegrationDaemon(t *testing.T, ctx context.Context, bin, logpath, 
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("agenta did not listen on its fixture socket%s", rexIntegrationLogs(logpath))
+	t.Fatalf("%s did not listen on its fixture socket%s", name, rexIntegrationLogs(logpath))
 }
 
 func rexIntegrationLogs(paths ...string) string {

@@ -6,9 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	"github.com/tenfyzhong/agenta/internal/delivery"
 )
 
 func (tx *transaction) failTask(j *task, a *member, state, reason string) error {
+	if err := tx.cancelChildren(j); err != nil {
+		return err
+	}
 	j.State = state
 	j.Reason = short(reason, 640)
 	if j.Message != "" {
@@ -47,6 +52,9 @@ func (tx *transaction) publish(j *task, text, commit string) error {
 			for _, in := range t.Snapshot {
 				if !changed[in.Task] {
 					continue
+				}
+				if t.inFrozenBatch() {
+					return errors.New("wait for dependent work to finish integrating before revising its input")
 				}
 				changed[t.ID] = true
 				more = true
@@ -90,7 +98,7 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 		return object{"status": "answered"}, err
 	}
 	j := tx.task(m.Task)
-	if j == nil || j.Execution != m.Execution || j.Message != m.ID || j.Worker != a.ID || (j.State != "running" && j.State != "awaiting_plan") {
+	if j == nil || j.Execution != m.Execution || j.Message != m.ID || j.Worker != a.ID || (j.State != "running" && j.State != "awaiting_plan" && j.State != "awaiting_children") {
 		return nil, errors.New("inactive execution")
 	}
 	if j.Hold {
@@ -102,21 +110,32 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 	if err := tx.requirePlanRead(j); err != nil {
 		return nil, err
 	}
+	if !tx.childrenReady(j) {
+		return nil, errChildrenPending
+	}
 	commit, err := tx.host.Verify(ctx, a.Dir, j.Mode, j.Base)
 	if err != nil {
 		return nil, err
 	}
+	if j.Mode == "write" && commit == "" {
+		return nil, errors.New("missing verified worker commit")
+	}
 	if err = tx.publish(j, text, commit); err != nil {
 		return nil, err
 	}
-	j.State = "done"
+	j.State = j.acceptedState()
+	// A worker can produce several pending results in one batch. Only its
+	// latest verified tip may be moved when the checkout is reused.
+	a.SyncFrom = commit
 	j.Reason = ""
 	if j.Review {
 		j.State = "review"
 	}
 	a.Active = ""
 	a.Current = ""
-	_, err = tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.result", Text: j.Result.Ref})
+	if j.State != "pending_integration" || j.ParentTask != "" {
+		err = tx.resultNotice(j)
+	}
 	return object{"task": j.ID, "ref": j.Result.Ref, "status": j.State}, err
 }
 
@@ -194,7 +213,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		a.TurnDelivery = ""
 		tx.dirty = true
 		if a.Current != "" {
-			if strings.HasPrefix(p.Text, "Agenta delivery "+a.Current+".") {
+			if id, _ := delivery.Parse(p.Text); id == a.Current {
 				a.TurnDelivery = a.Current
 				m, e := tx.message(a.Current)
 				if e != nil {
@@ -231,6 +250,11 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 				return nil, err
 			}
 			if j := tx.task(a.Active); j != nil && m.Kind == "task.assign" {
+				if errors.Is(e, errChildrenPending) {
+					j.State, j.Reason = "awaiting_children", e.Error()
+					_, err := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: j.Reason})
+					return object{"status": "blocked", "reason": j.Reason}, err
+				}
 				var problem *planProblem
 				if errors.As(e, &problem) && problem.Code == "plan_read_required" {
 					// Preserve the acknowledged assignment and its Git base. The
@@ -311,6 +335,45 @@ func (tx *transaction) redeliver(j *task) error {
 	return nil
 }
 
+func (tx *transaction) cancelChildren(parent *task) error {
+	for _, child := range tx.Tasks {
+		if child.ParentTask == parent.ID && child.ParentRun == parent.Execution && child.State != "done" && child.State != "cancelled" {
+			if err := tx.cancelTask(child); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (tx *transaction) cancelTask(j *task) error {
+	if j.State == "done" || j.State == "cancelled" || j.State == "integrating" || j.State == "pending_integration" && j.IntegrationBatch != "" {
+		return errors.New("task is closed or integrating")
+	}
+	if err := tx.cancelChildren(j); err != nil {
+		return err
+	}
+	if err := tx.retireIntegrationNotice(j); err != nil {
+		return err
+	}
+	j.State = "cancelled"
+	a := tx.member(j.Worker)
+	if a == nil || a.Active != j.ID {
+		return nil
+	}
+	a.Active = ""
+	if a.Current == j.Message {
+		a.Current = ""
+	}
+	if j.Message != "" {
+		if err := tx.setState(j.Message, "cancelled"); err != nil {
+			return err
+		}
+	}
+	_, err := tx.emit(message{From: j.Owner, To: a.ID, Task: j.ID, Kind: "task.cancel", Text: "Stop at the next safe boundary."})
+	return err
+}
+
 func (tx *transaction) control(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	var p struct{ Task, Text, Commit string }
 	if err := decode(raw, &p); err != nil {
@@ -323,26 +386,22 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 	a := tx.member(j.Worker)
 	switch method {
 	case "cancel":
-		if j.State == "done" || j.State == "cancelled" {
-			return nil, errors.New("task is closed")
+		if j.inFrozenBatch() && tx.me.Parent != "" {
+			return nil, errors.New("only the root can cancel a blocked integration")
 		}
-		j.State = "cancelled"
-		if a != nil && a.Active == j.ID {
-			a.Active = ""
-			if a.Current == j.Message {
-				a.Current = ""
-			}
-			if j.Message != "" {
-				if err := tx.setState(j.Message, "cancelled"); err != nil {
-					return nil, err
-				}
-			}
-			if _, err := tx.emit(message{From: tx.me.ID, To: a.ID, Task: j.ID, Kind: "task.cancel", Text: "Stop at the next safe boundary."}); err != nil {
+		if err := tx.cancelTask(j); err != nil {
+			return nil, err
+		}
+		if j.IntegrationBatch != "" {
+			if err := tx.resumeBatch(j.IntegrationBatch, true); err != nil {
 				return nil, err
 			}
 		}
 	case "retry":
-		if j.State == "awaiting_plan" {
+		if j.State == "awaiting_children" && !tx.childrenReady(j) {
+			return nil, errChildrenPending
+		}
+		if j.State == "awaiting_plan" || j.State == "awaiting_children" {
 			if err := tx.redeliver(j); err != nil {
 				return nil, err
 			}
@@ -371,9 +430,17 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if j.State != "review" || j.Hold {
 			return nil, errors.New("task is not ready for acceptance")
 		}
-		j.State = "done"
+		j.State = j.acceptedState()
 	case "refresh":
-		if j.Hold && (j.State == "done" || j.State == "review") {
+		if j.Hold && (j.State == "done" || j.State == "review" || j.State == "integration_blocked" || j.State == "pending_integration") {
+			if err := tx.cancelChildren(j); err != nil {
+				return nil, err
+			}
+			if err := tx.retireIntegrationNotice(j); err != nil {
+				return nil, err
+			}
+			j.IntegrationHead, j.IntegrationBatch, j.AppliedCommit = "", "", ""
+			j.Conflict = nil
 			j.State = "waiting"
 			j.Hold = false
 			j.Reason = ""
@@ -413,19 +480,28 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if _, e = tx.emit(message{From: tx.me.ID, To: a.ID, Task: j.ID, Kind: "message.send", Text: "Review the updated task context before delivery."}); e != nil {
 			return nil, e
 		}
-	case "publish", "integrate":
+	case "integrate":
+		if p.Text != "" {
+			return nil, errors.New("use publish to revise result text")
+		}
+		if err := tx.retryIntegration(ctx, j, p.Commit); err != nil {
+			return nil, err
+		}
+	case "publish":
 		if j.State != "done" && j.State != "review" {
 			return nil, errors.New("only completed work can be revised")
 		}
 		if p.Commit == "" {
 			p.Commit = j.Result.Commit
 		}
-		if method == "integrate" {
-			if p.Text == "" {
-				if e := tx.db.QueryRow("SELECT body FROM results WHERE team=? AND ref=?", tx.ID, j.Result.Ref).Scan(&p.Text); e != nil {
-					return nil, e
-				}
+		if p.Commit != j.Result.Commit {
+			if j.State != "done" || j.Mode != "write" || j.Hold || tx.me.Parent != "" {
+				return nil, errors.New("only the root can revise an integrated write commit")
 			}
+			if err := tx.host.Contains(ctx, tx.Root, j.TargetBranch, j.TargetBase, p.Commit); err != nil {
+				return nil, err
+			}
+			j.AppliedCommit = p.Commit
 		}
 		if err := tx.publish(j, p.Text, p.Commit); err != nil {
 			return nil, err

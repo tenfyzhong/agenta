@@ -14,12 +14,14 @@ import (
 	"github.com/tenfyzhong/agenta/internal/bus"
 	"github.com/tenfyzhong/agenta/internal/config"
 	mcptool "github.com/tenfyzhong/agenta/internal/mcp"
+	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
 
 const (
 	endpointMethod = "mcp.endpoint"
 	setupMethod    = "mcp.setup"
+	originMethod   = "mcp.origin"
 )
 
 func ownerMethod(method string) bool {
@@ -93,7 +95,44 @@ func mcpOrigin(access bus.Access, call mcptool.Call) (requestOrigin, error) {
 	return o, nil
 }
 
-func serveMCP(ctx context.Context, listener net.Listener, b *bus.Broker) error {
+func recordOrigin(receipts *origin.Receipts, q transport.Request) (any, error) {
+	var r origin.Receipt
+	if q.Token != "" || json.Unmarshal(q.Params, &r) != nil {
+		return nil, errors.New("invalid origin receipt")
+	}
+	return struct{}{}, receipts.Add(r)
+}
+
+func mcpRequest(ctx context.Context, access bus.Access, call mcptool.Call, receipts *origin.Receipts) (bus.Request, error) {
+	o, err := mcpOrigin(access, call)
+	if err != nil {
+		return bus.Request{}, err
+	}
+	thread := call.ThreadID
+	if o.token == "" && call.Antigravity && call.Method != "help" {
+		id, err := receipts.TakeCall(o.directory, call.Method, call.Params, call.SessionID, call.RequestID)
+		if err != nil {
+			return bus.Request{}, err
+		}
+		if id != "" {
+			if thread != "" && thread != id {
+				return bus.Request{}, errors.New("Antigravity conversation does not match the tool request")
+			}
+			thread = id
+		}
+	}
+	req := busRequest(o.request(thread, call.RequestID, call.Method, call.Params))
+	req.RequireTitle = true
+	if o.token == "" {
+		req.SessionTitle = call.SessionTitle
+		if req.SessionTitle == "" && call.Method == "delegate" {
+			req.SessionTitle = origin.Title(ctx, thread, o.directory)
+		}
+	}
+	return req, nil
+}
+
+func serveMCP(ctx context.Context, listener net.Listener, b *bus.Broker, receipts *origin.Receipts) error {
 	handler := mcptool.NewHandler(func(ctx context.Context, token string) mcptool.Handler {
 		access, ok := b.Resolve(ctx, token)
 		if !ok {
@@ -104,13 +143,13 @@ func serveMCP(ctx context.Context, listener net.Listener, b *bus.Broker) error {
 			if ownerMethod(method) || method == "event" || method == "offline" || method == "next" {
 				return nil, fmt.Errorf("%q is reserved for local control operations", method)
 			}
-			o, err := mcpOrigin(access, call)
+			req, err := mcpRequest(ctx, access, call, receipts)
 			if err != nil {
 				return nil, err
 			}
 			ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 			defer cancel()
-			return dispatch(ctx, b, o.request(call.ThreadID, call.RequestID, method, call.Params))
+			return b.Handle(ctx, req)
 		}
 	})
 	server := &http.Server{
@@ -129,9 +168,9 @@ func serveMCP(ctx context.Context, listener net.Listener, b *bus.Broker) error {
 	return err
 }
 
-func dispatch(ctx context.Context, b *bus.Broker, q transport.Request) (any, error) {
-	return b.Handle(ctx, bus.Request{
-		Token: q.Token, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor,
+func busRequest(q transport.Request) bus.Request {
+	return bus.Request{
+		Token: q.Token, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
 		Method: q.Method, RequestID: q.RequestID, Params: q.Params,
-	})
+	}
 }
