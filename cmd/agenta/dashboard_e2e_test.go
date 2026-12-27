@@ -143,8 +143,10 @@ func waitRexDashboardTaskRow(t *testing.T, ctx context.Context, rexBin string, e
 		if err != nil {
 			return false, err
 		}
-		if !strings.Contains(screen, "Fixture Parent") || !strings.Contains(screen, "fixture-root") {
-			return false, fmt.Errorf("waiting for the main title and session, last screen:\n%s", screen)
+		for _, field := range []string{"Fixture Parent", "Main agent", "Main session ID", "fixture-root", "Team ID", "Created"} {
+			if !strings.Contains(screen, field) {
+				return false, fmt.Errorf("waiting for %q in team details, last screen:\n%s", field, screen)
+			}
 		}
 		for _, line := range strings.Split(screen, "\n") {
 			if strings.Contains(line, "Review Fixture Plan") && strings.Contains(strings.ToLower(line), state) {

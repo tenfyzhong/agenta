@@ -23,7 +23,10 @@ func (m *model) View() string {
 	width, height := max(1, m.width), max(1, m.height)
 	title := "Agenta / Teams"
 	if m.team != "" {
-		title = "Agenta / " + fallback(m.snapshot.Team.DisplayTitle(), shortID(m.team))
+		title = "Agenta / " + shortID(m.team)
+		if m.loaded {
+			title = "Agenta / " + m.snapshot.Team.DisplayTitle()
+		}
 	}
 	line := accent.Render(fitText(title, width))
 	status := m.connection()
@@ -33,12 +36,6 @@ func (m *model) View() string {
 	header := []string{line, muted.Render(strings.Repeat("─", width))}
 	if width < 40 {
 		header = append(header, status)
-	}
-	if m.team != "" && m.loaded {
-		if main := MainSessionLabel(m.snapshot.Team, width); main != "" {
-			header = append(header, strings.Split(muted.Render(main), "\n")...)
-		}
-		header = append(header, m.progress(width))
 	}
 	var footer []string
 	if m.editing || len(m.query) > 0 {
@@ -52,6 +49,13 @@ func (m *model) View() string {
 		footer = append(footer, notice.Render(CleanText(m.notice)))
 	}
 	footer = append(footer, muted.Render(m.controls()))
+	if m.team != "" && m.loaded {
+		// Leave room for progress, the table heading and at least one item.
+		rows := m.teamDetails(width)
+		limit := max(0, height-len(header)-len(footer)-3)
+		header = append(header, rows[:min(limit, len(rows))]...)
+		header = append(header, m.progress(width))
+	}
 	room := max(0, height-len(header)-len(footer))
 	var body []string
 	if room > 0 {
@@ -180,7 +184,7 @@ func (m *model) pickerRows(room int) []string {
 	rows := []string{accent.Render(table.row(teamCells{title, "MAIN AGENT", "SESSION", "ID", "PROGRESS", "CREATED", "FINISHED"}))}
 	var main string
 	if table.sessionWidth == 0 && room >= 3 {
-		main = MainSessionLabel(m.pickerTeams[m.picker], 0)
+		main = MainSessionLabel(m.pickerTeams[m.picker])
 		if main != "" {
 			room--
 		}
@@ -188,7 +192,7 @@ func (m *model) pickerRows(room int) []string {
 	start, end := rowRange(len(m.pickerTeams), m.picker, room-1)
 	for i := start; i < end; i++ {
 		team := m.pickerTeams[i]
-		name := fallback(CleanText(team.Title), "—")
+		name := CleanText(team.DisplayTitle())
 		if m.width < 44 && team.Title == "" {
 			name = shortID(team.ID)
 		}

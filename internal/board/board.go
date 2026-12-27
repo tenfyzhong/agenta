@@ -98,7 +98,7 @@ func (s Summary) DisplayTitle() string {
 	if s.Title != "" {
 		return s.Title
 	}
-	return s.ID
+	return "—"
 }
 
 // Activity is the worker's lifecycle state. A terminal can separately

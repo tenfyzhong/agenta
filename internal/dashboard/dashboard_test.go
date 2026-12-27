@@ -353,8 +353,61 @@ func TestTeamHeaderIdentifiesMainSessionWithoutWorkspace(t *testing.T) {
 	}
 	m.snapshot.Team.Title = ""
 	view = ansi.Strip(m.View())
-	if strings.Contains(view, "meshx") || strings.Contains(view, "session:rex-workers") || !strings.Contains(view, m.snapshot.Team.ID) {
-		t.Fatalf("missing title must fall back to team ID: %s", view)
+	if strings.Contains(view, "meshx") || strings.Contains(view, "session:rex-workers") || strings.Count(view, m.snapshot.Team.ID) != 1 {
+		t.Fatalf("an untitled team should show its ID exactly once: %s", view)
+	}
+}
+
+func TestTeamDetailsShowPickerFieldsAndFullMainSession(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	m.key('h')
+	snap := fixtureSnapshot()
+	snap.Team = board.Summary{
+		ID: "g1234567890abcdef12345678", Title: "Review release", Total: 3, Done: 3,
+		MainAgent: "Codex", MainSession: "12345678-abcd-4321-8765-123456789abc",
+		Session: "session:workers", Directory: "/private/project",
+		Created:  time.Date(2026, 12, 27, 8, 9, 10, 0, time.Local).Unix(),
+		Finished: time.Date(2026, 12, 28, 9, 10, 11, 0, time.Local).Unix(),
+	}
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{snap.Team}})
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	m.send(snapshotMsg{generation: m.generation, team: snap.Team.ID, snapshot: snap})
+	for _, width := range []int{156, 80, 56, 42} {
+		m.send(tea.WindowSizeMsg{Width: width, Height: 20})
+		view := ansi.Strip(m.View())
+		for _, want := range []string{
+			snap.Team.Title, "Team ID  " + snap.Team.ID, "Main agent  Codex",
+			"Main session ID", snap.Team.MainSession, "3/3 done",
+			"Created  2026-12-27 08:09:10", "Finished  2026-12-28 09:10:11",
+		} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("missing %q at width %d:\n%s", want, width, view)
+			}
+		}
+		if strings.Contains(view, snap.Team.Session) || strings.Contains(view, snap.Team.Directory) {
+			t.Fatalf("unexpected worker session or directory:\n%s", view)
+		}
+	}
+}
+
+func TestTeamDetailsRefreshAndMissingMetadata(t *testing.T) {
+	m := fixtureModel(t)
+	snap := fixtureSnapshot()
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"Team ID  g1", "Main agent  —", "Main session ID  —", "Created  —"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q in %s", want, view)
+		}
+	}
+	if strings.Contains(view, "Finished  ") {
+		t.Fatal("active teams should not show a finish time")
+	}
+	snap.Team.Waiting, snap.Team.Blocked, snap.Team.Done = 0, 0, 3
+	snap.Team.Version++
+	m.send(snapshotMsg{generation: m.generation, team: m.team, snapshot: snap})
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "Finished  —") {
+		t.Fatalf("finished team with no recorded time: %s", got)
 	}
 }
 

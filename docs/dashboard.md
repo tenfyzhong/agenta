@@ -29,8 +29,14 @@ to open a specific team, including one whose worker panes have closed.
 
 The first column shows the main conversation's title. **Main agent** identifies
 the client that created the team, such as Codex or Antigravity. **Session**
-identifies that conversation. Open the team with Enter to see the full session
-ID. The workers can run in a different Rex session.
+identifies that conversation. Press Enter to open the team. The header shows
+the conversation title, full **Team ID**, **Main agent**, **Main session ID**,
+creation time and progress. The main session ID belongs to the conversation
+that created the team. The workers can run in a different Rex session.
+
+The header also shows **Finished** for past teams and when you open a team
+from the history view. Timestamps in the team view include the date and
+seconds. Long IDs move to a separate line when needed.
 
 Agenta uses the conversation ID provided by the host when available. For
 local commands it can also show a named `AGENTA_SESSION` or the originating

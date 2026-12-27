@@ -62,18 +62,14 @@ func fullTime(seconds int64) string {
 }
 
 // MainSessionLabel identifies the originating conversation, independently of
-// the Rex session where the workers run. A zero width requests a single line.
-func MainSessionLabel(team board.Summary, width int) string {
+// the Rex session where the workers run.
+func MainSessionLabel(team board.Summary) string {
 	if team.MainAgent == "" && team.MainSession == "" {
 		return ""
 	}
 	agent := "Main agent  " + fallback(CleanText(team.MainAgent), "—")
 	session := "Session  " + fallback(CleanText(team.MainSession), "—")
-	line := agent + "   " + session
-	if width > 0 && ansi.StringWidth(line) > width {
-		return agent + "\n" + ansi.Wrap(session, width, "")
-	}
-	return line
+	return agent + "   " + session
 }
 
 func formatTime(seconds int64, layout string) string {

@@ -218,16 +218,13 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func printSummary(out io.Writer, s board.Summary) error {
-	title := s.Title
-	if title == "" {
-		title = "—"
-	}
+	title := s.DisplayTitle()
 	percent, n := s.Progress()
 	progress := fmt.Sprintf("%d/%d (%d%%)", s.Done, n, percent)
 	if n == 0 {
 		progress = "Cancelled"
 	}
-	if main := dashboard.MainSessionLabel(s, 0); main != "" {
+	if main := dashboard.MainSessionLabel(s); main != "" {
 		title += "  " + main
 	}
 	_, err := fmt.Fprintf(out, "%s  %s  %s  %d running  %d blocked  %d failed  %d cancelled\n", s.ID, dashboard.CleanText(title), progress, s.Running, s.Blocked, s.Failed, s.Cancelled)

@@ -48,6 +48,44 @@ func detail(label, value string) string {
 	return muted.Render(label+"  ") + CleanText(fallback(value, "—"))
 }
 
+// Keep identifiers together when they fit on a line of their own.
+func (m *model) teamDetails(width int) []string {
+	team := m.snapshot.Team
+	var rows []string
+	var line string
+	flush := func() {
+		if line != "" {
+			rows = append(rows, line)
+			line = ""
+		}
+	}
+	add := func(label, value string) {
+		field := detail(label, value)
+		if line != "" && ansi.StringWidth(line)+3+ansi.StringWidth(field) <= width {
+			line += "   " + field
+			return
+		}
+		flush()
+		if ansi.StringWidth(field) <= width {
+			line = field
+			return
+		}
+		rows = append(rows, muted.Render(label))
+		value = CleanText(fallback(value, "—"))
+		rows = append(rows, strings.Split(ansi.Hardwrap(value, width, true), "\n")...)
+	}
+	add("Team ID", team.ID)
+	add("Main agent", team.MainAgent)
+	add("Main session ID", team.MainSession)
+	flush()
+	add("Created", fullTime(team.Created))
+	if m.showHistory || !team.Active() {
+		add("Finished", fullTime(team.Finished))
+	}
+	flush()
+	return rows
+}
+
 func (m *model) taskDetails(task board.Task) []string {
 	if task.ID == "" {
 		return []string{muted.Render("Select a task to view details")}
