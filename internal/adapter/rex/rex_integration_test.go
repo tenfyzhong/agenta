@@ -20,7 +20,7 @@ func TestRexIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	a := adapter{call: callRex}
-	team := fmt.Sprintf("%s %d", strings.Repeat("查询性能优化方案", 6), time.Now().UnixNano())
+	team := fmt.Sprintf("%s %d", strings.Repeat("Index 🚀 ", 10), time.Now().UnixNano())
 	var sessionID string
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -35,7 +35,7 @@ func TestRexIntegration(t *testing.T) {
 
 	var previous string
 	var placed []target
-	dir := filepath.Join(t.TempDir(), "Rex project's 工作树")
+	dir := filepath.Join(t.TempDir(), "Rex project's worktree Δ")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}

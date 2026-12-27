@@ -17,7 +17,7 @@ func TestTeamPickerTimesFollowHistoryAndResize(t *testing.T) {
 	finished := time.Date(2026, 12, 28, 10, 11, 12, 0, time.Local).Unix()
 	m.send(listMsg{generation: m.generation, teams: []board.Summary{
 		{ID: "live", Title: "Active", MainAgent: "Codex", MainSession: "thread-A", Total: 1, Running: 1, Created: created, Directory: "/work/one"},
-		{ID: "done", Title: strings.Repeat("导入📁", 28), MainAgent: "Antigravity", MainSession: "thread-B", Total: 1, Done: 1, Created: created, Finished: finished, Directory: "/work/two"},
+		{ID: "done", Title: strings.Repeat("Import 📁 ", 28), MainAgent: "Antigravity", MainSession: "thread-B", Total: 1, Done: 1, Created: created, Finished: finished, Directory: "/work/two"},
 		{ID: "old", Title: "Legacy", Total: 1, Cancelled: 1, Updated: finished},
 	}})
 	for _, tc := range []struct {
@@ -61,7 +61,7 @@ func TestTeamColumnsUseDisplayCellsAndStayAligned(t *testing.T) {
 	m.key('h')
 	m.send(listMsg{generation: m.generation, teams: []board.Summary{
 		{ID: "g1234", Title: "meshx", MainAgent: "Claude Code", MainSession: "sessionA", Total: 2, Cancelled: 2},
-		{ID: "g987654321", Title: strings.Repeat("导入📁", 28), MainAgent: "Pi", MainSession: "sessionB", Total: 17, Done: 10, Failed: 2},
+		{ID: "g987654321", Title: strings.Repeat("Import 📁 ", 28), MainAgent: "Pi", MainSession: "sessionB", Total: 17, Done: 10, Failed: 2},
 	}})
 	for _, width := range []int{156, 80, 56, 36} {
 		m.send(tea.WindowSizeMsg{Width: width, Height: 10})
@@ -71,11 +71,11 @@ func TestTeamColumnsUseDisplayCellsAndStayAligned(t *testing.T) {
 			switch {
 			case strings.Contains(row, "meshx"):
 				first = row
-			case strings.Contains(row, "导入"):
+			case strings.Contains(row, "Import"):
 				second = row
 			}
 		}
-		if !strings.Contains(second, "…") || !strings.Contains(second, "导入") {
+		if !strings.Contains(second, "…") || !strings.Contains(second, "Import") {
 			t.Fatalf("long team name should be truncated in its column at %d: %q", width, second)
 		}
 		assertColumn(t, first, "Cancelled", second, "10/17")

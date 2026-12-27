@@ -89,7 +89,7 @@ func testAntigravityHTTP(t *testing.T, ctx context.Context, binary, home, worksp
 
 func TestAntigravityConversationRoute(t *testing.T) {
 	const id = "11111111-2222-4333-8444-555555555555"
-	const title = "查询性能优化方案"
+	const title = "Query performance review 🚀"
 	home, project := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))

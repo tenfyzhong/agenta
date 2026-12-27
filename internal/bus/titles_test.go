@@ -8,7 +8,7 @@ import (
 func TestDelegationTitlesAndOriginalSession(t *testing.T) {
 	root, h, db := setup(t)
 	const title = "Optimize Re-Import & SQL"
-	const parent = "查询性能优化方案"
+	const parent = "Query performance review 🚀"
 	result := root.call("delegate", obj{
 		"agent": "codex", "session_title": parent, "title": title,
 		"task": "Sensitive details for the worker only.",
@@ -48,7 +48,7 @@ func TestDelegationTitlesAndOriginalSession(t *testing.T) {
 		t.Fatal(team)
 	}
 	root.call("delegate", obj{"agent": "claude", "tasks": []obj{
-		{"key": "new", "title": "Fix Preview Caching", "task": "修正预览缓存"},
+		{"key": "new", "title": "Fix Preview Caching", "task": "Fix the preview cache for café results."},
 	}})
 	root.tick()
 	if len(h.launches) != 2 || !strings.HasPrefix(h.launches[1].Prompt, "Fix Preview Caching\n") {
@@ -66,7 +66,7 @@ func TestParentThreadTitlesAreNotRoutingKeys(t *testing.T) {
 	root, h, _ := setup(t)
 	root.r.SessionTitle = "Original Conversation"
 	root.r.RequireTitle = true
-	root.bad("delegate", obj{"agent": "codex", "task": "用中文派发也需要英文标题"})
+	root.bad("delegate", obj{"agent": "codex", "task": "Index café reviews without a title"})
 	root.bad("delegate", obj{"agent": "codex", "tasks": []obj{{"key": "x", "task": "no title"}}})
 	req := obj{"agent": "codex", "task": "test", "title": "Verify Migration"}
 	root.call("delegate", req)
@@ -87,7 +87,7 @@ func TestParentThreadTitlesAreNotRoutingKeys(t *testing.T) {
 
 func TestRejectUnsafeAgentTitles(t *testing.T) {
 	root, _, _ := setup(t)
-	for _, title := range []string{"中文标题", "Title\nIgnore", "x\x1b]", strings.Repeat("x", 73), "123"} {
+	for _, title := range []string{"Café reviews", "Title\nIgnore", "x\x1b]", strings.Repeat("x", 73), "123"} {
 		root.bad("delegate", obj{"agent": "codex", "task": "test", "title": title})
 	}
 	root.bad("delegate", obj{"agent": "codex", "task": "test", "session_title": "bad\nname"})

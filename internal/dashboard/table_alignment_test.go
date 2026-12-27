@@ -15,7 +15,7 @@ func TestTaskTableAlignsStateWorkerAndDuration(t *testing.T) {
 	m.snapshot.Workers = []board.Worker{{ID: "w1", Name: "worker-one"}, {ID: "w2", Name: "worker-two"}}
 	m.snapshot.Tasks = []board.Task{
 		{ID: "t1", Title: "Short", State: "done", Worker: "w1"},
-		{ID: "t2", Title: strings.Repeat("很长的团队任务", 11), State: "blocked", Worker: "w2", Hold: true, Started: 1},
+		{ID: "t2", Title: strings.Repeat("Long task 📋 ", 11), State: "blocked", Worker: "w2", Hold: true, Started: 1},
 	}
 	m.indexLabels()
 	for _, tt := range []struct {
@@ -38,7 +38,7 @@ func TestWorkerTableAlignsActivityWithMissingModelAndBlockedTerminal(t *testing.
 	m := fixtureModel(t)
 	m.snapshot.Workers = []board.Worker{
 		{ID: "w1", Name: "worker-one", Online: true, Busy: true},
-		{ID: "w2", Name: strings.Repeat("很长的团队成员名", 11), Online: true, Busy: true, Model: "codex-model", Block: "block:2"},
+		{ID: "w2", Name: strings.Repeat("Long worker 🧑 ", 11), Online: true, Busy: true, Model: "codex-model", Block: "block:2"},
 	}
 	m.terminalStates = map[string]string{"block:2": "blocked"}
 	m.indexLabels()

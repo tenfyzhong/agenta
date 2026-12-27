@@ -67,7 +67,7 @@ func workerFixture(t *testing.T, name, startup string) (string, string) {
 	if err := os.WriteFile(path, []byte(startup), 0600); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(home, "work '项目' $(false) \\test")
+	dir := filepath.Join(home, "work 'project Δ' $(false) \\test")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ end
 			if err := os.WriteFile(filepath.Join(home, provider), []byte("#!/bin/sh\nexit 44\n"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			prompt := "Agenta delivery m1. Do not evaluate ' \" $(touch poison) (touch poison) $HOME \\\n第二行"
+			prompt := "Agenta delivery m1. Do not evaluate ' \" $(touch poison) (touch poison) $HOME \\\nSecond line – done"
 			if err := launchFixtureWorker(t, home, dir, provider, prompt); err != nil {
 				t.Fatal(err)
 			}

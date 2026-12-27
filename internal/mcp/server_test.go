@@ -120,12 +120,12 @@ func TestStreamableHTTPTool(t *testing.T) {
 			name: "read Antigravity host and conversation",
 			meta: protocol.Meta{
 				"conversationId":    "antigravity-id",
-				"conversationTitle": "查询性能优化方案",
+				"conversationTitle": "Query performance review 🚀",
 			},
 			args:        `{"method":"read","params":{"ref":"team"}}`,
 			want:        `["antigravity-id","","read",{"ref":"team"}]`,
 			host:        "antigravity",
-			title:       "查询性能优化方案",
+			title:       "Query performance review 🚀",
 			antigravity: true,
 		},
 		{

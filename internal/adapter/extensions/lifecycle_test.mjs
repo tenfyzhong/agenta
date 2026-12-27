@@ -192,7 +192,7 @@ test('delivery markers can follow one valid English title line', () => {
     assert.equal(deliveryID('Agenta delivery worker. Cleanup\n' + marker), 'task1');
     assert.equal(deliveryID('Build source index (phase 1) / DB + API #4\n' + marker), 'task1');
     assert.equal(deliveryID('a'.repeat(72) + '\n' + marker), 'task1');
-    for (const prefix of ['a'.repeat(73), ' Build source index', '索引', 'Title\r', 'Title\n\n', 'Title\nExtra line', '123 / #4', '$(command)']) {
+    for (const prefix of ['a'.repeat(73), ' Build source index', 'Café index', 'Title\r', 'Title\n\n', 'Title\nExtra line', '123 / #4', '$(command)']) {
         assert.equal(deliveryID(prefix + '\n' + marker), undefined);
     }
     assert.equal(deliveryID(undefined), undefined);

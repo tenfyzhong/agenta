@@ -40,7 +40,7 @@ func TestTitleUsesExactAntigravityConversationAndWorkspace(t *testing.T) {
 	testHome := t.TempDir()
 	t.Setenv("HOME", testHome)
 	t.Setenv("CODEX_HOME", "")
-	workspace := filepath.Join(t.TempDir(), "Workspace with 中文 %")
+	workspace := filepath.Join(t.TempDir(), "Workspace with Δ %")
 	if err := os.Mkdir(workspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -52,14 +52,14 @@ func TestTitleUsesExactAntigravityConversationAndWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insert(t, db, "INSERT INTO conversation_summaries VALUES(?, ?, ?, ?)", antigravityID, "  查询性能优化方案  ", "private prompt", workspaces)
+	insert(t, db, "INSERT INTO conversation_summaries VALUES(?, ?, ?, ?)", antigravityID, "  Query performance review 🚀  ", "private prompt", workspaces)
 	insert(t, db, "INSERT INTO conversation_summaries VALUES(?, ?, ?, ?)", codexID, "A different conversation", "other prompt", workspaces)
 	insert(t, db, "INSERT INTO conversation_summaries VALUES(?, ?, ?, ?)", unnamedID, " ", "private prompt", workspaces)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ name, id, workspace, want string }{
-		{"exact title", antigravityID, workspace, "查询性能优化方案"},
+		{"exact title", antigravityID, workspace, "Query performance review 🚀"},
 		{"another conversation", codexID, workspace, "A different conversation"},
 		{"another workspace", antigravityID, testHome, ""},
 		{"relative workspace", antigravityID, filepath.Base(workspace), ""},

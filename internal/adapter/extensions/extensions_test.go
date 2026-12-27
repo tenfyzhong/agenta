@@ -233,7 +233,7 @@ func TestCommandRejectsInvalidInput(t *testing.T) {
 		{"pi", "", "Agenta delivery 42."},
 		{"omp", "/bin/example", ""},
 		{"omp", "/bin/example", "Build source index\nExtra line\nAgenta delivery 42."},
-		{"pi", "/bin/example", "索引\nAgenta delivery 42."},
+		{"pi", "/bin/example", "Café index\nAgenta delivery 42."},
 		{"opencode", "/bin/example", "--dangerous"},
 	} {
 		if argv, err := Command(test.provider, test.binary, test.prompt, "write"); err == nil {

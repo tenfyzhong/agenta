@@ -7,15 +7,15 @@ import (
 )
 
 func TestTerminalTextUsesCellWidthsAndRemovesControls(t *testing.T) {
-	const input = "你好\x1b]0;untrusted\x07\n\r\t\u202eXY"
+	const input = "🚀🌍\x1b]0;untrusted\x07\n\r\t\u202eXY"
 	got := CleanText(input)
 	if strings.ContainsAny(got, "\x1b\x07\n\r\t\u202e") {
 		t.Fatalf("cleaned text contains terminal or direction controls: %q", got)
 	}
-	if cropped := fitText("你好 worker", 5); cropped != "你好…" {
-		t.Fatalf("crop = %q, want %q", cropped, "你好…")
+	if cropped := fitText("🚀🌍 worker", 5); cropped != "🚀🌍…" {
+		t.Fatalf("crop = %q, want %q", cropped, "🚀🌍…")
 	}
-	if cropped := fitText("你好", 1); cropped != "…" {
+	if cropped := fitText("🚀🌍", 1); cropped != "…" {
 		t.Fatalf("crop = %q, want ellipsis", cropped)
 	}
 }

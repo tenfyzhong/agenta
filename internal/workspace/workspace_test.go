@@ -210,7 +210,7 @@ func TestPrepareNamedAcceptsLegacyWorktree(t *testing.T) {
 func TestPrepareNamedBoundsAndSanitizesTitle(t *testing.T) {
 	ctx := t.Context()
 	root, _ := repository(t)
-	title := "../" + strings.Repeat("Very long title ", 20) + "资料"
+	title := "../" + strings.Repeat("Very long title ", 20) + "Archive 📁"
 	dir, err := PrepareNamed(ctx, root, "team", "writer", "write", title)
 	if err != nil {
 		t.Fatal(err)
