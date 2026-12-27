@@ -37,6 +37,7 @@ const (
 type rexIntegrationMessage struct {
 	Events []struct {
 		Type, Text, Task, Ref string
+		TaskState             string `json:"task_state"`
 		PlanRef               string `json:"plan_ref"`
 		Role                  string `json:"role"`
 		RoleInstructions      string `json:"role_instructions"`
@@ -52,6 +53,22 @@ func TestMain(m *testing.M) {
 		return
 	}
 	program := filepath.Base(os.Args[0])
+	if root := os.Getenv("FIXTURE_TEAM"); root != "" {
+		var err error
+		switch {
+		case program == "rex":
+			err = recordE2ETerminal(root)
+		case slices.Contains(fixtureAgents, program):
+			err = fixtureProvider(program)
+		default:
+			os.Exit(m.Run())
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if program == rexIsolatedClient {
 		if err := runRexIsolatedClient(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -241,7 +258,7 @@ func readRexIntegrationPlan(ctx context.Context, bin, ref string) error {
 }
 
 func TestRexDelegationEndToEnd(t *testing.T) {
-	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", false)
+	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{})
 }
 
 func TestRexFishFunctionDelegationEndToEnd(t *testing.T) {
@@ -259,7 +276,7 @@ func testRexFishFunctionDelegationEndToEnd(t *testing.T, hasRole bool) {
 	if err != nil || !filepath.IsAbs(fish) {
 		t.Skipf("the isolated Fish fixture requires fish: %v", err)
 	}
-	testRexDelegationEndToEnd(t, rexBin, fish, hasRole)
+	testRexDelegationEndToEnd(t, rexBin, fish, delegationScenario{role: hasRole})
 }
 
 func installedRexForIntegration(t *testing.T) string {
@@ -275,14 +292,22 @@ func installedRexForIntegration(t *testing.T) string {
 }
 
 func TestRexFixtureDelegationEndToEnd(t *testing.T) {
-	testRexDelegationEndToEnd(t, "", "/bin/bash", false)
+	testRexDelegationEndToEnd(t, "", "/bin/bash", delegationScenario{})
 }
 
 func TestRexFixtureRoleDelegationEndToEnd(t *testing.T) {
-	testRexDelegationEndToEnd(t, "", "/bin/bash", true)
+	testRexDelegationEndToEnd(t, "", "/bin/bash", delegationScenario{role: true})
 }
 
-func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool) {
+func TestRexFixtureReviewEndToEnd(t *testing.T) {
+	testRexDelegationEndToEnd(t, "", "/bin/bash", delegationScenario{role: true, review: true})
+}
+
+type delegationScenario struct {
+	role, review bool
+}
+
+func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario delegationScenario) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
@@ -350,7 +375,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool)
 		"FIXTURE_BIN=" + fakeBin,
 		"FIXTURE_SHELL=" + shell,
 	}
-	if hasRole {
+	if scenario.role {
 		writeRexFixtureRole(t, workspace)
 		env = append(env, "FIXTURE_ROLE="+rexIntegrationRole)
 	}
@@ -394,10 +419,13 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool)
 		}
 		return out
 	}
-	delegate := map[string]string{
+	delegate := map[string]any{
 		"agent": "codex", "title": "Review Fixture Plan", "team_title": "Fixture Design", "session_title": "Fixture Parent", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
 	}
-	if hasRole {
+	if scenario.review {
+		delegate["review"] = true
+	}
+	if scenario.role {
 		// The named CLI session registers the Rex anchor, and MCP setup
 		// uses the same session name for desktop calls without a thread ID.
 		call("read", `{"ref":"self"}`)
@@ -447,6 +475,27 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool)
 	result := results.Events[0]
 	if result.Type != "task.result" || result.Text != rexIntegrationResult || result.Task != assignment.Task || result.Ref == "" {
 		t.Fatalf("unexpected result %+v%s", result, rexIntegrationLogs(errorLogs...))
+	}
+	if scenario.review {
+		pending := dashboardFixtureStatus(t, ctx, binary, workspace, env, self.Team)
+		if result.TaskState != "review" || pending.Team.Done != 0 || len(pending.Tasks) != 1 ||
+			pending.Tasks[0].ID != result.Task || pending.Tasks[0].State != "review" {
+			t.Fatalf("result did not wait for acceptance: %+v, dashboard: %+v", result, pending)
+		}
+		var full struct{ Task, From, Text string }
+		if err := json.Unmarshal(call("read", fmt.Sprintf(`{"ref":%q,"view":"full"}`, result.Ref)), &full); err != nil {
+			t.Fatal(err)
+		}
+		if full.Task != result.Task || full.From != assignment.Agent || full.Text != rexIntegrationResult {
+			t.Fatalf("unexpected result under review: %+v", full)
+		}
+		var accepted struct{ Task, State, Ref string }
+		if err := json.Unmarshal(call("accept", fmt.Sprintf(`{"task":%q}`, result.Task)), &accepted); err != nil {
+			t.Fatal(err)
+		}
+		if accepted.Task != result.Task || accepted.State != "done" || accepted.Ref != result.Ref {
+			t.Fatalf("accept did not finalize the reviewed result: %+v", accepted)
+		}
 	}
 	status := dashboardFixtureStatus(t, ctx, binary, workspace, env, self.Team)
 	if status.Team.DisplayTitle() != "Fixture Design" || status.Team.Title != "Fixture Parent" || status.Team.MainSession != "fixture-root" {
