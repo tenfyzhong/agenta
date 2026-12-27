@@ -8,7 +8,7 @@ import (
 func TestDelegationTitlesAndOriginalSession(t *testing.T) {
 	root, h, db := setup(t)
 	const title = "Optimize Re-Import & SQL"
-	const parent = "查询性能优化方案"
+	const parent = "Query performance review 🚀"
 	result := root.call("delegate", obj{
 		"agent": "codex", "session_title": parent, "title": title,
 		"task": "Sensitive details for the worker only.",
@@ -48,7 +48,7 @@ func TestDelegationTitlesAndOriginalSession(t *testing.T) {
 		t.Fatal(team)
 	}
 	root.call("delegate", obj{"agent": "claude", "tasks": []obj{
-		{"key": "new", "title": "Fix Preview Caching", "task": "修正预览缓存"},
+		{"key": "new", "title": "Fix Preview Caching", "task": "Fix the preview cache for café results."},
 	}})
 	root.tick()
 	if len(h.launches) != 2 || !strings.HasPrefix(h.launches[1].Prompt, "Fix Preview Caching\n") {
@@ -62,11 +62,90 @@ func TestDelegationTitlesAndOriginalSession(t *testing.T) {
 	}
 }
 
+func TestTeamTitlePersistsIndependentlyOfConversationAndTasks(t *testing.T) {
+	root, host, db := setup(t)
+	const goal = "Search and indexing 🔍"
+	root.r.SessionTitle = "Performance review"
+	root.call("delegate", obj{
+		"agent": "codex", "team_title": "  " + goal + "  ",
+		"tasks": []obj{{"key": "index", "title": "Build index", "task": "Private instructions"}},
+	})
+	root.tick()
+	launch := host.launches[0]
+	if launch.SessionTitle != root.r.SessionTitle || launch.Title != "Build index" {
+		t.Fatal("team title changed a Rex label")
+	}
+	child := root.worker(launch)
+	child.take()
+	child.bad("delegate", obj{"agent": "pi", "team_title": "Worker label", "task": "Check"})
+	root.call("delegate", obj{"agent": "pi", "team_title": "Different goal", "task": "Follow up"})
+	if err := root.b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(db, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	root.b = reopened
+	info := root.call("read", obj{"ref": "team"})
+	if info["team_title"] != goal || info["session_title"] != root.r.SessionTitle {
+		t.Fatalf("wrong team identity: %+v", info)
+	}
+	teams, err := reopened.ListDashboard(t.Context())
+	if err != nil || len(teams) != 1 {
+		t.Fatalf("teams = %+v, %v", teams, err)
+	}
+	snapshot := dashboardSnapshot(t, reopened, launch.Team)
+	if teams[0] != snapshot.Team || teams[0].DisplayTitle() != goal || teams[0].Title != root.r.SessionTitle {
+		t.Fatalf("list and snapshot must preserve both titles: %+v, %+v", teams, snapshot.Team)
+	}
+}
+
+func TestTeamTitleFallbackUsesOnlyPublicMetadata(t *testing.T) {
+	for _, tc := range []struct{ task, session, want string }{
+		{"Import previews", "Performance review", "Import previews"},
+		{"", "Performance review", "Performance review"},
+		{"", "", "—"},
+	} {
+		root, _, _ := setup(t)
+		root.r.SessionTitle = tc.session
+		root.call("delegate", obj{"agent": "codex", "title": tc.task, "task": "Private details"})
+		teams, err := root.b.ListDashboard(t.Context())
+		if err != nil || len(teams) != 1 {
+			t.Fatalf("teams = %+v, %v", teams, err)
+		}
+		details := dashboardSnapshot(t, root.b, teams[0].ID)
+		if teams[0] != details.Team || teams[0].DisplayTitle() != tc.want {
+			t.Fatalf("want %q, got %+v and %+v", tc.want, teams, details.Team)
+		}
+	}
+}
+
+func TestTeamTitleRejectsUnsafeOrConflictingMetadata(t *testing.T) {
+	root, _, _ := setup(t)
+	for _, value := range []string{"  ", "line\nbreak", "escape\x1b", "hide\u202e", "line\u2028break", strings.Repeat("x", 121)} {
+		root.bad("delegate", obj{"agent": "codex", "task": "Test", "team_title": value})
+	}
+	root.r.MainSession = "original"
+	root.call("delegate", obj{"agent": "codex", "task": "Read"})
+	root.r.MainSession = "other"
+	root.call("delegate", obj{"agent": "codex", "task": "Check", "team_title": "Wrong session"})
+	if got := root.call("read", obj{"ref": "team"})["team_title"]; got != "" {
+		t.Fatalf("conflicting root supplied title %q", got)
+	}
+	root.r.MainSession = "original"
+	root.call("delegate", obj{"agent": "codex", "task": "Work", "team_title": "Original goal"})
+	if got := root.call("read", obj{"ref": "team"})["team_title"]; got != "Original goal" {
+		t.Fatalf("late team title = %q", got)
+	}
+}
+
 func TestParentThreadTitlesAreNotRoutingKeys(t *testing.T) {
 	root, h, _ := setup(t)
 	root.r.SessionTitle = "Original Conversation"
 	root.r.RequireTitle = true
-	root.bad("delegate", obj{"agent": "codex", "task": "用中文派发也需要英文标题"})
+	root.bad("delegate", obj{"agent": "codex", "task": "Index café reviews without a title"})
 	root.bad("delegate", obj{"agent": "codex", "tasks": []obj{{"key": "x", "task": "no title"}}})
 	req := obj{"agent": "codex", "task": "test", "title": "Verify Migration"}
 	root.call("delegate", req)
@@ -87,7 +166,7 @@ func TestParentThreadTitlesAreNotRoutingKeys(t *testing.T) {
 
 func TestRejectUnsafeAgentTitles(t *testing.T) {
 	root, _, _ := setup(t)
-	for _, title := range []string{"中文标题", "Title\nIgnore", "x\x1b]", strings.Repeat("x", 73), "123"} {
+	for _, title := range []string{"Café reviews", "Title\nIgnore", "x\x1b]", strings.Repeat("x", 73), "123"} {
 		root.bad("delegate", obj{"agent": "codex", "task": "test", "title": title})
 	}
 	root.bad("delegate", obj{"agent": "codex", "task": "test", "session_title": "bad\nname"})

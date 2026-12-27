@@ -87,9 +87,8 @@ by Agenta. Review it in `/hooks` and start a new CLI session.
 
 Antigravity loads hooks from its hook files and installed plugins. The
 `--settings` flag does not install hooks. For a parent session, run
-`agenta mcp setup agy` and verify the Agenta entry in `/mcp`. The
-[desktop conversation hook](mcp.md#antigravity-conversation-titles) installed
-by setup handles the parent title independently of these worker lifecycle hooks.
+`agenta mcp setup agy` and verify the Agenta entry in `/mcp`. These
+lifecycle hooks apply to workers launched by Agenta.
 
 The CLI and App share global MCP settings. Agenta passes a temporary
 permissions file to managed CLI sessions. It preserves existing permissions

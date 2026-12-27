@@ -55,14 +55,8 @@ func TestSetUpSupportedAgents(t *testing.T) {
 	if err != nil || len(results) != 6 || issued != 6 {
 		t.Fatalf("setup: %d reports, %d credentials, %v", len(results), issued, err)
 	}
-	for _, result := range results {
-		want := ""
-		if result.Name == "agy" {
-			want = filepath.Join(home, ".gemini/config/hooks.json")
-		}
-		if result.HookPath != want {
-			t.Errorf("unexpected hooks path for %s: %q", result.Name, result.HookPath)
-		}
+	if _, err := os.Lstat(filepath.Join(home, ".gemini/config/hooks.json")); !os.IsNotExist(err) {
+		t.Fatalf("setup touched Antigravity hooks: %v", err)
 	}
 	for _, tc := range []struct{ name, path, kind, url string }{
 		{"codex", ".codex/config.toml", "", ""},
@@ -122,6 +116,9 @@ func TestSetUpSupportedAgents(t *testing.T) {
 		if entry["headers"].(map[string]any)["Authorization"] != wantHeader {
 			t.Fatalf("wrong %s authentication", tc.name)
 		}
+		if tc.name == "agy" && entry["headers"].(map[string]any)["X-Agenta-Host"] != "antigravity" {
+			t.Fatal("missing Antigravity host header")
+		}
 	}
 	results, err = Configure([]string{"all"}, false, func(previous string) (Credential, error) {
 		if previous != "client_test" {
@@ -136,6 +133,64 @@ func TestSetUpSupportedAgents(t *testing.T) {
 		if r.Changed {
 			t.Errorf("unnecessary rewrite of %s", r.Name)
 		}
+	}
+}
+
+func TestSetupLeavesAntigravityHooksUntouched(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		symlink bool
+	}{
+		{
+			name:    "legacy and worker hooks",
+			content: `{"agenta-origin":{"PreToolUse":[{"matcher":"agenta","hooks":[{"type":"command","command":"agenta hook agy-origin"}]}]},"agenta":{"Stop":[{"type":"command","command":"agenta hook agy"}]}}`,
+		},
+		{name: "malformed hooks", content: "unfinished edit"},
+		{name: "symlink", content: "shared hooks", symlink: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupHome(t)
+			hooks := filepath.Join(home, ".gemini/config/hooks.json")
+			target := hooks
+			if tc.symlink {
+				target = hooks + ".shared"
+			}
+			writeConfig(t, target, tc.content)
+			if tc.symlink {
+				if err := os.Symlink(target, hooks); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.Lstat(hooks)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			preview, err := Configure([]string{"antigravity"}, true, nil)
+			if err != nil || len(preview) != 1 {
+				t.Fatalf("preview: %+v, %v", preview, err)
+			}
+			if _, err := os.Stat(preview[0].Path); !os.IsNotExist(err) {
+				t.Fatalf("dry-run wrote the MCP config: %v", err)
+			}
+			results, err := Configure([]string{"agy"}, false, issue)
+			if err != nil || len(results) != 1 || !results[0].Changed || results[0].Path != preview[0].Path {
+				t.Fatalf("setup: %+v, %v", results, err)
+			}
+			report, err := json.Marshal(results)
+			if err != nil || bytes.Contains(report, []byte(`"hook_path"`)) {
+				t.Fatalf("unexpected setup report: %s, %v", report, err)
+			}
+			after, err := os.Lstat(hooks)
+			if err != nil || !os.SameFile(before, after) || after.Mode() != before.Mode() {
+				t.Fatalf("setup replaced or changed hook file metadata: %v", err)
+			}
+			got, err := os.ReadFile(hooks)
+			if err != nil || string(got) != tc.content {
+				t.Fatalf("setup changed hook file contents: %v", err)
+			}
+		})
 	}
 }
 

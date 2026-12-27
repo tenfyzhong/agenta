@@ -71,8 +71,10 @@ func (tx *transaction) emit(m message) (message, error) {
 	if err != nil {
 		return m, err
 	}
-	_, err = tx.db.Exec("INSERT INTO deliveries VALUES(?,?,?,unixepoch())", m.Seq, m.To, m.State)
-	return m, err
+	if _, err = tx.db.Exec("INSERT INTO deliveries VALUES(?,?,?,unixepoch())", m.Seq, m.To, m.State); err != nil {
+		return m, err
+	}
+	return m, tx.dashboardMessageEvent(m)
 }
 func (tx *transaction) setState(mid, state string) error {
 	tx.dirty = true
@@ -272,7 +274,10 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		return nil, errors.New("invalid cursor")
 	}
 	if p.Ref == "team" || p.Ref == "self" {
-		out := object{"team": tx.ID, "session_title": tx.SessionTitle, "rex_session": tx.RexSession, "self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current}
+		out := object{
+			"team": tx.ID, "team_title": tx.publicTitle(), "session_title": tx.SessionTitle, "rex_session": tx.RexSession,
+			"self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current,
+		}
 		if p.Ref == "team" {
 			var members, tasks []object
 			for _, a := range tx.Members {

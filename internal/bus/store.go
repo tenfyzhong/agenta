@@ -16,9 +16,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/workspace"
 	_ "modernc.org/sqlite"
 )
@@ -27,6 +29,7 @@ type object = map[string]any
 
 type Request struct {
 	Token, Root, Directory, Anchor, Method, RequestID string
+	MainAgent, MainSession                            string
 	SessionTitle                                      string
 	RequireTitle                                      bool
 	Params                                            json.RawMessage
@@ -51,6 +54,7 @@ type Host interface {
 }
 
 type Broker struct {
+	origins  origin.Resolver
 	db       *sql.DB
 	home     string
 	host     Host
@@ -63,12 +67,16 @@ type Broker struct {
 }
 
 type team struct {
-	ID, Root, Anchor         string
-	SessionTitle, RexSession string
-	Members                  []*member
-	Tasks                    []*task
-	Plans                    map[string]string       `json:",omitempty"` // Reference to Markdown digest.
-	PlanVersions             map[string]*planVersion `json:",omitempty"`
+	ID, Root, Anchor, OriginBlock string
+	TeamTitle                     string `json:",omitempty"`
+	SessionTitle, RexSession      string
+	MainAgent, MainSession        string
+	Members                       []*member
+	Tasks                         []*task
+	Plans                         map[string]string       `json:",omitempty"` // Reference to Markdown digest.
+	PlanVersions                  map[string]*planVersion `json:",omitempty"`
+
+	DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 }
 type member struct {
 	Worker, Model, Effort, Profile                           string `json:",omitempty"`
@@ -79,6 +87,7 @@ type member struct {
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
 	Online, Busy, Held, Starting                             bool
 	Index, Depth                                             int
+	DashboardUpdated                                         int64
 	PlanReads                                                map[string]planRead `json:",omitempty"`
 }
 type task struct {
@@ -94,6 +103,8 @@ type task struct {
 	Result                                                          version
 	Hold, Review                                                    bool
 	Priority                                                        int
+
+	DashboardCreated, DashboardAssigned, DashboardStarted, DashboardFinished int64
 }
 type version struct {
 	Task    string `json:"task"`
@@ -110,6 +121,8 @@ type transaction struct {
 	home         string
 	plan         *pendingPlan
 	requireTitle bool
+	mainConflict bool
+	previousTeam []byte
 }
 
 func id(prefix string) string {
@@ -117,7 +130,8 @@ func id(prefix string) string {
 	rand.Read(buf[:])
 	return prefix + hex.EncodeToString(buf[:])
 }
-func hash(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+func hash(s string) string                  { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+func rootKey(root, directory string) string { return "root:" + hash(root+"\x00"+directory) }
 
 func Open(path string, host Host) (*Broker, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
@@ -137,6 +151,10 @@ func Open(path string, host Host) (*Broker, error) {
  PRAGMA journal_mode=WAL;
  PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS teams(id TEXT PRIMARY KEY,state BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS dashboard_events(
+ seq INTEGER PRIMARY KEY,team TEXT NOT NULL,happened INTEGER NOT NULL,
+ task TEXT NOT NULL,worker TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS dashboard_team_history ON dashboard_events(team,seq);
  CREATE TABLE IF NOT EXISTS identities(key TEXT PRIMARY KEY,team TEXT NOT NULL,actor TEXT NOT NULL UNIQUE);
  CREATE TABLE IF NOT EXISTS mcp_clients(
  digest TEXT PRIMARY KEY,directory TEXT NOT NULL,session TEXT NOT NULL);
@@ -194,17 +212,17 @@ func (t *team) task(key string) *task {
 	return nil
 }
 
-func loadTeam(db *sql.Tx, key string) (*team, error) {
-	var data []byte
-	if err := db.QueryRow("SELECT state FROM teams WHERE id=?", key).Scan(&data); err != nil {
-		return nil, err
+func (tx *transaction) loadTeam(key string) error {
+	if err := tx.db.QueryRow("SELECT state FROM teams WHERE id=?", key).Scan(&tx.previousTeam); err != nil {
+		return err
 	}
 	var t team
-	if err := json.Unmarshal(data, &t); err != nil {
-		return nil, err
+	if err := json.Unmarshal(tx.previousTeam, &t); err != nil {
+		return err
 	}
 	t.loadLegacyPlans()
-	return &t, nil
+	tx.team = &t
+	return nil
 }
 func (tx *transaction) identify(r Request) error {
 	tx.requireTitle = r.RequireTitle
@@ -212,15 +230,16 @@ func (tx *transaction) identify(r Request) error {
 	if r.Token != "" {
 		key = workerKey(r.Token)
 	} else if r.Root != "" && r.Directory != "" {
-		key = "root:" + hash(r.Root+"\x00"+r.Directory)
+		key = rootKey(r.Root, r.Directory)
 	} else {
 		return errors.New("missing session identity")
 	}
 	err := tx.db.QueryRow("SELECT team,actor FROM identities WHERE key=?", key).Scan(&teamID, &actor)
 	if errors.Is(err, sql.ErrNoRows) && r.Token == "" {
 		tx.me = &member{ID: id("a"), Online: true, Dir: r.Directory}
-		tx.team = &team{ID: id("g"), Root: r.Directory, Anchor: r.Anchor, Members: []*member{tx.me}, SessionTitle: sessionTitle(r.SessionTitle)}
+		tx.team = &team{ID: id("g"), Root: r.Directory, Anchor: r.Anchor, OriginBlock: r.Anchor, Members: []*member{tx.me}}
 		tx.dirty = true
+		tx.rememberMainIdentity(r)
 		_, err = tx.db.Exec("INSERT INTO identities VALUES(?,?,?)", key, tx.ID, tx.me.ID)
 		return err
 	}
@@ -230,22 +249,72 @@ func (tx *transaction) identify(r Request) error {
 	if err != nil {
 		return err
 	}
-	tx.team, err = loadTeam(tx.db, teamID)
-	if err != nil {
+	if err = tx.loadTeam(teamID); err != nil {
 		return err
 	}
 	tx.me = tx.member(actor)
 	if tx.me == nil {
 		return errors.New("unknown member")
 	}
-	if r.Token == "" && tx.SessionTitle == "" {
-		tx.SessionTitle = sessionTitle(r.SessionTitle)
-		tx.dirty = tx.SessionTitle != ""
+	if r.Token == "" {
+		tx.rememberMainIdentity(r)
 	}
 	return nil
 }
+
+// rememberMainIdentity is called only for the authenticated root. Requests
+// from managed workers cannot alter the metadata of the team they join.
+func (tx *transaction) rememberMainIdentity(r Request) {
+	agent := mainIdentityLabel(r.MainAgent)
+	session := mainIdentityLabel(r.MainSession)
+	kind, value, _ := strings.Cut(r.Root, ":")
+	var fallback string
+	switch kind {
+	case "thread":
+		if session == "" {
+			session = mainIdentityLabel(value)
+		}
+	case "session", "rex":
+		// A shell call can arrive before the native extension in the same pane.
+		// Prefer the native ID whenever it becomes available.
+		fallback = mainIdentityLabel(value)
+		if session == fallback {
+			session = ""
+		}
+	}
+	// Preserve the original agent/session pair and fill missing metadata on
+	// subsequent calls only if the values we do know agree.
+	if agent != "" && tx.MainAgent != "" && tx.MainAgent != agent ||
+		session != "" && tx.MainSession != "" && tx.MainSession != fallback && tx.MainSession != session {
+		tx.mainConflict = true
+		return
+	}
+	if title := sessionTitle(r.SessionTitle); tx.SessionTitle == "" && title != "" {
+		tx.SessionTitle = title
+		tx.dirty = true
+	}
+	if tx.MainAgent == "" && agent != "" {
+		tx.MainAgent = agent
+		tx.dirty = true
+	}
+	if session == "" && tx.MainSession == "" {
+		session = fallback
+	}
+	if session != "" && session != tx.MainSession {
+		tx.MainSession = session
+		tx.dirty = true
+	}
+}
+
+func mainIdentityLabel(value string) string {
+	return origin.DisplayText(value)
+}
+
 func (tx *transaction) commit(b *Broker) error {
 	if tx.dirty {
+		if err := tx.recordDashboardChanges(); err != nil {
+			return err
+		}
 		raw, err := json.Marshal(tx.team)
 		if err != nil {
 			return err

@@ -52,7 +52,7 @@ func ReadReceipt(input io.Reader) (Receipt, error) {
 		} `json:"toolCall"`
 	}
 	if len(data) > maxHookBytes || json.Unmarshal(data, &event) != nil ||
-		(event.Name != "" && event.Name != "PreToolUse") || !nativeID.MatchString(event.ID) {
+		(event.Name != "" && event.Name != "PreToolUse") || !IsNativeID(event.ID) {
 		return Receipt{}, nil
 	}
 	args := event.Call.Args
@@ -187,7 +187,7 @@ func (r *Receipts) Add(item Receipt) error {
 }
 
 func (r *Receipts) add(item Receipt, now time.Time) error {
-	if !nativeID.MatchString(item.ID) || len(item.Digest) != sha256.Size*2 {
+	if !IsNativeID(item.ID) || len(item.Digest) != sha256.Size*2 {
 		return errors.New("invalid Antigravity tool receipt")
 	}
 	if _, err := hex.DecodeString(item.Digest); err != nil {

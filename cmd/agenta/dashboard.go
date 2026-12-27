@@ -1,0 +1,263 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"text/tabwriter"
+	"time"
+
+	"github.com/tenfyzhong/agenta/internal/adapter/rex"
+	"github.com/tenfyzhong/agenta/internal/board"
+	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/dashboard"
+	"github.com/tenfyzhong/agenta/internal/paths"
+	"github.com/tenfyzhong/agenta/internal/transport"
+)
+
+const (
+	dashboardList     = "dashboard.list"
+	dashboardSnapshot = "dashboard.snapshot"
+	dashboardWatch    = "dashboard.watch"
+)
+
+var errWorkerDashboard = errors.New("managed workers cannot access the local dashboard")
+var errDashboardUnavailable = errors.New("Agenta service unavailable. Start it with agenta start")
+
+type dashboardQuery struct {
+	Team    string `json:"team"`
+	Version int64  `json:"version"`
+}
+
+// Only the private socket routes here. A viewer never needs an actor, a
+// receipt or an inbox and must not create a team just by opening a new tab.
+func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (any, error) {
+	if q.Token != "" {
+		return nil, errWorkerDashboard
+	}
+	switch q.Method {
+	case dashboardList:
+		teams, err := b.ListDashboard(ctx)
+		if teams == nil {
+			teams = []board.Summary{}
+		}
+		return transport.SnapshotResult{Value: teams}, err
+	case dashboardSnapshot, dashboardWatch:
+		var p dashboardQuery
+		if err := json.Unmarshal(q.Params, &p); err != nil {
+			return nil, err
+		}
+		var wait time.Duration
+		if q.Method == dashboardWatch {
+			wait = 25 * time.Second
+		}
+		snapshot, err := b.WatchDashboard(ctx, p.Team, p.Version, wait)
+		return transport.SnapshotResult{Value: snapshot}, err
+	default:
+		return nil, errors.New("unknown dashboard operation")
+	}
+}
+
+type dashboardClient struct{ socket string }
+
+// A viewer reconnects to an existing service, never restarting a stopped bus.
+func (c dashboardClient) read(ctx context.Context, method string, query dashboardQuery, result any) error {
+	params, err := json.Marshal(query)
+	if err != nil {
+		return err
+	}
+	raw, err := transport.CallSnapshot(ctx, c.socket, transport.Request{Method: method, Params: params})
+	if errors.Is(err, transport.ErrUnavailable) {
+		return errDashboardUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, result)
+}
+
+func (c dashboardClient) List(ctx context.Context) ([]board.Summary, error) {
+	var teams []board.Summary
+	err := c.read(ctx, dashboardList, dashboardQuery{}, &teams)
+	return teams, err
+}
+
+func (c dashboardClient) Watch(ctx context.Context, team string, version int64) (board.Snapshot, error) {
+	var snap board.Snapshot
+	method := dashboardWatch
+	if version < 0 {
+		method = dashboardSnapshot
+		version = 0
+	}
+	err := c.read(ctx, method, dashboardQuery{Team: team, Version: version}, &snap)
+	return snap, err
+}
+
+func (dashboardClient) Focus(ctx context.Context, session, block string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return rex.Focus(ctx, session, block)
+}
+
+func (dashboardClient) Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error) {
+	return rex.Terminals(ctx, session, blocks)
+}
+
+// Prefer an exact parent pane, then its session, then the workspace. A tie
+// at a stronger level must never be broken by a weaker hint.
+func currentDashboard(teams []board.Summary, block, session, dir string, activeOnly bool) string {
+	for _, match := range []func(board.Summary) bool{
+		func(s board.Summary) bool { return block != "" && s.Origin == block },
+		func(s board.Summary) bool { return session != "" && s.Session == session },
+		func(s board.Summary) bool { return dir != "" && s.Directory == dir },
+	} {
+		found := ""
+		for _, s := range teams {
+			if (!activeOnly || s.Active()) && match(s) {
+				if found != "" {
+					return ""
+				}
+				found = s.ID
+			}
+		}
+		if found != "" {
+			return found
+		}
+	}
+	return ""
+}
+
+func runDashboard(ctx context.Context, args []string, out io.Writer) error {
+	interactive := args[0] == "dashboard"
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	all := flags.Bool("all", false, "list current and past teams")
+	team := flags.String("team", "", "team ID")
+	var asJSON bool
+	if !interactive {
+		flags.BoolVar(&asJSON, "json", false, "machine-readable output")
+	}
+	if err := flags.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, err = io.WriteString(out, usage)
+		}
+		return err
+	}
+	if flags.NArg() != 0 || (*team != "" && *all) {
+		return errors.New("choose either --all or --team ID")
+	}
+	if os.Getenv("AGENTA_TOKEN") != "" {
+		return errWorkerDashboard
+	}
+	home, err := paths.DataDir()
+	if err != nil {
+		return err
+	}
+	local, err := resolveLocalPathsWith(home, checkPrivateDirectory)
+	if errors.Is(err, os.ErrNotExist) {
+		return errDashboardUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	c := dashboardClient{socket: local.socket}
+	teams, err := c.List(ctx)
+	if err != nil {
+		return err
+	}
+	if *team != "" && !slices.ContainsFunc(teams, func(s board.Summary) bool { return s.ID == *team }) {
+		return errors.New("unknown team. See agenta status --all")
+	}
+	if *team == "" && !*all {
+		origin, err := readOrigin()
+		if err != nil {
+			return err
+		}
+		var session string
+		if origin.anchor != "" {
+			bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+			session, _ = rex.SessionForBlock(bounded, origin.anchor)
+			cancel()
+		}
+		*team = currentDashboard(teams, origin.anchor, session, origin.directory, interactive)
+	}
+	if interactive {
+		return dashboard.Run(ctx, c, *team, *all)
+	}
+	if *all {
+		if asJSON {
+			return json.NewEncoder(out).Encode(teams)
+		}
+		if len(teams) == 0 {
+			_, err = fmt.Fprintln(out, "No teams with tasks.")
+			return err
+		}
+		for _, s := range teams {
+			if err := printSummary(out, s); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if *team == "" {
+		return errors.New("no unique team here. Use agenta status --all, then --team ID")
+	}
+	snap, err := c.Watch(ctx, *team, -1)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return json.NewEncoder(out).Encode(snap)
+	}
+	return printSnapshot(out, snap)
+}
+
+func printSummary(out io.Writer, s board.Summary) error {
+	return printStatusLine(out, s, false)
+}
+
+func printStatusLine(out io.Writer, s board.Summary, detailed bool) error {
+	title := s.DisplayTitle()
+	if detailed {
+		title = "Team title  " + title
+	}
+	percent, n := s.Progress()
+	progress := fmt.Sprintf("%d/%d (%d%%)", s.Done, n, percent)
+	if n == 0 {
+		progress = "Cancelled"
+	}
+	if main := dashboard.MainSessionLabel(s); main != "" {
+		title += "  " + main
+	}
+	if detailed || s.HasDistinctSessionTitle() {
+		title += "  Main session title  " + cmp.Or(s.Title, "—")
+	}
+	_, err := fmt.Fprintf(out, "%s  %s  %s  %d running  %d blocked  %d failed  %d cancelled\n", s.ID, dashboard.CleanText(title), progress, s.Running, s.Blocked, s.Failed, s.Cancelled)
+	return err
+}
+
+func printSnapshot(out io.Writer, s board.Snapshot) error {
+	if err := printStatusLine(out, s.Team, true); err != nil {
+		return err
+	}
+	tab := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tab, "TASK\tSTATE\tWORKER\tTITLE\tREASON")
+	for _, task := range s.Tasks {
+		state := task.State
+		if task.Hold {
+			state += " (held)"
+		}
+		fmt.Fprintf(tab, "%s\t%s\t%s\t%s\t%s\n", task.ID, state, task.Worker, dashboard.CleanText(task.Title), dashboard.CleanText(task.Reason))
+	}
+	fmt.Fprintln(tab, "\nWORKER\tPROVIDER\tROLE\tACTIVITY\tTASK")
+	for _, worker := range s.Workers {
+		fmt.Fprintf(tab, "%s\t%s\t%s\t%s\t%s\n", worker.ID, worker.Provider, dashboard.CleanText(worker.Role), worker.Activity(), worker.Active)
+	}
+	return tab.Flush()
+}

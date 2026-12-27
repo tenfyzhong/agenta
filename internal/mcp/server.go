@@ -9,11 +9,13 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
 // Handler receives a method call from an authenticated session. Thread and
@@ -27,7 +29,9 @@ type Call struct {
 	Workspace string          `json:"workspace,omitempty"`
 
 	SessionID, ThreadID, RequestID string `json:"-"`
+	NativeSession                  string `json:"-"` // Additional display metadata, independent of thread routing.
 	SessionTitle                   string `json:"-"`
+	MainAgent                      string `json:"-"`
 	Antigravity                    bool   `json:"-"`
 }
 
@@ -49,7 +53,7 @@ func NewHandler(resolve func(context.Context, string) Handler) *HTTPHandler {
 	h.server = protocol.NewServer(&protocol.Implementation{Name: "agenta", Version: "0.1.0"}, nil)
 	protocol.AddTool(h.server, &protocol.Tool{
 		Name:        "agenta",
-		Description: `Use absolute workspace. roles.list, workers.list. delegate role/worker/agent, short English title/tasks[].title, session_title? Write tasks auto-rebase with approved plan. help {topic:"plan"}.`,
+		Description: `absolute workspace. roles.list workers.list. delegate role/worker/agent short English title/tasks[].title root team_title,session_title? Write tasks auto-rebase approved plan. help {topic:"plan"}`,
 		InputSchema: json.RawMessage(`{
   "type": "object",
   "properties": {
@@ -146,6 +150,36 @@ func (h *HTTPHandler) requestContext(parent context.Context) (context.Context, c
 	}
 }
 
+func mainAgent(antigravity, codexTurn bool, session *protocol.ServerSession) string {
+	switch {
+	case antigravity:
+		return "Antigravity"
+	case codexTurn:
+		return "Codex"
+	}
+	params := session.InitializeParams()
+	if params == nil || params.ClientInfo == nil {
+		return ""
+	}
+	// Display known host labels without exposing arbitrary client names.
+	switch strings.ToLower(strings.TrimSpace(params.ClientInfo.Name)) {
+	case "codex", "codex-cli", "codex-app", "codex-mcp-client":
+		return "Codex"
+	case "antigravity", "antigravity-cli", "agy":
+		return "Antigravity"
+	case "claude", "claude-code", "claude code":
+		return "Claude Code"
+	case "opencode", "open code":
+		return "OpenCode"
+	case "pi", "pi-coding-agent":
+		return "Pi"
+	case "omp", "oh-my-pi":
+		return "OMP"
+	default:
+		return ""
+	}
+}
+
 func (h *HTTPHandler) callTool(ctx context.Context, req *protocol.CallToolRequest, call Call) (*protocol.CallToolResult, any, error) {
 	if req.Extra == nil || req.Extra.TokenInfo == nil {
 		return nil, nil, errors.New("missing MCP authentication")
@@ -158,28 +192,36 @@ func (h *HTTPHandler) callTool(ctx context.Context, req *protocol.CallToolReques
 	defer done()
 	meta := req.Params.Meta
 	turn, _ := meta["x-codex-turn-metadata"].(map[string]any)
+	codexThread, _ := turn["thread_id"].(string)
+	codexTitle, _ := turn["thread_title"].(string)
+	codexWorkspace, _ := turn["cwd"].(string)
 	call.SessionID = req.Session.ID()
 	call.RequestID, _ = meta["callId"].(string)
 	call.Antigravity = req.Extra.Header.Get("X-Agenta-Host") == "antigravity"
+	call.MainAgent = mainAgent(call.Antigravity, codexThread != "" || codexTitle != "" || codexWorkspace != "", req.Session)
 	call.ThreadID, _ = meta["threadId"].(string)
 	if call.ThreadID == "" {
 		call.ThreadID, _ = meta["conversationId"].(string)
 	}
 	if call.ThreadID == "" {
-		call.ThreadID, _ = turn["thread_id"].(string)
+		call.ThreadID = codexThread
+	}
+	if id, _ := meta["ai.opencode/sessionID"].(string); call.ThreadID == "" && origin.ValidOpenCodeID(id) &&
+		(call.MainAgent == "" || call.MainAgent == "OpenCode") {
+		call.MainAgent, call.NativeSession = "OpenCode", id
 	}
 	call.SessionTitle, _ = meta["threadTitle"].(string)
 	if call.SessionTitle == "" {
 		call.SessionTitle, _ = meta["conversationTitle"].(string)
 	}
 	if call.SessionTitle == "" {
-		call.SessionTitle, _ = turn["thread_title"].(string)
+		call.SessionTitle = codexTitle
 	}
 	if call.Workspace == "" {
 		call.Workspace, _ = meta["cwd"].(string)
 	}
 	if call.Workspace == "" {
-		call.Workspace, _ = turn["cwd"].(string)
+		call.Workspace = codexWorkspace
 	}
 	result, err := handler(ctx, call)
 	return nil, result, err

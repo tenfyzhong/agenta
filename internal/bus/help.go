@@ -37,6 +37,7 @@ var helpTopics = map[string]helpTopic{
 			"agent":            "Worker backend. One of codex, claude, agy, omp, pi, or opencode.",
 			"task":             "A single task description. Cannot be combined with tasks.",
 			"title":            "Short public English summary of the implementation, required over MCP and for managed workers. Use 1 to 72 ASCII characters starting with a letter or digit. Shown in Rex and used for the worker worktree.",
+			"team_title":       "On first delegation the root should summarize the team's goal for the dashboard in one public line of up to 120 characters. The first supplied title is kept.",
 			"session_title":    "Original conversation title, in its original language. Optional root-only fallback when the host does not expose it.",
 			"tasks.title":      "Public English summary for this entry. Same rules as title. Required for each task over MCP and for managed workers.",
 			"tasks":            "An array of 1 to 128 tasks with distinct keys.",
@@ -55,7 +56,7 @@ var helpTopics = map[string]helpTopic{
 			"review":           "Boolean. Require explicit acceptance of results.",
 			"queue":            "Reuse a queue you own. Omit count. Any specified worker, agent, role, model, effort and mode must match the original queue.",
 		},
-		example: json.RawMessage(`{"agent":"codex","title":"Review CLI Output","task":"Review the CLI output"}`),
+		example: json.RawMessage(`{"agent":"codex","team_title":"CLI usability","title":"Review CLI Output","task":"Review the CLI output"}`),
 	},
 	"plan": {
 		summary: "Create a draft with plan.create. Show that revision to the user, then record their explicit approval with plan.approve. Reuse the approved plan_ref in each write batch. Use plan.revise to propose an update, plan.apply to move unfinished tasks to the approved revision, plan.list to find plans, or plan.history to see revisions.",

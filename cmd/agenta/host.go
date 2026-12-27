@@ -21,6 +21,7 @@ import (
 	"github.com/tenfyzhong/agenta/internal/adapter/options"
 	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/config"
 	"github.com/tenfyzhong/agenta/internal/delivery"
 	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/transport"
@@ -30,6 +31,7 @@ import (
 type host struct {
 	home, binary, socket, mcpURL string
 	launch                       func(context.Context, rex.Launch) (string, string, error)
+	dashboard                    func(ctx context.Context, session, team, dir, executable, home string) error
 }
 
 func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (string, string, error) {
@@ -132,8 +134,20 @@ func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	})
 	if err != nil {
 		_ = os.Remove(path)
+	} else if l.RexSession != session && h.dashboard != nil {
+		// Only open a tab when the team gains a session. Never delay
+		// recording the worker's block or retry its launch on a viewer error.
+		go h.openDashboard(ctx, session, l.Team, l.Root)
 	}
 	return block, session, err
+}
+
+func (h host) openDashboard(ctx context.Context, session, team, dir string) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := h.dashboard(ctx, session, team, dir, h.binary, h.home); err != nil && ctx.Err() != context.Canceled {
+		log.Printf("open dashboard: %v", err)
+	}
 }
 
 func claim(home, key string) (ticketData, error) {
@@ -309,9 +323,13 @@ func serve(ctx context.Context, home, socket string) error {
 	}
 	defer func() { _ = listener.Close() }()
 	endpoint := "http://" + listener.Addr().String() + "/mcp"
-	engine, err := bus.Open(filepath.Join(home, "bus.sqlite"), host{
+	h := host{
 		home: home, binary: binary, socket: socket, mcpURL: endpoint, launch: rex.Start,
-	})
+	}
+	if settings, loadErr := config.Load(); loadErr == nil && !settings.DisableDashboard {
+		h.dashboard = rex.OpenDashboard
+	}
+	engine, err := bus.Open(filepath.Join(home, "bus.sqlite"), h)
 	if err != nil {
 		return err
 	}
@@ -345,10 +363,13 @@ func serve(ctx context.Context, home, socket string) error {
 		if q.Method == originMethod {
 			return recordOrigin(&receipts, q)
 		}
+		if dashboardMethod(q.Method) {
+			return dashboardRequest(ctx, engine, q)
+		}
 		if ownerMethod(q.Method) {
 			return handleMCPControl(ctx, engine, endpoint, q)
 		}
-		return engine.Handle(ctx, busRequest(q))
+		return engine.Handle(ctx, busRequest(ctx, q))
 	})
 	cancel()
 	<-stopped

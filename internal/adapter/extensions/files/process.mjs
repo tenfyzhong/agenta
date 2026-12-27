@@ -43,11 +43,21 @@ function structuredCallError(output) {
     return JSON.stringify({ error, message, instructions });
 }
 
-export function run(args, input, signal) {
+function sessionEnvValue(value) {
+    return typeof value === 'string' && !value.includes('\0') ? value : '';
+}
+
+export function run(args, input, signal, origin) {
     return new Promise((resolve, reject) => {
         const capturesError = args[0] === 'call';
         const child = spawn(process.env.AGENTA_BIN || 'agenta', args, {
             stdio: ['pipe', 'pipe', capturesError ? 'pipe' : 'ignore'],
+            env: origin && {
+                ...process.env,
+                AGENTA_MAIN_AGENT: origin.agent,
+                AGENTA_MAIN_SESSION: sessionEnvValue(origin.session),
+                AGENTA_SESSION_TITLE: sessionEnvValue(origin.title),
+            },
             signal,
             timeout: 65000,
         });

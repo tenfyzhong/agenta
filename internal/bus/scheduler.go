@@ -52,6 +52,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	var p struct {
 		workerRequest
 		Task, Queue, Title string
+		TeamTitle          string `json:"team_title"`
 		SessionTitle       string `json:"session_title"`
 		Plan               *string
 		PlanRef            *string `json:"plan_ref"`
@@ -65,12 +66,22 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	if tx.me.Depth >= 2 {
 		return nil, errors.New("delegation depth exceeded")
 	}
+	if p.TeamTitle != "" {
+		title := mainIdentityLabel(p.TeamTitle)
+		if tx.me.Depth != 0 || title == "" {
+			return nil, errors.New("only the root may supply a single-line team_title of up to 120 characters")
+		}
+		if tx.TeamTitle == "" && !tx.mainConflict {
+			tx.TeamTitle = title
+		}
+	}
 	if p.SessionTitle != "" {
-		if tx.me.Depth != 0 || sessionTitle(p.SessionTitle) == "" {
+		title := sessionTitle(p.SessionTitle)
+		if tx.me.Depth != 0 || title == "" {
 			return nil, errors.New("only the root may supply a single-line session_title of up to 120 characters")
 		}
-		if tx.SessionTitle == "" {
-			tx.SessionTitle = sessionTitle(p.SessionTitle)
+		if tx.SessionTitle == "" && !tx.mainConflict {
+			tx.SessionTitle = title
 		}
 	}
 	var workers []string
@@ -219,7 +230,7 @@ func (t *team) inputs(j *task) ([]version, bool) {
 	var versions []version
 	for _, k := range j.Dependencies {
 		dep := t.task(k)
-		if dep == nil || dep.Hold || (dep.State != "done" && !(dep.State == "pending_integration" && j.ParentRun != "" && j.ParentRun == dep.ParentRun)) {
+		if !dependencyReady(j, dep) {
 			return nil, false
 		}
 		v := dep.Result
@@ -228,6 +239,11 @@ func (t *team) inputs(j *task) ([]version, bool) {
 	}
 	return versions, true
 }
+func dependencyReady(j, dep *task) bool {
+	return dep != nil && !dep.Hold && (dep.State == "done" ||
+		dep.State == "pending_integration" && j.ParentRun != "" && j.ParentRun == dep.ParentRun)
+}
+
 func commits(v []version) []string {
 	var ids []string
 	for _, in := range v {
@@ -244,11 +260,10 @@ func (b *Broker) update(ctx context.Context, key string, fn func(*transaction) e
 		return e
 	}
 	defer func() { _ = db.Rollback() }()
-	t, e := loadTeam(db, key)
-	if e != nil {
+	tx := &transaction{db: db, host: b.host, home: b.home}
+	if e := tx.loadTeam(key); e != nil {
 		return e
 	}
-	tx := &transaction{team: t, db: db, host: b.host, home: b.home}
 	if e = fn(tx); e != nil {
 		return e
 	}
@@ -467,8 +482,10 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return tx.failTask(tx.task(l.Task), a, "blocked", startErr.Error())
 				}
 				tx.RexSession = session
+				// Rex retains the pane even if the process exited before Start
+				// returned. Keep it available for inspection, but never as an anchor.
+				a.Block = block
 				if a.Online {
-					a.Block = block
 					tx.Anchor = block
 				}
 				return nil

@@ -129,7 +129,7 @@ func TestCommandPreservesTitledPrompt(t *testing.T) {
 
 func TestCommandLeavesUntitledClaudePromptUnnamed(t *testing.T) {
 	t.Setenv("AGENTA_MCP_URL", testMCPURL)
-	for _, prompt := range []string{"Agenta delivery abc123. Read the task.", "普通会话\nAgenta delivery abc123. Read the task.", "Review the sources"} {
+	for _, prompt := range []string{"Agenta delivery abc123. Read the task.", "Ordinary session 🌐\nAgenta delivery abc123. Read the task.", "Review the sources"} {
 		argv, err := Command("claude", "/bin/agenta", prompt, "read")
 		if err != nil {
 			t.Fatal(err)

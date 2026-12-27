@@ -17,8 +17,9 @@ import (
 const DefaultMCPPort = 2200
 
 type Settings struct {
-	RexBin  string
-	MCPPort int
+	RexBin           string
+	MCPPort          int
+	DisableDashboard bool
 }
 
 // Load reads config.toml from the XDG configuration directory. A missing file
@@ -93,6 +94,12 @@ func decodeSettings(fields map[string]any) (Settings, error) {
 	var settings Settings
 	for key, value := range fields {
 		switch key {
+		case "dashboard":
+			enabled, ok := value.(bool)
+			if !ok {
+				return Settings{}, errors.New("dashboard must be a boolean")
+			}
+			settings.DisableDashboard = !enabled
 		case "rex_bin":
 			path, ok := value.(string)
 			if !ok || !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {

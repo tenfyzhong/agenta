@@ -1,0 +1,217 @@
+# Watch an Agenta team
+
+Open **Agenta Dashboard** in Rex. The first successful worker launch for a
+new team opens this tab in the background. It leaves the current focus and
+the three-worker tab layout intact. Press `q` to go back one level. From
+the team list, `q` closes the dashboard. Press Ctrl+D or Ctrl+C to exit
+immediately from any view. Workers continue running, and you can reopen
+the dashboard at any time.
+
+## Find a team
+
+Run these commands as the local user in a regular shell with the Agenta
+service running. After an upgrade, restart the service so its version matches
+the CLI. Opening a viewer never starts the service or creates a team.
+
+```sh
+agenta dashboard
+agenta dashboard --all
+agenta status --all
+agenta dashboard --team <team-id>
+agenta status --team <team-id> --json
+```
+
+The default dashboard looks for one active team matching the originating Rex
+pane, then the Rex session, then the workspace. It opens the team picker when
+it cannot find a unique match. Teams with running, waiting, or blocked tasks
+are active. In the picker, press `h` to show current and past teams, including
+completed, cancelled, and failed teams. Press `h` again to show active teams.
+Use `--all` to start in the history view. Use `--team` with a full team ID
+to open a specific team, including one whose worker panes have closed.
+In the picker, `l`, `o` and Enter all open the selected team.
+
+The top line reads **Agenta / Active teams** or **Agenta / All teams**.
+The column headings stay on the next line as you scroll and remain visible
+when there are no active teams. **Team title** describes the work of each
+team, so two teams from the same conversation can have different labels.
+The root agent supplies `params.team_title` when it first delegates work.
+Without a team title, the dashboard uses the first task's public title,
+then the main conversation title. It never excerpts private instructions
+or sends task data to a model.
+
+**Main agent** identifies the client that created the team, such as Codex or
+Antigravity. **Session** shows the main conversation ID. Its column expands
+to fit the longest ID across both views, moving **ID** and **Progress** to
+the right. If a session ID is too long for the column, select the team to
+see its full session ID below the list.
+
+Press Enter to open the team. The header and `agenta status --team <team-id>`
+label both **Team title** and **Main session title**, even when they match.
+The team title follows the same fallback rules as the picker. The main
+session title shows the saved conversation name or `—` if unavailable.
+
+The header also shows the full **Team ID**, **Main agent**, **Main session ID**,
+creation time and progress. The main session ID belongs to the conversation
+that created the team. The workers can run in a different Rex session.
+
+The header also shows **Finished** for past teams and when you open a team
+from the history view. Timestamps in the team view include the date and
+seconds. Long IDs move to a separate line when needed.
+
+The task table shows the task, status, assigned worker and elapsed time.
+The worker table shows each worker and its task, model and activity.
+Column headings stay visible while you scroll. Narrow windows hide optional
+columns and show one table at a time. Press Tab to switch tables.
+
+See [Native conversations](#native-conversations) for ID and title lookup.
+
+The team list shows **Created** in local time, starting when the team's first
+task was created. Press `h` to also see **Finished**, when all tasks finished,
+failed or were cancelled. Reopening a team clears its finish time. A dash
+(`—`) means the team is still active or the timestamp was never recorded.
+
+Wide terminals show the full date and time down to the second. Smaller
+windows use `MM-DD HH:MM`. Below 80 columns, the main agent and session
+appear below the list for the selected team. Narrower windows hide Finished,
+then Created and the team ID. Long names are shortened to keep columns aligned.
+The last line always shows the shortcuts for the current view.
+
+`agenta status` prints a single snapshot. If it cannot identify one team,
+run `agenta status --all` and copy the full ID. With `--json`, a single
+team returns an object with `team`, `tasks`, `workers` and `events`.
+`agenta status --all --json` returns an array of team summaries. Each summary
+includes `team_title` for the team (or the first task's public title),
+and `title`, `main_agent` and `main_session` for the main conversation.
+The `session` field is the workers' Rex session, used for navigation. The
+workspace directory remains available as `directory` in JSON.
+
+## Native conversations
+
+Agenta uses the parent client's MCP metadata first. If a conversation ID
+is available, it can retrieve the saved title directly. OpenCode supplies
+`ai.opencode/sessionID`. Native Pi and OMP extensions can also supply the
+name and ID directly.
+
+| Client | Local source for the native ID and title |
+| --- | --- |
+| Codex App and CLI | Codex thread ID, saved `name` in `state_5.sqlite` and rollout records |
+| Antigravity App and CLI | Conversation directory, `transcript_full.jsonl` and `conversation_summaries.db` |
+| Pi | Session header and `session_info` entries in the session log |
+| OMP | Session header, saved title and `title_change` entries in the session log |
+| OpenCode v2 | Session and tool records in `opencode.db` |
+| Claude Code | Project session logs, custom titles and AI-generated titles |
+
+When the ID is missing, the local service can read structured tool results
+in the client's saved sessions. It looks for a successful Agenta delegation
+matching the first root task ID, queue ID and workspace. A directory or
+timestamp alone cannot identify a conversation. An ambiguous result leaves
+the native ID unknown. The dashboard can still show a named `AGENTA_SESSION`
+or originating Rex block as a fallback.
+
+Lookup runs on dashboard and status reads. Results are cached in memory
+and refreshed, so names and IDs may appear after the client saves its log.
+The service needs read access to the local client's session data. No
+conversation hook is required. Agenta never uses the first prompt as a
+title. If there is no saved name, the root can provide `params.session_title`
+on delegation. Missing fields appear as `—`. Native title changes leave
+the team label and Rex session name intact.
+
+## Navigate
+
+Use Vim motions in the team, task and worker lists and on scrolling pages.
+For example, type `5j` to move down five rows or `12G` to jump to the twelfth
+row. Counts refer to the filtered list. Press Esc to cancel a pending count
+or the first `g` of a command.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, down / up | Move the selection or scroll down / up |
+| `gg` / `G`, Home / End | Jump to the first / last row |
+| `Ctrl+F` / `Ctrl+B`, Page Down / Page Up | Move forward / backward one visible page |
+| `l` or `o` | Open a team or inspect the selected task or worker |
+| `h` | Go back one level inside a team. In the team list, toggle history. |
+| `Tab` | Switch between tasks and workers. Wide terminals show both lists. |
+| `Enter` | Open the selected team or focus the selected worker's Rex pane |
+| `d` | Inspect a task or worker, including reasons, timestamps and available results |
+| `g` | Show task dependencies after a short pause for a possible second `g` |
+| `e` | Show the latest 200 events, newest first |
+| `b` | Filter tasks that need attention, including failed and held tasks |
+| `/` | Filter the team list or the task and worker lists. Press Enter to keep the filter. |
+| `n` / `N` | Cycle forward / backward through matches in the filtered list |
+| `Esc` | Go back or clear search |
+| `a` | Choose a different team |
+| `?` | Show help |
+| `q` | Return from a detail, graph, event or help page to the team overview. From the overview, return to the team list. From the list, exit. |
+| `Ctrl+D` or `Ctrl+C` | Exit immediately, including during search |
+
+Team search matches team and conversation titles, team ID, main agent and
+main session ID. It respects the history setting. Returning from a team
+restores the filtered list and selection when the team still matches.
+Typing in the search box inserts text, including `q` and `gg`.
+
+Rex navigation targets the worker's current pane by ID. A worker can
+already be on a later assignment. Check the task details for the current
+assignment. If the pane closed or left the team session, the dashboard
+stays open. Use Rex's tab switcher to return to the dashboard.
+
+### Open the dashboard with a shortcut
+
+Press your prefix followed by `a` to switch to the dashboard. If there is
+no dashboard in the session, the shortcut creates and selects a new tab.
+For a Ctrl+S prefix, press Ctrl+S, release, then press A without Shift.
+
+If you use rexpack, install [rex-agenta](https://github.com/tenfyzhong/rex-agenta)
+and skip the standalone script below. Loading both registers the shortcut twice.
+
+For a standalone setup with `prefix` and `terminal_prefix` modes,
+load [dashboard.lua](../examples/rex/dashboard.lua)
+from your Rex `init.lua` after defining the modes. Use an absolute path to
+the example or a local copy. Set the `agenta` variable in the file to the
+executable's absolute path if the Rex server cannot find it.
+
+```lua
+dofile("/absolute/path/to/examples/rex/dashboard.lua")
+```
+
+Remove the `dofile` line and reload Rex to remove the standalone shortcut. To disable
+automatic tabs, set [`dashboard = false`](usage.md#data-and-configuration)
+in the user configuration and restart the service.
+
+## Read the numbers
+
+**Progress** counts tasks in `done` without a hold. The denominator excludes
+cancelled tasks and includes failed tasks. For example, two completed tasks,
+one failed task and one cancelled task give **2/3 done**. An entirely
+cancelled team shows **Cancelled**. The delegating agent can cancel a task.
+Cancellation also stops unfinished children of that execution.
+**Finished** records when all tasks have reached a final state, even if
+some failed or were cancelled.
+
+Adding tasks can lower the percentage. A retry reuses the task. A write
+under review, waiting for integration or being rebased counts as unfinished
+until integration succeeds.
+If an upstream result changes, a completed task held for refresh counts as
+blocked until its replacement is ready. Elapsed time runs from task start
+through review and integration, including time spent waiting.
+
+Task status comes from the scheduler. Worker activity comes from the
+provider's lifecycle hooks. A worker can finish a turn while a write is
+still awaiting integration. The live viewer also checks Rex program
+status for online workers. A **Rex blocked** notice can mean the terminal
+needs input even when the scheduler still shows a running task. Missing
+terminal reports show as unknown. The dashboard follows Agenta workers,
+including nested delegations. Agents started privately inside a provider
+are visible through that provider's own interface.
+
+The service wakes the viewer on committed changes. A quiet watch renews
+after 25 seconds. During a disconnect the viewer keeps the last snapshot
+and reconnects automatically. Times are Unix seconds in JSON. Zero and
+a dash in the UI denote unknown times, including older records. The
+event history starts when the upgraded service observes a change.
+
+The private Unix socket serves this view to the local account. Worker
+credentials and HTTP MCP calls cannot use the dashboard operations.
+The viewer never acknowledges messages or captures terminal output.
+Treat snapshots as private because they can include project paths,
+task titles, reasons and result summaries. Use the delegating agent
+for changes such as cancellation, retries or accepting a review.

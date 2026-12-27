@@ -158,14 +158,19 @@ export function attach(api, provider, invoke = run, {
     api.registerTool({
         name: 'agenta',
         label: 'Agenta',
-        description: 'Use receive for assigned work. Discover roles.list and workers.list. For delegate role/worker/agent, set title or tasks[].title to a short English summary. Write tasks need an approved plan. See help {topic:"plan"}.',
+        description: 'Use receive for work. roles.list workers.list. For delegate role/worker/agent, set title or tasks[].title to a short English summary. Root sets team_title. Write tasks need an approved plan. See help {topic:"plan"}.',
         parameters: paramsSchema,
         async execute(_id, { method, params = {} }, signal) {
             if (typeof method !== 'string' || method.length > 32 || !/^[a-z][a-z-]*(?:\.[a-z][a-z-]*)*$/.test(method)) {
                 throw new Error('Invalid Agenta method');
             }
             if (['event', 'offline', 'next'].includes(method)) throw new Error(`${method} is a reserved Agenta lifecycle method`);
-            const result = await invoke(['call', method], params, signal);
+            const origin = managed ? undefined : {
+                agent: provider,
+                session,
+                title: api.getSessionName?.() ?? context?.sessionManager?.getSessionName?.(),
+            };
+            const result = await invoke(['call', method], params, signal, origin);
             return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
         },
     });

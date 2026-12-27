@@ -28,6 +28,10 @@ var version = "dev"
 const usage = `Usage: agenta <command>
 
   agenta call <method> [JSON]  Call a bus method. Omit JSON to read piped input.
+  agenta dashboard [--team ID | --all]
+                               Watch an active team. Use --all to include team history.
+  agenta status [--team ID | --all] [--json]
+                               Print a snapshot or list team summaries.
   ` + setupUsage + `
                                Configure global MCP settings for detected or selected clients.
   agenta start                 Start the local service and print its MCP URL.
@@ -94,6 +98,8 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 			return err
 		}
 		return runLocal(ctx, args, stdin, stdout)
+	case "dashboard", "status":
+		return runDashboard(ctx, args, stdout)
 	case "serve", "start", "stop", "worker", "call":
 		return runLocal(ctx, args, stdin, stdout)
 	default:
@@ -230,7 +236,8 @@ func readCallParams(args []string, stdin io.Reader, terminal bool) (json.RawMess
 }
 
 type requestOrigin struct {
-	token, fallback, directory, anchor string
+	token, fallback, directory, anchor   string
+	mainAgent, mainSession, sessionTitle string
 }
 
 func namedSession() string {
@@ -258,13 +265,29 @@ func readOrigin() (requestOrigin, error) {
 	}
 	anchor := os.Getenv("REX_BLOCK")
 	fallback := namedSession()
+	o := requestOrigin{directory: directory, anchor: anchor, fallback: fallback}
 	if fallback == "" {
-		fallback = "workspace"
+		o.fallback = "workspace"
 		if anchor != "" {
-			fallback = "rex:" + anchor
+			o.fallback = "rex:" + anchor
 		}
 	}
-	return requestOrigin{fallback: fallback, directory: directory, anchor: anchor}, nil
+	switch os.Getenv("AGENTA_MAIN_AGENT") {
+	case "pi":
+		o.mainAgent = "Pi"
+	case "omp":
+		o.mainAgent = "OMP"
+	}
+	if o.mainAgent != "" {
+		// Native extensions pass display metadata only to their child command.
+		o.mainSession = os.Getenv("AGENTA_MAIN_SESSION")
+		o.sessionTitle = os.Getenv("AGENTA_SESSION_TITLE")
+	} else if thread := os.Getenv("CODEX_THREAD_ID"); origin.IsNativeID(thread) {
+		o.mainAgent, o.mainSession = "Codex", thread
+	} else {
+		o.mainSession = strings.TrimPrefix(fallback, "session:")
+	}
+	return o, nil
 }
 
 func canonicalWorkspace(directory string) (string, error) {
@@ -292,6 +315,7 @@ func (o requestOrigin) request(thread, requestID, method string, params json.Raw
 	}
 	return transport.Request{
 		Token: o.token, Root: root, Directory: o.directory, Anchor: o.anchor,
+		MainAgent: o.mainAgent, MainSession: o.mainSession, SessionTitle: o.sessionTitle,
 		Method: method, RequestID: requestID, Params: params,
 	}
 }
@@ -433,6 +457,7 @@ func daemonEnvironment(env []string, home string) []string {
 		key, _, _ := strings.Cut(variable, "=")
 		switch key {
 		case "AGENTA_HOME", "AGENTA_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE", "AGENTA_MCP_URL", "AGENTA_MCP_TOKEN",
+			"AGENTA_MAIN_AGENT", "AGENTA_MAIN_SESSION", "AGENTA_SESSION_TITLE",
 			"REX_BLOCK", "REX_CLIENT", "REX_SERVER":
 		default:
 			result = append(result, variable)

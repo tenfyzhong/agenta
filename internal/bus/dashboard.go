@@ -1,0 +1,266 @@
+package bus
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/tenfyzhong/agenta/internal/board"
+	"github.com/tenfyzhong/agenta/internal/origin"
+)
+
+const dashboardEventLimit = 200
+
+// Look up the root key only to distinguish a stored fallback label from a
+// native session ID, including teams created by previous service versions.
+const dashboardTeams = `SELECT t.state, coalesce(i.key,'') FROM teams t
+    LEFT JOIN identities i ON i.team=t.id AND i.key LIKE 'root:%'`
+
+type originRef struct{ task, queue, key string }
+
+// ListDashboard returns all existing teams with tasks, ordered by most recent
+// activity. It deliberately avoids actor resolution, which can create a team.
+func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
+	rows, err := b.db.QueryContext(ctx, dashboardTeams)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var summaries []board.Summary
+	receipts := make(map[string]originRef)
+	for rows.Next() {
+		var raw []byte
+		var key string
+		if err := rows.Scan(&raw, &key); err != nil {
+			return nil, err
+		}
+		var t struct {
+			ID, Root, OriginBlock, SessionTitle, RexSession                         string
+			TeamTitle, MainAgent, MainSession                                       string
+			DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
+			Tasks                                                                   []struct {
+				ID, Queue, State, Title string
+				Hold                    bool
+			}
+		}
+		if err := json.Unmarshal(raw, &t); err != nil {
+			return nil, err
+		}
+		if len(t.Tasks) == 0 {
+			continue
+		}
+		summary := board.Summary{
+			ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
+			TeamTitle: cmp.Or(t.TeamTitle, t.Tasks[0].Title), MainAgent: t.MainAgent, MainSession: t.MainSession,
+			Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
+		}
+		for _, j := range t.Tasks {
+			countDashboardTask(&summary, j.State, j.Hold)
+		}
+		summaries = append(summaries, summary)
+		receipts[t.ID] = originRef{t.Tasks[0].ID, t.Tasks[0].Queue, key}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(summaries, func(a, b board.Summary) int {
+		return cmp.Or(cmp.Compare(b.Updated, a.Updated), cmp.Compare(a.ID, b.ID))
+	})
+	// The connection is released. Prioritize live work within the lookup
+	// budget without changing the user's list order.
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	for _, active := range []bool{true, false} {
+		for i, s := range summaries {
+			if s.Active() == active {
+				b.resolveOrigin(ctx, &summaries[i], receipts[s.ID])
+			}
+		}
+	}
+	return summaries, nil
+}
+
+// The first assignment is always owned by the team root. Only decorate the
+// read-only view, never the broker's routing identity or the Rex session.
+func (b *Broker) resolveOrigin(ctx context.Context, s *board.Summary, ref originRef) {
+	session := s.MainSession
+	if session != "" && (ref.key == rootKey("session:"+session, s.Directory) || ref.key == rootKey("rex:"+session, s.Directory)) {
+		session = ""
+	}
+	id := b.origins.Resolve(ctx, origin.Query{
+		Agent: s.MainAgent, Session: session, Workspace: s.Directory,
+		Task: ref.task, Queue: ref.queue, Since: s.Created,
+	})
+	if id.Session != "" {
+		s.MainAgent, s.MainSession = id.Agent, id.Session
+		s.Title = cmp.Or(id.Title, s.Title)
+	}
+}
+
+// WatchDashboard waits for a different revision, or returns the current
+// snapshot when the wait expires. It holds no database transaction while idle.
+func (b *Broker) WatchDashboard(ctx context.Context, teamID string, afterRevision int64, wait time.Duration) (board.Snapshot, error) {
+	if teamID == "" || afterRevision < 0 || wait < 0 || wait > 30*time.Second {
+		return board.Snapshot{}, errors.New("invalid dashboard watch request")
+	}
+	if wait == 0 {
+		return b.dashboardSnapshot(ctx, teamID)
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		// Subscribe before the read so a commit racing with it cannot be lost.
+		changed := b.watch()
+		var version int64
+		err := b.db.QueryRowContext(ctx, `SELECT coalesce(json_extract(CAST(state AS TEXT), '$.DashboardVersion'), 0)
+			FROM teams WHERE id=? AND json_array_length(CAST(state AS TEXT), '$.Tasks') > 0`, teamID).Scan(&version)
+		if errors.Is(err, sql.ErrNoRows) {
+			return board.Snapshot{}, errors.New("unknown dashboard team")
+		}
+		if err != nil {
+			return board.Snapshot{}, err
+		}
+		if version != afterRevision {
+			return b.dashboardSnapshot(ctx, teamID)
+		}
+		select {
+		case <-ctx.Done():
+			return board.Snapshot{}, ctx.Err()
+		case <-changed:
+			continue
+		case <-timer.C:
+			return b.dashboardSnapshot(ctx, teamID)
+		}
+	}
+}
+
+func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Snapshot, error) {
+	db, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return board.Snapshot{}, err
+	}
+	defer func() { _ = db.Rollback() }()
+	var raw []byte
+	var key string
+	if err := db.QueryRowContext(ctx, dashboardTeams+" WHERE t.id=?", teamID).Scan(&raw, &key); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return board.Snapshot{}, errors.New("unknown dashboard team")
+		}
+		return board.Snapshot{}, err
+	}
+	var t team
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return board.Snapshot{}, err
+	}
+	if len(t.Tasks) == 0 {
+		return board.Snapshot{}, errors.New("dashboard team has no tasks")
+	}
+	snapshot := t.dashboardSnapshot()
+	rows, err := db.QueryContext(ctx, `SELECT happened, task, worker, kind, detail
+		FROM dashboard_events WHERE team=? ORDER BY seq DESC LIMIT ?`, teamID, dashboardEventLimit)
+	if err != nil {
+		return board.Snapshot{}, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var event board.Event
+		if err := rows.Scan(&event.Time, &event.Task, &event.Worker, &event.Kind, &event.Text); err != nil {
+			return board.Snapshot{}, err
+		}
+		snapshot.Events = append(snapshot.Events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return board.Snapshot{}, err
+	}
+	if err := db.Commit(); err != nil {
+		return board.Snapshot{}, err
+	}
+	b.resolveOrigin(ctx, &snapshot.Team, originRef{t.Tasks[0].ID, t.Tasks[0].Queue, key})
+	return snapshot, nil
+}
+
+func (t *team) dashboardSnapshot() board.Snapshot {
+	snapshot := board.Snapshot{Team: board.Summary{
+		ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
+		TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
+		Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
+	}}
+	index := make(map[string]*task, len(t.Tasks))
+	completed := make(map[string]int)
+	for _, j := range t.Tasks {
+		index[j.ID] = j
+	}
+	for _, j := range t.Tasks {
+		countDashboardTask(&snapshot.Team, j.State, j.Hold)
+		if j.State == "done" && !j.Hold {
+			completed[j.Worker]++
+		}
+		item := board.Task{
+			ID: j.ID, Key: j.Key, Title: j.dashboardTitle(), State: j.State, Worker: j.Worker, Reason: j.Reason,
+			Parent: j.ParentTask, Execution: j.Execution, Branch: j.TargetBranch,
+			Hold: j.Hold, Dependencies: j.Dependencies,
+			Created: j.DashboardCreated, Assigned: j.DashboardAssigned, Started: j.DashboardStarted, Finished: j.DashboardFinished,
+		}
+		// Refresh can requeue a completed task while retaining its old
+		// result in the scheduler. Only display results for accepted runs.
+		switch j.State {
+		case "review", "pending_integration", "integrating", "integration_blocked", "done":
+			if !j.Hold {
+				item.Result, item.Commit = j.Result.Summary, j.effectiveCommit()
+			}
+		}
+		for _, dep := range j.Dependencies {
+			if !dependencyReady(j, index[dep]) {
+				item.WaitingFor = append(item.WaitingFor, dep)
+			}
+		}
+		snapshot.Tasks = append(snapshot.Tasks, item)
+	}
+	for _, a := range t.Members {
+		if a.Parent == "" {
+			continue
+		}
+		snapshot.Workers = append(snapshot.Workers, board.Worker{
+			ID: a.ID, Title: a.Title, Provider: a.Provider, Role: a.Role, Model: a.Model,
+			Effort: a.Effort, Mode: a.Mode, Directory: a.Dir, Block: a.Block, Active: a.Active,
+			Name: a.Worker, Online: a.Online, Starting: a.Starting, Busy: a.Busy, Held: a.Held,
+			Completed: completed[a.ID], Updated: a.DashboardUpdated,
+		})
+	}
+	return snapshot
+}
+
+// The first assignment belongs to the root. Only its public title is safe
+// to use as a fallback, never its description or a worker's instructions.
+func (t *team) publicTitle() string {
+	if len(t.Tasks) == 0 {
+		return t.TeamTitle
+	}
+	return cmp.Or(t.TeamTitle, t.Tasks[0].Title)
+}
+
+func (j *task) dashboardTitle() string {
+	return j.displayTitle(&member{})
+}
+
+func countDashboardTask(summary *board.Summary, state string, hold bool) {
+	summary.Total++
+	switch {
+	case state == "done" && !hold:
+		summary.Done++
+	case state == "cancelled":
+		summary.Cancelled++
+	case state == "failed":
+		summary.Failed++
+	case hold || board.NeedsAttention(state):
+		summary.Blocked++
+	case state == "running":
+		summary.Running++
+	default:
+		summary.Waiting++
+	}
+}

@@ -12,7 +12,7 @@ import (
 )
 
 func TestRexLabelCountsCharacters(t *testing.T) {
-	s := "Agenta " + strings.Repeat("测试", 60)
+	s := "Agenta " + strings.Repeat("é", 120)
 	if got := rexLabel(s); got != s {
 		t.Fatalf("truncated title %q", got)
 	}
@@ -313,7 +313,7 @@ func validLaunch(t *testing.T) Launch {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Launch{Team: "查询性能优化方案", Member: "Optimize Source Queries", Dir: t.TempDir(), Argv: []string{executable, "literal 'argument' \n $(not evaluated)"}}
+	return Launch{Team: "Query performance review 🚀", Member: "Optimize Source Queries", Dir: t.TempDir(), Argv: []string{executable, "literal 'argument' \n $(not evaluated)"}}
 }
 
 func requestMap(t *testing.T, v any) map[string]any {

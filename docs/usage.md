@@ -11,7 +11,7 @@ from the workspace you want to share.
 
 ```sh
 agenta call help
-agenta call delegate '{"agent":"codex","title":"Review the Login Flow","task":"Review the login flow. Report findings with file references."}'
+agenta call delegate '{"agent":"codex","team_title":"Authentication review","title":"Review the Login Flow","task":"Review the login flow. Report findings with file references."}'
 agenta call read '{"ref":"team"}'
 agenta call receive '{"wait_ms":30000}'
 ```
@@ -50,6 +50,14 @@ and model quota. Check its native approval prompts in Rex.
 - [Codex, Claude Code and Antigravity CLI hooks](native.md)
 - [Pi, OMP and OpenCode workers](extensions.md)
 
+## Watch progress
+
+Open **Agenta Dashboard** in the team's Rex session. From any shell,
+`agenta dashboard --all` lets you choose a team, including previous teams.
+For a single snapshot use `agenta status --team <team-id> --json`. The
+[dashboard guide](dashboard.md) explains task counts, worker activity and
+terminal navigation.
+
 ## One MCP tool
 
 Configure the [HTTP endpoint](mcp.md). The shared service advertises
@@ -60,7 +68,9 @@ For desktop MCP calls, pass the project's absolute path in the top-level
 [`workspace` field](mcp.md#workspace-and-conversation). You can omit it for `help`.
 Give each task a [short English title](mcp.md#call-the-tool) when delegating
 through MCP or from a managed worker. Root CLI calls can omit the title for
-compatibility.
+compatibility. The root can also set `team_title` on the first delegation
+to name the overall goal. Use `read` with `{"ref":"team"}` to see both
+`team_title` and the original `session_title`.
 
 | Method | Common params | Behavior |
 | --- | --- | --- |
@@ -310,16 +320,20 @@ absent, Agenta continues to use an existing `bus.sqlite` under the previous OS c
 directory (`~/Library/Application Support/agenta` on macOS, normally
 `~/.config/agenta` on Linux). Agenta never moves a running database.
 
-To set the MCP port or select a Rex executable, create
+To configure the MCP port, Rex executable or automatic dashboard, create
 `~/.config/agenta/config.toml` or `$XDG_CONFIG_HOME/agenta/config.toml`.
-Both fields are optional. Keep them above any [worker and role tables](workers.md).
+All fields are optional. Keep them above any [worker and role tables](workers.md).
 If you used the previous JSON format, copy your
 settings into this TOML file. Agenta only reads the TOML file.
 
 ```toml
 rex_bin = "/absolute/path/to/rex"
 mcp_port = 2200
+dashboard = true
 ```
+
+Set `dashboard = false` and restart the service to disable automatic
+dashboard tabs for new teams. Manual viewing remains available.
 
 `AGENTA_REX_BIN` takes precedence over `rex_bin`. Without either setting,
 Agenta searches the service PATH and then the native Rex installation.
