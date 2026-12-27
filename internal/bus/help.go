@@ -189,6 +189,13 @@ func workerReportHelp(summary string) helpTopic {
 	}
 }
 
+// PublicMethods lists documented calls without opening a broker.
+func PublicMethods() []string {
+	return slices.DeleteFunc(slices.Sorted(maps.Keys(helpTopics)), func(name string) bool {
+		return name == "plan" // Guide, not a callable method.
+	})
+}
+
 func help(raw json.RawMessage) (any, error) {
 	var params map[string]*string
 	if len(raw) != 0 {

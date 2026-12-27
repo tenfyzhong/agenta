@@ -133,24 +133,37 @@ func currentDashboard(teams []board.Summary, block, session, dir string, activeO
 	return ""
 }
 
-func runDashboard(ctx context.Context, args []string, out io.Writer) error {
-	interactive := args[0] == "dashboard"
+type dashboardOptions struct {
+	team        string
+	all, asJSON bool
+}
+
+func parseDashboardArgs(args []string) (dashboardOptions, error) {
+	var opts dashboardOptions
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	all := flags.Bool("all", false, "list current and past teams")
-	team := flags.String("team", "", "team ID")
-	var asJSON bool
-	if !interactive {
-		flags.BoolVar(&asJSON, "json", false, "machine-readable output")
+	flags.BoolVar(&opts.all, "all", false, "list current and past teams")
+	flags.StringVar(&opts.team, "team", "", "team ID")
+	if args[0] == "status" {
+		flags.BoolVar(&opts.asJSON, "json", false, "machine-readable output")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
+		return opts, err
+	}
+	if flags.NArg() != 0 || (opts.team != "" && opts.all) {
+		return opts, errors.New("choose either --all or --team ID")
+	}
+	return opts, nil
+}
+
+func runDashboard(ctx context.Context, args []string, out io.Writer) error {
+	interactive := args[0] == "dashboard"
+	opts, err := parseDashboardArgs(args)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			_, err = io.WriteString(out, usage)
 		}
 		return err
-	}
-	if flags.NArg() != 0 || (*team != "" && *all) {
-		return errors.New("choose either --all or --team ID")
 	}
 	if os.Getenv("AGENTA_TOKEN") != "" {
 		return errWorkerDashboard
@@ -171,10 +184,10 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if *team != "" && !slices.ContainsFunc(teams, func(s board.Summary) bool { return s.ID == *team }) {
+	if opts.team != "" && !slices.ContainsFunc(teams, func(s board.Summary) bool { return s.ID == opts.team }) {
 		return errors.New("unknown team. See agenta status --all")
 	}
-	if *team == "" && !*all {
+	if opts.team == "" && !opts.all {
 		origin, err := readOrigin()
 		if err != nil {
 			return err
@@ -185,13 +198,13 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 			session, _ = rex.SessionForBlock(bounded, origin.anchor)
 			cancel()
 		}
-		*team = currentDashboard(teams, origin.anchor, session, origin.directory, interactive)
+		opts.team = currentDashboard(teams, origin.anchor, session, origin.directory, interactive)
 	}
 	if interactive {
-		return dashboard.Run(ctx, c, *team, *all)
+		return dashboard.Run(ctx, c, opts.team, opts.all)
 	}
-	if *all {
-		if asJSON {
+	if opts.all {
+		if opts.asJSON {
 			return json.NewEncoder(out).Encode(teams)
 		}
 		if len(teams) == 0 {
@@ -205,14 +218,14 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return nil
 	}
-	if *team == "" {
+	if opts.team == "" {
 		return errors.New("no unique team here. Use agenta status --all, then --team ID")
 	}
-	snap, err := c.Watch(ctx, *team, -1)
+	snap, err := c.Watch(ctx, opts.team, -1)
 	if err != nil {
 		return err
 	}
-	if asJSON {
+	if opts.asJSON {
 		return json.NewEncoder(out).Encode(snap)
 	}
 	return printSnapshot(out, snap)

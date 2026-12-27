@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/tenfyzhong/agenta/internal/paths"
 	"github.com/tenfyzhong/agenta/internal/setup"
@@ -23,7 +24,7 @@ func setupMCP(ctx context.Context, args []string, out io.Writer) error {
 		case "--dry-run":
 			dry = true
 		case "-h", "--help":
-			_, err := fmt.Fprintln(out, "Usage: "+setupUsage+"\nConfigure global MCP settings for this user. Omit names to detect clients.\nSupported clients: codex, claude, agy, opencode, pi, omp.")
+			_, err := fmt.Fprintln(out, "Usage: "+setupUsage+"\nConfigure global MCP settings for this user. Omit names to detect clients.\nSupported clients: "+strings.Join(setup.Clients(), ", ")+".")
 			return err
 		default:
 			names = append(names, arg)

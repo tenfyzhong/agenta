@@ -21,6 +21,22 @@ If you previously started Agenta on demand, run `agenta stop` once before
 starting the Homebrew service. Homebrew starts Agenta again at login.
 Use `brew services stop tenfyzhong/tap/agenta` to stop it.
 
+### Shell completions
+
+Homebrew installs completions for Bash, Zsh and Fish. With
+[Homebrew shell completion](https://docs.brew.sh/Shell-Completion) enabled,
+open a new shell and press Tab after `agenta call plan.` or
+`agenta mcp setup `. Completion works while the service is stopped.
+
+To load completions manually for the current session, run the command
+for your shell.
+
+| Shell | Command |
+| --- | --- |
+| Bash | `source <(agenta completion bash)` |
+| Zsh (after `compinit`) | `source <(agenta completion zsh)` |
+| Fish | `agenta completion fish \| source` |
+
 ## Configure MCP
 
 Run setup once from any directory. It saves the global Agenta MCP entry and
