@@ -1,0 +1,58 @@
+# Keep each CLI's configured model or set model to an exact ID for your account.
+[workers.codex-dev]
+agent = "codex"
+effort = "high"
+description = "Implement and test service changes"
+
+[workers.codex-deep]
+agent = "codex"
+effort = "xhigh"
+description = "Investigate concurrency, consistency and migration risks"
+
+[workers.codex-fast]
+agent = "codex"
+effort = "medium"
+description = "Make focused changes and run regression checks"
+
+[workers.ui]
+agent = "agy"
+description = "Develop and inspect browser interactions"
+# model = "YOUR_GEMINI_MODEL_ID"
+
+[workers.claude-review]
+agent = "claude"
+effort = "high"
+description = "Assess design choices and review a diff independently"
+
+[roles.backend]
+description = "Service APIs, data access and migrations"
+workers = ["codex-dev", "codex-deep", "codex-fast"]
+instructions = "roles/backend.md"
+
+[roles.frontend]
+description = "UI implementation and browser verification"
+workers = ["ui", "codex-dev"]
+instructions = "roles/frontend.md"
+
+[roles.reviewer]
+description = "Read-only correctness review"
+workers = ["claude-review", "codex-deep"]
+mode = "read"
+instructions = "roles/reviewer.md"
+
+[roles.architect]
+description = "Design interfaces and split work across components"
+workers = ["claude-review", "codex-deep"]
+mode = "read"
+instructions = "roles/architect.md"
+
+[roles.tester]
+description = "Reproduce failures and check regressions"
+workers = ["codex-dev", "codex-fast"]
+instructions = "roles/tester.md"
+
+[roles.researcher]
+description = "Investigate existing behavior and compare approaches"
+workers = ["ui", "codex-dev"]
+mode = "read"
+instructions = "roles/researcher.md"

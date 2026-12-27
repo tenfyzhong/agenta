@@ -47,7 +47,7 @@ func (tx *transaction) requirePlanRead(j *task) error {
 	if j.PlanRef == "" || tx.hasReadPlan(tx.me, j.PlanRef) {
 		return nil
 	}
-	return planError("plan_read_required", "Read the entire assigned plan before reporting results.",
+	return callError("plan_read_required", "Read the entire assigned plan before reporting results.",
 		"Call read with view full and ref set to the assignment's plan_ref. Follow each cursor from the first page.",
 		"Retry the report while the assignment is active. If the task is blocked, ask the parent to retry it.")
 }

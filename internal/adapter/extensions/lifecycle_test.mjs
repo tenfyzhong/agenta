@@ -34,6 +34,17 @@ test('the native command exposes structured plan errors from calls', async (t) =
     }
 });
 
+test('the native command preserves actionable worker selection errors', async (t) => {
+    const call = await commandFixture(t);
+    const problem = { error: 'worker_selection', message: 'Unsupported effort', instructions: ['Check workers.list'] };
+    await assert.rejects(call(['call', 'delegate'], JSON.stringify(problem) + '\n'), {
+        message: JSON.stringify(problem),
+    });
+    await assert.rejects(call(['call', 'delegate'], JSON.stringify({ ...problem, extra: 'private' })), {
+        message: 'Agenta command failed (1)',
+    });
+});
+
 test('the native command keeps hook failures and unexpected diagnostics generic', async (t) => {
     const call = await commandFixture(t);
     const problem = { error: 'plan_required', message: 'Plan required.', instructions: ['Provide a plan.'] };
@@ -51,22 +62,29 @@ test('the native command keeps hook failures and unexpected diagnostics generic'
     await assert.rejects(call(['hook', 'event'], JSON.stringify(problem)), { message: 'Agenta command failed (1)' });
 });
 
-function fixture(provider, managed = true) {
+function fixture(provider, managed = true, options = {}) {
     const events = new Map();
     const reported = [];
     const sent = [];
     const names = [];
     const toolCalls = [];
+    const notices = [];
     const ctx = {
         sessionManager: { getSessionId: () => 'native-session' },
         isIdle: () => true,
         hasPendingMessages: () => false,
-        ui: { getEditorText: () => ctx.draft ?? '' },
+        ui: {
+            getEditorText: () => ctx.draft ?? '',
+            notify: (...args) => notices.push(args),
+        },
     };
     const api = {
         on(name, handler) { events.set(name, handler); },
         registerTool(tool) { api.tool = tool; },
-        sendUserMessage(prompt) { sent.push(prompt); },
+        async sendUserMessage(prompt) {
+            sent.push(prompt);
+            return events.get('input')?.({ text: prompt, source: 'extension' }, ctx);
+        },
         setSessionName(title) { names.push(title); },
     };
     const run = async (args, params) => {
@@ -74,9 +92,65 @@ function fixture(provider, managed = true) {
         if (args[0] === 'call') toolCalls.push([args[1], params]);
         return { prompt: 'Validate access checks\nAgenta delivery next2. Read the task.' };
     };
-    const worker = attach(api, provider, run, { polling: false, managed });
-    return { api, ctx, reported, sent, names, toolCalls, worker, tool: api.tool, emit: (name, event) => events.get(name)?.(event, ctx) };
+    const worker = attach(api, provider, run, { polling: false, managed, ...options });
+    return { api, ctx, reported, sent, names, notices, toolCalls, worker, tool: api.tool, emit: (name, event) => events.get(name)?.(event, ctx) };
 }
+
+test('Pi blocks a marked initial delivery when its active model or level changed', async () => {
+    const host = fixture('pi', true, { expectedModel: 'openai/intended', expectedEffort: 'high' });
+    host.ctx.model = { provider: 'openai', id: 'fallback' };
+    host.ctx.thinkingLevel = 'off';
+    await host.emit('session_start', {});
+    assert.equal(await host.emit('input', { text: 'Human prompt', source: 'interactive' }), undefined);
+    assert.deepEqual(host.toolCalls, []);
+
+    const result = await host.emit('input', {
+        text: 'Review Selection\nAgenta delivery first1. Receive your task.',
+        source: 'interactive',
+    });
+    assert.deepEqual(result, { action: 'handled' });
+    assert.equal(host.toolCalls.length, 1);
+    const [[method, payload]] = host.toolCalls;
+    assert.equal(method, 'block');
+    assert.equal(payload.delivery, 'first1');
+    assert.match(payload.text, /openai\/intended.*openai\/fallback/);
+    assert.match(payload.text, /high.*off/);
+    assert.deepEqual(host.notices, [[payload.text, 'warning']]);
+    assert.deepEqual(host.reported, []);
+
+    host.ctx.model = { provider: 'openai', id: 'intended' };
+    host.ctx.thinkingLevel = 'high';
+    await host.worker.poll();
+    assert.deepEqual(host.toolCalls.map(([method]) => method), ['block', 'next']);
+    assert.equal(host.sent.length, 1);
+});
+
+test('Pi checks agent-submitted follow-ups with the current session selection', async () => {
+    const host = fixture('pi', true, { expectedModel: 'intended', expectedEffort: 'high' });
+    host.ctx.model = { provider: 'openai', id: 'intended' };
+    host.api.getThinkingLevel = () => 'high';
+    const text = 'Agenta delivery first1. Receive your task.';
+    await host.emit('session_start', {});
+    assert.equal(await host.emit('input', { text }), undefined);
+    await host.emit('message_start', { message: { role: 'user', content: text } });
+    await host.emit('agent_settled', {});
+    host.api.getThinkingLevel = () => 'off';
+    await host.worker.poll();
+    assert.equal(host.sent.length, 1);
+    assert.deepEqual(host.toolCalls.map(([method, { delivery }]) => [method, delivery]), [
+        ['next', undefined],
+        ['block', 'next2'],
+    ]);
+    assert.match(host.toolCalls[1][1].text, /high.*off/);
+});
+
+test('Pi leaves unconfigured and unmanaged inputs on the normal path', async () => {
+    for (const host of [fixture('pi'), fixture('pi', false, { expectedModel: 'intended' })]) {
+        await host.emit('session_start', {});
+        assert.equal(await host.emit('input', { text: 'Agenta delivery first1. Receive your task.' }), undefined);
+        assert.deepEqual(host.toolCalls, []);
+    }
+});
 
 test('delivery markers can follow one valid English title line', () => {
     const marker = 'Agenta delivery task1. Read the task.';
@@ -101,23 +175,28 @@ test('the native tool accepts omitted params and rejects internal methods', asyn
 });
 
 for (const provider of ['pi', 'omp']) {
-    test(provider + ' advertises the plan requirement and where to discover it', () => {
+    test(provider + ' advertises roles, workers and the plan requirement', () => {
         const host = fixture(provider);
+        assert.match(host.tool.description, /roles\.list/);
+        assert.match(host.tool.description, /workers\.list/);
+        assert.match(host.tool.description, /delegate role\/worker\/agent/);
         assert.match(host.tool.description, /Write tasks.*approved plan/);
         assert.match(host.tool.description, /help \{topic:"plan"\}/);
         assert.match(host.tool.description, /title or tasks\[\]\.title to a short English summary/);
         assert.ok(host.tool.description.length <= 220);
     });
 
-    test(provider + ' routes dotted plan methods and rejects malformed names', async () => {
+    test(provider + ' routes dotted methods and rejects malformed names', async () => {
         const host = fixture(provider);
         const params = { plan: '# Export CSV' };
         await host.tool.execute('request', { method: 'plan.create', params });
-        assert.deepEqual(host.toolCalls, [['plan.create', params]]);
+        await host.tool.execute('request', { method: 'roles.list' });
+        await host.tool.execute('request', { method: 'workers.list' });
+        const calls = [['plan.create', params], ['roles.list', {}], ['workers.list', {}]];
         for (const method of ['.plan', 'plan.', 'plan..create', 'plan/create', '--plan', 'p'.repeat(33), 'plan.create\n']) {
             await assert.rejects(host.tool.execute('request', { method }), /Invalid Agenta method/);
         }
-        assert.equal(host.toolCalls.length, 1);
+        assert.deepEqual(host.toolCalls, calls);
     });
 
     test(provider + ' reports one marked delivery and visible text only', async () => {

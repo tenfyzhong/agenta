@@ -146,12 +146,18 @@ func runInShell(provider *providerCommand, t ticketData, binary, home, port stri
 	for _, entry := range cmd.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "SHELL", "AGENTA_TOKEN", "AGENTA_MCP_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE":
+		case "SHELL", "AGENTA_TOKEN", "AGENTA_MCP_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE",
+			"AGENTA_EXPECTED_MODEL", "AGENTA_EXPECTED_EFFORT":
 			continue
 		}
 		cmd.Env = append(cmd.Env, entry)
 	}
 	cmd.Env = append(cmd.Env, "SHELL="+shell)
+	if name == "pi" {
+		// Pi can resolve a model pattern or adjust the requested thinking
+		// level. Its extension checks both before submitting an assignment.
+		cmd.Env = append(cmd.Env, "AGENTA_EXPECTED_MODEL="+t.Model, "AGENTA_EXPECTED_EFFORT="+t.Effort)
+	}
 	if len(t.Token) == 0 || len(t.Token) > 256 || strings.ContainsAny(t.Token, "\r\n\x00") {
 		return errors.New("invalid worker token")
 	}

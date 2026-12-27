@@ -10,6 +10,8 @@ import (
 )
 
 type message struct {
+	Role             string              `json:"role,omitempty"`
+	RoleInstructions string              `json:"role_instructions,omitempty"`
 	AppliedCommit    string              `json:"applied_commit,omitempty"`
 	IntegrationBatch string              `json:"integration_batch,omitempty"`
 	Conflict         *workspace.Conflict `json:"conflict,omitempty"`
@@ -211,6 +213,7 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 			m.Context = j.Snapshot
 			m.Title = j.Title
 			m.Mode = j.Mode
+			m.Role, m.RoleInstructions = tx.me.Role, tx.me.RoleInstructions
 			m.PlanRef = j.PlanRef
 			if version := tx.PlanVersions[j.PlanRef]; version != nil {
 				m.PlanVersion = version.Version
@@ -413,7 +416,9 @@ func (t *task) addIntegrationInfo(out object) {
 }
 
 func memberInfo(a *member) object {
-	return object{"id": a.ID, "parent": a.Parent, "provider": a.Provider, "role": a.Role, "title": a.Title, "directory": a.Dir, "queue": a.Queue, "online": a.Online, "held": a.Held, "active": a.Active}
+	info := object{"id": a.ID, "parent": a.Parent, "title": a.Title, "directory": a.Dir, "queue": a.Queue, "online": a.Online, "held": a.Held, "active": a.Active}
+	a.describeWorker(info)
+	return info
 }
 
 func (tx *transaction) pending(a *member) (message, error) {

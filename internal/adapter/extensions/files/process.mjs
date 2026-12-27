@@ -23,11 +23,12 @@ export async function setDeliveryTitle(title, setName) {
 }
 
 const maxErrorBytes = 4096;
-const planErrors = new Set([
+const callErrors = new Set([
     'plan_required', 'plan_review_required', 'plan_superseded', 'plan_conflict', 'plan_read_required',
+    'worker_selection',
 ]);
 
-function structuredPlanError(output) {
+function structuredCallError(output) {
     let problem;
     try {
         problem = JSON.parse(output);
@@ -36,7 +37,7 @@ function structuredPlanError(output) {
     }
     if (!problem || typeof problem !== 'object' || Object.keys(problem).length !== 3) return;
     const { error, message, instructions } = problem;
-    if (!planErrors.has(error) || typeof message !== 'string' || !message.trim() ||
+    if (!callErrors.has(error) || typeof message !== 'string' || !message.trim() ||
         !Array.isArray(instructions) || !instructions.length ||
         !instructions.every((instruction) => typeof instruction === 'string' && instruction.trim())) return;
     return JSON.stringify({ error, message, instructions });
@@ -72,7 +73,7 @@ export function run(args, input, signal) {
         child.once('close', (code) => {
             if (code !== 0) {
                 const detail = code === 1 && capturesError && errorBytes <= maxErrorBytes
-                    ? structuredPlanError(Buffer.concat(errorBuffers).toString('utf8'))
+                    ? structuredCallError(Buffer.concat(errorBuffers).toString('utf8'))
                     : undefined;
                 reject(new Error(detail ?? `Agenta command failed (${code ?? 'interrupted'})`));
                 return;

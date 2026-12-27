@@ -23,6 +23,8 @@ const paramsSchema = {
 export function attach(api, provider, invoke = run, {
     polling = !!process.env.AGENTA_TOKEN,
     managed = !!process.env.AGENTA_TOKEN,
+    expectedModel = process.env.AGENTA_EXPECTED_MODEL,
+    expectedEffort = process.env.AGENTA_EXPECTED_EFFORT,
 } = {}) {
     let context;
     let session;
@@ -30,6 +32,7 @@ export function attach(api, provider, invoke = run, {
     let last;
     let offered;
     let submitted;
+    let blockedInput = false;
     let waiting = false;
     let stopped = false;
     let timer;
@@ -37,7 +40,7 @@ export function attach(api, provider, invoke = run, {
     const report = lifecycleReport(invoke, notify);
 
     function ready() {
-        return !stopped && last && !active && !submitted
+        return !stopped && (last || blockedInput) && !active && !submitted
             && context?.isIdle?.() === true
             && context.hasPendingMessages?.() === false
             && context.ui?.getEditorText?.() === '';
@@ -76,6 +79,39 @@ export function attach(api, provider, invoke = run, {
             timer.unref?.();
         }
     });
+    if (provider === 'pi' && managed && (expectedModel || expectedEffort)) {
+        // Pi can resolve a model pattern or clamp its thinking level at startup.
+        // Check the effective selection for each managed delivery before a turn.
+        api.on('input', async ({ text }, current) => {
+            const delivery = deliveryID(text);
+            if (stopped || !delivery) return;
+            const differences = [];
+            if (expectedModel) {
+                const model = current.model;
+                const qualified = model?.provider && model.id ? `${model.provider}/${model.id}` : model?.id;
+                if (expectedModel !== model?.id && expectedModel !== qualified) {
+                    differences.push(`expected model "${expectedModel}", active model "${qualified ?? 'unavailable'}"`);
+                }
+            }
+            if (expectedEffort) {
+                const level = current.thinkingLevel ?? api.getThinkingLevel?.();
+                if (expectedEffort !== level) {
+                    differences.push(`expected thinking level "${expectedEffort}", active level "${level ?? 'unavailable'}"`);
+                }
+            }
+            if (differences.length === 0) return;
+            const reason = `Pi worker selection mismatch (${differences.join('. ')}).`;
+            try {
+                await invoke(['call', 'block'], { delivery, text: reason });
+            } catch (error) {
+                notify(error);
+            }
+            if (delivery === submitted) submitted = undefined;
+            blockedInput = true;
+            notify(new Error(reason));
+            return { action: 'handled' };
+        });
+    }
     api.on('message_start', async ({ message }) => {
         if (stopped || !session || message?.role !== 'user') return;
         const text = visibleText(message.content);
@@ -122,7 +158,7 @@ export function attach(api, provider, invoke = run, {
     api.registerTool({
         name: 'agenta',
         label: 'Agenta',
-        description: 'Use receive to read assigned work or help to discover methods. For delegate, set title or tasks[].title to a short English summary. Write tasks need an approved plan. See help {topic:"plan"}.',
+        description: 'Use receive for assigned work. Discover roles.list and workers.list. For delegate role/worker/agent, set title or tasks[].title to a short English summary. Write tasks need an approved plan. See help {topic:"plan"}.',
         parameters: paramsSchema,
         async execute(_id, { method, params = {} }, signal) {
             if (typeof method !== 'string' || method.length > 32 || !/^[a-z][a-z-]*(?:\.[a-z][a-z-]*)*$/.test(method)) {

@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func expectPlanProblem(t *testing.T, c client, method string, params obj, code string) {
+func expectCallProblem(t *testing.T, c client, method string, params obj, code string) {
 	t.Helper()
 	_, err := c.run(method, params)
 	var problem struct {
@@ -24,7 +24,7 @@ func expectPlanProblem(t *testing.T, c client, method string, params obj, code s
 func TestPlanDraftReviewAndAtomicWriteGate(t *testing.T) {
 	root, host, db := setup(t)
 	req := obj{"agent": "codex", "mode": "write", "count": 2, "tasks": []obj{{"key": "a", "task": "API"}, {"key": "b", "task": "UI"}}}
-	expectPlanProblem(t, root, "delegate", req, "plan_required")
+	expectCallProblem(t, root, "delegate", req, "plan_required")
 	root.tick()
 	if _, err := os.Stat(filepath.Join(filepath.Dir(db), "plans")); !os.IsNotExist(err) {
 		t.Fatalf("missing plan created files: %v", err)
@@ -38,7 +38,7 @@ func TestPlanDraftReviewAndAtomicWriteGate(t *testing.T) {
 		t.Fatalf("expected one compact draft: %v", draft)
 	}
 	req["plan_ref"] = ref
-	expectPlanProblem(t, root, "delegate", req, "plan_review_required")
+	expectCallProblem(t, root, "delegate", req, "plan_review_required")
 	root.tick()
 	team := root.call("read", obj{"ref": "team"})
 	if len(host.launches) != 0 || team["tasks"] != nil || len(team["members"].([]any)) != 1 {
@@ -65,7 +65,7 @@ func TestPlanDraftReviewAndAtomicWriteGate(t *testing.T) {
 		t.Fatal(batch)
 	}
 	more := obj{"queue": batch["queue"], "task": "verify"}
-	expectPlanProblem(t, root, "delegate", more, "plan_required")
+	expectCallProblem(t, root, "delegate", more, "plan_required")
 	more["plan_ref"] = ref
 	if got := root.call("delegate", more); got["plan_ref"] != ref {
 		t.Fatal(got)

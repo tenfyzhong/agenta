@@ -7,25 +7,8 @@ import (
 	"slices"
 )
 
-type planProblem struct {
-	Code         string   `json:"error"`
-	Message      string   `json:"message"`
-	Instructions []string `json:"instructions"`
-}
-
-// The socket transports errors as text. Keep the tool error machine-readable
-// across MCP, the CLI and the native extensions without a second schema.
-func (p *planProblem) Error() string {
-	data, _ := json.Marshal(p)
-	return string(data)
-}
-
-func planError(code, message string, instructions ...string) error {
-	return &planProblem{Code: code, Message: message, Instructions: instructions}
-}
-
 func missingPlan() error {
-	return planError("plan_required", "Write tasks require a shared implementation plan.",
+	return callError("plan_required", "Write tasks require a shared implementation plan.",
 		"Summarize the agreed solution, design decisions, constraints and acceptance criteria as Markdown. See help with topic plan.",
 		"Ask the user to review a draft from plan.create. The team root can record consent with plan.approve.",
 		"Retry delegate with the approved plan_ref, or include the already agreed plan as the root.")
@@ -36,10 +19,10 @@ func requireApproved(v *planVersion) error {
 		return nil
 	}
 	if v.State == "superseded" {
-		return planError("plan_superseded", "This plan version is no longer current.",
+		return callError("plan_superseded", "This plan version is no longer current.",
 			"Use plan.history with plan_ref to select the current approved version.")
 	}
-	return planError("plan_review_required", "The plan is a draft.",
+	return callError("plan_review_required", "The plan is a draft.",
 		"Show this version to the user. Only after explicit user agreement may the team root call plan.approve with this plan_ref.",
 		"Retry with the approved plan_ref.")
 }
@@ -50,7 +33,7 @@ func requireApproved(v *planVersion) error {
 func (tx *transaction) checkTaskPlan(j *task) error {
 	if j.PlanRef == "" {
 		if j.Mode == "write" {
-			return planError("plan_required", "The saved write task has no plan.",
+			return callError("plan_required", "The saved write task has no plan.",
 				"Use plan.apply with an approved plan_ref and retry the blocked task.")
 		}
 		return nil
@@ -72,7 +55,7 @@ func (tx *transaction) preparePlan(mode string, body, ref *string) (string, erro
 	}
 	if body != nil {
 		if mode == "write" && tx.me.Parent != "" {
-			return "", planError("plan_review_required", "Only the team root can submit an agreed write plan.",
+			return "", callError("plan_review_required", "Only the team root can submit an agreed write plan.",
 				"Inherit the current task's plan or supply an approved plan_ref.")
 		}
 		v, err := tx.stagePlan(*body, nil)
@@ -173,7 +156,7 @@ func (tx *transaction) managePlan(method string, raw json.RawMessage) (any, erro
 	v := tx.PlanVersions[p.Ref]
 	for _, next := range tx.PlanVersions {
 		if next.ID == v.ID && next.Version > v.Version {
-			return nil, planError("plan_conflict", "The plan has a newer revision.",
+			return nil, callError("plan_conflict", "The plan has a newer revision.",
 				"Use plan.history, read the latest version and review it before retrying.")
 		}
 	}

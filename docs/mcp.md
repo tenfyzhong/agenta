@@ -125,6 +125,13 @@ label.
 
 ## Call the tool
 
+To discover [roles and named workers](workers.md), call `roles.list` and
+`workers.list` on the same `agenta` tool with the workspace selected. Each
+method accepts an optional `params.after` cursor. Use `params.role` or
+`params.worker` in place of `params.agent` to select a template. A new
+queue can override its model and reasoning effort with `params.model`
+and `params.effort`.
+
 Ask the agent to use Agenta to delegate a task to a configured CLI agent. A
 `delegate` call defaults to read-only. For implementation, first call
 `{"method":"help","params":{"topic":"plan"}}` on the same tool.

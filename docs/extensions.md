@@ -1,5 +1,8 @@
 # Native Pi, OMP, and OpenCode workers
 
+See [Roles and workers](workers.md#cli-options) for the model and thinking
+options supported by each interactive CLI.
+
 Agenta starts the provider's interactive CLI in Rex and keeps native input,
 questions, and approvals available. A bundled extension forwards the visible
 reply after a marked Agenta delivery settles. Progress in the terminal remains

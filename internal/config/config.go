@@ -28,7 +28,7 @@ func Load() (Settings, error) {
 	if err != nil {
 		return Settings{}, fmt.Errorf("locate the Agenta config directory: %w", err)
 	}
-	path := filepath.Join(dir, "config.toml")
+	path := filepath.Join(dir, catalogFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Settings{}, nil
@@ -64,8 +64,16 @@ func MCPPort() (int, error) {
 }
 
 func decode(data []byte) (Settings, error) {
+	fields, err := parseFields(data)
+	if err != nil {
+		return Settings{}, err
+	}
+	return decodeSettings(fields)
+}
+
+func parseFields(data []byte) (map[string]any, error) {
 	if !utf8.Valid(data) {
-		return Settings{}, errors.New("expected UTF-8")
+		return nil, errors.New("expected UTF-8")
 	}
 	// Preserve case-sensitive TOML keys and distinguish absent values from
 	// explicit zeroes, which are invalid for both settings.
@@ -74,10 +82,14 @@ func decode(data []byte) (Settings, error) {
 		var syntax *toml.DecodeError
 		if errors.As(err, &syntax) {
 			line, column := syntax.Position()
-			return Settings{}, fmt.Errorf("line %d, column %d: %w", line, column, err)
+			return nil, fmt.Errorf("line %d, column %d: %w", line, column, err)
 		}
-		return Settings{}, err
+		return nil, err
 	}
+	return fields, nil
+}
+
+func decodeSettings(fields map[string]any) (Settings, error) {
 	var settings Settings
 	for key, value := range fields {
 		switch key {
@@ -93,6 +105,10 @@ func decode(data []byte) (Settings, error) {
 				return Settings{}, errors.New("mcp_port must be an integer from 1 to 65535")
 			}
 			settings.MCPPort = int(port)
+		case "workers", "roles":
+			if _, ok := value.(map[string]any); !ok {
+				return Settings{}, fmt.Errorf("%s must be a table", key)
+			}
 		default:
 			return Settings{}, fmt.Errorf("unknown field %q", key)
 		}

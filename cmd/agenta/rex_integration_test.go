@@ -26,6 +26,10 @@ const (
 	rexIntegrationPlan       = "# Integration plan\n\nRead the fixture without changing it.\n"
 	rexIntegrationResult     = "The fake Codex received the assignment, read the plan, and completed the task."
 	rexIntegrationMarker     = ".agenta-rex-integration-workspace"
+	rexIntegrationRole       = "backend"
+	rexIntegrationRoleText   = "Report the storage and API checks in the result."
+	rexIntegrationModel      = "test-model"
+	rexIntegrationOverride   = "test-model-override"
 	rexIsolatedClient        = "rex-isolated-test-client"
 )
 
@@ -33,6 +37,8 @@ type rexIntegrationMessage struct {
 	Events []struct {
 		Type, Text, Task, Ref string
 		PlanRef               string `json:"plan_ref"`
+		Role                  string `json:"role"`
+		RoleInstructions      string `json:"role_instructions"`
 	}
 }
 
@@ -84,9 +90,12 @@ func runRexIntegrationCodex(workspace string) error {
 	if err != nil || current != workspace {
 		return fmt.Errorf("fake Codex was launched outside the fixture workspace")
 	}
-	if len(os.Args) < 4 || os.Args[1] != "--sandbox" || os.Args[2] != "read-only" {
+	args := os.Args[1:]
+	sandbox := slices.Index(args, "--sandbox")
+	if sandbox < 0 || sandbox+1 >= len(args) || args[sandbox+1] != "read-only" {
 		return fmt.Errorf("fake Codex requires read-only sandbox arguments")
 	}
+	hasRole := os.Getenv("FIXTURE_ROLE") == rexIntegrationRole
 	prompt := os.Args[len(os.Args)-1]
 	if !strings.HasPrefix(prompt, "Review Fixture Plan\nAgenta delivery ") {
 		return fmt.Errorf("fake Codex did not receive an Agenta delivery prompt")
@@ -114,10 +123,18 @@ func runRexIntegrationCodex(workspace string) error {
 	if err != nil {
 		return fmt.Errorf("prepare expected provider arguments: %w", err)
 	}
-	if !slices.Equal(os.Args[1:], expected[1:]) {
+	if hasRole {
+		for _, arg := range args {
+			if strings.Contains(arg, rexIntegrationRoleText) {
+				return fmt.Errorf("role instructions exposed in provider arguments")
+			}
+		}
+		expected = slices.Insert(expected, 1, "--model", rexIntegrationOverride, "-c", `model_reasoning_effort="high"`)
+	}
+	if !slices.Equal(args, expected[1:]) {
 		return fmt.Errorf("shell changed provider argument boundaries")
 	}
-	for _, arg := range os.Args[1:] {
+	for _, arg := range args {
 		if strings.Contains(arg, os.Getenv("AGENTA_TOKEN")) {
 			return fmt.Errorf("worker token exposed in provider arguments")
 		}
@@ -174,6 +191,10 @@ func runRexIntegrationCodex(workspace string) error {
 	if len(assignment.Events) != 1 || assignment.Events[0].Type != "task.assign" || assignment.Events[0].Text != rexIntegrationAssignment {
 		return fmt.Errorf("fake Codex received an unexpected worker assignment")
 	}
+	event := assignment.Events[0]
+	if hasRole && (event.Role != rexIntegrationRole || strings.TrimSpace(event.RoleInstructions) != rexIntegrationRoleText) {
+		return fmt.Errorf("worker assignment did not contain the configured role and instructions")
+	}
 	ref := assignment.Events[0].PlanRef
 	if ref == "" {
 		return fmt.Errorf("worker assignment is missing the shared plan reference")
@@ -204,16 +225,25 @@ func readRexIntegrationPlan(ctx context.Context, bin, ref string) error {
 }
 
 func TestRexDelegationEndToEnd(t *testing.T) {
-	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash")
+	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", false)
 }
 
 func TestRexFishFunctionDelegationEndToEnd(t *testing.T) {
+	testRexFishFunctionDelegationEndToEnd(t, false)
+}
+
+func TestRexFishFunctionRoleDelegationEndToEnd(t *testing.T) {
+	testRexFishFunctionDelegationEndToEnd(t, true)
+}
+
+func testRexFishFunctionDelegationEndToEnd(t *testing.T, hasRole bool) {
+	t.Helper()
 	rexBin := installedRexForIntegration(t)
 	fish, err := exec.LookPath("fish")
 	if err != nil || !filepath.IsAbs(fish) {
 		t.Skipf("the isolated Fish fixture requires fish: %v", err)
 	}
-	testRexDelegationEndToEnd(t, rexBin, fish)
+	testRexDelegationEndToEnd(t, rexBin, fish, hasRole)
 }
 
 func installedRexForIntegration(t *testing.T) string {
@@ -229,10 +259,14 @@ func installedRexForIntegration(t *testing.T) string {
 }
 
 func TestRexFixtureDelegationEndToEnd(t *testing.T) {
-	testRexDelegationEndToEnd(t, "", "/bin/bash")
+	testRexDelegationEndToEnd(t, "", "/bin/bash", false)
 }
 
-func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string) {
+func TestRexFixtureRoleDelegationEndToEnd(t *testing.T) {
+	testRexDelegationEndToEnd(t, "", "/bin/bash", true)
+}
+
+func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	t.Cleanup(cancel)
@@ -300,6 +334,10 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string) {
 		"FIXTURE_BIN=" + fakeBin,
 		"FIXTURE_SHELL=" + shell,
 	}
+	if hasRole {
+		writeRexFixtureRole(t, workspace)
+		env = append(env, "FIXTURE_ROLE="+rexIntegrationRole)
+	}
 	logpath := filepath.Join(root, "serve.log")
 	errorLogs := []string{logpath, filepath.Join(fakeBin, "codex-error.log"), filepath.Join(fakeBin, "rex-error.log")}
 	if !simulated {
@@ -342,6 +380,17 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string) {
 	delegate := map[string]string{
 		"agent": "codex", "title": "Review Fixture Plan", "session_title": "Fixture Parent", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
 	}
+	if hasRole {
+		// The named CLI session registers the Rex anchor, and MCP setup
+		// uses the same session name for desktop calls without a thread ID.
+		call("read", `{"ref":"self"}`)
+		call = rexFixtureMCPCall(t, ctx, binary, workspace, env)
+		checkRexFixtureRole(t, call)
+		delete(delegate, "agent")
+		delete(delegate, "mode")
+		delegate["role"] = rexIntegrationRole
+		delegate["model"] = rexIntegrationOverride
+	}
 	params, err := json.Marshal(delegate)
 	if err != nil {
 		t.Fatal(err)
@@ -377,6 +426,89 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string) {
 	result := results.Events[0]
 	if result.Type != "task.result" || result.Text != rexIntegrationResult || result.Task != assignment.Task || result.Ref == "" {
 		t.Fatalf("unexpected result %+v%s", result, rexIntegrationLogs(errorLogs...))
+	}
+}
+
+func writeRexFixtureRole(t *testing.T, workspace string) {
+	t.Helper()
+	dir := filepath.Join(workspace, ".agenta")
+	if err := os.MkdirAll(filepath.Join(dir, "roles"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	catalog := fmt.Sprintf(`[workers.dev]
+agent = "codex"
+model = %q
+effort = "high"
+
+[roles.%s]
+workers = ["dev"]
+mode = "read"
+instructions = "roles/backend.md"
+`, rexIntegrationModel, rexIntegrationRole)
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(catalog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "roles", "backend.md"), []byte(rexIntegrationRoleText+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rexFixtureMCPCall(t *testing.T, ctx context.Context, binary, workspace string, env []string) func(string, string) []byte {
+	t.Helper()
+	setup := exec.CommandContext(ctx, binary, "mcp", "setup", "claude")
+	setup.Dir, setup.Env = workspace, env
+	cfg := testMCPSetup(t, setup, t.TempDir())
+	session := testMCPConnect(t, ctx, cfg)
+	return func(method, params string) []byte {
+		t.Helper()
+		result, err := session.CallTool(ctx, &protocol.CallToolParams{
+			Name: "agenta",
+			Arguments: map[string]any{
+				"workspace": workspace,
+				"method":    method,
+				"params":    json.RawMessage(params),
+			},
+		})
+		if err != nil {
+			t.Fatalf("MCP call %s: %v", method, err)
+		}
+		if len(result.Content) != 1 {
+			t.Fatalf("MCP call %s returned %d content entries", method, len(result.Content))
+		}
+		content, ok := result.Content[0].(*protocol.TextContent)
+		if !ok {
+			t.Fatalf("MCP call %s returned content type %T", method, result.Content[0])
+		}
+		if result.IsError {
+			t.Fatalf("MCP call %s: %s", method, content.Text)
+		}
+		return []byte(content.Text)
+	}
+}
+
+func checkRexFixtureRole(t *testing.T, call func(string, string) []byte) {
+	t.Helper()
+	var roles struct {
+		Roles []struct {
+			Name, Mode string
+			Workers    []string
+		}
+	}
+	if err := json.Unmarshal(call("roles.list", "{}"), &roles); err != nil {
+		t.Fatal(err)
+	}
+	if len(roles.Roles) != 1 || roles.Roles[0].Name != rexIntegrationRole || roles.Roles[0].Mode != "read" || !slices.Equal(roles.Roles[0].Workers, []string{"dev"}) {
+		t.Fatalf("unexpected discovered roles: %+v", roles)
+	}
+	var workers struct {
+		Workers []struct{ Name, Agent, Model, Effort string }
+	}
+	if err := json.Unmarshal(call("workers.list", "{}"), &workers); err != nil {
+		t.Fatal(err)
+	}
+	if len(workers.Workers) != 1 || workers.Workers[0].Name != "dev" || workers.Workers[0].Agent != "codex" ||
+		workers.Workers[0].Model != rexIntegrationModel || workers.Workers[0].Effort != "high" {
+		t.Fatalf("unexpected discovered workers: %+v", workers)
 	}
 }
 
