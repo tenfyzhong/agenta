@@ -1,0 +1,190 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	rexDashboardWindowLabel   = "Agenta Dashboard"
+	rexDashboardBlockPrefix   = "Agenta Dashboard: "
+	rexFixtureDashboardMarker = "dashboard-opened"
+	rexFixtureDashboardGate   = "dashboard-worker-release"
+	rexFixtureRunWorker       = "run"
+	rexFixtureFinishWorker    = "finish"
+)
+
+type dashboardRexView struct {
+	ActiveWindow string `json:"active_window_id"`
+	Windows      []struct {
+		ID           string `json:"window_id"`
+		Label        string
+		FocusedBlock string `json:"focused_block_id"`
+		Layers       []struct {
+			Blocks []struct {
+				ID    string `json:"block_id"`
+				Label string
+			}
+		}
+	}
+}
+
+func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin, workspace string, env []string, team, member, gate string) {
+	t.Helper()
+	status := dashboardFixtureStatus(t, ctx, agentaBin, workspace, env, team)
+	session := status.Team.Session
+	if session == "" {
+		// The provider can receive before the scheduler stores its Rex IDs.
+		waitRexDashboard(t, ctx, "dashboard team session", func(ctx context.Context) (bool, error) {
+			status = dashboardFixtureStatus(t, ctx, agentaBin, workspace, env, team)
+			session = status.Team.Session
+			return session != "", nil
+		})
+	}
+	var boardWindow, boardBlock string
+	viewParams := map[string]string{"session_id": session}
+	waitRexDashboard(t, ctx, "automatic dashboard tab", func(ctx context.Context) (bool, error) {
+		var view dashboardRexView
+		if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {
+			return false, err
+		}
+		for _, window := range view.Windows {
+			for _, layer := range window.Layers {
+				for _, block := range layer.Blocks {
+					if block.Label != rexDashboardBlockPrefix+team {
+						continue
+					}
+					if boardBlock != "" {
+						t.Fatal("Rex created two dashboard blocks for one team")
+					}
+					boardWindow, boardBlock = window.ID, block.ID
+					if boardWindow == "" || boardBlock == "" || window.Label != rexDashboardWindowLabel || view.ActiveWindow == boardWindow {
+						t.Fatalf("dashboard tab has incorrect label or took focus: %+v", view)
+					}
+				}
+			}
+		}
+		return boardBlock != "", nil
+	})
+	// Give the isolated dashboard focus and drive the same terminal keys a user
+	// presses. Session view can verify server focus without a GUI client.
+	focus := map[string]string{"session_id": session, "block_id": boardBlock}
+	if err := rexIntegrationAPI(ctx, rexBin, env, "session.focus_block", focus, &struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, "assigned")
+	if err := os.WriteFile(gate, []byte(rexFixtureRunWorker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, "running")
+	status = dashboardFixtureStatus(t, ctx, agentaBin, workspace, env, team)
+	var workerBlock string
+	for _, worker := range status.Workers {
+		if worker.ID == member {
+			workerBlock = worker.Block
+		}
+	}
+	if status.Team.Running != 1 || workerBlock == "" {
+		t.Fatalf("expected a running task and worker pane: %+v", status)
+	}
+	if _, err := dashboardRexCommand(ctx, rexBin, env, "send-key", "--session", session, "--block", boardBlock, "enter"); err != nil {
+		t.Fatal(err)
+	}
+	waitRexDashboard(t, ctx, "dashboard jump to worker", func(ctx context.Context) (bool, error) {
+		var view dashboardRexView
+		if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {
+			return false, err
+		}
+		for _, window := range view.Windows {
+			if window.ID == view.ActiveWindow && window.ID != boardWindow && window.FocusedBlock == workerBlock {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	if _, err := dashboardRexCommand(ctx, rexBin, env, "send-key", "--session", session, "--block", boardBlock, "q"); err != nil {
+		t.Fatal(err)
+	}
+	waitRexDashboard(t, ctx, "dashboard quit closes its tab", func(ctx context.Context) (bool, error) {
+		var view dashboardRexView
+		if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {
+			return false, err
+		}
+		for _, window := range view.Windows {
+			if window.ID == boardWindow {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if err := os.WriteFile(gate, []byte(rexFixtureFinishWorker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitRexDashboardTaskRow(t *testing.T, ctx context.Context, rexBin string, env []string, session, block, state string) {
+	t.Helper()
+	waitRexDashboard(t, ctx, "rendered "+state+" task", func(ctx context.Context) (bool, error) {
+		screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", block, "--trim")
+		if err != nil {
+			return false, err
+		}
+		for _, line := range strings.Split(screen, "\n") {
+			if strings.Contains(line, "Review Fixture Plan") && strings.Contains(strings.ToLower(line), state) {
+				return true, nil
+			}
+		}
+		return false, fmt.Errorf("waiting for the task row to render, last screen:\n%s", screen)
+	})
+}
+
+func dashboardRexCommand(ctx context.Context, binary string, env []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, binary, append([]string{"--autostart=false"}, args...)...)
+	cmd.Env = env
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("Rex %s: %w: %s", args[0], err, output)
+	}
+	return string(output), nil
+}
+
+func waitRexDashboard(t *testing.T, ctx context.Context, description string, ready func(context.Context) (bool, error)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		ok, err := ready(ctx)
+		if ok && err == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s: %v (last error: %v)", description, ctx.Err(), err)
+		case <-ticker.C:
+		}
+	}
+}
+
+func waitRexDashboardWorkerState(ctx context.Context, path, state string) error {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if data, err := os.ReadFile(path); err == nil && string(data) == state {
+			return nil
+		} else if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("worker waiting for dashboard test state %q: %w", state, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}

@@ -123,6 +123,10 @@ Subsequent workers get panes or tabs within the same Rex session, even
 after a worker exits. An existing Rex session used by the parent keeps its
 label.
 
+The first worker launch also opens a read-only [dashboard](dashboard.md) in
+a separate tab by default. The dashboard uses the local service socket.
+No dashboard method is exposed to MCP clients.
+
 ## Call the tool
 
 To discover [roles and named workers](workers.md), call `roles.list` and

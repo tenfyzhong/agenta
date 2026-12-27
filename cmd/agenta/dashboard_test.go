@@ -1,0 +1,242 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tenfyzhong/agenta/internal/adapter/rex"
+	"github.com/tenfyzhong/agenta/internal/board"
+	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/transport"
+)
+
+func TestDashboardNoServiceDoesNotCreateState(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "absent")
+	t.Setenv("AGENTA_HOME", home)
+	t.Setenv("AGENTA_TOKEN", "")
+	for _, command := range []string{"dashboard", "status"} {
+		if err := run(t.Context(), []string{command, "--help"}, nil, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(t.Context(), []string{command}, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "service unavailable") {
+			t.Errorf("unexpected error for %s: %v", command, err)
+		}
+	}
+	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("viewer created data directory: %v", err)
+	}
+}
+
+func TestDashboardOwnerOnly(t *testing.T) {
+	for _, method := range []string{"dashboard.list", "dashboard.snapshot", "dashboard.watch"} {
+		if !ownerMethod(method) {
+			t.Errorf("%s exposed to MCP", method)
+		}
+		if _, err := dashboardRequest(t.Context(), nil, transport.Request{Method: method, Token: "worker"}); err == nil || !strings.Contains(err.Error(), "worker") {
+			t.Fatalf("%s: %v", method, err)
+		}
+	}
+	t.Setenv("AGENTA_TOKEN", "worker")
+	t.Setenv("AGENTA_HOME", t.TempDir())
+	for _, cmd := range []string{"status", "dashboard"} {
+		if err := run(t.Context(), []string{cmd, "--all"}, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "worker") {
+			t.Errorf("managed worker %s: %v", cmd, err)
+		}
+	}
+}
+
+func TestDashboardCLI(t *testing.T) {
+	t.Setenv("AGENTA_TOKEN", "")
+	t.Setenv("REX_BLOCK", "")
+	t.Setenv("AGENTA_WORKSPACE", "")
+	home, err := os.MkdirTemp("/tmp", "agenta-board-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(home)
+	t.Setenv("AGENTA_HOME", home)
+	local, err := resolveLocalPaths(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := bus.Open(filepath.Join(home, "bus.sqlite"), host{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- transport.Serve(ctx, local.socket, func(c context.Context, q transport.Request) (any, error) {
+			return dashboardRequest(c, b, q)
+		})
+	}()
+	defer func() {
+		cancel()
+		if e := <-stopped; e != nil {
+			t.Error(e)
+		}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(local.socket); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("socket did not appear")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	call := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(ctx, args, nil, &out); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		return out.String()
+	}
+	if got := strings.TrimSpace(call("status", "--all", "--json")); got != "[]" {
+		t.Fatalf("empty list = %s", got)
+	}
+	dir, _ := os.Getwd()
+	dir, _ = filepath.EvalSymlinks(dir)
+	add := func(thread string) {
+		t.Helper()
+		_, err := b.Handle(ctx, bus.Request{Method: "delegate", Directory: dir, Root: thread, SessionTitle: thread, Params: json.RawMessage(`{"title":"Explore status","agent":"codex","task":"Check status"}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("one")
+	var snap board.Snapshot
+	if err := json.Unmarshal([]byte(call("status", "--json")), &snap); err != nil || snap.Team.ID == "" || len(snap.Tasks) != 1 || snap.Tasks[0].Title != "Explore status" {
+		t.Fatalf("status = %+v %v", snap, err)
+	}
+	if got := call("status", "--team", snap.Team.ID); !strings.Contains(got, "Explore status") || !strings.Contains(got, "waiting") || !strings.Contains(got, "codex") {
+		t.Fatal(got)
+	}
+	add("two")
+	if got := call("status", "--all"); !strings.Contains(got, "one") || !strings.Contains(got, "two") {
+		t.Fatal(got)
+	}
+	for _, args := range [][]string{{"status"}, {"status", "--team", "bad"}, {"status", "--team", snap.Team.ID, "--all"}, {"dashboard", "--json"}, {"dashboard", "--team", "bad"}, {"status", "extra"}} {
+		if err := run(ctx, args, nil, &bytes.Buffer{}); err == nil {
+			t.Errorf("expected error for %v", args)
+		}
+	}
+	c := dashboardClient{socket: local.socket}
+	done := make(chan board.Snapshot, 1)
+	wait, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	go func() { s, _ := c.Watch(wait, snap.Team.ID, snap.Team.Version); done <- s }()
+	add("one")
+	if got := <-done; len(got.Tasks) != 2 || got.Team.Version <= snap.Team.Version {
+		t.Errorf("watch failed: %+v", got)
+	}
+	if teams, err := b.ListDashboard(ctx); err != nil || len(teams) != 2 {
+		t.Errorf("read created team: %+v %v", teams, err)
+	}
+}
+
+func TestDashboardSelection(t *testing.T) {
+	teams := []board.Summary{
+		{ID: "a", Session: "session:s", Directory: "/a", Origin: "block:parent"},
+		{ID: "b", Session: "session:s", Directory: "/b"},
+		{ID: "c", Session: "session:t", Directory: "/a"},
+	}
+	for _, tt := range []struct{ block, session, dir, want string }{
+		{"block:parent", "session:s", "/b", "a"},
+		{"block:other", "session:s", "/b", ""},
+		{"block:other", "session:t", "/b", "c"},
+		{"", "", "/a", ""},
+		{"", "", "/b", "b"},
+		{"", "", "/other", ""},
+	} {
+		if got := currentDashboard(teams, tt.block, tt.session, tt.dir); got != tt.want {
+			t.Errorf("%+v got %s", tt, got)
+		}
+	}
+}
+
+func TestDashboardNeverDelaysWorkerLaunch(t *testing.T) {
+	opened := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	h := host{home: t.TempDir(), launch: func(context.Context, rex.Launch) (string, string, error) { return "block:1", "session:1", nil },
+		dashboard: func(context.Context, string, string, string, string, string) error {
+			close(opened)
+			<-release
+			return nil
+		}}
+	done := make(chan error, 1)
+	go func() { _, _, err := h.Start(t.Context(), bus.Launch{}); done <- err }()
+	select {
+	case <-opened:
+	case <-time.After(time.Second):
+		t.Fatal("dashboard did not start")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker launch waited for dashboard")
+	}
+}
+
+func TestOpenDashboardOnceDoesNotFailWorker(t *testing.T) {
+	home := t.TempDir()
+	attempts := make(chan [5]string, 2)
+	h := host{home: home, binary: "/agenta", launch: func(ctx context.Context, l rex.Launch) (string, string, error) { return "block:w", "session:s", nil },
+		dashboard: func(ctx context.Context, session, team, dir, exe, data string) error {
+			attempts <- [5]string{session, team, dir, exe, data}
+			return errors.New("no dashboard")
+		}}
+	l := bus.Launch{Root: "/project", Team: "g"}
+	for i := 0; i < 2; i++ {
+		block, session, err := h.Start(t.Context(), l)
+		if err != nil || block != "block:w" {
+			t.Fatalf("worker failed: %s %v", block, err)
+		}
+		l.RexSession = session
+	}
+	select {
+	case got := <-attempts:
+		if got != [5]string{"session:s", "g", "/project", "/agenta", home} {
+			t.Fatalf("incorrect dashboard target: %v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing dashboard")
+	}
+	select {
+	case <-attempts:
+		t.Fatal("opened two dashboards")
+	case <-time.After(25 * time.Millisecond):
+	}
+}
+
+func TestStatusDoesNotReportAnAssignedWorkerAsIdle(t *testing.T) {
+	var out bytes.Buffer
+	if err := printSnapshot(&out, board.Snapshot{Team: board.Summary{Total: 1}, Workers: []board.Worker{{ID: "agent", Online: true, Active: "task"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.ToLower(out.String()), "waiting") {
+		t.Fatal(out.String())
+	}
+}
+
+func TestStatusEscapesTerminalControls(t *testing.T) {
+	var buf bytes.Buffer
+	printSnapshot(&buf, board.Snapshot{Team: board.Summary{Title: "\x1b[2Jbad\nname", Total: 1, Cancelled: 1}, Tasks: []board.Task{{Title: "a\rb", Reason: "\x1b[2J"}}})
+	if strings.ContainsAny(buf.String(), "\x1b\r") || !strings.Contains(buf.String(), "Cancelled") {
+		t.Fatal(buf.String())
+	}
+}

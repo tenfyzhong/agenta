@@ -219,7 +219,7 @@ func (t *team) inputs(j *task) ([]version, bool) {
 	var versions []version
 	for _, k := range j.Dependencies {
 		dep := t.task(k)
-		if dep == nil || dep.Hold || (dep.State != "done" && !(dep.State == "pending_integration" && j.ParentRun != "" && j.ParentRun == dep.ParentRun)) {
+		if !dependencyReady(j, dep) {
 			return nil, false
 		}
 		v := dep.Result
@@ -228,6 +228,11 @@ func (t *team) inputs(j *task) ([]version, bool) {
 	}
 	return versions, true
 }
+func dependencyReady(j, dep *task) bool {
+	return dep != nil && !dep.Hold && (dep.State == "done" ||
+		dep.State == "pending_integration" && j.ParentRun != "" && j.ParentRun == dep.ParentRun)
+}
+
 func commits(v []version) []string {
 	var ids []string
 	for _, in := range v {
@@ -244,11 +249,10 @@ func (b *Broker) update(ctx context.Context, key string, fn func(*transaction) e
 		return e
 	}
 	defer func() { _ = db.Rollback() }()
-	t, e := loadTeam(db, key)
-	if e != nil {
+	tx := &transaction{db: db, host: b.host, home: b.home}
+	if e := tx.loadTeam(key); e != nil {
 		return e
 	}
-	tx := &transaction{team: t, db: db, host: b.host, home: b.home}
 	if e = fn(tx); e != nil {
 		return e
 	}
@@ -467,8 +471,10 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return tx.failTask(tx.task(l.Task), a, "blocked", startErr.Error())
 				}
 				tx.RexSession = session
+				// Rex retains the pane even if the process exited before Start
+				// returned. Keep it available for inspection, but never as an anchor.
+				a.Block = block
 				if a.Online {
-					a.Block = block
 					tx.Anchor = block
 				}
 				return nil

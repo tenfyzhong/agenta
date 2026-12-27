@@ -1,0 +1,416 @@
+package dashboard
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/tenfyzhong/agenta/internal/board"
+)
+
+var (
+	primary = lipgloss.NewStyle().Bold(true)
+	accent  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "24", Dark: "117"})
+	muted   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "243", Dark: "247"})
+	good    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "28", Dark: "120"})
+	notice  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "130", Dark: "221"})
+	danger  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "124", Dark: "210"})
+)
+
+func (m *model) View() string {
+	width, height := max(1, m.width), max(1, m.height)
+	title := "Agenta / Teams"
+	if m.team != "" {
+		title = "Agenta / " + fallback(m.snapshot.Team.DisplayTitle(), shortID(m.team))
+	}
+	line := accent.Render(fitText(title, width))
+	status := m.connection()
+	if statusWidth := ansi.StringWidth(status); width >= 40 {
+		line = columns(line, status, width, statusWidth)
+	}
+	header := []string{line, muted.Render(strings.Repeat("─", width))}
+	if width < 40 {
+		header = append(header, status)
+	}
+	if m.team != "" && m.loaded {
+		header = append(header, m.progress(width))
+	}
+	var footer []string
+	if m.editing || len(m.query) > 0 {
+		caret := ""
+		if m.editing {
+			caret = "▏"
+		}
+		footer = append(footer, accent.Render("Search ")+CleanText(string(m.query))+caret)
+	}
+	if m.notice != "" {
+		footer = append(footer, notice.Render(CleanText(m.notice)))
+	}
+	footer = append(footer, muted.Render(m.controls()))
+	room := max(0, height-len(header)-len(footer))
+	var body []string
+	if room > 0 {
+		switch {
+		case m.team == "":
+			body = m.pickerRows(room)
+		case !m.loaded:
+			body = []string{"Waiting for team data"}
+			if m.problem != nil {
+				body = append(body, CleanText(m.problem.Error()))
+			}
+		case m.panel == tasksPanel || m.panel == workersPanel:
+			body = m.overview(width, room)
+		default:
+			doc := m.document()
+			body = append(body, accent.Render(panelName(m.panel)))
+			body = append(body, windowRows(doc, m.scroll, max(0, room-1))...)
+		}
+	}
+	lines := append(header, body...)
+	lines = append(lines, footer...)
+	for i := range lines {
+		lines[i] = ansi.Truncate(lines[i], width, "…")
+	}
+	return strings.Join(lines[:min(len(lines), height)], "\n")
+}
+
+func (m *model) connection() string {
+	if m.problem != nil {
+		if m.lastGood.IsZero() {
+			return notice.Render("○ Reconnecting")
+		}
+		return notice.Render("○ Reconnecting · " + m.lastGood.Format("15:04:05"))
+	}
+	if !m.loaded {
+		return muted.Render("○ Connecting")
+	}
+	return good.Render("● LIVE") + muted.Render("  "+m.lastGood.Format("15:04:05"))
+}
+
+func (m *model) progress(width int) string {
+	team := m.snapshot.Team
+	percent, eligible := team.Progress()
+	count := fmt.Sprintf("%d/%d done", team.Done, eligible)
+	if eligible > 0 {
+		count = fmt.Sprintf("%s · %d%%", count, percent)
+	} else if team.Cancelled > 0 {
+		count = "All tasks cancelled"
+	} else {
+		count = "No tasks"
+	}
+	if width >= 78 && eligible > 0 {
+		completed := percent * 16 / 100
+		count = good.Render(strings.Repeat("━", completed)) + muted.Render(strings.Repeat("┄", 16-completed)) + "  " + count
+	}
+	totals := []string{primary.Render(count)}
+	for _, entry := range []struct {
+		count int
+		label string
+		style lipgloss.Style
+	}{
+		{team.Running, "running", accent},
+		{team.Blocked, "blocked", notice},
+		{team.Waiting, "waiting", muted},
+		{team.Failed, "failed", danger},
+		{team.Cancelled, "cancelled", muted},
+	} {
+		if entry.count > 0 {
+			totals = append(totals, entry.style.Render(fmt.Sprintf("%d %s", entry.count, entry.label)))
+		}
+	}
+	if width >= 95 && team.Created > 0 {
+		totals = append(totals, muted.Render(durationLabel(unixTime(team.Created), unixTime(team.Finished), m.now)))
+	}
+	return strings.Join(totals, "  ")
+}
+
+func (m *model) controls() string {
+	switch {
+	case m.editing:
+		return "Enter Apply   Esc Clear"
+	case m.team == "":
+		return "↑↓ Move   Enter Open   q Quit"
+	case m.width < 62:
+		if m.panel == tasksPanel || m.panel == workersPanel {
+			return "Tab Switch  ↵ Open  ? Help  q Quit"
+		}
+		return "↑↓ Scroll  Esc Back  ? Help  q Quit"
+	case m.panel == tasksPanel || m.panel == workersPanel:
+		return "↑↓ Move   Tab Switch   Enter Open   d Details   g Graph   e Events   ? Help"
+	default:
+		return "↑↓ Scroll   Esc Back   d Details   g Graph   e Events   ? Help   q Quit"
+	}
+}
+
+func (m *model) pickerRows(room int) []string {
+	rows := []string{accent.Render("TEAMS")}
+	if len(m.teams) == 0 {
+		msg := "No Agenta teams yet"
+		switch {
+		case m.problem != nil:
+			msg = CleanText(m.problem.Error())
+		case !m.loaded:
+			msg = "Waiting for the Agenta service"
+		}
+		return append(rows, msg)
+	}
+	start, end := rowRange(len(m.teams), m.picker, room-1)
+	for i := start; i < end; i++ {
+		team := m.teams[i]
+		_, total := team.Progress()
+		count := fmt.Sprintf("%d/%d done", team.Done, total)
+		if total == 0 && team.Cancelled > 0 {
+			count = "Cancelled"
+		}
+		key := shortID(team.ID)
+		label := fitText(team.DisplayTitle(), max(8, m.width-30))
+		path := ""
+		if m.width >= 78 && team.Directory != "" {
+			path = "  " + muted.Render(CleanText(team.Directory))
+		}
+		rows = append(rows, arrow(i == m.picker)+label+"  "+muted.Render(key+"  "+count)+path)
+	}
+	return rows
+}
+
+func (m *model) overview(width, room int) []string {
+	if width < 104 || room < 7 {
+		if m.panel == workersPanel {
+			return m.workerRows(width, room)
+		}
+		return m.taskRows(width, room)
+	}
+	leftWidth := (width - 3) * 59 / 100
+	rightWidth := width - 3 - leftWidth
+	rowRoom := room
+	var preview []string
+	if room >= 13 {
+		preview = m.preview(width)
+		rowRoom = max(4, room-len(preview))
+	}
+	tasks := m.taskRows(leftWidth, rowRoom)
+	workers := m.workerRows(rightWidth, rowRoom)
+	rows := make([]string, 0, room)
+	for i := 0; i < max(len(tasks), len(workers)); i++ {
+		left, right := "", ""
+		if i < len(tasks) {
+			left = tasks[i]
+		}
+		if i < len(workers) {
+			right = workers[i]
+		}
+		rows = append(rows, pad(left, leftWidth)+muted.Render(" │ ")+right)
+	}
+	return append(rows, preview...)
+}
+
+func (m *model) preview(width int) []string {
+	heading := accent.Render("SELECTED TASK")
+	lines := m.taskDetails(m.selectedTask())
+	if m.list == workersPanel {
+		heading = accent.Render("SELECTED WORKER")
+		lines = m.workerDetails(m.selectedWorker())
+	}
+	return append([]string{muted.Render(strings.Repeat("─", width)), heading}, lines[:min(3, len(lines))]...)
+}
+
+func rowRange(length, selected, room int) (int, int) {
+	room = max(0, room)
+	start := min(max(0, length-room), max(0, selected-room/2))
+	return start, min(length, start+room)
+}
+
+func windowRows(rows []string, start, room int) []string {
+	start = max(0, min(start, len(rows)-1))
+	return rows[start:min(len(rows), start+room)]
+}
+
+func (m *model) taskRows(width, room int) []string {
+	tasks := m.visibleTasks()
+	all := " · All"
+	if m.attention {
+		all = " · Attention"
+	}
+	rows := []string{viewHeading("TASKS", m.list == tasksPanel, len(tasks), all)}
+	if len(tasks) == 0 && room > 1 {
+		return append(rows, muted.Render("No matching tasks"))
+	}
+	start, end := rowRange(len(tasks), indexOfTask(tasks, m.task), room-1)
+	for _, task := range tasks[start:end] {
+		rows = append(rows, m.taskRow(task, width))
+	}
+	return rows
+}
+
+func (m *model) taskRow(task board.Task, width int) string {
+	active := task.ID == m.task && m.list == tasksPanel
+	state := taskStyle(task).Render(fitText(stateLabel(task.State), max(8, width/3)))
+	title := m.taskLabel(task.ID)
+	if task.Hold && task.State != "paused" {
+		state = notice.Render("Held") + " " + state
+	}
+	if width < 54 {
+		return columns(arrow(active)+CleanText(title), state, width, ansi.StringWidth(state))
+	}
+	time := durationLabel(unixTime(task.Started), unixTime(task.Finished), m.now)
+	worker := m.findWorker(task.Worker)
+	meta := state
+	switch {
+	case width >= 65:
+		meta = pad(state, 21) + pad(fitText(m.workerName(worker), 12), 13) + muted.Render(time)
+	case width >= 54:
+		meta = pad(state, 19) + muted.Render(time)
+	}
+	return columns(arrow(active)+CleanText(title), meta, width, ansi.StringWidth(meta))
+}
+
+func (m *model) workerRows(width, room int) []string {
+	workers := m.visibleWorkers()
+	var working int
+	for _, worker := range m.snapshot.Workers {
+		if worker.Activity() == "Working" {
+			working++
+		}
+	}
+	meta := fmt.Sprintf(" · %d working", working)
+	rows := []string{viewHeading("WORKERS", m.list == workersPanel, len(workers), meta)}
+	if len(workers) == 0 && room > 1 {
+		return append(rows, muted.Render("No matching workers"))
+	}
+	start, end := rowRange(len(workers), indexOfWorker(workers, m.worker), room-1)
+	for _, worker := range workers[start:end] {
+		rows = append(rows, m.workerRow(worker, width))
+	}
+	return rows
+}
+
+func (m *model) workerRow(worker board.Worker, width int) string {
+	active := worker.ID == m.worker && m.list == workersPanel
+	activity := worker.Activity()
+	right := workerStyle(activity).Render(activity)
+	if worker.Online && m.terminalStates[worker.Block] == "blocked" {
+		right = notice.Render("Rex blocked") + " · " + right
+	}
+	label := m.workerName(worker)
+	role := worker.Role
+	if width >= 46 && role != "" {
+		label += " / " + role
+	}
+	if width >= 24 {
+		label += " · " + m.taskLabel(worker.Active)
+	}
+	if width >= 61 && worker.Model != "" {
+		right = muted.Render(pad(fitText(worker.Model, 16), 18)) + right
+	}
+	return columns(arrow(active)+CleanText(label), right, width, ansi.StringWidth(right))
+}
+
+func viewHeading(label string, active bool, count int, note string) string {
+	style := primary
+	marker := "  "
+	if active {
+		style = accent
+		marker = "▰ "
+	}
+	return style.Render(marker+label) + muted.Render(fmt.Sprintf("  %d%s", count, note))
+}
+
+func arrow(active bool) string {
+	if active {
+		return accent.Render("› ")
+	}
+	return "  "
+}
+
+func pad(value string, width int) string {
+	value = ansi.Truncate(value, max(1, width), "…")
+	return value + strings.Repeat(" ", max(0, width-ansi.StringWidth(value)))
+}
+
+func columns(left, right string, width, rightWidth int) string {
+	leftWidth := width - rightWidth - 2
+	if leftWidth <= 0 {
+		return ansi.Truncate(left, width, "…")
+	}
+	return pad(left, leftWidth) + "  " + right
+}
+
+func taskStyle(task board.Task) lipgloss.Style {
+	switch {
+	case task.State == "done":
+		return good
+	case task.State == "failed":
+		return danger
+	case task.Hold || board.NeedsAttention(task.State) || task.State == "review":
+		return notice
+	case task.State == "running" || task.State == "integrating":
+		return accent
+	default:
+		return muted
+	}
+}
+
+func workerStyle(activity string) lipgloss.Style {
+	switch activity {
+	case "Working":
+		return good
+	case "Held":
+		return notice
+	case "Starting":
+		return accent
+	default:
+		return muted
+	}
+}
+
+func stateLabel(state string) string {
+	switch state {
+	case "preparing":
+		return "Preparing"
+	case "awaiting_children":
+		return "Waiting for Children"
+	case "awaiting_plan":
+		return "Waiting for Plan"
+	case "review":
+		return "Pending Review"
+	case "stale":
+		return "Needs Refresh"
+	case "pending_integration":
+		return "Pending Integration"
+	case "integration_blocked":
+		return "Integration Blocked"
+	default:
+		return wordsLabel(state)
+	}
+}
+
+func wordsLabel(value string) string {
+	parts := strings.FieldsFunc(value, func(r rune) bool { return r == '_' || r == '.' })
+	for i, part := range parts {
+		if first := []rune(part); len(first) > 0 {
+			parts[i] = strings.ToUpper(string(first[0])) + string(first[1:])
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func taskTitle(task board.Task) string {
+	return fallback(task.Title, fallback(task.Key, shortID(task.ID)))
+}
+
+func workerLabel(worker board.Worker) string {
+	return fallback(worker.Name, fallback(worker.Provider, shortID(worker.ID)))
+}
+
+func shortID(id string) string {
+	runes := []rune(id)
+	return string(runes[:min(len(runes), 8)])
+}
+
+func fallback(value, alternate string) string {
+	if value == "" {
+		return alternate
+	}
+	return value
+}

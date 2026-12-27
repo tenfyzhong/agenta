@@ -17,9 +17,10 @@ const (
 	rexFixtureAnchor  = "block:fixture-anchor"
 	rexFixtureSession = "session:fixture"
 	rexFixtureWorker  = "block:fixture-worker"
+	rexFixtureBoard   = "block:fixture-dashboard"
 )
 
-// Implement the two Rex calls used to add a worker to the fixture window.
+// Implement the Rex calls used to add a worker and dashboard to the fixture session.
 // Running the worker synchronously lets the fixture reap it on exit.
 func runRexFixture(workspace string) error {
 	args := os.Args[1:]
@@ -43,9 +44,65 @@ func runRexFixture(workspace string) error {
 		})
 	case "session.new_split":
 		return launchRexFixtureWorker(workspace)
+	case "session.list_blocks":
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
+			return err
+		}
+		if req.SessionID != rexFixtureSession {
+			return fmt.Errorf("unexpected Rex fixture block list target: %s", req.SessionID)
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"blocks": []any{}})
+	case "session.new_window":
+		return launchRexFixtureDashboard(workspace)
 	default:
 		return fmt.Errorf("unexpected Rex fixture method: %s", args[3])
 	}
+}
+
+func launchRexFixtureDashboard(workspace string) error {
+	var req struct {
+		SessionID   string `json:"session_id"`
+		WindowLabel string `json:"window_label"`
+		Focus       *bool
+		Layout      struct {
+			Block struct {
+				Label, Flavor string
+				Options       struct {
+					CWD, Shell string
+					Command    []string
+					Exit       struct {
+						OnCompletion bool `json:"on_completion"`
+					}
+				}
+			}
+		}
+	}
+	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
+		return err
+	}
+	block := req.Layout.Block
+	opts := block.Options
+	if req.SessionID != rexFixtureSession || req.WindowLabel != rexDashboardWindowLabel ||
+		req.Focus == nil || *req.Focus || block.Flavor != "com.superlogical.terminal.shell" ||
+		opts.CWD != workspace || opts.Shell != "none" || !opts.Exit.OnCompletion {
+		return fmt.Errorf("unexpected Rex fixture dashboard window")
+	}
+	root := filepath.Dir(workspace)
+	home := filepath.Join(root, "data", "agenta")
+	if len(opts.Command) != 6 || !slices.Equal(opts.Command[:5], []string{
+		"/usr/bin/env", "AGENTA_HOME=" + home, filepath.Join(root, "agenta"), "dashboard", "--team",
+	}) || block.Label != rexDashboardBlockPrefix+opts.Command[5] {
+		return fmt.Errorf("unexpected Rex fixture dashboard command")
+	}
+	if err := os.WriteFile(filepath.Join(root, rexFixtureDashboardMarker), []byte(opts.Command[5]), 0o600); err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"window_id": "window:fixture-dashboard", "block_ids": []string{rexFixtureBoard},
+	})
 }
 
 func launchRexFixtureWorker(workspace string) error {
@@ -134,7 +191,7 @@ func runRexIsolatedClient() error {
 	args := os.Args[1:]
 	if len(args) == 5 && slices.Equal(args[:3], []string{"--autostart=false", "api", "call"}) && args[4] == "-" &&
 		(args[3] == "session.new_split" || args[3] == "session.new_window") {
-		input, err := isolatedRexWorkerInput()
+		input, err := isolatedRexTerminalInput()
 		if err != nil {
 			return err
 		}
@@ -143,7 +200,7 @@ func runRexIsolatedClient() error {
 	return cmd.Run()
 }
 
-func isolatedRexWorkerInput() ([]byte, error) {
+func isolatedRexTerminalInput() ([]byte, error) {
 	var req map[string]any
 	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
 		return nil, err
@@ -153,11 +210,11 @@ func isolatedRexWorkerInput() ([]byte, error) {
 	options, _ := block["options"].(map[string]any)
 	args, _ := options["command"].([]any)
 	if len(args) == 0 || options["shell"] != "none" {
-		return nil, fmt.Errorf("expected a direct Rex worker command")
+		return nil, fmt.Errorf("expected a direct Rex terminal command")
 	}
 
 	// Rex can reset HOME and SHELL to the account defaults. Set fixture
-	// values at the command boundary before the worker's login shell starts.
+	// values at the command boundary before the terminal process starts.
 	prefix := []any{"/usr/bin/env"}
 	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"} {
 		value := os.Getenv(key)
@@ -173,6 +230,11 @@ func isolatedRexWorkerInput() ([]byte, error) {
 	prefix = append(prefix, "AGENTA_LOGIN_SHELL="+shell, "PATH="+bin)
 	if role := os.Getenv("FIXTURE_ROLE"); role != "" {
 		prefix = append(prefix, "FIXTURE_ROLE="+role)
+	}
+	for _, key := range []string{"FIXTURE_REX_BIN", "FIXTURE_REX_SOCKET", "FIXTURE_DASHBOARD_GATE"} {
+		if value := os.Getenv(key); value != "" {
+			prefix = append(prefix, key+"="+value)
+		}
 	}
 	options["command"] = append(prefix, args...)
 	return json.Marshal(req)

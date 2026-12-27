@@ -81,6 +81,10 @@ go test ./cmd/agenta -run '^$' -bench '^BenchmarkMCP$' -count=3
 The Rex delegation tests use an isolated server, temporary shell startup
 files, and stand-ins for Codex and Node. Install Fish to exercise function
 autoloading and wrapper precedence. Shell-specific tests skip missing shells.
+The isolated tests check the live dashboard, cross-tab worker focus and
+worker delivery after closing the dashboard. They do not require a GUI
+client. Run `lua examples/rex/dashboard-test.lua` separately to test the
+optional Rex shortcut.
 The native tests load the installed Codex, Claude Code, OpenCode, Pi and OMP
 integrations. These checks do not run model inference.
 

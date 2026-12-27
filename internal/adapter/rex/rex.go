@@ -154,6 +154,10 @@ func validateLaunch(l Launch) error {
 }
 
 func workerLayout(l Launch, label string) map[string]any {
+	return terminalLayout(l.Argv, l.Dir, label, false)
+}
+
+func terminalLayout(argv []string, dir, label string, closeOnExit bool) map[string]any {
 	return map[string]any{
 		"block": map[string]any{
 			"flavor": "com.superlogical.terminal.shell",
@@ -162,9 +166,9 @@ func workerLayout(l Launch, label string) map[string]any {
 				// The worker starts one interactive login shell to resolve
 				// the provider. Avoid a second shell around its bootstrap.
 				"shell":   "none",
-				"command": l.Argv,
-				"cwd":     l.Dir,
-				"exit":    map[string]any{"on_completion": false},
+				"command": argv,
+				"cwd":     dir,
+				"exit":    map[string]any{"on_completion": closeOnExit},
 			},
 		},
 	}
@@ -221,6 +225,7 @@ func (a adapter) createSession(ctx context.Context, label, tabLabel string, layo
 
 type target struct {
 	BlockID   string `json:"block_id"`
+	ClientID  string `json:"client_id"`
 	SessionID string `json:"session_id"`
 	WindowID  string `json:"window_id"`
 }
@@ -242,6 +247,12 @@ func (a adapter) resolve(ctx context.Context, kind, query string) (target, error
 	match := result.Results[0]
 	switch match.Status {
 	case "resolved":
+		if kind == "client" {
+			if !hasRexID(match.Target.ClientID, "client:") {
+				return target{}, errors.New("the Rex server returned an invalid client target")
+			}
+			return match.Target, nil
+		}
 		if !hasSessionID(match.Target.SessionID) || (kind == "block" && !hasBlockID(match.Target.BlockID)) {
 			return target{}, errors.New("the Rex server returned an invalid target")
 		}

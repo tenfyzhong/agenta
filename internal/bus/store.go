@@ -63,12 +63,14 @@ type Broker struct {
 }
 
 type team struct {
-	ID, Root, Anchor         string
-	SessionTitle, RexSession string
-	Members                  []*member
-	Tasks                    []*task
-	Plans                    map[string]string       `json:",omitempty"` // Reference to Markdown digest.
-	PlanVersions             map[string]*planVersion `json:",omitempty"`
+	ID, Root, Anchor, OriginBlock string
+	SessionTitle, RexSession      string
+	Members                       []*member
+	Tasks                         []*task
+	Plans                         map[string]string       `json:",omitempty"` // Reference to Markdown digest.
+	PlanVersions                  map[string]*planVersion `json:",omitempty"`
+
+	DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 }
 type member struct {
 	Worker, Model, Effort, Profile                           string `json:",omitempty"`
@@ -79,6 +81,7 @@ type member struct {
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
 	Online, Busy, Held, Starting                             bool
 	Index, Depth                                             int
+	DashboardUpdated                                         int64
 	PlanReads                                                map[string]planRead `json:",omitempty"`
 }
 type task struct {
@@ -94,6 +97,8 @@ type task struct {
 	Result                                                          version
 	Hold, Review                                                    bool
 	Priority                                                        int
+
+	DashboardCreated, DashboardAssigned, DashboardStarted, DashboardFinished int64
 }
 type version struct {
 	Task    string `json:"task"`
@@ -110,6 +115,7 @@ type transaction struct {
 	home         string
 	plan         *pendingPlan
 	requireTitle bool
+	previousTeam []byte
 }
 
 func id(prefix string) string {
@@ -137,6 +143,10 @@ func Open(path string, host Host) (*Broker, error) {
  PRAGMA journal_mode=WAL;
  PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS teams(id TEXT PRIMARY KEY,state BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS dashboard_events(
+ seq INTEGER PRIMARY KEY,team TEXT NOT NULL,happened INTEGER NOT NULL,
+ task TEXT NOT NULL,worker TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS dashboard_team_history ON dashboard_events(team,seq);
  CREATE TABLE IF NOT EXISTS identities(key TEXT PRIMARY KEY,team TEXT NOT NULL,actor TEXT NOT NULL UNIQUE);
  CREATE TABLE IF NOT EXISTS mcp_clients(
  digest TEXT PRIMARY KEY,directory TEXT NOT NULL,session TEXT NOT NULL);
@@ -194,17 +204,17 @@ func (t *team) task(key string) *task {
 	return nil
 }
 
-func loadTeam(db *sql.Tx, key string) (*team, error) {
-	var data []byte
-	if err := db.QueryRow("SELECT state FROM teams WHERE id=?", key).Scan(&data); err != nil {
-		return nil, err
+func (tx *transaction) loadTeam(key string) error {
+	if err := tx.db.QueryRow("SELECT state FROM teams WHERE id=?", key).Scan(&tx.previousTeam); err != nil {
+		return err
 	}
 	var t team
-	if err := json.Unmarshal(data, &t); err != nil {
-		return nil, err
+	if err := json.Unmarshal(tx.previousTeam, &t); err != nil {
+		return err
 	}
 	t.loadLegacyPlans()
-	return &t, nil
+	tx.team = &t
+	return nil
 }
 func (tx *transaction) identify(r Request) error {
 	tx.requireTitle = r.RequireTitle
@@ -219,7 +229,7 @@ func (tx *transaction) identify(r Request) error {
 	err := tx.db.QueryRow("SELECT team,actor FROM identities WHERE key=?", key).Scan(&teamID, &actor)
 	if errors.Is(err, sql.ErrNoRows) && r.Token == "" {
 		tx.me = &member{ID: id("a"), Online: true, Dir: r.Directory}
-		tx.team = &team{ID: id("g"), Root: r.Directory, Anchor: r.Anchor, Members: []*member{tx.me}, SessionTitle: sessionTitle(r.SessionTitle)}
+		tx.team = &team{ID: id("g"), Root: r.Directory, Anchor: r.Anchor, OriginBlock: r.Anchor, Members: []*member{tx.me}, SessionTitle: sessionTitle(r.SessionTitle)}
 		tx.dirty = true
 		_, err = tx.db.Exec("INSERT INTO identities VALUES(?,?,?)", key, tx.ID, tx.me.ID)
 		return err
@@ -230,8 +240,7 @@ func (tx *transaction) identify(r Request) error {
 	if err != nil {
 		return err
 	}
-	tx.team, err = loadTeam(tx.db, teamID)
-	if err != nil {
+	if err = tx.loadTeam(teamID); err != nil {
 		return err
 	}
 	tx.me = tx.member(actor)
@@ -246,6 +255,9 @@ func (tx *transaction) identify(r Request) error {
 }
 func (tx *transaction) commit(b *Broker) error {
 	if tx.dirty {
+		if err := tx.recordDashboardChanges(); err != nil {
+			return err
+		}
 		raw, err := json.Marshal(tx.team)
 		if err != nil {
 			return err

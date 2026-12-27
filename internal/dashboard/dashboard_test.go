@@ -1,0 +1,274 @@
+package dashboard
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/tenfyzhong/agenta/internal/board"
+)
+
+type fixtureClient struct {
+	watched chan struct {
+		team    string
+		version int64
+	}
+	focused [2]string
+}
+
+func (*fixtureClient) List(context.Context) ([]board.Summary, error) {
+	return []board.Summary{{ID: "g1", Title: "Team One"}, {ID: "g2", Title: "Team Two"}}, nil
+}
+
+func (f *fixtureClient) Watch(ctx context.Context, team string, version int64) (board.Snapshot, error) {
+	if f.watched != nil {
+		f.watched <- struct {
+			team    string
+			version int64
+		}{team, version}
+		<-ctx.Done()
+		return board.Snapshot{}, ctx.Err()
+	}
+	return fixtureSnapshot(), nil
+}
+
+func (f *fixtureClient) Focus(_ context.Context, session, block string) error {
+	f.focused = [2]string{session, block}
+	return nil
+}
+
+func (*fixtureClient) Terminals(context.Context, string, []string) (map[string]string, error) {
+	return map[string]string{"block:1": "working"}, nil
+}
+
+func fixtureSnapshot() board.Snapshot {
+	return board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Team One", Version: 12, Session: "session:1", Total: 3, Done: 1, Blocked: 1, Waiting: 1},
+		Tasks: []board.Task{
+			{ID: "t1", Key: "schema", Title: "Design schema", State: "done", Worker: "w1"},
+			{ID: "t2", Key: "query", Title: "Implement query", State: "blocked", Reason: "Permission missing", Worker: "w1", Dependencies: []string{"t1"}},
+			{ID: "t3", Key: "test", Title: "Test query", State: "waiting", Dependencies: []string{"t2"}, WaitingFor: []string{"t2"}},
+		},
+		Workers: []board.Worker{
+			{ID: "w1", Provider: "codex", Block: "block:1", Active: "t2", Online: true},
+		},
+		Events: []board.Event{
+			{Time: 42, Task: "t2", Worker: "w1", Kind: "task.blocked", Text: "Permission missing"},
+		},
+	}
+}
+
+func (m *model) send(msg tea.Msg) tea.Cmd {
+	_, cmd := m.Update(msg)
+	return cmd
+}
+
+func (m *model) key(value rune) tea.Cmd {
+	return m.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{value}})
+}
+
+func fixtureModel(t *testing.T) *model {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	m := newModel(ctx, &fixtureClient{}, "g1")
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: fixtureSnapshot()})
+	return m
+}
+
+func TestFilterDetailsDependenciesAndTimeline(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('b')
+	if tasks := m.visibleTasks(); len(tasks) != 1 || tasks[0].ID != "t2" {
+		t.Fatalf("attention filter matched %+v", tasks)
+	}
+	m.key('d')
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "Permission missing") {
+		t.Fatalf("missing task details in %s", got)
+	}
+	m.key('g')
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "Design schema") || !strings.Contains(got, "Test query") {
+		t.Fatalf("missing dependencies in %s", got)
+	}
+	m.key('e')
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "Permission missing") {
+		t.Fatalf("missing recent event in %s", got)
+	}
+	m.send(tea.KeyMsg{Type: tea.KeyEsc})
+	m.key('b')
+	m.key('/')
+	m.send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("test")})
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if tasks := m.visibleTasks(); len(tasks) != 1 || tasks[0].ID != "t3" {
+		t.Fatalf("search matched %+v", tasks)
+	}
+}
+
+func TestFocusAndWorkerView(t *testing.T) {
+	m := fixtureModel(t)
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("worker failed to trigger terminal focus")
+	}
+	m.send(cmd())
+	if got := m.client.(*fixtureClient).focused; got != [2]string{"session:1", "block:1"} {
+		t.Fatalf("focus = %v", got)
+	}
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('j')
+	m.key('j')
+	if cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil || !strings.Contains(m.notice, "No worker") {
+		t.Fatalf("focus for unassigned task returned a command or lacks an explanation: %q", m.notice)
+	}
+}
+
+func TestReconnectKeepsSnapshotAndRestartsWithFullVersion(t *testing.T) {
+	m := fixtureModel(t)
+	m.send(snapshotMsg{team: m.team, generation: m.generation, err: errors.New("socket unavailable")})
+	if m.snapshot.Team.Version != 12 || !strings.Contains(m.View(), "Reconnecting") {
+		t.Fatalf("stale status and last snapshot should be visible: %s", m.View())
+	}
+
+	request := make(chan struct {
+		team    string
+		version int64
+	}, 1)
+	m.client = &fixtureClient{watched: request}
+	cmd := m.send(retryMsg{generation: m.generation})
+	finished := make(chan tea.Msg, 1)
+	go func() { finished <- cmd() }()
+	select {
+	case got := <-request:
+		if got.team != "g1" || got.version != -1 {
+			t.Fatalf("watch = %+v, want g1 and full snapshot version", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no watch request")
+	}
+	m.key('q')
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("watch should stop when dashboard quits")
+	}
+}
+
+func TestSelectionSurvivesRefreshAndResize(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('j')
+	snapshot := fixtureSnapshot()
+	snapshot.Tasks = []board.Task{snapshot.Tasks[2], snapshot.Tasks[1], snapshot.Tasks[0]}
+	m.send(snapshotMsg{team: m.team, generation: m.generation, snapshot: snapshot})
+	if selected := m.selectedTask(); selected.ID != "t2" {
+		t.Fatalf("selected %+v after refresh", selected)
+	}
+	m.send(tea.WindowSizeMsg{Width: 34, Height: 11})
+	for i, line := range strings.Split(m.View(), "\n") {
+		if width := ansi.StringWidth(line); width > 34 || i >= 11 {
+			t.Fatalf("line %d exceeds terminal dimensions: %q (%d cells)", i, line, width)
+		}
+	}
+}
+
+func TestTeamPickerCancelsThePriorWatchAndIgnoresLateData(t *testing.T) {
+	m := fixtureModel(t)
+	request := m.request
+	generation := m.generation
+	m.key('a')
+	if request.Err() == nil {
+		t.Fatal("old team watch was not cancelled")
+	}
+	m.send(snapshotMsg{team: "g1", generation: generation, snapshot: fixtureSnapshot()})
+	if m.loaded || m.team != "" {
+		t.Fatal("late snapshot changed the team picker")
+	}
+	teams, _ := m.client.List(context.Background())
+	m.send(listMsg{generation: m.generation, teams: teams})
+	m.key('j')
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.team != "g2" || m.version != -1 {
+		t.Fatalf("selected team %q version %d", m.team, m.version)
+	}
+}
+
+func TestWorkerListDistinguishesDuplicateNames(t *testing.T) {
+	m := fixtureModel(t)
+	snapshot := fixtureSnapshot()
+	snapshot.Workers = append(snapshot.Workers, board.Worker{ID: "w2", Provider: "codex", Online: true})
+	m.send(snapshotMsg{team: m.team, generation: m.generation, snapshot: snapshot})
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	got := ansi.Strip(m.View())
+	for _, want := range []string{"codex (w1)", "codex (w2)"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("worker list missing %q in %s", want, got)
+		}
+	}
+}
+
+type terminalFixture struct {
+	fixtureClient
+	blocks []string
+}
+
+func (f *terminalFixture) Terminals(_ context.Context, _ string, blocks []string) (map[string]string, error) {
+	f.blocks = blocks
+	return map[string]string{}, nil
+}
+
+func TestOverviewShowsTaskNumbersAndBlockedTerminal(t *testing.T) {
+	m := fixtureModel(t)
+	m.send(tea.WindowSizeMsg{Width: 132, Height: 25})
+	m.send(terminalsMsg{generation: m.generation, states: map[string]string{"block:1": "blocked"}})
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"T1  Design schema", "T2  Implement query", "Rex blocked"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("missing %q in %s", want, view)
+		}
+	}
+	m.key('b')
+	if !strings.Contains(ansi.Strip(m.View()), "T2  Implement query") {
+		t.Error("filter changed task numbers")
+	}
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('d')
+	if !strings.Contains(ansi.Strip(m.View()), "Activity  Waiting") {
+		t.Error("terminal status changed the worker lifecycle")
+	}
+	m.key('e')
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "codex") || !strings.Contains(got, "Implement query") {
+		t.Errorf("event missing actor or task: %s", got)
+	}
+}
+
+func TestSummaryUsesWorkspaceWhenConversationTitleIsMissing(t *testing.T) {
+	m := fixtureModel(t)
+	m.snapshot.Team.Title = ""
+	m.snapshot.Team.Directory = "/src/meshx"
+	if !strings.Contains(ansi.Strip(m.View()), "Agenta / meshx") {
+		t.Fatal(m.View())
+	}
+}
+
+func TestTerminalPollingSkipsHistoricalWorkers(t *testing.T) {
+	m := fixtureModel(t)
+	client := &terminalFixture{}
+	m.client = client
+	m.snapshot.Workers = append(m.snapshot.Workers, board.Worker{
+		ID: "w3", Block: "block:3", Online: false,
+	})
+	m.readingTerms = false
+	m.nextTerminals = time.Time{}
+	if cmd := m.readTerminals(); cmd == nil {
+		t.Fatal("expected live terminal query")
+	} else {
+		cmd()
+	}
+	if len(client.blocks) != 1 || client.blocks[0] != "block:1" {
+		t.Fatalf("terminal query included historical workers: %v", client.blocks)
+	}
+}

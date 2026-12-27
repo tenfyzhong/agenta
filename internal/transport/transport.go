@@ -20,6 +20,7 @@ import (
 
 const (
 	maxFrameBytes      = 1 << 20
+	maxSnapshotBytes   = 32 << 20
 	maxConnections     = 64
 	ioTimeout          = 5 * time.Second
 	handlerTimeout     = 35 * time.Second
@@ -42,6 +43,10 @@ type Request struct {
 }
 
 type Handler func(context.Context, Request) (any, error)
+
+// SnapshotResult opts a read-only response into the larger snapshot limit.
+// Requests, errors and ordinary responses retain the original frame limit.
+type SnapshotResult struct{ Value any }
 
 type deferredResponse struct {
 	result any
@@ -135,7 +140,7 @@ func serveRequest(serverCtx context.Context, conn net.Conn, handle Handler) {
 	defer stop()
 	_ = conn.SetReadDeadline(time.Now().Add(ioTimeout))
 	reader := bufio.NewReader(conn)
-	frame, err := readFrame(reader)
+	frame, err := readFrame(reader, maxFrameBytes)
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			writeResponse(conn, nil, err)
@@ -173,12 +178,16 @@ func serveRequest(serverCtx context.Context, conn net.Conn, handle Handler) {
 
 func writeResponse(conn net.Conn, result any, callErr error) bool {
 	var reply response
+	limit := maxFrameBytes
 	if callErr != nil {
 		reply.Error = callErr.Error()
 		if reply.Error == "" {
 			reply.Error = "transport handler failed"
 		}
 	} else {
+		if snapshot, ok := result.(SnapshotResult); ok {
+			result, limit = snapshot.Value, maxSnapshotBytes
+		}
 		data, err := json.Marshal(result)
 		if err != nil {
 			reply.Error = "cannot encode transport result"
@@ -186,10 +195,10 @@ func writeResponse(conn net.Conn, result any, callErr error) bool {
 			reply.Result = data
 		}
 	}
-	frame, err := encodeFrame(reply)
+	frame, err := encodeFrame(reply, limit)
 	if err != nil {
 		reply = response{Error: "transport response exceeds the frame limit"}
-		frame, _ = encodeFrame(reply)
+		frame, _ = encodeFrame(reply, maxFrameBytes)
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(ioTimeout))
 	n, err := conn.Write(frame)
@@ -199,12 +208,21 @@ func writeResponse(conn net.Conn, result any, callErr error) bool {
 // Call sends one request and returns its raw JSON result. An error after
 // connection establishment does not establish whether a request was handled.
 func Call(ctx context.Context, socket string, req Request) (json.RawMessage, error) {
+	return call(ctx, socket, req, maxFrameBytes)
+}
+
+// CallSnapshot allows an atomic view of a team with many completed assignments.
+func CallSnapshot(ctx context.Context, socket string, req Request) (json.RawMessage, error) {
+	return call(ctx, socket, req, maxSnapshotBytes)
+}
+
+func call(ctx context.Context, socket string, req Request, responseLimit int) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	frame, err := encodeFrame(req)
+	frame, err := encodeFrame(req, maxFrameBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +249,7 @@ func Call(ctx context.Context, socket string, req Request) (json.RawMessage, err
 	if _, err := conn.Write(frame); err != nil {
 		return nil, callError(ctx, fmt.Errorf("write transport request: %w", err))
 	}
-	frame, err = readFrame(bufio.NewReader(conn))
+	frame, err = readFrame(bufio.NewReader(conn), responseLimit)
 	if err != nil {
 		return nil, callError(ctx, fmt.Errorf("read transport response: %w", err))
 	}
@@ -265,18 +283,18 @@ func callError(ctx context.Context, err error) error {
 	return err
 }
 
-func encodeFrame(value any) ([]byte, error) {
+func encodeFrame(value any, limit int) ([]byte, error) {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return nil, fmt.Errorf("encode transport frame: %w", err)
 	}
-	if len(data) > maxFrameBytes {
+	if len(data) > limit {
 		return nil, errors.New("transport frame exceeds the size limit")
 	}
 	return append(data, '\n'), nil
 }
 
-func readFrame(reader *bufio.Reader) ([]byte, error) {
+func readFrame(reader *bufio.Reader, limit int) ([]byte, error) {
 	var frame []byte
 	for {
 		part, err := reader.ReadSlice('\n')
@@ -284,7 +302,7 @@ func readFrame(reader *bufio.Reader) ([]byte, error) {
 		if err == nil {
 			size--
 		}
-		if size > maxFrameBytes {
+		if size > limit {
 			return nil, errors.New("transport frame exceeds the size limit")
 		}
 		switch {

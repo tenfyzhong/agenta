@@ -391,3 +391,24 @@ func TestOversizeResponseReturnsError(t *testing.T) {
 		t.Fatalf("Call = %s, %v; want a response size error", got, err)
 	}
 }
+
+func TestLargeSnapshotRequiresExplicitOptInOnBothSides(t *testing.T) {
+	socket := testSocket(t)
+	body := strings.Repeat("x", maxFrameBytes+10)
+	runServer(t, socket, func(_ context.Context, req Request) (any, error) {
+		if req.Method == "large" {
+			return SnapshotResult{Value: body}, nil
+		}
+		return body, nil
+	})
+	if _, err := Call(t.Context(), socket, Request{Method: "large"}); err == nil {
+		t.Fatal("normal client accepted a large response")
+	}
+	if _, err := CallSnapshot(t.Context(), socket, Request{Method: "normal"}); err == nil {
+		t.Fatal("normal method wrote a large response")
+	}
+	raw, err := CallSnapshot(t.Context(), socket, Request{Method: "large"})
+	if err != nil || string(raw) != `"`+body+`"` {
+		t.Fatalf("snapshot length %d, err %v", len(raw), err)
+	}
+}

@@ -19,6 +19,7 @@ import (
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/tenfyzhong/agenta/internal/adapter/native"
+	"github.com/tenfyzhong/agenta/internal/board"
 )
 
 const (
@@ -140,7 +141,12 @@ func runRexIntegrationCodex(workspace string) error {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	gate := os.Getenv("FIXTURE_DASHBOARD_GATE")
+	timeout := 15 * time.Second
+	if gate != "" {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := exec.CommandContext(ctx, "node", "--version").Run(); err != nil {
 		return fmt.Errorf("run hook runtime in login shell: %w", err)
@@ -161,6 +167,11 @@ func runRexIntegrationCodex(workspace string) error {
 		return nil
 	}
 
+	if gate != "" {
+		if err := waitRexDashboardWorkerState(ctx, gate, rexFixtureRunWorker); err != nil {
+			return err
+		}
+	}
 	if err := hook("UserPromptSubmit", "prompt", prompt); err != nil {
 		return err
 	}
@@ -201,6 +212,11 @@ func runRexIntegrationCodex(workspace string) error {
 	}
 	if err := readRexIntegrationPlan(ctx, bin, ref); err != nil {
 		return err
+	}
+	if gate != "" {
+		if err := waitRexDashboardWorkerState(ctx, gate, rexFixtureFinishWorker); err != nil {
+			return err
+		}
 	}
 	return hook("Stop", "last_assistant_message", rexIntegrationResult)
 }
@@ -344,7 +360,8 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool)
 		rexLog := filepath.Join(root, "rex-server.log")
 		socket := filepath.Join(root, "rex.sock")
 		startIsolatedRexServer(t, ctx, rexBin, root, socket, rexLog, env)
-		env = append(env, "FIXTURE_REX_BIN="+rexBin, "FIXTURE_REX_SOCKET="+socket)
+		env = append(env, "FIXTURE_REX_BIN="+rexBin, "FIXTURE_REX_SOCKET="+socket,
+			"FIXTURE_DASHBOARD_GATE="+filepath.Join(root, rexFixtureDashboardGate))
 		rexBin = filepath.Join(fakeBin, rexIsolatedClient)
 		copyRexIntegrationExecutable(t, rexBin)
 		errorLogs = append(errorLogs, rexLog)
@@ -416,6 +433,10 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool)
 	if body, err := os.ReadFile(planFile); err != nil || string(body) != rexIntegrationPlan {
 		t.Fatalf("unexpected shared plan at %s: %q, %v", planFile, body, err)
 	}
+	if !simulated {
+		checkLiveRexDashboard(t, ctx, rexBin, binary, workspace, env, self.Team, assignment.Agent,
+			filepath.Join(root, rexFixtureDashboardGate))
+	}
 	var results rexIntegrationMessage
 	if err := json.Unmarshal(call("receive", `{"wait_ms":20000}`), &results); err != nil {
 		t.Fatal(err)
@@ -427,6 +448,42 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool)
 	if result.Type != "task.result" || result.Text != rexIntegrationResult || result.Task != assignment.Task || result.Ref == "" {
 		t.Fatalf("unexpected result %+v%s", result, rexIntegrationLogs(errorLogs...))
 	}
+	status := dashboardFixtureStatus(t, ctx, binary, workspace, env, self.Team)
+	if status.Team.ID != self.Team || status.Team.Total != 1 || status.Team.Done != 1 ||
+		len(status.Tasks) != 1 || status.Tasks[0].ID != assignment.Task ||
+		status.Tasks[0].State != "done" || status.Tasks[0].Worker != assignment.Agent {
+		t.Fatalf("unexpected team status after completion: %+v", status)
+	}
+	if len(status.Workers) != 1 || status.Workers[0].ID != assignment.Agent ||
+		status.Workers[0].Completed != 1 || status.Workers[0].Active != "" {
+		t.Fatalf("unexpected worker status after completion: %+v", status.Workers)
+	}
+	if !slices.ContainsFunc(status.Events, func(event board.Event) bool {
+		return event.Kind == "task.done" && event.Task == assignment.Task && event.Worker == assignment.Agent
+	}) {
+		t.Fatalf("task completion missing from dashboard events: %+v", status.Events)
+	}
+	if simulated {
+		waitRexDashboard(t, ctx, "automatic fixture dashboard", func(ctx context.Context) (bool, error) {
+			data, err := os.ReadFile(filepath.Join(root, rexFixtureDashboardMarker))
+			return string(data) == self.Team, err
+		})
+	}
+}
+
+func dashboardFixtureStatus(t *testing.T, ctx context.Context, binary, workspace string, env []string, team string) board.Snapshot {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, binary, "status", "--team", team, "--json")
+	cmd.Dir, cmd.Env = workspace, env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("read dashboard status: %v\n%s", err, out)
+	}
+	var snapshot board.Snapshot
+	if err := json.Unmarshal(out, &snapshot); err != nil {
+		t.Fatalf("decode dashboard status: %v\n%s", err, out)
+	}
+	return snapshot
 }
 
 func writeRexFixtureRole(t *testing.T, workspace string) {

@@ -1,0 +1,102 @@
+# Watch an Agenta team
+
+Open **Agenta Dashboard** in Rex. The first successful worker launch for a
+new team opens this tab in the background. It leaves the current focus and
+the three-worker tab layout intact. Press `q` to close the dashboard. Workers
+continue running, and you can reopen the view at any time.
+
+## Find a team
+
+Run these commands as the local user in a regular shell with the Agenta
+service running. After an upgrade, restart the service so its version matches
+the CLI. Opening a viewer never starts the service or creates a team.
+
+```sh
+agenta dashboard
+agenta dashboard --all
+agenta status --all
+agenta dashboard --team <team-id>
+agenta status --team <team-id> --json
+```
+
+The default view looks for one team matching the originating Rex pane,
+then the Rex session, then the workspace. Multiple matches at a given
+level open the team picker. Use `--all` to browse current and past teams,
+including desktop conversations that share a checkout. Only teams with
+tasks appear. You can still inspect a team after closing its worker panes.
+
+`agenta status` prints a single snapshot. If it cannot identify one team,
+run `agenta status --all` and copy the full ID. With `--json`, a single
+team returns an object with `team`, `tasks`, `workers` and `events`.
+`agenta status --all --json` returns an array of team summaries.
+
+## Navigate
+
+| Key | Action |
+| --- | --- |
+| `j`, `k`, arrow keys | Move the selection or scroll |
+| `Tab` | Switch between tasks and workers. Wide terminals show both lists. |
+| `Enter` | Open a team or jump to the selected worker's current Rex pane |
+| `d` | Inspect a task or worker, including reasons, timestamps and available results |
+| `g` | Trace upstream dependencies and downstream tasks for the selected task |
+| `e` | Show the latest 200 events, newest first |
+| `b` | Filter tasks that need attention, including failed and held tasks |
+| `/` | Search the lists. Press Enter to keep the filter. |
+| `Esc` | Go back or clear search |
+| `a` | Choose a different team |
+| `?` | Show help |
+| `q`, `Ctrl+C` | Exit the viewer |
+
+Rex navigation targets the worker's current pane by ID. A worker can
+already be on a later assignment. Check the task details for the current
+assignment. If the pane closed or left the team session, the dashboard
+stays open. Use Rex's tab switcher to return to the dashboard.
+
+For an optional shortcut on a Rex installation with `prefix` and
+`terminal_prefix` modes, load [dashboard.lua](../examples/rex/dashboard.lua)
+from your Rex `init.lua` after defining the modes. Use an absolute path to
+the example or a local copy. Set the `agenta` variable in the file to the
+executable's absolute path if the Rex server cannot find it.
+
+```lua
+dofile("/absolute/path/to/examples/rex/dashboard.lua")
+```
+
+Press your prefix followed by `a` to return to the dashboard or open one.
+For a Ctrl+S prefix, press Ctrl+S, release, then press A without Shift.
+Remove the `dofile` line and reload Rex to remove the shortcut. To disable
+automatic tabs, set [`dashboard = false`](usage.md#data-and-configuration)
+in the user configuration and restart the service.
+
+## Read the numbers
+
+Only `done` counts as completed. The denominator excludes cancelled tasks
+and includes failed tasks. An entirely cancelled team shows **Cancelled**.
+Adding tasks can lower the percentage. A retry reuses the task. A write
+under review, waiting for integration or being rebased counts as unfinished
+until integration succeeds.
+If an upstream result changes, a completed task held for refresh counts as
+blocked until its replacement is ready. Elapsed time runs from task start
+through review and integration, including time spent waiting.
+
+Task status comes from the scheduler. Worker activity comes from the
+provider's lifecycle hooks. A worker can finish a turn while a write is
+still awaiting integration. The live viewer also checks Rex program
+status for online workers. A **Rex blocked** notice can mean the terminal
+needs input even when the scheduler still shows a running task. Missing
+terminal reports show as unknown. The dashboard follows Agenta workers,
+including nested delegations. Agents started privately inside a provider
+are visible through that provider's own interface.
+
+The service wakes the viewer on committed changes. A quiet watch renews
+after 25 seconds. During a disconnect the viewer keeps the last snapshot
+and reconnects automatically. Times are Unix seconds in JSON. Zero and
+a dash in the UI denote unknown times, including older records. The
+event history starts when the upgraded service observes a change.
+
+The private Unix socket serves this view to the local account. Worker
+credentials and HTTP MCP calls cannot use the dashboard operations.
+The viewer never acknowledges messages or captures terminal output.
+Treat snapshots as private because they can include project paths,
+task titles, reasons and result summaries. Use the delegating agent
+for changes such as cancellation, retries or accepting a review.

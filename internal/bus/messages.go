@@ -71,8 +71,10 @@ func (tx *transaction) emit(m message) (message, error) {
 	if err != nil {
 		return m, err
 	}
-	_, err = tx.db.Exec("INSERT INTO deliveries VALUES(?,?,?,unixepoch())", m.Seq, m.To, m.State)
-	return m, err
+	if _, err = tx.db.Exec("INSERT INTO deliveries VALUES(?,?,?,unixepoch())", m.Seq, m.To, m.State); err != nil {
+		return m, err
+	}
+	return m, tx.dashboardMessageEvent(m)
 }
 func (tx *transaction) setState(mid, state string) error {
 	tx.dirty = true

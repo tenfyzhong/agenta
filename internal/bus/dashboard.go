@@ -1,0 +1,207 @@
+package bus
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/tenfyzhong/agenta/internal/board"
+)
+
+const dashboardEventLimit = 200
+
+// ListDashboard returns all existing teams with tasks, ordered by most recent
+// activity. It deliberately avoids actor resolution, which can create a team.
+func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
+	rows, err := b.db.QueryContext(ctx, "SELECT state FROM teams")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var summaries []board.Summary
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var t struct {
+			ID, Root, OriginBlock, SessionTitle, RexSession                         string
+			DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
+			Tasks                                                                   []struct {
+				State string
+				Hold  bool
+			}
+		}
+		if err := json.Unmarshal(raw, &t); err != nil {
+			return nil, err
+		}
+		if len(t.Tasks) == 0 {
+			continue
+		}
+		summary := board.Summary{
+			ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
+			Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
+		}
+		for _, j := range t.Tasks {
+			countDashboardTask(&summary, j.State, j.Hold)
+		}
+		summaries = append(summaries, summary)
+	}
+	slices.SortFunc(summaries, func(a, b board.Summary) int {
+		return cmp.Or(cmp.Compare(b.Updated, a.Updated), cmp.Compare(a.ID, b.ID))
+	})
+	return summaries, rows.Err()
+}
+
+// WatchDashboard waits for a different revision, or returns the current
+// snapshot when the wait expires. It holds no database transaction while idle.
+func (b *Broker) WatchDashboard(ctx context.Context, teamID string, afterRevision int64, wait time.Duration) (board.Snapshot, error) {
+	if teamID == "" || afterRevision < 0 || wait < 0 || wait > 30*time.Second {
+		return board.Snapshot{}, errors.New("invalid dashboard watch request")
+	}
+	if wait == 0 {
+		return b.dashboardSnapshot(ctx, teamID)
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		// Subscribe before the read so a commit racing with it cannot be lost.
+		changed := b.watch()
+		var version int64
+		err := b.db.QueryRowContext(ctx, `SELECT coalesce(json_extract(CAST(state AS TEXT), '$.DashboardVersion'), 0)
+			FROM teams WHERE id=? AND json_array_length(CAST(state AS TEXT), '$.Tasks') > 0`, teamID).Scan(&version)
+		if errors.Is(err, sql.ErrNoRows) {
+			return board.Snapshot{}, errors.New("unknown dashboard team")
+		}
+		if err != nil {
+			return board.Snapshot{}, err
+		}
+		if version != afterRevision {
+			return b.dashboardSnapshot(ctx, teamID)
+		}
+		select {
+		case <-ctx.Done():
+			return board.Snapshot{}, ctx.Err()
+		case <-changed:
+			continue
+		case <-timer.C:
+			return b.dashboardSnapshot(ctx, teamID)
+		}
+	}
+}
+
+func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Snapshot, error) {
+	db, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return board.Snapshot{}, err
+	}
+	defer func() { _ = db.Rollback() }()
+	var raw []byte
+	if err := db.QueryRowContext(ctx, "SELECT state FROM teams WHERE id=?", teamID).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return board.Snapshot{}, errors.New("unknown dashboard team")
+		}
+		return board.Snapshot{}, err
+	}
+	var t team
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return board.Snapshot{}, err
+	}
+	if len(t.Tasks) == 0 {
+		return board.Snapshot{}, errors.New("dashboard team has no tasks")
+	}
+	snapshot := t.dashboardSnapshot()
+	rows, err := db.QueryContext(ctx, `SELECT happened, task, worker, kind, detail
+		FROM dashboard_events WHERE team=? ORDER BY seq DESC LIMIT ?`, teamID, dashboardEventLimit)
+	if err != nil {
+		return board.Snapshot{}, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var event board.Event
+		if err := rows.Scan(&event.Time, &event.Task, &event.Worker, &event.Kind, &event.Text); err != nil {
+			return board.Snapshot{}, err
+		}
+		snapshot.Events = append(snapshot.Events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return board.Snapshot{}, err
+	}
+	return snapshot, db.Commit()
+}
+
+func (t *team) dashboardSnapshot() board.Snapshot {
+	snapshot := board.Snapshot{Team: board.Summary{
+		ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
+		Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
+	}}
+	index := make(map[string]*task, len(t.Tasks))
+	completed := make(map[string]int)
+	for _, j := range t.Tasks {
+		index[j.ID] = j
+	}
+	for _, j := range t.Tasks {
+		countDashboardTask(&snapshot.Team, j.State, j.Hold)
+		if j.State == "done" && !j.Hold {
+			completed[j.Worker]++
+		}
+		item := board.Task{
+			ID: j.ID, Key: j.Key, Title: j.dashboardTitle(), State: j.State, Worker: j.Worker, Reason: j.Reason,
+			Parent: j.ParentTask, Execution: j.Execution, Branch: j.TargetBranch,
+			Hold: j.Hold, Dependencies: j.Dependencies,
+			Created: j.DashboardCreated, Assigned: j.DashboardAssigned, Started: j.DashboardStarted, Finished: j.DashboardFinished,
+		}
+		// Refresh can requeue a completed task while retaining its old
+		// result in the scheduler. Only display results for accepted runs.
+		switch j.State {
+		case "review", "pending_integration", "integrating", "integration_blocked", "done":
+			if !j.Hold {
+				item.Result, item.Commit = j.Result.Summary, j.effectiveCommit()
+			}
+		}
+		for _, dep := range j.Dependencies {
+			if !dependencyReady(j, index[dep]) {
+				item.WaitingFor = append(item.WaitingFor, dep)
+			}
+		}
+		snapshot.Tasks = append(snapshot.Tasks, item)
+	}
+	for _, a := range t.Members {
+		if a.Parent == "" {
+			continue
+		}
+		snapshot.Workers = append(snapshot.Workers, board.Worker{
+			ID: a.ID, Title: a.Title, Provider: a.Provider, Role: a.Role, Model: a.Model,
+			Effort: a.Effort, Mode: a.Mode, Directory: a.Dir, Block: a.Block, Active: a.Active,
+			Name: a.Worker, Online: a.Online, Starting: a.Starting, Busy: a.Busy, Held: a.Held,
+			Completed: completed[a.ID], Updated: a.DashboardUpdated,
+		})
+	}
+	return snapshot
+}
+
+func (j *task) dashboardTitle() string {
+	return j.displayTitle(&member{})
+}
+
+func countDashboardTask(summary *board.Summary, state string, hold bool) {
+	summary.Total++
+	switch {
+	case state == "done" && !hold:
+		summary.Done++
+	case state == "cancelled":
+		summary.Cancelled++
+	case state == "failed":
+		summary.Failed++
+	case hold || board.NeedsAttention(state):
+		summary.Blocked++
+	case state == "running":
+		summary.Running++
+	default:
+		summary.Waiting++
+	}
+}

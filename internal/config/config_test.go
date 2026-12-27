@@ -7,6 +7,18 @@ import (
 	"testing"
 )
 
+func TestDashboardOptOut(t *testing.T) {
+	for value, disabled := range map[string]bool{"": false, "dashboard = true": false, "dashboard = false": true} {
+		got, err := decode([]byte(value))
+		if err != nil || got.DisableDashboard != disabled {
+			t.Errorf("%q = %+v, %v", value, got, err)
+		}
+	}
+	if _, err := decode([]byte("dashboard = 1")); err == nil {
+		t.Fatal("non-boolean accepted")
+	}
+}
+
 func TestMCPPortPrecedence(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

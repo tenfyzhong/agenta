@@ -24,8 +24,12 @@ const (
 	originMethod   = "mcp.origin"
 )
 
+func dashboardMethod(method string) bool {
+	return strings.HasPrefix(method, "dashboard.")
+}
+
 func ownerMethod(method string) bool {
-	return method == stopMethod || strings.HasPrefix(method, "mcp.")
+	return method == stopMethod || strings.HasPrefix(method, "mcp.") || dashboardMethod(method)
 }
 
 // Credentials are provisioned only through the private Unix socket.

@@ -1,0 +1,239 @@
+package rex
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+const dashboardLabel = "Agenta Dashboard"
+
+// Serialize the existence check and creation across callers in the service.
+var dashboardWindows sync.Mutex
+
+// OpenDashboard makes a dedicated tab for the team's dashboard if needed.
+// It preserves the selected tab and has no effect on the worker layout.
+func OpenDashboard(ctx context.Context, session, team, dir, executable, home string) error {
+	dashboardWindows.Lock()
+	defer dashboardWindows.Unlock()
+	return (adapter{call: callRex}).openDashboard(ctx, session, team, dir, executable, home)
+}
+
+func (a adapter) openDashboard(ctx context.Context, session, team, dir, executable, home string) error {
+	label := dashboardLabel + ": " + team
+	if !hasSessionID(session) || !hasRexID("team:"+team, "team:") || rexLabel(label) != label || !filepath.IsAbs(home) {
+		return errors.New("a dashboard requires a Rex session ID, team ID, and absolute data directory")
+	}
+	launch := Launch{
+		Dir:     dir,
+		Session: session,
+		Argv:    []string{"/usr/bin/env", "AGENTA_HOME=" + home, executable, "dashboard", "--team", team},
+	}
+	if !filepath.IsAbs(executable) {
+		return errors.New("the Agenta executable must be an absolute path")
+	}
+	if err := validateLaunch(launch); err != nil {
+		return err
+	}
+	blocks, err := a.listBlocks(ctx, session)
+	if err != nil {
+		return err
+	}
+	for _, block := range blocks {
+		if block.Label == label && block.placed() {
+			return nil
+		}
+	}
+
+	// Closing this dedicated TUI tab should not leave an exited dashboard pane.
+	layout := terminalLayout(launch.Argv, launch.Dir, label, true)
+	req := map[string]any{
+		"session_id": session, "window_label": dashboardLabel, "layout": layout, "focus": false,
+	}
+	var result struct {
+		windowBlocks
+		WindowID string `json:"window_id"`
+	}
+	if err := a.call(ctx, "session.new_window", req, &result); err != nil {
+		return err
+	}
+	if !hasRexID(result.WindowID, "window:") {
+		return errors.New("the Rex server did not return the created window ID")
+	}
+	_, err = result.singleBlock()
+	return err
+}
+
+// SessionForBlock finds the session that currently contains a full block ID.
+// An empty session means the block no longer exists.
+func SessionForBlock(ctx context.Context, block string) (string, error) {
+	if !hasBlockID(block) {
+		return "", errors.New("a full Rex block ID is required")
+	}
+	resolved, err := (adapter{call: callRex}).resolve(ctx, "block", block)
+	if err == nil && resolved.BlockID != "" && resolved.BlockID != block {
+		return "", errors.New("the Rex server returned a different block")
+	}
+	return resolved.SessionID, err
+}
+
+// Focus selects a worker's pane by its full ID in the expected session.
+func Focus(ctx context.Context, session, block string) error {
+	a := adapter{call: callRex}
+	return a.focus(ctx, session, block, a.selectWindow)
+}
+
+func (a adapter) focus(ctx context.Context, session, block string, selectWindow func(context.Context, string, string) error) error {
+	if !hasSessionID(session) || !hasBlockID(block) {
+		return errors.New("focusing a Rex pane requires full session and block IDs")
+	}
+	resolved, err := a.resolve(ctx, "block", block)
+	if err != nil {
+		return err
+	}
+	if resolved.BlockID != block || resolved.SessionID != session || !hasRexID(resolved.WindowID, "window:") {
+		return errors.New("the Rex pane is unavailable in this session")
+	}
+	req := map[string]string{"session_id": session, "block_id": block}
+	if err := a.call(ctx, "session.focus_block", req, &struct{}{}); err != nil {
+		return err
+	}
+	return selectWindow(ctx, session, resolved.WindowID)
+}
+
+func (a adapter) selectWindow(ctx context.Context, session, window string) error {
+	client := os.Getenv("REX_CLIENT")
+	if client != "" && !hasRexID(client, "client:") {
+		resolved, err := a.resolve(ctx, "client", client)
+		if err != nil {
+			return err
+		}
+		client = resolved.ClientID
+	}
+	if client == "" {
+		caller := os.Getenv("REX_BLOCK")
+		if hasBlockID(caller) {
+			resolved, err := a.resolve(ctx, "block", caller)
+			if err == nil && resolved.BlockID == caller {
+				blocks, err := a.listBlocks(ctx, resolved.SessionID)
+				if err == nil {
+					for _, block := range blocks {
+						if block.BlockID == caller {
+							client = block.Owner
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if client == "" {
+		// Headless terminals can still update server focus. Only choose a GUI
+		// automatically when a single connected app is attached to the team.
+		var result struct {
+			Clients []struct {
+				ID    string `json:"client_id"`
+				State string `json:"connection_state"`
+			} `json:"clients"`
+		}
+		query := map[string]any{"session_id": session, "kinds": []string{"app"}}
+		if err := a.call(ctx, "client.list", query, &result); err != nil {
+			return err
+		}
+		for _, candidate := range result.Clients {
+			if candidate.State == "lost" || !hasRexID(candidate.ID, "client:") {
+				continue
+			}
+			if client != "" {
+				return errors.New("several Rex clients are attached and no originating client is available")
+			}
+			client = candidate.ID
+		}
+		if client == "" {
+			return nil
+		}
+	}
+	req := map[string]any{
+		"client_id": client, "action": "session.select",
+		"args": map[string]string{"session_id": session, "window_id": window},
+	}
+	return a.call(ctx, "client.perform", req, &struct{}{})
+}
+
+type dashboardBlock struct {
+	BlockID   string `json:"block_id"`
+	Label     string `json:"label"`
+	Owner     string `json:"owner"`
+	Placement string `json:"placement"`
+	WindowID  string `json:"window_id"`
+}
+
+func (b dashboardBlock) placed() bool {
+	return b.Placement == "placed" && hasBlockID(b.BlockID) && hasRexID(b.WindowID, "window:")
+}
+
+func (a adapter) listBlocks(ctx context.Context, session string) ([]dashboardBlock, error) {
+	var result struct {
+		Blocks []dashboardBlock `json:"blocks"`
+	}
+	err := a.call(ctx, "session.list_blocks", map[string]string{"session_id": session}, &result)
+	return result.Blocks, err
+}
+
+// Terminals returns the reported program status of each requested, placed Rex
+// pane. A missing entry means unavailable or unreported status.
+func Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error) {
+	return (adapter{call: callRex}).terminals(ctx, session, blocks)
+}
+
+func (a adapter) terminals(ctx context.Context, session string, blocks []string) (map[string]string, error) {
+	status := make(map[string]string)
+	if len(blocks) == 0 {
+		return status, nil
+	}
+	if !hasSessionID(session) {
+		return nil, errors.New("terminal status requires a full Rex session ID")
+	}
+	requested := make(map[string]bool, len(blocks))
+	for _, block := range blocks {
+		requested[block] = true
+	}
+	placed, err := a.listBlocks(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+	for _, block := range placed {
+		if !requested[block.BlockID] || !block.placed() {
+			continue
+		}
+		if ctx.Err() != nil {
+			return status, ctx.Err()
+		}
+		var result struct {
+			Records []struct {
+				State string `json:"state"`
+			} `json:"records"`
+		}
+		req := map[string]any{"session_id": session, "block_id": block.BlockID, "args": map[string]any{}}
+		if err := a.call(ctx, "com.superlogical.terminal.program_status", req, &result); err != nil {
+			// A pane may close between calls, or the installed Rex may not
+			// provide this method. Other panes can still report their status.
+			continue
+		}
+		// A blocking report deserves attention even if another program in
+		// the pane is still working.
+		priority := map[string]int{"idle": 1, "done": 2, "error": 3, "working": 4, "blocked": 5}
+		var best string
+		for _, record := range result.Records {
+			if priority[record.State] > priority[best] {
+				best = record.State
+			}
+		}
+		if best != "" {
+			status[block.BlockID] = best
+		}
+	}
+	return status, ctx.Err()
+}

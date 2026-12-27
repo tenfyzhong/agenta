@@ -28,6 +28,10 @@ var version = "dev"
 const usage = `Usage: agenta <command>
 
   agenta call <method> [JSON]  Call a bus method. Omit JSON to read piped input.
+  agenta dashboard [--team ID | --all]
+                               Open the live task and worker dashboard or team picker.
+  agenta status [--team ID | --all] [--json]
+                               Print a snapshot or list team summaries.
   ` + setupUsage + `
                                Configure global MCP settings for detected or selected clients.
   agenta start                 Start the local service and print its MCP URL.
@@ -94,6 +98,8 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 			return err
 		}
 		return runLocal(ctx, args, stdin, stdout)
+	case "dashboard", "status":
+		return runDashboard(ctx, args, stdout)
 	case "serve", "start", "stop", "worker", "call":
 		return runLocal(ctx, args, stdin, stdout)
 	default:

@@ -496,7 +496,7 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 			t.Fatalf("approval failed: %s", approved)
 		}
 	})
-	for _, method := range []string{"stop", "event", "next", "offline", "mcp.setup", "mcp.endpoint"} {
+	for _, method := range []string{"stop", "event", "next", "offline", "mcp.setup", "mcp.endpoint", "dashboard.list", "dashboard.snapshot", "dashboard.watch"} {
 		result, err := session.CallTool(ctx, &protocol.CallToolParams{
 			Name: "agenta", Arguments: map[string]string{"method": method},
 		})
