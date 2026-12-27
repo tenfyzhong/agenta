@@ -395,7 +395,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool)
 		return out
 	}
 	delegate := map[string]string{
-		"agent": "codex", "title": "Review Fixture Plan", "session_title": "Fixture Parent", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
+		"agent": "codex", "title": "Review Fixture Plan", "team_title": "Fixture Design", "session_title": "Fixture Parent", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
 	}
 	if hasRole {
 		// The named CLI session registers the Rex anchor, and MCP setup
@@ -449,7 +449,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, hasRole bool)
 		t.Fatalf("unexpected result %+v%s", result, rexIntegrationLogs(errorLogs...))
 	}
 	status := dashboardFixtureStatus(t, ctx, binary, workspace, env, self.Team)
-	if status.Team.Title != "Fixture Parent" || status.Team.MainSession != "fixture-root" {
+	if status.Team.DisplayTitle() != "Fixture Design" || status.Team.Title != "Fixture Parent" || status.Team.MainSession != "fixture-root" {
 		t.Fatalf("dashboard lost the creating session: %+v", status.Team)
 	}
 	if status.Team.ID != self.Team || status.Team.Total != 1 || status.Team.Done != 1 ||

@@ -32,17 +32,24 @@ In the picker, `o` also opens the selected team.
 
 The top line reads **Agenta / Active teams** or **Agenta / All teams**.
 The column headings stay on the next line as you scroll and remain visible
-when there are no active teams. **Title** shows the main conversation's title.
+when there are no active teams. **Team title** describes the work of each
+team, so two teams from the same conversation can have different labels.
+The root agent supplies `params.team_title` when it first delegates work.
+Without a team title, the dashboard uses the first task's public title,
+then the main conversation title. It never excerpts private instructions
+or sends task data to a model.
+
 **Main agent** identifies the client that created the team, such as Codex or
 Antigravity. **Session** shows the main conversation ID. Its column expands
 to fit the longest ID across both views, moving **ID** and **Progress** to
 the right. If a session ID is too long for the column, select the team to
 see its full session ID below the list.
 
-Press Enter to open the team. The header shows the conversation title,
+Press Enter to open the team. The header shows the team title,
 full **Team ID**, **Main agent**, **Main session ID**,
-creation time and progress. The main session ID belongs to the conversation
-that created the team. The workers can run in a different Rex session.
+creation time and progress. **Main session title** shows the original
+conversation title when it differs. The main session ID belongs to the
+conversation that created the team. The workers can run in a different Rex session.
 
 The header also shows **Finished** for past teams and when you open a team
 from the history view. Timestamps in the team view include the date and
@@ -74,7 +81,8 @@ The last line always shows the shortcuts for the current view.
 run `agenta status --all` and copy the full ID. With `--json`, a single
 team returns an object with `team`, `tasks`, `workers` and `events`.
 `agenta status --all --json` returns an array of team summaries. Each summary
-includes `title`, `main_agent` and `main_session` for the main conversation.
+includes `team_title` for the team (or the first task's public title),
+and `title`, `main_agent` and `main_session` for the main conversation.
 The `session` field is the workers' Rex session, used for navigation. The
 workspace directory remains available as `directory` in JSON.
 

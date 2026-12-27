@@ -40,7 +40,7 @@ func TestTeamPickerTimesFollowHistoryAndResize(t *testing.T) {
 
 		m.key('h')
 		rows = strings.Split(ansi.Strip(m.View()), "\n")
-		for _, heading := range []string{"TITLE", "MAIN AGENT", "SESSION", "ID", "PROGRESS", "CREATED"} {
+		for _, heading := range []string{"TEAM TITLE", "MAIN AGENT", "SESSION", "ID", "PROGRESS", "CREATED"} {
 			assertColumn(t, activeHeader, heading, rows[1], heading)
 		}
 		assertColumn(t, rows[1], "CREATED", rows[3], tc.created)
@@ -71,7 +71,7 @@ func TestTeamPickerKeepsHeaderWhileScrolling(t *testing.T) {
 		{ID: "last", Title: "Last team", Running: 1, Total: 1},
 	}})
 	before := strings.Split(ansi.Strip(m.View()), "\n")
-	if !strings.HasPrefix(before[0], "Agenta / Active teams") || !strings.HasPrefix(strings.TrimSpace(before[1]), "TITLE") ||
+	if !strings.HasPrefix(before[0], "Agenta / Active teams") || !strings.HasPrefix(strings.TrimSpace(before[1]), "TEAM TITLE") ||
 		before[2] != strings.Repeat("─", width) || !strings.Contains(before[3], "First team") {
 		t.Fatalf("team table starts with invalid header or rows: %q", before)
 	}

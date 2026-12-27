@@ -150,7 +150,7 @@ func waitRexDashboardTaskRow(t *testing.T, ctx context.Context, rexBin string, e
 		if err != nil {
 			return false, err
 		}
-		for _, field := range []string{"Fixture Parent", "Main agent", "Main session ID", "fixture-root", "Team ID", "Created"} {
+		for _, field := range []string{"Agenta / Fixture Design", "Main session title", "Fixture Parent", "Main agent", "Main session ID", "fixture-root", "Team ID", "Created"} {
 			if !strings.Contains(screen, field) {
 				return false, fmt.Errorf("waiting for %q in team details, last screen:\n%s", field, screen)
 			}

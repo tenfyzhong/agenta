@@ -227,6 +227,9 @@ func printSummary(out io.Writer, s board.Summary) error {
 	if main := dashboard.MainSessionLabel(s); main != "" {
 		title += "  " + main
 	}
+	if s.HasDistinctSessionTitle() {
+		title += "  Main session title  " + s.Title
+	}
 	_, err := fmt.Fprintf(out, "%s  %s  %s  %d running  %d blocked  %d failed  %d cancelled\n", s.ID, dashboard.CleanText(title), progress, s.Running, s.Blocked, s.Failed, s.Cancelled)
 	return err
 }

@@ -30,11 +30,11 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 		}
 		var t struct {
 			ID, Root, OriginBlock, SessionTitle, RexSession                         string
-			MainAgent, MainSession                                                  string
+			TeamTitle, MainAgent, MainSession                                       string
 			DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 			Tasks                                                                   []struct {
-				State string
-				Hold  bool
+				State, Title string
+				Hold         bool
 			}
 		}
 		if err := json.Unmarshal(raw, &t); err != nil {
@@ -45,7 +45,7 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 		}
 		summary := board.Summary{
 			ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
-			MainAgent: t.MainAgent, MainSession: t.MainSession,
+			TeamTitle: cmp.Or(t.TeamTitle, t.Tasks[0].Title), MainAgent: t.MainAgent, MainSession: t.MainSession,
 			Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 		}
 		for _, j := range t.Tasks {
@@ -139,7 +139,7 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 func (t *team) dashboardSnapshot() board.Snapshot {
 	snapshot := board.Snapshot{Team: board.Summary{
 		ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
-		MainAgent: t.MainAgent, MainSession: t.MainSession,
+		TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
 		Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 	}}
 	index := make(map[string]*task, len(t.Tasks))
@@ -185,6 +185,15 @@ func (t *team) dashboardSnapshot() board.Snapshot {
 		})
 	}
 	return snapshot
+}
+
+// The first assignment belongs to the root. Only its public title is safe
+// to use as a fallback, never its description or a worker's instructions.
+func (t *team) publicTitle() string {
+	if len(t.Tasks) == 0 {
+		return t.TeamTitle
+	}
+	return cmp.Or(t.TeamTitle, t.Tasks[0].Title)
 }
 
 func (j *task) dashboardTitle() string {

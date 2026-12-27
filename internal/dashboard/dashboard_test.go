@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -297,7 +298,7 @@ func TestTeamPickerWithHistoryAndNoActiveTeams(t *testing.T) {
 	team := board.Summary{ID: "done", Title: "Completed team", Total: 1, Done: 1}
 	m.send(listMsg{generation: m.generation, teams: []board.Summary{team}})
 	rows := strings.Split(ansi.Strip(m.View()), "\n")
-	if !strings.HasPrefix(rows[0], "Agenta / Active teams") || !strings.HasPrefix(strings.TrimSpace(rows[1]), "TITLE") ||
+	if !strings.HasPrefix(rows[0], "Agenta / Active teams") || !strings.HasPrefix(strings.TrimSpace(rows[1]), "TEAM TITLE") ||
 		!strings.Contains(rows[1], "CREATED") || strings.Contains(rows[1], "FINISHED") ||
 		rows[2] != strings.Repeat("─", m.width) || m.selectedTeam() != "" {
 		t.Fatalf("empty active list has an invalid header or selection: %q", rows[:3])
@@ -334,7 +335,7 @@ func TestTeamPickerKeepsHeaderWhenLoadingOrUnavailable(t *testing.T) {
 	check := func(title, message string) {
 		t.Helper()
 		rows := strings.Split(ansi.Strip(m.View()), "\n")
-		if !strings.HasPrefix(rows[0], title) || !strings.HasPrefix(strings.TrimSpace(rows[1]), "TITLE") ||
+		if !strings.HasPrefix(rows[0], title) || !strings.HasPrefix(strings.TrimSpace(rows[1]), "TEAM TITLE") ||
 			rows[2] != strings.Repeat("─", m.width) || rows[3] != message {
 			t.Fatalf("want header and message %q, got %q", message, rows[:4])
 		}
@@ -418,6 +419,54 @@ func TestTeamHeaderIdentifiesMainSessionWithoutWorkspace(t *testing.T) {
 	view = ansi.Strip(m.View())
 	if strings.Contains(view, "meshx") || strings.Contains(view, "session:rex-workers") || strings.Count(view, m.snapshot.Team.ID) != 1 {
 		t.Fatalf("an untitled team should show its ID exactly once: %s", view)
+	}
+}
+
+func TestTeamTitlesDistinguishWorkInOneConversation(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	m.key('h')
+	var teams []board.Summary
+	if err := json.Unmarshal([]byte(`[
+  {"id":"index","title":"Performance review","main_session":"same","team_title":"SQL tuning","total":1,"done":1},
+  {"id":"tree","title":"Performance review","main_session":"same","team_title":"Lazy trees","total":1,"cancelled":1}
+]`), &teams); err != nil {
+		t.Fatal(err)
+	}
+	m.send(listMsg{generation: m.generation, teams: teams})
+	for _, width := range []int{156, 80, 36} {
+		m.send(tea.WindowSizeMsg{Width: width, Height: 17})
+		view := ansi.Strip(m.View())
+		if !strings.Contains(view, "TEAM TITLE") || strings.Contains(view, "Performance review") ||
+			!strings.Contains(view, "SQL tuning") || !strings.Contains(view, "Lazy trees") {
+			t.Fatalf("teams share a label at width %d:\n%s", width, view)
+		}
+	}
+	m.send(tea.WindowSizeMsg{Width: 80, Height: 17})
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	m.send(snapshotMsg{team: m.team, generation: m.generation, snapshot: board.Snapshot{Team: teams[0]}})
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"Agenta / SQL tuning", "Main session title  Performance review", "Main session ID  same"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("missing %q in team details:\n%s", want, view)
+		}
+	}
+}
+
+func TestTeamTitleSurvivesNarrowWindowsWithoutConversationTitle(t *testing.T) {
+	m := fixtureModel(t)
+	team := board.Summary{ID: "g123", TeamTitle: "Directory pagination and lookup", Total: 1, Running: 1}
+	m.key('a')
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{team}})
+	m.send(tea.WindowSizeMsg{Width: 36, Height: 18})
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "Directory") || strings.Contains(got, "g123") {
+		t.Fatalf("team ID replaced the title: %s", got)
+	}
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	m.send(snapshotMsg{team: m.team, generation: m.generation, snapshot: board.Snapshot{Team: team}})
+	m.send(tea.WindowSizeMsg{Width: 42, Height: 18})
+	if got := ansi.Strip(m.View()); !strings.Contains(got, team.TeamTitle) {
+		t.Fatalf("full team title missing from narrow view: %s", got)
 	}
 }
 

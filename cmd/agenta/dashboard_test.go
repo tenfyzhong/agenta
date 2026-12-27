@@ -110,7 +110,7 @@ func TestDashboardCLI(t *testing.T) {
 	dir, _ = filepath.EvalSymlinks(dir)
 	add := func(thread string) {
 		t.Helper()
-		_, err := b.Handle(ctx, bus.Request{Method: "delegate", Directory: dir, Root: thread, SessionTitle: thread, Params: json.RawMessage(`{"title":"Explore status","agent":"codex","task":"Check status"}`)})
+		_, err := b.Handle(ctx, bus.Request{Method: "delegate", Directory: dir, Root: thread, SessionTitle: thread, Params: json.RawMessage(`{"team_title":"CLI diagnostics","title":"Explore status","agent":"codex","task":"Check status"}`)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -124,7 +124,8 @@ func TestDashboardCLI(t *testing.T) {
 		t.Fatal(got)
 	}
 	add("two")
-	if got := call("status", "--all"); !strings.Contains(got, "one") || !strings.Contains(got, "two") {
+	if got := call("status", "--all"); strings.Count(got, "CLI diagnostics") != 2 ||
+		!strings.Contains(got, "Main session title  one") || !strings.Contains(got, "Main session title  two") {
 		t.Fatal(got)
 	}
 	for _, args := range [][]string{{"status"}, {"status", "--team", "bad"}, {"status", "--team", snap.Team.ID, "--all"}, {"dashboard", "--json"}, {"dashboard", "--team", "bad"}, {"status", "extra"}} {

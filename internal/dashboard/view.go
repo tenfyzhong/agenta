@@ -31,10 +31,14 @@ func (m *model) View() string {
 			title = "Agenta / " + m.snapshot.Team.DisplayTitle()
 		}
 	}
-	line := accent.Render(fitText(title, width))
 	status := m.connection()
 	statusWidth := ansi.StringWidth(status)
 	inlineStatus := width >= 40 && (m.team != "" || ansi.StringWidth(title)+statusWidth+2 <= width)
+	titleWidth := width
+	if inlineStatus {
+		titleWidth -= statusWidth + 2
+	}
+	line := accent.Render(fitText(title, titleWidth))
 	if inlineStatus {
 		line = columns(line, status, width, statusWidth)
 	}
@@ -43,7 +47,7 @@ func (m *model) View() string {
 	if m.team == "" {
 		table = newTeamTable(width, m.showHistory, m.pickerWidths)
 		header = append(header, accent.Render(table.row(teamCells{
-			name: "  TITLE", agent: "MAIN AGENT", session: "SESSION", id: "ID",
+			name: "  TEAM TITLE", agent: "MAIN AGENT", session: "SESSION", id: "ID",
 			progress: "PROGRESS", created: "CREATED", finished: "FINISHED",
 		})))
 	}
@@ -65,7 +69,7 @@ func (m *model) View() string {
 	}
 	if m.team != "" && m.loaded {
 		// Reserve progress, a panel heading and one item, plus table columns.
-		rows := m.teamDetails(width)
+		rows := m.teamDetails(width, ansi.StringWidth(title) > titleWidth)
 		reserved := 3
 		if m.panel == tasksPanel || m.panel == workersPanel {
 			reserved++
@@ -203,7 +207,7 @@ func (m *model) pickerRows(table teamTable, room int) []string {
 	for i := start; i < end; i++ {
 		team := m.pickerTeams[i]
 		name := CleanText(team.DisplayTitle())
-		if m.width < 44 && team.Title == "" {
+		if m.width < 44 && team.TeamTitle == "" && team.Title == "" {
 			name = shortID(team.ID)
 		}
 		rows = append(rows, table.row(teamCells{
