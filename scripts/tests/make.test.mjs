@@ -23,6 +23,23 @@ function make(root, ...args) {
     }).trim();
 }
 
+test('make e2e runs uncached fixture and plan tests without installed agents', t => {
+    const output = make(fixture(t), 'e2e', 'GO=echo');
+    const command = output.split('\n').find(line => line.startsWith('test '));
+    assert.ok(command, output);
+    assert.match(command, / -count=1 /);
+    assert.match(command, / \.\/cmd\/agenta$/);
+    const filter = command.match(/ -run (\S+)/)[1];
+    const listed = execFileSync('go', ['test', '-list', filter, './cmd/agenta'],
+        { cwd: project, encoding: 'utf8' });
+    assert.deepEqual(listed.split('\n').filter(line => line.startsWith('Test')).sort(), [
+        'TestPlanLifecycleThroughCLI',
+        'TestRexFixtureDelegationEndToEnd',
+        'TestRexFixtureReviewEndToEnd',
+        'TestRexFixtureRoleDelegationEndToEnd',
+    ]);
+});
+
 test('make installs and updates the local executable through Homebrew', t => {
     const root = fixture(t);
     for (const target of ['install', 'update']) {

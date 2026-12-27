@@ -67,6 +67,21 @@ test exercises the daemon, authenticated HTTP MCP, native worker launch, shared 
 result delivery with isolated Rex and Codex substitutes. A separate Linux job
 loads extensions in pinned Pi, OMP and OpenCode CLIs without model inference.
 
+### Run the model-free end-to-end tests
+
+Run `make e2e` to reproduce the required `E2E (model-free)` check on pull
+requests. It builds Agenta and runs the tests without cached results.
+The suite checks plan approval and persistence across a daemon restart,
+direct and role-based delegation, and explicit review. The review case
+checks that the dashboard counts the task as complete only after the parent
+accepts the worker's result.
+
+The tests use temporary homes, a local daemon and loopback HTTP MCP.
+Local test executables stand in for Rex and Codex. No agent installation,
+provider credentials or model requests are needed.
+
+### Benchmark MCP
+
 To measure local MCP overhead, run the following benchmark. It uses an
 isolated service on a temporary port and excludes setup time. The first case
 opens a session, calls `help` and closes the session. The second measures

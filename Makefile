@@ -14,7 +14,7 @@ CHANNEL := $(or $(VERSION),local)
 # Quote settings in recipes without exporting defaults to nested Make calls.
 shell-quote = '$(subst ','"'"',$(1))'
 
-.PHONY: build install update switch uninstall fmt-check vet test check release clean help
+.PHONY: build install update switch uninstall fmt-check vet test e2e check release clean help
 
 build:
 	@mkdir -p -- "$$(dirname -- $(call shell-quote,$(OUTPUT)))"
@@ -46,6 +46,10 @@ test:
 	$(GO) test -race ./...
 	$(NODE) --test internal/adapter/extensions/lifecycle_test.mjs scripts/tests/*.test.mjs
 
+e2e:
+	$(GO) build -o /dev/null ./cmd/agenta
+	$(GO) test -count=1 -v -run '^Test(PlanLifecycleThroughCLI|RexFixture.*EndToEnd)$$' ./cmd/agenta
+
 check: fmt-check vet test
 
 release:
@@ -64,5 +68,6 @@ help:
 		'                  Set VERSION=local (default), stable or head' \
 		'make uninstall    Remove the Homebrew installation' \
 		'make check        Check formatting, run go vet, and run tests' \
+		'make e2e          Run end-to-end tests with local Rex and Codex fixtures' \
 		'make release TAG=v1.2.3  Package archives (optional TARGET=linux-amd64)' \
 		'make clean        Remove bin/agenta and dist/'
