@@ -257,8 +257,9 @@ func TestTeamPickerWithHistoryAndNoActiveTeams(t *testing.T) {
 	m.key('a')
 	team := board.Summary{ID: "done", Title: "Completed team", Total: 1, Done: 1}
 	m.send(listMsg{generation: m.generation, teams: []board.Summary{team}})
-	if !strings.Contains(m.View(), "No active teams") || m.selectedTeam() != "" {
-		t.Fatalf("empty active list: %s", m.View())
+	rows := m.pickerRows(m.height)
+	if len(rows) != 1 || ansi.Strip(rows[0]) != "ACTIVE TEAMS" || m.selectedTeam() != "" {
+		t.Fatalf("empty active list should only show its heading, got %q", rows)
 	}
 	if cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil {
 		t.Fatal("the empty list unexpectedly opened a team")

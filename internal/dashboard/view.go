@@ -159,7 +159,7 @@ func (m *model) pickerRows(room int) []string {
 		title = "ALL TEAMS"
 	}
 	if len(m.pickerTeams) == 0 {
-		msg := "No active teams"
+		var msg string
 		switch {
 		case m.problem != nil:
 			msg = CleanText(m.problem.Error())
@@ -167,6 +167,8 @@ func (m *model) pickerRows(room int) []string {
 			msg = "Waiting for the Agenta service"
 		case m.showHistory:
 			msg = "No Agenta teams yet"
+		default:
+			return []string{accent.Render(title)}
 		}
 		return []string{accent.Render(title), msg}
 	}
