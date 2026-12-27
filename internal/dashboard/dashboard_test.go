@@ -196,6 +196,45 @@ func TestTeamPickerCancelsThePriorWatchAndIgnoresLateData(t *testing.T) {
 	}
 }
 
+func TestTeamPickerOpenShortcut(t *testing.T) {
+	for _, history := range []bool{false, true} {
+		m := newModel(t.Context(), &fixtureClient{}, "", history)
+		t.Cleanup(m.cancel)
+		if m.key('o') != nil || m.team != "" {
+			t.Fatal("empty picker opened a team")
+		}
+		m.send(listMsg{generation: m.generation, teams: []board.Summary{
+			{ID: "first", Total: 1, Running: 1},
+			{ID: "past", Total: 1, Cancelled: 1},
+			{ID: "active", Total: 1, Waiting: 1},
+		}})
+		want := "active"
+		if history {
+			want = "past"
+		}
+		m.key('j')
+		m.key('?')
+		if !strings.Contains(m.controls(), "o/Enter Open") || !strings.Contains(m.notice, "o or Enter") {
+			t.Errorf("picker does not advertise both open keys: %q, %q", m.controls(), m.notice)
+		}
+		cmd := m.key('o')
+		if cmd == nil || m.team != want || m.showHistory != history {
+			t.Fatalf("o opened %q in history mode %t, want %q in mode %t", m.team, m.showHistory, want, history)
+		}
+		if msg := cmd().(snapshotMsg); msg.team != want || msg.generation != m.generation {
+			t.Fatalf("unexpected watch for %q at generation %d", msg.team, msg.generation)
+		}
+		if m.key('o') != nil {
+			t.Fatal("o in a team should not focus a worker")
+		}
+		m.key('/')
+		m.key('o')
+		if string(m.query) != "o" {
+			t.Fatal("o was not entered into the search field")
+		}
+	}
+}
+
 func TestTeamPickerDefaultsToActiveTeamsAndTogglesHistory(t *testing.T) {
 	m := fixtureModel(t)
 	m.key('a')

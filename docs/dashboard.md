@@ -26,6 +26,7 @@ are active. In the picker, press `h` to show current and past teams, including
 completed, cancelled, and failed teams. Press `h` again to show active teams.
 Use `--all` to start in the history view. Use `--team` with a full team ID
 to open a specific team, including one whose worker panes have closed.
+In the picker, `o` also opens the selected team.
 
 The top line reads **Agenta / Active teams** or **Agenta / All teams**.
 The column headings stay on the next line as you scroll and remain visible
@@ -81,7 +82,8 @@ workspace directory remains available as `directory` in JSON.
 | --- | --- |
 | `j`, `k`, arrow keys | Move the selection or scroll |
 | `Tab` | Switch between tasks and workers. Wide terminals show both lists. |
-| `Enter` | Open a team or jump to the selected worker's current Rex pane |
+| `o` or `Enter` | Open the selected team in the team picker |
+| `Enter` | Jump to the selected worker's current Rex pane inside a team |
 | `d` | Inspect a task or worker, including reasons, timestamps and available results |
 | `g` | Trace upstream dependencies and downstream tasks for the selected task |
 | `e` | Show the latest 200 events, newest first |

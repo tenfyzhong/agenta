@@ -166,7 +166,7 @@ func (m *model) controls() string {
 		if m.showHistory {
 			action = "Active only"
 		}
-		return "h " + action + "   ↑↓ Move   Enter Open   q Quit"
+		return "h " + action + "   ↑↓ Move   o/Enter Open   q Quit"
 	case m.width < 62:
 		if m.panel == tasksPanel || m.panel == workersPanel {
 			return "Tab Switch  ↵ Open  a Teams  ? Help"
@@ -255,10 +255,10 @@ type teamTable struct {
 }
 
 const (
-	teamIDWidth    = 8
-	teamAgentWidth = 11
-	minTeamTitle   = 12
-	minProgress    = 12
+	teamIDWidth     = 8
+	teamAgentWidth  = 11
+	minTeamTitle    = 12
+	minTeamProgress = 8
 )
 
 type teamWidths struct {
@@ -277,7 +277,8 @@ func measureTeams(teams []board.Summary) teamWidths {
 }
 
 func newTeamTable(width int, history bool, sizes teamWidths) teamTable {
-	t := teamTable{width: width, history: history, progressWidth: 22, timeFormat: "01-02 15:04", gap: " "}
+	progress := max(minTeamProgress, sizes.progress)
+	t := teamTable{width: width, history: history, progressWidth: min(22, progress), timeFormat: "01-02 15:04", gap: " "}
 	if width < 80 {
 		return t
 	}
@@ -288,12 +289,14 @@ func newTeamTable(width int, history bool, sizes teamWidths) teamTable {
 	const gaps = 6
 	available := width - minTeamTitle - teamAgentWidth - teamIDWidth - 2*len(t.timeFormat)
 	session := max(8, sizes.session)
+	// Only longer counts and failure summaries need the full compact width.
+	minProgress := min(12, progress)
 	if width >= 106 && available >= session+minProgress+2*gaps {
 		t.gap = "  "
 	}
 	available -= gaps * len(t.gap)
 	t.sessionWidth = min(session, available-minProgress)
-	t.progressWidth = min(max(minProgress, sizes.progress), available-t.sessionWidth)
+	t.progressWidth = min(progress, available-t.sessionWidth)
 	return t
 }
 

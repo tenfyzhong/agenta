@@ -124,6 +124,31 @@ func TestTeamColumnsUseDisplayCellsAndStayAligned(t *testing.T) {
 	}
 }
 
+func TestTeamPickerUsesOnlyRequiredProgressWidth(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	m.send(tea.WindowSizeMsg{Width: 156, Height: 10})
+	const session = "12345678-abcd-4321-8765-123456789abc"
+	created := time.Date(2026, 12, 27, 9, 8, 7, 0, time.Local).Unix()
+	team := board.Summary{ID: "ga1234567", MainSession: session, Total: 3, Created: created}
+	team.Running = 3
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{team}})
+	active := strings.Split(ansi.Strip(m.View()), "\n")
+	if !strings.Contains(active[3], session+"  ga123456  0/3 done  2026-12-27 09:08:07") {
+		t.Errorf("extra padding after active progress: %q", active[3])
+	}
+	team.Running, team.Cancelled = 0, 3
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{team}})
+	m.key('h')
+	history := strings.Split(ansi.Strip(m.View()), "\n")
+	if !strings.Contains(history[3], session+"  ga123456  Cancelled  2026-12-27 09:08:07") {
+		t.Errorf("extra padding after cancelled progress: %q", history[3])
+	}
+	assertColumn(t, history[1], "ID", history[3], "ga123456")
+	assertColumn(t, history[1], "PROGRESS", history[3], "Cancelled")
+	assertColumn(t, active[1], "CREATED", history[1], "CREATED")
+}
+
 func TestTeamPickerMakesRoomForFullSessionIDs(t *testing.T) {
 	m := fixtureModel(t)
 	m.key('a')

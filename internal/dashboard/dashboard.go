@@ -375,13 +375,13 @@ func (m *model) handlePicker(k string) tea.Cmd {
 		selected := m.selectedTeam()
 		m.showHistory = !m.showHistory
 		m.updateTeamPicker(selected)
-	case "enter":
+	case "o", "enter":
 		if team := m.selectedTeam(); team != "" {
 			m.setTeam(team)
 			return m.refresh()
 		}
 	case "?":
-		m.notice = "Use j/k to choose a team, Enter to open it, or h to toggle history."
+		m.notice = "Use j/k to choose a team, o or Enter to open it, or h to toggle history."
 	}
 	return nil
 }
