@@ -59,8 +59,17 @@ already be on a later assignment. Check the task details for the current
 assignment. If the pane closed or left the team session, the dashboard
 stays open. Use Rex's tab switcher to return to the dashboard.
 
-For an optional shortcut on a Rex installation with `prefix` and
-`terminal_prefix` modes, load [dashboard.lua](../examples/rex/dashboard.lua)
+### Open the dashboard with a shortcut
+
+Press your prefix followed by `a` to switch to the dashboard. If there is
+no dashboard in the session, the shortcut creates and selects a new tab.
+For a Ctrl+S prefix, press Ctrl+S, release, then press A without Shift.
+
+If you use rexpack, install [rex-agenta](https://github.com/tenfyzhong/rex-agenta)
+and skip the standalone script below. Loading both registers the shortcut twice.
+
+For a standalone setup with `prefix` and `terminal_prefix` modes,
+load [dashboard.lua](../examples/rex/dashboard.lua)
 from your Rex `init.lua` after defining the modes. Use an absolute path to
 the example or a local copy. Set the `agenta` variable in the file to the
 executable's absolute path if the Rex server cannot find it.
@@ -69,10 +78,7 @@ executable's absolute path if the Rex server cannot find it.
 dofile("/absolute/path/to/examples/rex/dashboard.lua")
 ```
 
-Press your prefix followed by `a` to switch to the dashboard immediately.
-If there is no dashboard in the session, the shortcut creates and selects a new tab.
-For a Ctrl+S prefix, press Ctrl+S, release, then press A without Shift.
-Remove the `dofile` line and reload Rex to remove the shortcut. To disable
+Remove the `dofile` line and reload Rex to remove the standalone shortcut. To disable
 automatic tabs, set [`dashboard = false`](usage.md#data-and-configuration)
 in the user configuration and restart the service.
 
