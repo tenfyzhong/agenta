@@ -113,6 +113,13 @@ when running setup to resume a named conversation across connections.
 Otherwise Agenta uses the MCP session ID, and idle MCP sessions expire after
 one hour.
 
+On the first delegation, the root agent should set `params.team_title` to a
+short public summary of the team's goal. Use the language of the conversation
+and a single line of up to 120 characters. The first supplied team title is
+saved across restarts. Later assignments and child delegations cannot replace
+it. This label distinguishes teams in the [dashboard](dashboard.md) without
+changing Rex session names, worker labels or worktree paths.
+
 A new desktop team gets one Rex session named `Agenta <conversation title>`.
 If Agenta cannot read the title from the host, the team root can pass the
 original title as `params.session_title` on its `delegate` call. Keep the
@@ -163,6 +170,7 @@ write worktrees. Keep credentials and private instructions out of titles.
   "method": "delegate",
   "params": {
     "agent": "codex",
+    "team_title": "Configuration reliability",
     "title": "Trace Configuration Loading",
     "task": "Locate and summarize the tests for configuration loading."
   }

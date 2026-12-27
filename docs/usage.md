@@ -11,7 +11,7 @@ from the workspace you want to share.
 
 ```sh
 agenta call help
-agenta call delegate '{"agent":"codex","title":"Review the Login Flow","task":"Review the login flow. Report findings with file references."}'
+agenta call delegate '{"agent":"codex","team_title":"Authentication review","title":"Review the Login Flow","task":"Review the login flow. Report findings with file references."}'
 agenta call read '{"ref":"team"}'
 agenta call receive '{"wait_ms":30000}'
 ```
@@ -68,7 +68,9 @@ For desktop MCP calls, pass the project's absolute path in the top-level
 [`workspace` field](mcp.md#workspace-and-conversation). You can omit it for `help`.
 Give each task a [short English title](mcp.md#call-the-tool) when delegating
 through MCP or from a managed worker. Root CLI calls can omit the title for
-compatibility.
+compatibility. The root can also set `team_title` on the first delegation
+to name the overall goal. Use `read` with `{"ref":"team"}` to see both
+`team_title` and the original `session_title`.
 
 | Method | Common params | Behavior |
 | --- | --- | --- |

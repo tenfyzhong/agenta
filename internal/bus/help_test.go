@@ -55,7 +55,7 @@ func TestHelpTopicListsFieldsAndExample(t *testing.T) {
 	if reply.Topic != "delegate" || !strings.Contains(reply.Summary, "approved plan") || len(raw) > 800 {
 		t.Fatalf("unexpected topic response: %s", raw)
 	}
-	for _, name := range []string{"agent", "worker", "model", "effort", "task", "title", "session_title", "tasks", "tasks.title", "tasks.depends_on", "count", "mode", "role", "review", "queue", "plan", "plan_ref"} {
+	for _, name := range []string{"agent", "worker", "model", "effort", "task", "title", "team_title", "session_title", "tasks", "tasks.title", "tasks.depends_on", "count", "mode", "role", "review", "queue", "plan", "plan_ref"} {
 		if !slices.Contains(reply.Fields, name) {
 			t.Errorf("delegate topic is missing %q", name)
 		}
@@ -76,6 +76,7 @@ func TestHelpFieldReturnsOnlyRequestedDetails(t *testing.T) {
 		want  []string
 	}{
 		{"delegate", "role", []string{"roles.list", "label"}},
+		{"delegate", "team_title", []string{"root", "120", "dashboard"}},
 		{"delegate", "worker", []string{"workers.list", "role"}},
 		{"delegate", "model", []string{"override"}},
 		{"delegate", "effort", []string{"override"}},

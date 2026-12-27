@@ -11,7 +11,8 @@ type Snapshot struct {
 // Times in the protocol are Unix seconds. Zero means unknown.
 type Summary struct {
 	ID          string `json:"id"`
-	Title       string `json:"title"`
+	Title       string `json:"title"` // Original conversation title.
+	TeamTitle   string `json:"team_title"`
 	MainAgent   string `json:"main_agent"`
 	MainSession string `json:"main_session"`
 	Directory   string `json:"directory"`
@@ -95,10 +96,17 @@ func (s Summary) Active() bool {
 }
 
 func (s Summary) DisplayTitle() string {
+	if s.TeamTitle != "" {
+		return s.TeamTitle
+	}
 	if s.Title != "" {
 		return s.Title
 	}
 	return "—"
+}
+
+func (s Summary) HasDistinctSessionTitle() bool {
+	return s.Title != "" && s.Title != s.DisplayTitle()
 }
 
 // Activity is the worker's lifecycle state. A terminal can separately

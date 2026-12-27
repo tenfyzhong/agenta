@@ -274,7 +274,10 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		return nil, errors.New("invalid cursor")
 	}
 	if p.Ref == "team" || p.Ref == "self" {
-		out := object{"team": tx.ID, "session_title": tx.SessionTitle, "rex_session": tx.RexSession, "self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current}
+		out := object{
+			"team": tx.ID, "team_title": tx.publicTitle(), "session_title": tx.SessionTitle, "rex_session": tx.RexSession,
+			"self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current,
+		}
 		if p.Ref == "team" {
 			var members, tasks []object
 			for _, a := range tx.Members {

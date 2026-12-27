@@ -52,6 +52,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	var p struct {
 		workerRequest
 		Task, Queue, Title string
+		TeamTitle          string `json:"team_title"`
 		SessionTitle       string `json:"session_title"`
 		Plan               *string
 		PlanRef            *string `json:"plan_ref"`
@@ -65,12 +66,22 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	if tx.me.Depth >= 2 {
 		return nil, errors.New("delegation depth exceeded")
 	}
+	if p.TeamTitle != "" {
+		title := mainIdentityLabel(p.TeamTitle)
+		if tx.me.Depth != 0 || title == "" {
+			return nil, errors.New("only the root may supply a single-line team_title of up to 120 characters")
+		}
+		if tx.TeamTitle == "" && !tx.mainConflict {
+			tx.TeamTitle = title
+		}
+	}
 	if p.SessionTitle != "" {
-		if tx.me.Depth != 0 || sessionTitle(p.SessionTitle) == "" {
+		title := sessionTitle(p.SessionTitle)
+		if tx.me.Depth != 0 || title == "" {
 			return nil, errors.New("only the root may supply a single-line session_title of up to 120 characters")
 		}
 		if tx.SessionTitle == "" && !tx.mainConflict {
-			tx.SessionTitle = sessionTitle(p.SessionTitle)
+			tx.SessionTitle = title
 		}
 	}
 	var workers []string

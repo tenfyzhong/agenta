@@ -217,6 +217,7 @@ for (const provider of ['pi', 'omp']) {
         assert.match(host.tool.description, /Write tasks.*approved plan/);
         assert.match(host.tool.description, /help \{topic:"plan"\}/);
         assert.match(host.tool.description, /title or tasks\[\]\.title to a short English summary/);
+        assert.match(host.tool.description, /team_title/);
         assert.ok(host.tool.description.length <= 220);
     });
 

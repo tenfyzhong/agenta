@@ -68,6 +68,7 @@ type Broker struct {
 
 type team struct {
 	ID, Root, Anchor, OriginBlock string
+	TeamTitle                     string `json:",omitempty"`
 	SessionTitle, RexSession      string
 	MainAgent, MainSession        string
 	Members                       []*member
