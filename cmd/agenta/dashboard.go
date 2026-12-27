@@ -110,7 +110,7 @@ func (dashboardClient) Terminals(ctx context.Context, session string, blocks []s
 
 // Prefer an exact parent pane, then its session, then the workspace. A tie
 // at a stronger level must never be broken by a weaker hint.
-func currentDashboard(teams []board.Summary, block, session, dir string) string {
+func currentDashboard(teams []board.Summary, block, session, dir string, activeOnly bool) string {
 	for _, match := range []func(board.Summary) bool{
 		func(s board.Summary) bool { return block != "" && s.Origin == block },
 		func(s board.Summary) bool { return session != "" && s.Session == session },
@@ -118,7 +118,7 @@ func currentDashboard(teams []board.Summary, block, session, dir string) string 
 	} {
 		found := ""
 		for _, s := range teams {
-			if match(s) {
+			if (!activeOnly || s.Active()) && match(s) {
 				if found != "" {
 					return ""
 				}
@@ -136,7 +136,7 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 	interactive := args[0] == "dashboard"
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	all := flags.Bool("all", false, "list teams")
+	all := flags.Bool("all", false, "list current and past teams")
 	team := flags.String("team", "", "team ID")
 	var asJSON bool
 	if !interactive {
@@ -184,10 +184,10 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 			session, _ = rex.SessionForBlock(bounded, origin.anchor)
 			cancel()
 		}
-		*team = currentDashboard(teams, origin.anchor, session, origin.directory)
+		*team = currentDashboard(teams, origin.anchor, session, origin.directory, interactive)
 	}
 	if interactive {
-		return dashboard.Run(ctx, c, *team)
+		return dashboard.Run(ctx, c, *team, *all)
 	}
 	if *all {
 		if asJSON {

@@ -18,8 +18,8 @@ type Client interface {
 	Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error)
 }
 
-func Run(ctx context.Context, client Client, team string) error {
-	m := newModel(ctx, client, team)
+func Run(ctx context.Context, client Client, team string, showHistory bool) error {
+	m := newModel(ctx, client, team, showHistory)
 	defer m.cancel()
 	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithAltScreen()).Run()
 	return err
@@ -46,13 +46,16 @@ type model struct {
 	team       string
 	generation int
 	snapshot   board.Snapshot
-	teams      []board.Summary
 	version    int64
 	retries    int
 	loaded     bool
 	problem    error
 	lastGood   time.Time
 	now        time.Time
+
+	teams       []board.Summary
+	pickerTeams []board.Summary
+	showHistory bool
 
 	width, height  int
 	panel, list    panel
@@ -98,9 +101,9 @@ type terminalsMsg struct {
 	states     map[string]string
 }
 
-func newModel(ctx context.Context, client Client, team string) *model {
+func newModel(ctx context.Context, client Client, team string, showHistory bool) *model {
 	ctx, cancel := context.WithCancel(ctx)
-	m := &model{ctx: ctx, cancel: cancel, client: client, width: 100, height: 30, now: time.Now()}
+	m := &model{ctx: ctx, cancel: cancel, client: client, showHistory: showHistory, width: 100, height: 30, now: time.Now()}
 	m.setTeam(team)
 	return m
 }
@@ -123,7 +126,7 @@ func (m *model) setTeam(team string) {
 }
 
 func (m *model) Init() tea.Cmd {
-	return tea.Batch(tick(), m.refresh())
+	return tea.Batch(tea.SetWindowTitle("Agenta Dashboard"), tick(), m.refresh())
 }
 
 func tick() tea.Cmd {
@@ -217,13 +220,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		selected := m.selectedTeam()
 		m.teams = msg.teams
-		m.picker = max(0, min(m.picker, len(m.teams)-1))
-		for i, team := range m.teams {
-			if team.ID == selected {
-				m.picker = i
-				break
-			}
-		}
+		m.updateTeamPicker(selected)
 		m.connected()
 		return m, m.scheduleRefresh(2 * time.Second)
 	case retryMsg:
@@ -340,10 +337,30 @@ func (m *model) handleSearch(key tea.KeyMsg) {
 }
 
 func (m *model) selectedTeam() string {
-	if m.picker < len(m.teams) && m.picker >= 0 {
-		return m.teams[m.picker].ID
+	if m.picker < len(m.pickerTeams) && m.picker >= 0 {
+		return m.pickerTeams[m.picker].ID
 	}
 	return ""
+}
+
+func (m *model) updateTeamPicker(selected string) {
+	if m.showHistory {
+		m.pickerTeams = m.teams
+	} else {
+		m.pickerTeams = nil
+		for _, team := range m.teams {
+			if team.Active() {
+				m.pickerTeams = append(m.pickerTeams, team)
+			}
+		}
+	}
+	m.picker = max(0, min(m.picker, len(m.pickerTeams)-1))
+	for i, team := range m.pickerTeams {
+		if team.ID == selected {
+			m.picker = i
+			return
+		}
+	}
 }
 
 func (m *model) handlePicker(k string) tea.Cmd {
@@ -351,16 +368,18 @@ func (m *model) handlePicker(k string) tea.Cmd {
 	case "up", "k":
 		m.picker = max(0, m.picker-1)
 	case "down", "j":
-		m.picker = max(0, min(len(m.teams)-1, m.picker+1))
+		m.picker = max(0, min(len(m.pickerTeams)-1, m.picker+1))
+	case "h":
+		selected := m.selectedTeam()
+		m.showHistory = !m.showHistory
+		m.updateTeamPicker(selected)
 	case "enter":
 		if team := m.selectedTeam(); team != "" {
 			m.setTeam(team)
 			return m.refresh()
 		}
 	case "?":
-		if m.notice == "" {
-			m.notice = "Select a team with j/k and Enter. History includes teams with no active tasks."
-		}
+		m.notice = "Use j/k to choose a team, Enter to open it, or h to toggle history."
 	}
 	return nil
 }

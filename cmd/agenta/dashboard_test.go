@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -140,8 +141,31 @@ func TestDashboardCLI(t *testing.T) {
 	if got := <-done; len(got.Tasks) != 2 || got.Team.Version <= snap.Team.Version {
 		t.Errorf("watch failed: %+v", got)
 	}
-	if teams, err := b.ListDashboard(ctx); err != nil || len(teams) != 2 {
-		t.Errorf("read created team: %+v %v", teams, err)
+	var teams []board.Summary
+	if err := json.Unmarshal([]byte(call("status", "--all", "--json")), &teams); err != nil || len(teams) != 2 {
+		t.Fatalf("status --all --json = %+v, %v", teams, err)
+	}
+	for _, team := range teams {
+		if team.Title != "two" {
+			continue
+		}
+		var other board.Snapshot
+		if err := json.Unmarshal([]byte(call("status", "--team", team.ID, "--json")), &other); err != nil || len(other.Tasks) != 1 {
+			t.Fatalf("status for team two = %+v, %v", other, err)
+		}
+		params, err := json.Marshal(map[string]string{"task": other.Tasks[0].ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Handle(ctx, bus.Request{Method: "cancel", Directory: dir, Root: "two", Params: params}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := json.Unmarshal([]byte(call("status", "--all", "--json")), &teams); err != nil || len(teams) != 2 {
+		t.Fatalf("status --all --json after cancellation = %+v, %v", teams, err)
+	}
+	if !slices.ContainsFunc(teams, func(s board.Summary) bool { return s.Title == "two" && s.Cancelled == 1 }) {
+		t.Fatalf("status --all --json excluded the cancelled team: %+v", teams)
 	}
 }
 
@@ -159,7 +183,7 @@ func TestDashboardSelection(t *testing.T) {
 		{"", "", "/b", "b"},
 		{"", "", "/other", ""},
 	} {
-		if got := currentDashboard(teams, tt.block, tt.session, tt.dir); got != tt.want {
+		if got := currentDashboard(teams, tt.block, tt.session, tt.dir, false); got != tt.want {
 			t.Errorf("%+v got %s", tt, got)
 		}
 	}
@@ -189,6 +213,23 @@ func TestDashboardNeverDelaysWorkerLaunch(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("worker launch waited for dashboard")
+	}
+}
+
+func TestDefaultDashboardSelectionSkipsFinishedTeams(t *testing.T) {
+	teams := []board.Summary{
+		{ID: "done", Total: 1, Done: 1, Session: "session:s", Origin: "block:parent"},
+		{ID: "cancelled", Total: 1, Cancelled: 1, Session: "session:s"},
+		{ID: "active", Total: 1, Waiting: 1, Session: "session:s"},
+	}
+	if got := currentDashboard(teams, "block:parent", "session:s", "", true); got != "active" {
+		t.Fatalf("matched %q, want active team", got)
+	}
+	if got := currentDashboard(teams[:2], "block:parent", "session:s", "", true); got != "" {
+		t.Fatalf("matched %q when there are only finished teams", got)
+	}
+	if got := currentDashboard(teams, "block:parent", "session:s", "", false); got != "done" {
+		t.Fatalf("status no longer matches the finished team: %q", got)
 	}
 }
 

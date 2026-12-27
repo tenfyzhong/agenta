@@ -29,7 +29,7 @@ const usage = `Usage: agenta <command>
 
   agenta call <method> [JSON]  Call a bus method. Omit JSON to read piped input.
   agenta dashboard [--team ID | --all]
-                               Open the live task and worker dashboard or team picker.
+                               Watch an active team. Use --all to include team history.
   agenta status [--team ID | --all] [--json]
                                Print a snapshot or list team summaries.
   ` + setupUsage + `

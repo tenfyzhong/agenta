@@ -89,6 +89,11 @@ func (s Summary) Progress() (percent, eligible int) {
 	return s.Done * 100 / eligible, eligible
 }
 
+// Active reports whether any task still needs execution or attention.
+func (s Summary) Active() bool {
+	return s.Running+s.Waiting+s.Blocked > 0
+}
+
 func (s Summary) DisplayTitle() string {
 	if s.Title != "" {
 		return s.Title

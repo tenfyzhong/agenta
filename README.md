@@ -81,9 +81,9 @@ Try a read-only task in chat. Replace Codex with the CLI you configured.
 Look for `Agenta <conversation title>` in Rex. Workers for that team share the
 session, with tabs and panes labeled by their tasks. Open the **Agenta Dashboard**
 tab to see progress. Select a task and press Enter to visit its worker,
-or press `g` to see what it is waiting for. You can also run
-`agenta dashboard --all` in a terminal. See the [dashboard guide](docs/dashboard.md)
-for shortcuts and JSON output.
+or press `g` to see what it is waiting for. Run `agenta dashboard` to find an
+active team. In the team picker, press `h` to show or hide past teams.
+See the [dashboard guide](docs/dashboard.md) for shortcuts and JSON output.
 
 Continue in the same session.
 

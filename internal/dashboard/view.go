@@ -130,38 +130,50 @@ func (m *model) controls() string {
 	case m.editing:
 		return "Enter Apply   Esc Clear"
 	case m.team == "":
-		return "↑↓ Move   Enter Open   q Quit"
+		action := "Show history"
+		if m.showHistory {
+			action = "Active only"
+		}
+		return "h " + action + "   ↑↓ Move   Enter Open   q Quit"
 	case m.width < 62:
 		if m.panel == tasksPanel || m.panel == workersPanel {
-			return "Tab Switch  ↵ Open  ? Help  q Quit"
+			return "Tab Switch  ↵ Open  a Teams  ? Help"
 		}
 		return "↑↓ Scroll  Esc Back  ? Help  q Quit"
 	case m.panel == tasksPanel || m.panel == workersPanel:
-		return "↑↓ Move   Tab Switch   Enter Open   d Details   g Graph   e Events   ? Help"
+		return "↑↓ Move   Tab Switch   a Teams   Enter Open   d Details   g Graph   e Events   ? Help"
 	default:
 		return "↑↓ Scroll   Esc Back   d Details   g Graph   e Events   ? Help   q Quit"
 	}
 }
 
 func (m *model) pickerRows(room int) []string {
-	rows := []string{accent.Render("TEAMS")}
-	if len(m.teams) == 0 {
-		msg := "No Agenta teams yet"
+	title := "ACTIVE TEAMS"
+	if m.showHistory {
+		title = "ALL TEAMS"
+	}
+	rows := []string{accent.Render(title)}
+	if len(m.pickerTeams) == 0 {
+		msg := "No active teams"
 		switch {
 		case m.problem != nil:
 			msg = CleanText(m.problem.Error())
 		case !m.loaded:
 			msg = "Waiting for the Agenta service"
+		case m.showHistory:
+			msg = "No Agenta teams yet"
 		}
 		return append(rows, msg)
 	}
-	start, end := rowRange(len(m.teams), m.picker, room-1)
+	start, end := rowRange(len(m.pickerTeams), m.picker, room-1)
 	for i := start; i < end; i++ {
-		team := m.teams[i]
+		team := m.pickerTeams[i]
 		_, total := team.Progress()
 		count := fmt.Sprintf("%d/%d done", team.Done, total)
 		if total == 0 && team.Cancelled > 0 {
 			count = "Cancelled"
+		} else if team.Failed > 0 {
+			count += fmt.Sprintf("  %d failed", team.Failed)
 		}
 		key := shortID(team.ID)
 		label := fitText(team.DisplayTitle(), max(8, m.width-30))

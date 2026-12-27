@@ -19,11 +19,13 @@ agenta dashboard --team <team-id>
 agenta status --team <team-id> --json
 ```
 
-The default view looks for one team matching the originating Rex pane,
-then the Rex session, then the workspace. Multiple matches at a given
-level open the team picker. Use `--all` to browse current and past teams,
-including desktop conversations that share a checkout. Only teams with
-tasks appear. You can still inspect a team after closing its worker panes.
+The default dashboard looks for one active team matching the originating Rex
+pane, then the Rex session, then the workspace. It opens the team picker when
+it cannot find a unique match. Teams with running, waiting, or blocked tasks
+are active. In the picker, press `h` to show current and past teams, including
+completed, cancelled, and failed teams. Press `h` again to show active teams.
+Use `--all` to start in the history view. Use `--team` with a full team ID
+to open a specific team, including one whose worker panes have closed.
 
 `agenta status` prints a single snapshot. If it cannot identify one team,
 run `agenta status --all` and copy the full ID. With `--json`, a single
@@ -44,6 +46,7 @@ team returns an object with `team`, `tasks`, `workers` and `events`.
 | `/` | Search the lists. Press Enter to keep the filter. |
 | `Esc` | Go back or clear search |
 | `a` | Choose a different team |
+| `h` | Show or hide past teams in the team picker |
 | `?` | Show help |
 | `q`, `Ctrl+C` | Exit the viewer |
 

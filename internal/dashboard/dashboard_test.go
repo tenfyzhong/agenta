@@ -21,7 +21,7 @@ type fixtureClient struct {
 }
 
 func (*fixtureClient) List(context.Context) ([]board.Summary, error) {
-	return []board.Summary{{ID: "g1", Title: "Team One"}, {ID: "g2", Title: "Team Two"}}, nil
+	return []board.Summary{{ID: "g1", Title: "Team One", Running: 1}, {ID: "g2", Title: "Team Two", Waiting: 1}}, nil
 }
 
 func (f *fixtureClient) Watch(ctx context.Context, team string, version int64) (board.Snapshot, error) {
@@ -75,7 +75,7 @@ func fixtureModel(t *testing.T) *model {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	m := newModel(ctx, &fixtureClient{}, "g1")
+	m := newModel(ctx, &fixtureClient{}, "g1", false)
 	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: fixtureSnapshot()})
 	return m
 }
@@ -193,6 +193,93 @@ func TestTeamPickerCancelsThePriorWatchAndIgnoresLateData(t *testing.T) {
 	m.send(tea.KeyMsg{Type: tea.KeyEnter})
 	if m.team != "g2" || m.version != -1 {
 		t.Fatalf("selected team %q version %d", m.team, m.version)
+	}
+}
+
+func TestTeamPickerDefaultsToActiveTeamsAndTogglesHistory(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	teams := []board.Summary{
+		{ID: "done", Title: "Completed team", Total: 1, Done: 1},
+		{ID: "active", Title: "Running team", Total: 1, Running: 1},
+		{ID: "cancelled", Title: "Cancelled team", Total: 1, Cancelled: 1},
+		{ID: "blocked", Title: "Blocked team", Total: 1, Blocked: 1},
+		{ID: "waiting", Title: "Waiting team", Total: 1, Waiting: 1},
+		{ID: "failed", Title: "Failed team", Total: 1, Failed: 1},
+	}
+	m.send(listMsg{generation: m.generation, teams: teams})
+	view := ansi.Strip(m.View())
+	for _, title := range []string{"Running team", "Blocked team", "Waiting team", "h Show history"} {
+		if !strings.Contains(view, title) {
+			t.Errorf("active view missing %q in %s", title, view)
+		}
+	}
+	for _, title := range []string{"Completed team", "Cancelled team", "Failed team"} {
+		if strings.Contains(view, title) {
+			t.Errorf("active view unexpectedly shows %q in %s", title, view)
+		}
+	}
+	if m.selectedTeam() != "active" {
+		t.Fatalf("default selected team = %q", m.selectedTeam())
+	}
+	m.key('h')
+	view = ansi.Strip(m.View())
+	for _, title := range []string{"Completed team", "Cancelled team", "Failed team", "h Active only"} {
+		if !strings.Contains(view, title) {
+			t.Errorf("history view missing %q in %s", title, view)
+		}
+	}
+	if m.selectedTeam() != "active" {
+		t.Fatalf("selection changed on enabling history: %q", m.selectedTeam())
+	}
+	m.key('k')
+	if m.selectedTeam() != "done" {
+		t.Fatalf("history cannot select a completed team: %q", m.selectedTeam())
+	}
+	m.key('h')
+	if m.selectedTeam() != "active" {
+		t.Fatalf("selection did not move to a visible active team: %q", m.selectedTeam())
+	}
+	teams[1].Running, teams[1].Done = 0, 1
+	m.send(listMsg{generation: m.generation, teams: teams})
+	if m.selectedTeam() != "blocked" {
+		t.Fatalf("refreshed selection = %q, want next active team", m.selectedTeam())
+	}
+	teams[3], teams[4] = teams[4], teams[3]
+	m.send(listMsg{generation: m.generation, teams: teams})
+	if m.selectedTeam() != "blocked" {
+		t.Fatalf("selection after reordering = %q, want prior active team", m.selectedTeam())
+	}
+}
+
+func TestTeamPickerWithHistoryAndNoActiveTeams(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	team := board.Summary{ID: "done", Title: "Completed team", Total: 1, Done: 1}
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{team}})
+	if !strings.Contains(m.View(), "No active teams") || m.selectedTeam() != "" {
+		t.Fatalf("empty active list: %s", m.View())
+	}
+	if cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil {
+		t.Fatal("the empty list unexpectedly opened a team")
+	}
+	m.key('h')
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.team != "done" {
+		t.Fatalf("history selection did not open the completed team: %q", m.team)
+	}
+	m.key('a')
+	if m.selectedTeam() != "done" || !strings.Contains(m.View(), "ALL TEAMS") {
+		t.Fatalf("history filter was reset on returning to the picker: %s", m.View())
+	}
+}
+
+func TestTeamPickerCanStartInHistory(t *testing.T) {
+	m := newModel(t.Context(), &fixtureClient{}, "", true)
+	defer m.cancel()
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{{ID: "done", Total: 1, Done: 1}}})
+	if m.selectedTeam() != "done" || !strings.Contains(m.View(), "ALL TEAMS") {
+		t.Fatalf("expected initial history view, got %s", m.View())
 	}
 }
 

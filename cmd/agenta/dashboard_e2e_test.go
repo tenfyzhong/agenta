@@ -78,6 +78,15 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 		t.Fatal(err)
 	}
 	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, "assigned")
+	// Tab managers can replace the original window label with the terminal's OSC title.
+	var terminal struct{ Title string }
+	target := map[string]any{"session_id": session, "block_id": boardBlock, "args": map[string]any{}}
+	if err := rexIntegrationAPI(ctx, rexBin, env, "com.superlogical.terminal.title", target, &terminal); err != nil {
+		t.Fatal(err)
+	}
+	if terminal.Title != rexDashboardWindowLabel {
+		t.Fatalf("dashboard terminal title = %q, want %q", terminal.Title, rexDashboardWindowLabel)
+	}
 	if err := os.WriteFile(gate, []byte(rexFixtureRunWorker), 0o600); err != nil {
 		t.Fatal(err)
 	}
