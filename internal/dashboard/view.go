@@ -3,6 +3,7 @@ package dashboard
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -172,7 +173,11 @@ func (m *model) pickerRows(room int) []string {
 		}
 		return []string{accent.Render(title), msg}
 	}
-	rows := []string{accent.Render(teamRow(m.width, title, "ID", "PROGRESS", "DIRECTORY"))}
+	table := teamTable{width: m.width, history: m.showHistory, timeFormat: "01-02 15:04"}
+	if m.width >= 110 {
+		table.timeFormat = time.DateTime
+	}
+	rows := []string{accent.Render(table.row(title, "ID", "PROGRESS", "CREATED", "FINISHED", "DIRECTORY"))}
 	start, end := rowRange(len(m.pickerTeams), m.picker, room-1)
 	for i := start; i < end; i++ {
 		team := m.pickerTeams[i]
@@ -184,28 +189,51 @@ func (m *model) pickerRows(room int) []string {
 			count += fmt.Sprintf("  %d failed", team.Failed)
 		}
 		name := arrow(i == m.picker) + CleanText(team.DisplayTitle())
-		rows = append(rows, teamRow(m.width, name, muted.Render(shortID(team.ID)),
-			muted.Render(count), muted.Render(CleanText(team.Directory))))
+		rows = append(rows, table.row(name, muted.Render(shortID(team.ID)), muted.Render(count),
+			formatTime(team.Created, table.timeFormat), formatTime(team.Finished, table.timeFormat),
+			muted.Render(CleanText(team.Directory))))
 	}
 	return rows
 }
 
-// Use the same terminal cell boundaries for headings, short names and wide glyphs.
-// On narrow screens drop the directory first, then the ID.
-func teamRow(width int, name, id, progress, directory string) string {
-	if width < 26 {
+type teamTable struct {
+	width      int
+	history    bool
+	timeFormat string
+}
+
+// Reserve whole timestamp columns before giving the remaining cells to paths.
+// The numeric time layouts use one terminal cell per byte.
+func (t teamTable) row(name, id, progress, created, finished, directory string) string {
+	if t.width < 26 {
 		return name
 	}
-	if width < 44 {
-		return pad(name, width/2) + "  " + progress
+	if t.width < 44 {
+		return pad(name, t.width/2) + "  " + progress
 	}
-	const idWidth, progressWidth = 8, 22
-	nameWidth := max(14, width-idWidth-progressWidth-4)
-	if width >= 78 {
-		nameWidth = min(54, width/3+2)
-		progress = pad(progress, progressWidth) + "  " + directory
+	gap := " "
+	if t.width >= 84 {
+		gap = "  "
 	}
-	return pad(name, nameWidth) + "  " + pad(id, idWidth) + "  " + progress
+	const idWidth, progressWidth, minName = 8, 22, 12
+	nameWidth := t.width - idWidth - progressWidth - 2*len(gap)
+	fields := pad(id, idWidth) + gap + pad(progress, progressWidth)
+	timeWidth := len(t.timeFormat)
+	addTime := func(value string) {
+		if nameWidth >= minName+len(gap)+timeWidth {
+			fields += gap + pad(value, timeWidth)
+			nameWidth -= len(gap) + timeWidth
+		}
+	}
+	addTime(created)
+	if t.history {
+		addTime(finished)
+	}
+	if t.width >= 78 {
+		nameWidth = min(54, t.width/3+2, nameWidth-len(gap)-9)
+		fields += gap + directory
+	}
+	return pad(name, nameWidth) + gap + fields
 }
 
 func (m *model) overview(width, room int) []string {

@@ -129,13 +129,6 @@ func (m *model) workerDetails(worker board.Worker) []string {
 	return rows
 }
 
-func fullTime(seconds int64) string {
-	if seconds <= 0 {
-		return "—"
-	}
-	return unixTime(seconds).Format("2006-01-02 15:04:05")
-}
-
 func (m *model) taskLabels(ids []string) string {
 	labels := make([]string, 0, len(ids))
 	for _, id := range ids {

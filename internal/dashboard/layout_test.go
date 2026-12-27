@@ -3,11 +3,51 @@ package dashboard
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/tenfyzhong/agenta/internal/board"
 )
+
+func TestTeamPickerTimesFollowHistoryAndResize(t *testing.T) {
+	m := fixtureModel(t)
+	m.key('a')
+	created := time.Date(2026, 12, 27, 9, 8, 7, 0, time.Local).Unix()
+	finished := time.Date(2026, 12, 28, 10, 11, 12, 0, time.Local).Unix()
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{
+		{ID: "live", Title: "Active", Total: 1, Running: 1, Created: created, Directory: "/work/one"},
+		{ID: "done", Title: strings.Repeat("导入📁", 28), Total: 1, Done: 1, Created: created, Finished: finished, Directory: "/work/two"},
+		{ID: "old", Title: "Legacy", Total: 1, Cancelled: 1, Updated: finished},
+	}})
+	for _, tc := range []struct {
+		width             int
+		created, finished string
+	}{
+		{156, "2026-12-27 09:08:07", "2026-12-28 10:11:12"},
+		{80, "12-27 09:08", "12-28 10:11"},
+		{156, "2026-12-27 09:08:07", "2026-12-28 10:11:12"},
+	} {
+		m.send(tea.WindowSizeMsg{Width: tc.width, Height: 10})
+		rows := strings.Split(ansi.Strip(m.View()), "\n")
+		assertColumn(t, rows[2], "CREATED", rows[3], tc.created)
+		if strings.Contains(rows[2], "FINISHED") || strings.Contains(rows[3], "—") {
+			t.Fatalf("active view shows a finish column: %q", rows)
+		}
+
+		m.key('h')
+		rows = strings.Split(ansi.Strip(m.View()), "\n")
+		assertColumn(t, rows[2], "CREATED", rows[3], tc.created)
+		assertColumn(t, rows[2], "CREATED", rows[4], tc.created)
+		assertColumn(t, rows[2], "FINISHED", rows[3], "—")
+		assertColumn(t, rows[2], "FINISHED", rows[4], tc.finished)
+		assertColumn(t, rows[2], "DIRECTORY", rows[4], "/work/two")
+		if strings.Count(rows[5], "—") != 2 {
+			t.Fatalf("missing timestamps should both be unknown: %q", rows[5])
+		}
+		m.key('h')
+	}
+}
 
 func TestTeamColumnsUseDisplayCellsAndStayAligned(t *testing.T) {
 	m := fixtureModel(t)

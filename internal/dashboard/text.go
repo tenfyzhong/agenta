@@ -55,3 +55,15 @@ func unixTime(seconds int64) time.Time {
 	}
 	return time.Unix(seconds, 0)
 }
+
+func fullTime(seconds int64) string {
+	return formatTime(seconds, time.DateTime)
+}
+
+func formatTime(seconds int64, layout string) string {
+	t := unixTime(seconds)
+	if t.IsZero() {
+		return "—"
+	}
+	return t.Format(layout)
+}
