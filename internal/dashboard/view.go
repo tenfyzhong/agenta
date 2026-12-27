@@ -21,8 +21,11 @@ var (
 
 func (m *model) View() string {
 	width, height := max(1, m.width), max(1, m.height)
-	title := "Agenta / Teams"
-	if m.team != "" {
+	title := "Agenta / Active teams"
+	switch {
+	case m.team == "" && m.showHistory:
+		title = "Agenta / All teams"
+	case m.team != "":
 		title = "Agenta / " + shortID(m.team)
 		if m.loaded {
 			title = "Agenta / " + m.snapshot.Team.DisplayTitle()
@@ -30,13 +33,21 @@ func (m *model) View() string {
 	}
 	line := accent.Render(fitText(title, width))
 	status := m.connection()
-	if statusWidth := ansi.StringWidth(status); width >= 40 {
+	statusWidth := ansi.StringWidth(status)
+	inlineStatus := width >= 40 && (m.team != "" || ansi.StringWidth(title)+statusWidth+2 <= width)
+	if inlineStatus {
 		line = columns(line, status, width, statusWidth)
 	}
-	header := []string{line, muted.Render(strings.Repeat("─", width))}
-	if width < 40 {
-		header = append(header, status)
+	header := []string{line}
+	var table teamTable
+	if m.team == "" {
+		table = newTeamTable(width, m.showHistory)
+		header = append(header, accent.Render(table.row(teamCells{
+			name: "  TITLE", agent: "MAIN AGENT", session: "SESSION", id: "ID",
+			progress: "PROGRESS", created: "CREATED", finished: "FINISHED",
+		})))
 	}
+	header = append(header, muted.Render(strings.Repeat("─", width)))
 	var footer []string
 	if m.editing || len(m.query) > 0 {
 		caret := ""
@@ -49,6 +60,9 @@ func (m *model) View() string {
 		footer = append(footer, notice.Render(CleanText(m.notice)))
 	}
 	footer = append(footer, muted.Render(m.controls()))
+	if !inlineStatus && (m.team != "" || height > len(header)+len(footer)+1) {
+		header = append(header, status)
+	}
 	if m.team != "" && m.loaded {
 		// Leave room for progress, the table heading and at least one item.
 		rows := m.teamDetails(width)
@@ -61,7 +75,7 @@ func (m *model) View() string {
 	if room > 0 {
 		switch {
 		case m.team == "":
-			body = m.pickerRows(room)
+			body = m.pickerRows(table, room)
 		case !m.loaded:
 			body = []string{"Waiting for team data"}
 			if m.problem != nil {
@@ -161,35 +175,28 @@ func (m *model) controls() string {
 	}
 }
 
-func (m *model) pickerRows(room int) []string {
-	title := "ACTIVE TEAMS"
-	if m.showHistory {
-		title = "ALL TEAMS"
-	}
+func (m *model) pickerRows(table teamTable, room int) []string {
 	if len(m.pickerTeams) == 0 {
-		var msg string
 		switch {
 		case m.problem != nil:
-			msg = CleanText(m.problem.Error())
+			return []string{CleanText(m.problem.Error())}
 		case !m.loaded:
-			msg = "Waiting for the Agenta service"
+			return []string{"Waiting for the Agenta service"}
 		case m.showHistory:
-			msg = "No Agenta teams yet"
+			return []string{"No Agenta teams yet"}
 		default:
-			return []string{accent.Render(title)}
+			return nil
 		}
-		return []string{accent.Render(title), msg}
 	}
-	table := newTeamTable(m.width, m.showHistory)
-	rows := []string{accent.Render(table.row(teamCells{title, "MAIN AGENT", "SESSION", "ID", "PROGRESS", "CREATED", "FINISHED"}))}
 	var main string
-	if table.sessionWidth == 0 && room >= 3 {
+	if table.sessionWidth == 0 && room >= 2 {
 		main = MainSessionLabel(m.pickerTeams[m.picker])
 		if main != "" {
 			room--
 		}
 	}
-	start, end := rowRange(len(m.pickerTeams), m.picker, room-1)
+	start, end := rowRange(len(m.pickerTeams), m.picker, room)
+	rows := make([]string, 0, end-start+1)
 	for i := start; i < end; i++ {
 		team := m.pickerTeams[i]
 		name := CleanText(team.DisplayTitle())
@@ -277,8 +284,13 @@ func (t teamTable) row(r teamCells) string {
 	if nameWidth >= minName+len(t.gap)+timeWidth {
 		add(r.created, timeWidth)
 	}
-	if t.history && nameWidth >= minName+len(t.gap)+timeWidth {
-		add(r.finished, timeWidth)
+	if reserved := len(t.gap) + timeWidth; nameWidth >= minName+reserved {
+		if t.history {
+			add(r.finished, timeWidth)
+		} else {
+			// Match the widths of the columns shared with the history view.
+			nameWidth -= reserved
+		}
 	}
 	return pad(r.name, nameWidth) + fields
 }

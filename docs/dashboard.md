@@ -27,9 +27,13 @@ completed, cancelled, and failed teams. Press `h` again to show active teams.
 Use `--all` to start in the history view. Use `--team` with a full team ID
 to open a specific team, including one whose worker panes have closed.
 
-The first column shows the main conversation's title. **Main agent** identifies
-the client that created the team, such as Codex or Antigravity. **Session**
-identifies that conversation. Press Enter to open the team. The header shows
+The top line reads **Agenta / Active teams** or **Agenta / All teams**.
+The column headings stay on the next line as you scroll and remain visible
+when there are no active teams. **Title** shows the main conversation's title.
+**Main agent** identifies the client that created the team, such as Codex or
+Antigravity. **Session** identifies that conversation.
+
+Press Enter to open the team. The header shows
 the conversation title, full **Team ID**, **Main agent**, **Main session ID**,
 creation time and progress. The main session ID belongs to the conversation
 that created the team. The workers can run in a different Rex session.

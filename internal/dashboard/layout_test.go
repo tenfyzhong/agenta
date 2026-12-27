@@ -30,21 +30,25 @@ func TestTeamPickerTimesFollowHistoryAndResize(t *testing.T) {
 	} {
 		m.send(tea.WindowSizeMsg{Width: tc.width, Height: 10})
 		rows := strings.Split(ansi.Strip(m.View()), "\n")
-		assertColumn(t, rows[2], "CREATED", rows[3], tc.created)
-		assertColumn(t, rows[2], "MAIN AGENT", rows[3], "Codex")
-		assertColumn(t, rows[2], "SESSION", rows[3], "thread-A")
-		if strings.Contains(rows[2], "FINISHED") || strings.Contains(rows[3], "—") {
+		assertColumn(t, rows[1], "CREATED", rows[3], tc.created)
+		assertColumn(t, rows[1], "MAIN AGENT", rows[3], "Codex")
+		assertColumn(t, rows[1], "SESSION", rows[3], "thread-A")
+		if strings.Contains(rows[1], "FINISHED") || strings.Contains(rows[3], "—") {
 			t.Fatalf("active view shows a finish column: %q", rows)
 		}
+		activeHeader := rows[1]
 
 		m.key('h')
 		rows = strings.Split(ansi.Strip(m.View()), "\n")
-		assertColumn(t, rows[2], "CREATED", rows[3], tc.created)
-		assertColumn(t, rows[2], "CREATED", rows[4], tc.created)
-		assertColumn(t, rows[2], "FINISHED", rows[3], "—")
-		assertColumn(t, rows[2], "FINISHED", rows[4], tc.finished)
-		assertColumn(t, rows[2], "MAIN AGENT", rows[4], "Antigravity")
-		assertColumn(t, rows[2], "SESSION", rows[4], "thread-B")
+		for _, heading := range []string{"TITLE", "MAIN AGENT", "SESSION", "ID", "PROGRESS", "CREATED"} {
+			assertColumn(t, activeHeader, heading, rows[1], heading)
+		}
+		assertColumn(t, rows[1], "CREATED", rows[3], tc.created)
+		assertColumn(t, rows[1], "CREATED", rows[4], tc.created)
+		assertColumn(t, rows[1], "FINISHED", rows[3], "—")
+		assertColumn(t, rows[1], "FINISHED", rows[4], tc.finished)
+		assertColumn(t, rows[1], "MAIN AGENT", rows[4], "Antigravity")
+		assertColumn(t, rows[1], "SESSION", rows[4], "thread-B")
 		if strings.Contains(m.View(), "DIRECTORY") || strings.Contains(m.View(), "/work/") {
 			t.Fatalf("team list exposed a workspace path: %q", rows)
 		}
@@ -52,6 +56,37 @@ func TestTeamPickerTimesFollowHistoryAndResize(t *testing.T) {
 			t.Fatalf("missing agent, session and timestamps should be unknown: %q", rows[5])
 		}
 		m.key('h')
+	}
+}
+
+func TestTeamPickerKeepsHeaderWhileScrolling(t *testing.T) {
+	m := newModel(t.Context(), &fixtureClient{}, "", false)
+	defer m.cancel()
+	const width, height = 100, 6
+	m.send(tea.WindowSizeMsg{Width: width, Height: height})
+	m.send(listMsg{generation: m.generation, teams: []board.Summary{
+		{ID: "first", Title: "First team", Running: 1, Total: 1},
+		{ID: "second", Title: "Second team", Running: 1, Total: 1},
+		{ID: "third", Title: "Third team", Running: 1, Total: 1},
+		{ID: "last", Title: "Last team", Running: 1, Total: 1},
+	}})
+	before := strings.Split(ansi.Strip(m.View()), "\n")
+	if !strings.HasPrefix(before[0], "Agenta / Active teams") || !strings.HasPrefix(strings.TrimSpace(before[1]), "TITLE") ||
+		before[2] != strings.Repeat("─", width) || !strings.Contains(before[3], "First team") {
+		t.Fatalf("team table starts with invalid header or rows: %q", before)
+	}
+	m.key('j')
+	m.key('j')
+	m.key('j')
+	after := strings.Split(ansi.Strip(m.View()), "\n")
+	for i := range 3 {
+		if before[i] != after[i] {
+			t.Errorf("header line %d moved when scrolling: %q -> %q", i+1, before[i], after[i])
+		}
+	}
+	if !strings.Contains(after[4], "› Last team") || strings.Contains(strings.Join(after, "\n"), "First team") ||
+		after[height-1] != m.controls() {
+		t.Fatalf("selected row or shortcuts shifted out of the expected region: %q", after)
 	}
 }
 

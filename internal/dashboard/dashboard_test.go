@@ -257,9 +257,14 @@ func TestTeamPickerWithHistoryAndNoActiveTeams(t *testing.T) {
 	m.key('a')
 	team := board.Summary{ID: "done", Title: "Completed team", Total: 1, Done: 1}
 	m.send(listMsg{generation: m.generation, teams: []board.Summary{team}})
-	rows := m.pickerRows(m.height)
-	if len(rows) != 1 || ansi.Strip(rows[0]) != "ACTIVE TEAMS" || m.selectedTeam() != "" {
-		t.Fatalf("empty active list should only show its heading, got %q", rows)
+	rows := strings.Split(ansi.Strip(m.View()), "\n")
+	if !strings.HasPrefix(rows[0], "Agenta / Active teams") || !strings.HasPrefix(strings.TrimSpace(rows[1]), "TITLE") ||
+		!strings.Contains(rows[1], "CREATED") || strings.Contains(rows[1], "FINISHED") ||
+		rows[2] != strings.Repeat("─", m.width) || m.selectedTeam() != "" {
+		t.Fatalf("empty active list has an invalid header or selection: %q", rows[:3])
+	}
+	if strings.TrimSpace(strings.Join(rows[3:len(rows)-1], "\n")) != "" {
+		t.Fatalf("empty active list shows body text: %q", rows[3:len(rows)-1])
 	}
 	if cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil {
 		t.Fatal("the empty list unexpectedly opened a team")
@@ -270,7 +275,7 @@ func TestTeamPickerWithHistoryAndNoActiveTeams(t *testing.T) {
 		t.Fatalf("history selection did not open the completed team: %q", m.team)
 	}
 	m.key('a')
-	if m.selectedTeam() != "done" || !strings.Contains(m.View(), "ALL TEAMS") {
+	if m.selectedTeam() != "done" || !strings.HasPrefix(ansi.Strip(m.View()), "Agenta / All teams") {
 		t.Fatalf("history filter was reset on returning to the picker: %s", m.View())
 	}
 }
@@ -279,9 +284,28 @@ func TestTeamPickerCanStartInHistory(t *testing.T) {
 	m := newModel(t.Context(), &fixtureClient{}, "", true)
 	defer m.cancel()
 	m.send(listMsg{generation: m.generation, teams: []board.Summary{{ID: "done", Total: 1, Done: 1}}})
-	if m.selectedTeam() != "done" || !strings.Contains(m.View(), "ALL TEAMS") {
+	if m.selectedTeam() != "done" || !strings.HasPrefix(ansi.Strip(m.View()), "Agenta / All teams") {
 		t.Fatalf("expected initial history view, got %s", m.View())
 	}
+}
+
+func TestTeamPickerKeepsHeaderWhenLoadingOrUnavailable(t *testing.T) {
+	m := newModel(t.Context(), &fixtureClient{}, "", false)
+	defer m.cancel()
+	check := func(title, message string) {
+		t.Helper()
+		rows := strings.Split(ansi.Strip(m.View()), "\n")
+		if !strings.HasPrefix(rows[0], title) || !strings.HasPrefix(strings.TrimSpace(rows[1]), "TITLE") ||
+			rows[2] != strings.Repeat("─", m.width) || rows[3] != message {
+			t.Fatalf("want header and message %q, got %q", message, rows[:4])
+		}
+	}
+	check("Agenta / Active teams", "Waiting for the Agenta service")
+	m.send(listMsg{generation: m.generation, err: errors.New("Service unavailable")})
+	check("Agenta / Active teams", "Service unavailable")
+	m.send(listMsg{generation: m.generation})
+	m.key('h')
+	check("Agenta / All teams", "No Agenta teams yet")
 }
 
 func TestWorkerListDistinguishesDuplicateNames(t *testing.T) {
