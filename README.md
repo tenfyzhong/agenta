@@ -95,4 +95,26 @@ working branch and fast-forwards that branch. If the rebase conflicts,
 the root agent resolves it in a separate worktree before Agenta
 continues. See [automatic integration](docs/usage.md#automatic-integration).
 
+## Reuse a worker configuration
+
+Add a named worker and a role to `~/.config/agenta/config.toml`. Leave
+`model` unset to keep your CLI's default model.
+
+```toml
+[workers.codex-dev]
+agent = "codex"
+effort = "high"
+
+[roles.backend]
+workers = ["codex-dev"]
+description = "API and storage changes"
+```
+
+> Use Agenta to list this project's roles and ask the backend role to
+> review the login API. Title the task "Review Login API".
+
+The [example team](examples/team) includes six roles with Markdown
+instructions. See [Roles and workers](docs/workers.md) for model selection,
+project overrides and queue reuse.
+
 [Usage guide](docs/usage.md) · [Contributing](CONTRIBUTING.md)

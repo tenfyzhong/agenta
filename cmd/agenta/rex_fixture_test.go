@@ -171,6 +171,9 @@ func isolatedRexWorkerInput() ([]byte, error) {
 		return nil, fmt.Errorf("missing isolated Rex fixture shell or executables")
 	}
 	prefix = append(prefix, "AGENTA_LOGIN_SHELL="+shell, "PATH="+bin)
+	if role := os.Getenv("FIXTURE_ROLE"); role != "" {
+		prefix = append(prefix, "FIXTURE_ROLE="+role)
+	}
 	options["command"] = append(prefix, args...)
 	return json.Marshal(req)
 }

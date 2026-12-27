@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -28,6 +29,7 @@ func TestPrivateOneShotTicket(t *testing.T) {
 		return "b1", "session:1", nil
 	}}
 	v := bus.Launch{Member: "a1", Team: "g1", Dir: home, Provider: "codex", Mode: "read", Token: "secret", Prompt: "Agenta delivery m1.", Title: "Optimize Uploads", SessionTitle: "查询性能优化方案", RexSession: "session:1"}
+	v.Model, v.Effort, v.Profile = "custom-model", "high", "work"
 	if _, session, e := h.Start(context.Background(), v); e != nil || session != "session:1" {
 		t.Fatal(e, session)
 	}
@@ -42,11 +44,47 @@ func TestPrivateOneShotTicket(t *testing.T) {
 	if data.Token != v.Token || data.Provider != v.Provider || data.Dir != home {
 		t.Fatal("wrong ticket")
 	}
+	t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
+	cmd, err := workerCommand(data, "/usr/bin/agenta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range []string{"--model", v.Model, "-c", `model_reasoning_effort="high"`, "--profile", v.Profile, "--sandbox", "read-only"} {
+		if !slices.Contains(cmd.Args, arg) {
+			t.Fatalf("missing %s in %q", arg, cmd.Args)
+		}
+	}
+	if cmd.Args[len(cmd.Args)-1] != v.Prompt {
+		t.Fatal("provider options must precede the prompt")
+	}
 	if _, e = claim(home, ticket); e == nil {
 		t.Fatal("replay")
 	}
 	if _, e = claim(home, "../outside"); e == nil {
 		t.Fatal("unsafe path")
+	}
+}
+
+func TestProviderOptionsKeepLaunchBoundaries(t *testing.T) {
+	t.Setenv("AGENTA_HOME", t.TempDir())
+	t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
+	for _, provider := range []string{"codex", "claude", "agy", "pi", "omp", "opencode"} {
+		t.Run(provider, func(t *testing.T) {
+			data := ticketData{Provider: provider, Mode: "read", Prompt: "Agenta delivery m1.", Model: "test-model", Effort: "high"}
+			cmd, err := workerCommand(data, "/usr/bin/agenta")
+			if provider == "opencode" {
+				if err == nil {
+					t.Fatal("unsupported OpenCode model accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cmd.Args[0] != provider || !slices.Contains(cmd.Args, data.Model) || cmd.Args[len(cmd.Args)-1] != data.Prompt {
+				t.Fatal(cmd.Args)
+			}
+		})
 	}
 }
 

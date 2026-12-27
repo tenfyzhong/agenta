@@ -34,6 +34,7 @@ type Request struct {
 
 type Launch struct {
 	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
+	Model, Effort, Profile                                               string
 	SyncBranch, SyncFrom, SyncTo                                         string
 	SessionTitle, Title, RexSession                                      string
 	Index                                                                int
@@ -70,6 +71,8 @@ type team struct {
 	PlanVersions             map[string]*planVersion `json:",omitempty"`
 }
 type member struct {
+	Worker, Model, Effort, Profile                           string `json:",omitempty"`
+	RoleInstructions                                         string `json:",omitempty"`
 	SyncBranch, SyncFrom, SyncTo                             string
 	ID, Parent, Provider, Role, Mode, Queue                  string
 	Title                                                    string
@@ -348,6 +351,8 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 	var v any
 	empty := false
 	switch r.Method {
+	case "roles.list", "workers.list":
+		v, err = tx.listTemplates(r.Method, r.Params)
 	case "delegate":
 		v, err = tx.delegate(ctx, r.Params)
 	case "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply":
@@ -420,4 +425,21 @@ func (b *Broker) recover() error {
 		}
 	}
 	return nil
+}
+
+type callProblem struct {
+	Code         string   `json:"error"`
+	Message      string   `json:"message"`
+	Instructions []string `json:"instructions"`
+}
+
+// The socket transports errors as text. Keep the tool error machine-readable
+// across MCP, the CLI and the native extensions without a second schema.
+func (p *callProblem) Error() string {
+	data, _ := json.Marshal(p)
+	return string(data)
+}
+
+func callError(code, message string, instructions ...string) error {
+	return &callProblem{Code: code, Message: message, Instructions: instructions}
 }

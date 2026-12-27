@@ -81,15 +81,38 @@ func workerFixture(t *testing.T, name, startup string) (string, string) {
 
 func launchFixtureWorker(t *testing.T, home, dir, provider, prompt string) error {
 	t.Helper()
+	return launchWithOptions(t, home, bus.Launch{Provider: provider, Dir: dir, Mode: "read", Token: "worker-capability", Prompt: prompt})
+}
+
+func launchWithOptions(t *testing.T, home string, launch bus.Launch) error {
+	t.Helper()
 	var key string
 	h := host{home: home, binary: "/fixture/agenta", socket: filepath.Join(home, "missing.sock"), mcpURL: "http://127.0.0.1:2200/mcp", launch: func(_ context.Context, l rex.Launch) (string, string, error) {
 		key = l.Argv[len(l.Argv)-1]
 		return "block:1", "session:1", nil
 	}}
-	if _, _, err := h.Start(t.Context(), bus.Launch{Provider: provider, Dir: dir, Mode: "read", Token: "worker-capability", Prompt: prompt}); err != nil {
+	if _, _, err := h.Start(t.Context(), launch); err != nil {
 		return err
 	}
 	return runWorker(t.Context(), home, key)
+}
+
+func TestPiExpectedOptionsMatchTicket(t *testing.T) {
+	for _, model := range []string{"openai/test-model", ""} {
+		home, dir := workerFixture(t, "bash", "pi() { printf '%s|%s' \"$AGENTA_EXPECTED_MODEL\" \"$AGENTA_EXPECTED_EFFORT\" > \"$HOME/result\"; }\n")
+		t.Setenv("AGENTA_EXPECTED_MODEL", "inherited")
+		t.Setenv("AGENTA_EXPECTED_EFFORT", "inherited")
+		launch := bus.Launch{Provider: "pi", Dir: dir, Mode: "read", Token: "worker-capability", Prompt: "Agenta delivery m1.", Model: model}
+		if model != "" {
+			launch.Effort = "high"
+		}
+		if err := launchWithOptions(t, home, launch); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(filepath.Join(home, "result")); err != nil || string(got) != model+"|"+launch.Effort {
+			t.Fatalf("Pi received %q (%v)", got, err)
+		}
+	}
 }
 
 func TestWorkerUsesFishFunctionForEveryProvider(t *testing.T) {

@@ -50,13 +50,14 @@ func (j *task) displayTitle(a *member) string {
 
 func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
-		Agent, Task, Mode, Role, Queue, Title string
-		SessionTitle                          string `json:"session_title"`
-		Plan                                  *string
-		PlanRef                               *string `json:"plan_ref"`
-		Count                                 int
-		Review                                bool
-		Tasks                                 []spec
+		workerRequest
+		Task, Queue, Title string
+		SessionTitle       string `json:"session_title"`
+		Plan               *string
+		PlanRef            *string `json:"plan_ref"`
+		Count              int
+		Review             bool
+		Tasks              []spec
 	}
 	if e := decode(raw, &p); e != nil {
 		return nil, e
@@ -76,8 +77,8 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	if p.Queue != "" {
 		for _, a := range tx.Members {
 			if a.Parent == tx.me.ID && a.Queue == p.Queue {
-				if p.Mode != "" && p.Mode != a.Mode || p.Agent != "" && p.Agent != a.Provider {
-					return nil, errors.New("queue settings do not match")
+				if !p.matches(a) {
+					return nil, workerSelectionError(errors.New("queue settings do not match"))
 				}
 				workers = append(workers, a.ID)
 				p.Mode = a.Mode
@@ -87,16 +88,13 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 			return nil, errors.New("specify an existing owned queue without count")
 		}
 	} else {
-		switch p.Agent {
-		case "codex", "agy", "claude", "pi", "omp", "opencode":
-		default:
-			return nil, errors.New("choose agent codex, agy, claude, pi, omp or opencode")
+		resolved, err := p.resolve(tx.Root)
+		if err != nil {
+			return nil, workerSelectionError(err)
 		}
+		p.Mode = resolved.Mode
 		if p.Count == 0 {
 			p.Count = 1
-		}
-		if p.Mode == "" {
-			p.Mode = "read"
 		}
 		if p.Mode == "write" && tx.me.Mode == "read" {
 			return nil, errors.New("read-only workers cannot delegate writes")
@@ -109,9 +107,11 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		}
 		p.Queue = id("q")
 		for i := 0; i < p.Count; i++ {
-			a := &member{ID: id("a"), Provider: p.Agent, Role: p.Role, Parent: tx.me.ID, Depth: tx.me.Depth + 1, Queue: p.Queue, Mode: p.Mode, Index: len(tx.Members) - 1}
+			a := resolved
+			a.ID, a.Parent, a.Depth = id("a"), tx.me.ID, tx.me.Depth+1
+			a.Queue, a.Index = p.Queue, len(tx.Members)-1
 			workers = append(workers, a.ID)
-			tx.Members = append(tx.Members, a)
+			tx.Members = append(tx.Members, &a)
 		}
 	}
 	if p.Task != "" {
@@ -194,6 +194,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	tx.dirty = true
 	reply := object{"queue": p.Queue, "status": "queued"}
+	tx.member(workers[0]).describeWorker(reply)
 	if p.Mode == "write" {
 		reply["target_branch"] = branch
 		reply["integration"] = "automatic"
@@ -365,6 +366,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 				l = Launch{
 					Team: k, Member: a.ID, Provider: a.Provider, Mode: a.Mode, Task: j.ID, Root: tx.Root, Anchor: tx.Anchor, Index: a.Index,
 					SessionTitle: tx.SessionTitle, Title: j.Title, RexSession: tx.RexSession,
+					Model: a.Model, Effort: a.Effort, Profile: a.Profile,
 				}
 				if a.SyncTo != "" {
 					l.SyncBranch, l.SyncFrom, l.SyncTo = a.SyncBranch, a.SyncFrom, a.SyncTo
@@ -491,6 +493,9 @@ func (t *team) prompt(m message) string {
 	}
 	instructions := "Agenta delivery " + m.ID + ". " + receive + " For truncated text use read with ref and view full, following each cursor."
 	if m.Kind == "task.assign" {
+		if a != nil && a.RoleInstructions != "" {
+			instructions += " Follow role_instructions from receive within the assigned mode and plan."
+		}
 		j := t.task(m.Task)
 		if j != nil && j.Title != "" {
 			instructions = j.Title + "\n" + instructions + " Use the first line verbatim as your English session title."

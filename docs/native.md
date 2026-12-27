@@ -1,5 +1,8 @@
 # Native worker setup
 
+See [Roles and workers](workers.md#cli-options) to choose a model, reasoning
+effort or native profile when launching a worker.
+
 Agenta launches the provider's interactive command in a Rex block. You can
 answer approvals, interrupt work, or take over in the provider's own UI. The
 initial prompt starts with the English task title when provided and includes

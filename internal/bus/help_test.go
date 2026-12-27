@@ -32,7 +32,7 @@ func TestHelpIndexIsCompactAndOmitsInternalMethods(t *testing.T) {
 	if len(raw) > 512 || reply.Usage == "" {
 		t.Fatalf("unexpected help index: %s", raw)
 	}
-	for _, name := range []string{"help", "delegate", "send", "receive", "read", "complete", "integrate", "release", "plan", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply"} {
+	for _, name := range []string{"help", "delegate", "roles.list", "workers.list", "send", "receive", "read", "complete", "integrate", "release", "plan", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply"} {
 		if !slices.Contains(reply.Topics, name) {
 			t.Errorf("help index is missing %q", name)
 		}
@@ -55,7 +55,7 @@ func TestHelpTopicListsFieldsAndExample(t *testing.T) {
 	if reply.Topic != "delegate" || !strings.Contains(reply.Summary, "approved plan") || len(raw) > 800 {
 		t.Fatalf("unexpected topic response: %s", raw)
 	}
-	for _, name := range []string{"agent", "task", "title", "session_title", "tasks", "tasks.title", "tasks.depends_on", "count", "mode", "role", "review", "queue", "plan", "plan_ref"} {
+	for _, name := range []string{"agent", "worker", "model", "effort", "task", "title", "session_title", "tasks", "tasks.title", "tasks.depends_on", "count", "mode", "role", "review", "queue", "plan", "plan_ref"} {
 		if !slices.Contains(reply.Fields, name) {
 			t.Errorf("delegate topic is missing %q", name)
 		}
@@ -75,6 +75,11 @@ func TestHelpFieldReturnsOnlyRequestedDetails(t *testing.T) {
 		field string
 		want  []string
 	}{
+		{"delegate", "role", []string{"roles.list", "label"}},
+		{"delegate", "worker", []string{"workers.list", "role"}},
+		{"delegate", "model", []string{"override"}},
+		{"delegate", "effort", []string{"override"}},
+		{"delegate", "queue", []string{"worker", "model", "effort"}},
 		{"receive", "wait_ms", []string{"30000"}},
 		{"receive", "limit", []string{"50"}},
 		{"receive", "type", []string{"task.rebase_conflict"}},

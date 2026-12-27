@@ -79,10 +79,10 @@ func TestStreamableHTTPTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("Advertised definition: %s", definition)
-	if len(definition) > 400 {
+	if len(definition) > 440 {
 		t.Fatalf("tool description grew to %d bytes", len(definition))
 	}
-	for _, part := range []string{"workspace", "absolute", "delegate", "short English title", "tasks[].title", "session_title", "Write tasks", "auto-rebase", "approved plan", `help {topic:"plan"}`} {
+	for _, part := range []string{"workspace", "absolute", "roles.list", "workers.list", "delegate", "role/worker/agent", "short English title", "tasks[].title", "session_title", "Write tasks", "auto-rebase", "approved plan", `help {topic:"plan"}`} {
 		if !strings.Contains(result.Tools[0].Description, part) {
 			t.Errorf("tool description is missing %q", part)
 		}

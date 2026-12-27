@@ -32,8 +32,9 @@ and then `/bin/sh` if the account lookup fails. To override it, set
 A read worker runs in the project directory and a write worker in
 its assigned worktree. Fish loads your `codex` function, including an
 autoloaded `functions/codex.fish`, before looking for a binary on `PATH`.
-A wrapper can add a profile and forward the worker's arguments with
-`command codex --profile "$CODEX_DEFAULT_PROFILE" $argv`.
+A wrapper can add a default profile and forward the worker's arguments.
+If a [named worker](workers.md) already supplies `--profile`, forward
+the arguments unchanged to avoid passing the flag twice.
 
 Export variables and add hook tools such as `node` to `PATH` in your shell
 startup files. The worker gets that environment plus its own Agenta
@@ -63,7 +64,8 @@ compatibility.
 
 | Method | Common params | Behavior |
 | --- | --- | --- |
-| `delegate` | `agent`, `task` and `title` or titled `tasks`, `plan_ref` or `plan` for writes | Reserve a new queue, or append to an owned `queue`. |
+| `roles.list`, `workers.list` | Optional `after` | Discover [templates and CLI options](workers.md) for this workspace. |
+| `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` or `plan` for writes | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
 | `plan.create`, `plan.approve`, `plan.revise` | `plan` for Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
@@ -97,8 +99,9 @@ that one operation. Do not reuse it for different requests.
 
 After the user has agreed to the exact Markdown below, the team root can
 submit it inline. This call queues two independent tasks followed by a third.
-Members share a queue and retain their own native sessions. A role is a display
-label. For a plan already stored in Agenta, use its approved `plan_ref`
+Members share a queue and retain their own native sessions. In this example
+`developer` is a display label when no matching role is configured.
+For a plan already stored in Agenta, use its approved `plan_ref`
 instead of copying the Markdown into another plan.
 
 ```json
@@ -309,7 +312,8 @@ directory (`~/Library/Application Support/agenta` on macOS, normally
 
 To set the MCP port or select a Rex executable, create
 `~/.config/agenta/config.toml` or `$XDG_CONFIG_HOME/agenta/config.toml`.
-Both fields are optional. If you used the previous JSON format, copy your
+Both fields are optional. Keep them above any [worker and role tables](workers.md).
+If you used the previous JSON format, copy your
 settings into this TOML file. Agenta only reads the TOML file.
 
 ```toml

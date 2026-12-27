@@ -23,8 +23,16 @@ var helpTopics = map[string]helpTopic{
 			"field": "Field name within the topic. Use dotted names for nested fields.",
 		},
 	},
+	"roles.list": {
+		summary: "List roles for this workspace with their ordered worker choices. The first is the default. Use workers.list for details.",
+		fields:  map[string]string{"after": "Optional cursor from the previous roles.list page."},
+	},
+	"workers.list": {
+		summary: "List named workers, CLI capabilities, model, effort and profile defaults. Empty values inherit native settings. No sessions are started.",
+		fields:  map[string]string{"after": "Optional cursor from the previous workers.list page."},
+	},
 	"delegate": {
-		summary: "Start or reuse workers. Supply task or tasks. Write tasks need an approved plan and rebase automatically onto the root working branch. See help with topic plan.",
+		summary: "Choose role, worker or agent, or reuse a queue. Supply task or tasks. Write tasks need an approved plan and rebase automatically onto the root working branch. See help with topic plan.",
 		fields: map[string]string{
 			"agent":            "Worker backend. One of codex, claude, agy, omp, pi, or opencode.",
 			"task":             "A single task description. Cannot be combined with tasks.",
@@ -40,9 +48,12 @@ var helpTopics = map[string]helpTopic{
 			"plan_ref":         "Reference to a specific plan revision in the same team. Each new write batch needs the current approved revision. Child delegations inherit the active task's pinned revision when both plan fields are omitted. Omit plan when supplying plan_ref.",
 			"count":            "Number of workers to start, from 1 to 6. Defaults to 1. Omit when reusing a queue.",
 			"mode":             "read (default) uses a read workspace. write requires an approved plan. Agenta automatically rebases verified commits onto the root working branch after review. Resolve task.rebase_conflict events before expecting task.result.",
-			"role":             "An optional display label for the workers.",
+			"role":             "Choose a template from roles.list. The first worker is the default. With an explicit agent an unknown role remains a display label.",
+			"worker":           "Named preset from workers.list. With a role, select one of its candidates. No automatic fallback.",
+			"model":            "Optional model ID override for a new queue. Uses the worker setting or native default when omitted.",
+			"effort":           "Optional reasoning effort override for a new queue. See workers.list for the CLI's accepted levels.",
 			"review":           "Boolean. Require explicit acceptance of results.",
-			"queue":            "Reuse a queue you own. Omit count and use the existing agent and mode.",
+			"queue":            "Reuse a queue you own. Omit count. Any specified worker, agent, role, model, effort and mode must match the original queue.",
 		},
 		example: json.RawMessage(`{"agent":"codex","title":"Review CLI Output","task":"Review the CLI output"}`),
 	},
@@ -111,7 +122,7 @@ var helpTopics = map[string]helpTopic{
 		example: json.RawMessage(`{"reply_to":"m123","text":"Use the existing field name."}`),
 	},
 	"receive": {
-		summary: "Read and acknowledge queued events for your session. If task.assign sets plan_read_required, read its plan_ref with view full and follow each cursor before starting. When an assignment has plan_ref without that flag, reuse the revision already read in this session.",
+		summary: "Read and acknowledge queued events. Follow role_instructions on task.assign within mode and plan limits. If plan_read_required, read its plan_ref with view full and follow each cursor before starting. Otherwise reuse the revision already read in this session.",
 		fields: map[string]string{
 			"wait_ms":  "Wait up to this many milliseconds if no events match. Range 0 to 30000. Defaults to 0.",
 			"task":     "Return events for this task ID.",
@@ -154,10 +165,13 @@ var helpTopics = map[string]helpTopic{
 		},
 	},
 	"complete": workerReportHelp("Report the active task or answer the current question. Wait for child writes and review task.review requests before accepting them. A write is done only after integration. Read the entire assigned plan revision before completing a task. You can reuse a full read of the same revision in this session."),
-	"block":    workerReportHelp("Report an obstacle to the active task."),
-	"fail":     workerReportHelp("Report the active task as failed."),
-	"hold":     {summary: "Hold automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
-	"release":  {summary: "Resume automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
+	"block": {
+		summary: "Report an obstacle to the active task.",
+		fields:  map[string]string{"text": "Reason for blocking the task.", "delivery": "Optional assignment message ID. Only block this delivery."},
+	},
+	"fail":    workerReportHelp("Report the active task as failed."),
+	"hold":    {summary: "Hold automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
+	"release": {summary: "Resume automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
 }
 
 const planMarkdownHelp = "Nonblank Markdown up to 65536 bytes. See help with topic plan for suggested headings."

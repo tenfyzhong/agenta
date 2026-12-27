@@ -139,7 +139,7 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 	return object{"task": j.ID, "ref": j.Result.Ref, "status": j.State}, err
 }
 
-type hookEvent struct{ Kind, Session, Turn, Text string }
+type hookEvent struct{ Kind, Session, Turn, Text, Delivery string }
 
 func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	a := tx.me
@@ -167,6 +167,9 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 	var p hookEvent
 	if e := decode(raw, &p); e != nil {
 		return nil, e
+	}
+	if p.Delivery != "" && (method != "block" || a.Current != p.Delivery) {
+		return nil, errors.New("block requires the current delivery")
 	}
 	ok := object{"status": "ok"}
 	switch method {
@@ -255,7 +258,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 					_, err := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: j.Reason})
 					return object{"status": "blocked", "reason": j.Reason}, err
 				}
-				var problem *planProblem
+				var problem *callProblem
 				if errors.As(e, &problem) && problem.Code == "plan_read_required" {
 					// Preserve the acknowledged assignment and its Git base. The
 					// worker may already have committed before this stop hook.

@@ -12,11 +12,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
 	"github.com/tenfyzhong/agenta/internal/adapter/extensions"
 	"github.com/tenfyzhong/agenta/internal/adapter/native"
+	"github.com/tenfyzhong/agenta/internal/adapter/options"
 	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 	"github.com/tenfyzhong/agenta/internal/bus"
 	"github.com/tenfyzhong/agenta/internal/delivery"
@@ -90,6 +92,7 @@ func (h host) Alive(ctx context.Context, block string) (bool, error) { return re
 
 type ticketData struct {
 	Provider, Mode, Token, Prompt, Socket, Dir, MCPURL string
+	Model, Effort, Profile                             string
 }
 
 func (h host) Rename(ctx context.Context, block, title string) error {
@@ -101,6 +104,7 @@ func (h host) Rename(ctx context.Context, block, title string) error {
 func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	data, err := json.Marshal(ticketData{
 		Provider: l.Provider, Mode: l.Mode, Token: l.Token,
+		Model: l.Model, Effort: l.Effort, Profile: l.Profile,
 		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir, MCPURL: h.mcpURL,
 	})
 	if err != nil {
@@ -218,7 +222,11 @@ func workerCommand(t ticketData, binary string) (*providerCommand, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &providerCommand{Args: args}, nil
+	flags, err := options.Args(args[0], t.Model, t.Effort, t.Profile)
+	if err != nil {
+		return nil, err
+	}
+	return &providerCommand{Args: slices.Insert(args, 1, flags...)}, nil
 }
 
 func hook(ctx context.Context, provider string, send func(string, json.RawMessage) error) error {

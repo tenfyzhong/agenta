@@ -214,6 +214,7 @@ func TestIdempotentRestartAndUncertain(t *testing.T) {
 	}
 }
 func TestDAGContextAndHold(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	r, h, _ := setup(t)
 	r.bad("delegate", obj{"agent": "pi", "tasks": []obj{{"key": "x", "task": "x", "depends_on": []string{"x"}}}})
 	r.call("delegate", obj{"agent": "pi", "count": 2, "role": "developer", "tasks": []obj{{"key": "x", "task": "alpha"}, {"key": "y", "task": "beta"}, {"key": "z", "task": "combine", "depends_on": []string{"x", "y"}}}})
