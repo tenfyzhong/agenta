@@ -32,21 +32,21 @@ var helpTopics = map[string]helpTopic{
 		fields:  map[string]string{"after": "Optional cursor from the previous workers.list page."},
 	},
 	"delegate": {
-		summary: "Choose role, worker or agent, or reuse a queue. Supply task or tasks. Write tasks need an approved plan and rebase automatically onto the root working branch. See help with topic plan.",
+		summary: "Choose role, worker or agent, or reuse a queue. Supply task_key with plan_ref, a short task, or tasks. Collect by the returned batch. Write tasks need an approved plan and rebase automatically onto the root working branch. See help with topic plan.",
 		fields: map[string]string{
 			"agent":            "Worker backend. One of codex, claude, agy, omp, pi, or opencode.",
-			"task":             "A single task description. Cannot be combined with tasks.",
+			"task":             "Short instruction up to 4096 bytes. For longer work use task_key.",
 			"title":            "Short public English summary of the implementation, required over MCP and for managed workers. Use 1 to 72 ASCII characters starting with a letter or digit. Shown in Rex and used for the worker worktree.",
 			"team_title":       "On first delegation the root should summarize the team's goal for the dashboard and new Rex session label in one public line of up to 120 characters. The first supplied title is kept.",
 			"session_title":    "Original conversation title, in its original language. Optional root-only fallback when the host does not expose it.",
 			"tasks.title":      "Public English summary for this entry. Same rules as title. Required for each task over MCP and for managed workers.",
 			"tasks":            "An array of 1 to 128 tasks with distinct keys.",
 			"tasks.key":        "An identifier unique within this submitted task list.",
-			"tasks.task":       "The instructions for this task.",
+			"tasks.task":       "Short instructions. Omit to load tasks/<key>.md from plan_ref.",
 			"tasks.depends_on": "Prerequisite keys from this submission or IDs of existing tasks.",
 			"tasks.priority":   "Higher integers give ready tasks priority. Defaults to 0.",
-			"plan":             "Supply nonblank Markdown up to 65536 bytes. Saves one revision for all submitted tasks and returns plan_ref. Inline plans are optional drafts for read tasks. For write tasks, only the root may submit inline Markdown after the user explicitly agrees to it. Omit plan_ref when supplying plan.",
-			"plan_ref":         "Reference to a specific plan revision in the same team. Each new write batch needs the current approved revision. Child delegations inherit the active task's pinned revision when both plan fields are omitted. Omit plan when supplying plan_ref.",
+			"task_key":         "Select tasks/<key>.md from plan_ref. Omit task and tasks.",
+			"plan_ref":         "Reference to a specific plan revision in the same team. Each new write batch needs the current approved revision. Child delegations inherit the active task's pinned revision when plan_ref is omitted.",
 			"count":            "Number of workers to start, from 1 to 6. Defaults to 1. Omit when reusing a queue.",
 			"mode":             "read (default) uses a read workspace. write requires an approved plan. Agenta automatically rebases verified commits onto the root working branch after review. Resolve task.rebase_conflict events before expecting task.result.",
 			"role":             "Choose a template from roles.list. The first worker is the default. With an explicit agent an unknown role remains a display label.",
@@ -59,8 +59,9 @@ var helpTopics = map[string]helpTopic{
 		example: json.RawMessage(`{"agent":"codex","team_title":"CLI usability","title":"Review CLI Output","task":"Review the CLI output"}`),
 	},
 	"plan": {
-		summary: "Create a draft with plan.create. Show that revision to the user, then record their explicit approval with plan.approve. Reuse the approved plan_ref in each write batch. Use plan.revise to propose an update, plan.apply to move unfinished tasks to the approved revision, plan.list to find plans, or plan.history to see revisions.",
+		summary: "Use plan.prepare, write the Markdown files, then submit draft_id to plan.create. Show that revision to the user, then record their explicit approval with plan.approve. Reuse the approved plan_ref in each write batch. Use plan.revise to propose an update, plan.apply to move unfinished tasks to the approved revision, plan.list to find plans, or plan.history to see revisions.",
 		guidance: []string{
+			"Write shared instructions to plan.md. Give each tasks/<key>.md YAML front matter with key, title and optional requires (section keys), followed by steps, boundaries and verification. Put shared detail in sections/<key>.md.",
 			"Use an Objective section to state the outcome.",
 			"Use Background for current behavior and relevant context.",
 			"Capture the agreed approach and rationale in Design Decisions.",
@@ -74,7 +75,7 @@ var helpTopics = map[string]helpTopic{
 	"plan.create": {
 		summary: "Save a draft Markdown plan and return its plan_id and immutable plan_ref. Only the team root can create a plan. Review it with the user before delegating write tasks.",
 		fields: map[string]string{
-			"plan": planMarkdownHelp,
+			"draft_id": planMarkdownHelp,
 		},
 		example: json.RawMessage(examplePlanParams),
 	},
@@ -82,7 +83,7 @@ var helpTopics = map[string]helpTopic{
 		summary: "Save a new draft revision under the same plan_id. Existing assignments keep their plan_ref.",
 		fields: map[string]string{
 			"plan_ref": "Reference to the latest revision. Only the team root may revise a plan.",
-			"plan":     planMarkdownHelp,
+			"draft_id": planMarkdownHelp,
 		},
 	},
 	"plan.approve": {
@@ -112,7 +113,7 @@ var helpTopics = map[string]helpTopic{
 		},
 	},
 	"send": {
-		summary: "Queue a team message or reply. A queued message is awaiting delivery.",
+		summary: "Queue a team message or reply. A queued message is awaiting delivery. After a worker exits, delegate to its queue to start a new session.",
 		fields: map[string]string{
 			"to":       "Recipient member ID. A reply uses the original sender and a decision request uses your parent.",
 			"text":     "Message body, from 1 to 65536 bytes.",
@@ -123,7 +124,7 @@ var helpTopics = map[string]helpTopic{
 		example: json.RawMessage(`{"reply_to":"m123","text":"Use the existing field name."}`),
 	},
 	"receive": {
-		summary: "Read and acknowledge queued events. Follow role_instructions on task.assign within mode and plan limits. If plan_read_required, read its plan_ref with view full and follow each cursor before starting. Otherwise reuse the revision already read in this session.",
+		summary: "Read and acknowledge queued events. Follow role_instructions on task.assign within mode and plan limits. If plan_read_required, read every required file including plan_ref with view full and follow each cursor before starting, or read each path locally then call plan.confirm. Otherwise reuse the revision already read in this session.",
 		fields: map[string]string{
 			"wait_ms":  "Wait up to this many milliseconds if no events match. Range 0 to 30000. Defaults to 0.",
 			"task":     "Return events for this task ID.",
@@ -147,7 +148,7 @@ var helpTopics = map[string]helpTopic{
 	"pause":   taskHelp("Pause a queued task."),
 	"resume":  taskHelp("Return a paused task to the queue."),
 	"cancel":  taskHelp("Cancel a delegated task. An active worker receives a cancellation notice."),
-	"retry":   taskHelp("Return blocked or failed work to the queue. For awaiting_plan or awaiting_children, redeliver to the same worker without changing its Git base once child writes are resolved."),
+	"retry":   taskHelp("Return blocked or failed work to the queue. For awaiting_result, awaiting_plan or awaiting_children, redeliver to the same worker without changing its Git base once child writes are resolved."),
 	"accept":  taskHelp("Accept a reviewed result. Accepted writes wait for automatic integration."),
 	"refresh": taskHelp("Refresh a task's dependency context."),
 	"publish": {
@@ -165,18 +166,23 @@ var helpTopics = map[string]helpTopic{
 			"commit": "Optional original worker SHA. Replacement commits are not accepted.",
 		},
 	},
-	"complete": workerReportHelp("Report the active task or answer the current question. Wait for child writes and review task.review requests before accepting them. A write is done only after integration. Read the entire assigned plan revision before completing a task. You can reuse a full read of the same revision in this session."),
+	"plan.prepare":   {summary: "Create a private draft directory with plan.md, tasks/ and sections/. Write files locally and pass draft_id to plan.create or plan.revise.", fields: map[string]string{"title": "Optional short plan title."}},
+	"plan.confirm":   {summary: "Attest to a local full read of an assigned file. Broker-paged reads are tracked independently.", fields: map[string]string{"ref": "Required document reference.", "digest": "Exact digest from required."}},
+	"result.prepare": {summary: "Reserve a private result.md for the active execution. Write the report to path before complete."},
+	"complete":       {summary: "Report after reading all required files, verifying work and resolving child writes. For long reports use result.prepare first.", fields: map[string]string{"summary": "Required short conclusion up to 2048 bytes.", "result_ref": "Optional result.prepare reference.", "verification": "Checks performed and outcomes, up to 1024 bytes."}},
+	"collect":        {summary: "Read a repeatable batch snapshot. Only the delegating parent may collect. Use ack after processing each result.", fields: map[string]string{"batch": "From delegate or receive.", "view": "summary (default), changes since a revision, or full for a result ref.", "after": "Previous revision for changes or cursor for full.", "offset": "Next offset for list pages.", "ref": "Current result reference for full."}},
+	"ack":            {summary: "Record processing independently from receive and review.", fields: map[string]string{"batch": "Owned batch.", "ref": "Current result ref."}},
 	"block": {
 		summary: "Report an obstacle to the active task.",
 		fields:  map[string]string{"text": "Reason for blocking the task.", "delivery": "Optional assignment message ID. Only block this delivery."},
 	},
 	"fail":    workerReportHelp("Report the active task as failed."),
-	"hold":    {summary: "Hold automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
-	"release": {summary: "Resume automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
+	"hold":    {summary: "Suspend automatic deliveries and keep the worker open after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
+	"release": {summary: "Resume automatic deliveries and automatic exit when idle after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
 }
 
-const planMarkdownHelp = "Nonblank Markdown up to 65536 bytes. See help with topic plan for suggested headings."
-const examplePlanParams = `{"plan":"# Add CSV export\n\n## Acceptance Criteria\nExport the filtered rows. Cover quoting with a test."}`
+const planMarkdownHelp = "Private Markdown draft ID from plan.prepare. Limit 8 MiB per file, 32 MiB total."
+const examplePlanParams = `{"draft_id":"d..."}`
 
 func taskHelp(summary string) helpTopic {
 	return helpTopic{summary: summary, fields: map[string]string{"task": "Task ID."}}

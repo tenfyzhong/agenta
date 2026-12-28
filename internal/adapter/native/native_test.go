@@ -442,22 +442,22 @@ func TestDecodePublicLifecycle(t *testing.T) {
 		payload  string
 		want     Event
 	}{
-		{"codex", `{"hook_event_name":"UserPromptSubmit","session_id":"cs","turn_id":"ct","prompt":"Agenta delivery a1. First","last_assistant_message":"old"}`, Event{"start", "cs", "ct", "Agenta delivery a1. First"}},
-		{"codex", `{"hook_event_name":"Stop","session_id":"cs","turn_id":"ct","last_assistant_message":"public","reasoning":"private"}`, Event{"stop", "cs", "ct", "public"}},
-		{"codex", `{"hook_event_name":"Interrupt","session_id":"cs","turn_id":"ct","last_assistant_message":"old"}`, Event{"interrupt", "cs", "ct", ""}},
-		{"codex", `{"hook_event_name":"SessionEnd","session_id":"cs","reason":"exit"}`, Event{"exit", "cs", "", ""}},
+		{"codex", `{"hook_event_name":"UserPromptSubmit","session_id":"cs","turn_id":"ct","prompt":"Agenta delivery a1. First","last_assistant_message":"old"}`, Event{Kind: "start", Session: "cs", Turn: "ct", Text: "Agenta delivery a1. First"}},
+		{"codex", `{"hook_event_name":"Stop","session_id":"cs","turn_id":"ct","last_assistant_message":"public","reasoning":"private"}`, Event{Kind: "stop", Session: "cs", Turn: "ct", Text: "public"}},
+		{"codex", `{"hook_event_name":"Interrupt","session_id":"cs","turn_id":"ct","last_assistant_message":"old"}`, Event{Kind: "interrupt", Session: "cs", Turn: "ct", Text: ""}},
+		{"codex", `{"hook_event_name":"SessionEnd","session_id":"cs","reason":"exit"}`, Event{Kind: "exit", Session: "cs", Turn: "", Text: ""}},
 		{"codex", `{"hook_event_name":"SubagentStop","session_id":"cs","turn_id":"ct","last_assistant_message":"child"}`, Event{Kind: "ignore"}},
-		{"claude", `{"hook_event_name":"UserPromptSubmit","session_id":"ls","prompt":"Agenta delivery a2."}`, Event{"start", "ls", "", "Agenta delivery a2."}},
-		{"claude-code", `{"hook_event_name":"Stop","session_id":"ls","last_assistant_message":"answer"}`, Event{"stop", "ls", "", "answer"}},
-		{"claude", `{"hook_event_name":"StopFailure","session_id":"ls","last_assistant_message":"authentication_failed"}`, Event{"interrupt", "ls", "", ""}},
-		{"claude", `{"hook_event_name":"SessionEnd","session_id":"ls","reason":"clear"}`, Event{"exit", "ls", "", ""}},
-		{"agy", `{"hookEventName":"PreInvocation","conversationId":"as","invocationNum":0,"lastUserInput":"Agenta delivery a3."}`, Event{"start", "as", "", "Agenta delivery a3."}},
+		{"claude", `{"hook_event_name":"UserPromptSubmit","session_id":"ls","prompt":"Agenta delivery a2."}`, Event{Kind: "start", Session: "ls", Turn: "", Text: "Agenta delivery a2."}},
+		{"claude-code", `{"hook_event_name":"Stop","session_id":"ls","last_assistant_message":"answer"}`, Event{Kind: "stop", Session: "ls", Turn: "", Text: "answer"}},
+		{"claude", `{"hook_event_name":"StopFailure","session_id":"ls","last_assistant_message":"authentication_failed"}`, Event{Kind: "interrupt", Session: "ls", Turn: "", Text: ""}},
+		{"claude", `{"hook_event_name":"SessionEnd","session_id":"ls","reason":"clear"}`, Event{Kind: "exit", Session: "ls", Turn: "", Text: ""}},
+		{"agy", `{"hookEventName":"PreInvocation","conversationId":"as","invocationNum":0,"lastUserInput":"Agenta delivery a3."}`, Event{Kind: "start", Session: "as", Turn: "", Text: "Agenta delivery a3."}},
 		{"agy", `{"hookEventName":"PreInvocation","conversationId":"as","invocationNum":1,"lastUserInput":"Agenta delivery a3."}`, Event{Kind: "ignore"}},
 		{"agy", `{"hookEventName":"PreInvocation","conversationId":"as","rootConversationId":"other","invocationNum":0,"lastUserInput":"Agenta delivery a3."}`, Event{Kind: "ignore"}},
-		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"NO_TOOL_CALL","fullyIdle":true}`, Event{"stop", "as", "", ""}},
+		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"NO_TOOL_CALL","fullyIdle":true}`, Event{Kind: "stop", Session: "as", Turn: "", Text: ""}},
 		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"NO_TOOL_CALL","fullyIdle":false}`, Event{Kind: "ignore"}},
-		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"USER_CANCELED","fullyIdle":true}`, Event{"interrupt", "as", "", ""}},
-		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"MAX_INVOCATIONS","fullyIdle":true}`, Event{"interrupt", "as", "", ""}},
+		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"USER_CANCELED","fullyIdle":true}`, Event{Kind: "interrupt", Session: "as", Turn: "", Text: ""}},
+		{"agy", `{"hookEventName":"Stop","conversationId":"as","terminationReason":"MAX_INVOCATIONS","fullyIdle":true}`, Event{Kind: "interrupt", Session: "as", Turn: "", Text: ""}},
 	} {
 		t.Run(tc.provider+"/"+tc.payload, func(t *testing.T) {
 			got, err := Decode(tc.provider, strings.NewReader(tc.payload))

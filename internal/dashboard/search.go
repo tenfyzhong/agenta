@@ -10,6 +10,9 @@ func (m *model) searchQuery() []rune {
 	if m.team == "" {
 		return m.pickerQuery
 	}
+	if m.browsing() {
+		return m.fileQuery
+	}
 	return m.query
 }
 
@@ -19,6 +22,9 @@ func (m *model) hasSearch() bool {
 
 func (m *model) handleSearch(key tea.KeyMsg) {
 	query := &m.query
+	if m.browsing() {
+		query = &m.fileQuery
+	}
 	if m.team == "" {
 		query = &m.pickerQuery
 	}
@@ -38,6 +44,10 @@ func (m *model) handleSearch(key tea.KeyMsg) {
 			runes = []rune{' '}
 		}
 		*query = append(*query, runes[:min(len(runes), max(0, 120-len(*query)))]...)
+	}
+	if m.browsing() {
+		m.fileIndex = 0
+		return
 	}
 	if m.team == "" {
 		m.updateTeamPicker(m.selectedTeam())

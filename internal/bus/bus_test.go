@@ -3,6 +3,7 @@ package bus
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ func (f *fakeHost) Start(_ context.Context, l Launch) (string, string, error) {
 	f.launches = append(f.launches, l)
 	return "block" + l.Member, "session:" + l.Team, nil
 }
+func (*fakeHost) CloseWorker(context.Context, string, string) error { return nil }
 func (f *fakeHost) Rename(_ context.Context, block, title string) error {
 	if f.renamed == nil {
 		f.renamed = make(map[string]string)
@@ -208,7 +210,7 @@ func TestIdempotentRestartAndUncertain(t *testing.T) {
 	if got := a.take(); got["text"] != "review" {
 		t.Fatal(got)
 	}
-	a.call("complete", obj{"text": "ok"})
+	a.call("complete", obj{"summary": "ok"})
 	if r.take()["type"] != "task.result" {
 		t.Fatal("lost result")
 	}
@@ -223,21 +225,26 @@ func TestDAGContextAndHold(t *testing.T) {
 	a, b := r.worker(x), r.worker(y)
 	a.take()
 	b.take()
-	a.call("complete", obj{"text": "first evidence"})
+	a.call("complete", obj{"summary": "first evidence"})
 	r.tick()
 	if len(events(a.call("receive", nil))) != 0 {
 		t.Fatal("early join")
 	}
-	b.call("complete", obj{"text": "second evidence"})
+	b.call("complete", obj{"summary": "second evidence"})
 	r.tick()
 	v := a.take()
 	if v["text"] != "combine" || !strings.Contains(asJSON(v), "first evidence") || !strings.Contains(asJSON(v), "second evidence") {
 		t.Fatal(v)
 	}
+	draft := a.call("result.prepare", nil)
+	if err := os.WriteFile(draft["path"].(string), []byte("old report"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	r.call("publish", obj{"task": x.Task, "text": "changed contract"})
-	a.bad("complete", obj{"text": "old"})
+	a.bad("complete", obj{"summary": "old"})
 	r.call("refresh", obj{"task": v["task"]})
-	a.call("complete", obj{"text": "new"})
+	a.bad("complete", obj{"summary": "stale", "result_ref": draft["result_ref"]})
+	a.call("complete", obj{"summary": "new"})
 	if len(h.launches) != 2 {
 		t.Fatal("worker not reused")
 	}
@@ -276,7 +283,7 @@ func TestConcurrentWait(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		time.Sleep(20 * time.Millisecond)
-		if _, e := a.run("complete", obj{"text": "async"}); e != nil {
+		if _, e := a.run("complete", obj{"summary": "async"}); e != nil {
 			t.Error(e)
 		}
 	}()
@@ -303,7 +310,7 @@ func TestDecisionsAndExplicitReview(t *testing.T) {
 	if a.take()["type"] != "decision.response" {
 		t.Fatal("missing decision")
 	}
-	a.call("complete", obj{"text": "ready"})
+	a.call("complete", obj{"summary": "ready"})
 	if got := r.call("read", obj{"ref": resp["task"]}); got["state"] != "review" {
 		t.Fatal(got)
 	}
@@ -360,7 +367,7 @@ func TestCancellationAndTransferFence(t *testing.T) {
 	b.take()
 	b.bad("delegate", obj{"agent": "codex", "task": "too deep"})
 	r.call("cancel", obj{"task": l.Task})
-	a.bad("complete", obj{"text": "late"})
+	a.bad("complete", obj{"summary": "late"})
 	if a.take()["type"] != "task.cancel" {
 		t.Fatal("lost cancel")
 	}
@@ -371,7 +378,7 @@ func TestMessageFollowupCannotCompleteNextTask(t *testing.T) {
 	r.tick()
 	a := r.worker(h.launches[0])
 	a.take()
-	a.call("complete", obj{"text": "one"})
+	a.call("complete", obj{"summary": "one"})
 	r.take()
 	q := r.call("send", obj{"to": d["agent"], "text": "old question"})
 	r.call("delegate", obj{"queue": d["queue"], "task": "second"})
@@ -422,7 +429,7 @@ func TestParentHoldAndCancelWithoutInput(t *testing.T) {
 	r.tick()
 	a := r.worker(h.launches[0])
 	a.take()
-	a.call("complete", obj{"text": "ok"})
+	a.call("complete", obj{"summary": "ok"})
 	r.call("send", obj{"to": x["agent"], "text": "further detail?"})
 	a.call("hold", nil)
 	if a.call("next", nil)["prompt"] != "" {

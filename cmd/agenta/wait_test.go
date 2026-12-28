@@ -86,7 +86,7 @@ func TestWaitCommandOneShotAndStream(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		comp, _ := json.Marshal(map[string]any{"text": "Done " + l.Task})
+		comp, _ := json.Marshal(map[string]any{"summary": "Done " + l.Task})
 		if _, err := engine.Handle(ctx, bus.Request{Token: l.Token, Method: "complete", Params: comp}); err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +146,8 @@ func (f *waitTestHost) Start(_ context.Context, l bus.Launch) (string, string, e
 	f.launches = append(f.launches, l)
 	return "block:" + l.Member, "session:" + l.Team, nil
 }
-func (f *waitTestHost) Rename(context.Context, string, string) error { return nil }
+func (*waitTestHost) CloseWorker(context.Context, string, string) error { return nil }
+func (f *waitTestHost) Rename(context.Context, string, string) error    { return nil }
 func (f *waitTestHost) Verify(context.Context, string, string, string) (string, error) {
 	return "", nil
 }

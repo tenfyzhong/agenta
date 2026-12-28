@@ -5,46 +5,27 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/markdown"
 )
-
-const maxPlanBytes = 65536
-
-type pendingPlan struct {
-	ref  string
-	body string
-}
 
 // A plan ID is stable. Only its first version shares that ID as its ref.
 // Later refs always name a single immutable version, never a moving head.
 type planVersion struct {
-	ID         string `json:"plan_id"`
-	Ref        string `json:"plan_ref"`
-	Version    int    `json:"version"`
-	State      string `json:"state"`
-	Author     string `json:"author,omitempty"`
-	CreatedAt  int64  `json:"created_at,omitempty"`
-	ApprovedBy string `json:"approved_by,omitempty"`
-	ApprovedAt int64  `json:"approved_at,omitempty"`
+	Title      string            `json:"title,omitempty"`
+	Files      map[string]string `json:"files"`
+	ID         string            `json:"plan_id"`
+	Ref        string            `json:"plan_ref"`
+	Version    int               `json:"version"`
+	State      string            `json:"state"`
+	Author     string            `json:"author,omitempty"`
+	CreatedAt  int64             `json:"created_at,omitempty"`
+	ApprovedBy string            `json:"approved_by,omitempty"`
+	ApprovedAt int64             `json:"approved_at,omitempty"`
 }
 
-func (t *team) loadLegacyPlans() {
-	// Older databases only have per-ref digests. Never infer a user's
-	// approval from a historical attachment.
-	if len(t.Plans) == 0 || t.PlanVersions != nil {
-		return
-	}
-	t.PlanVersions = make(map[string]*planVersion, len(t.Plans))
-	for ref := range t.Plans {
-		t.PlanVersions[ref] = &planVersion{ID: ref, Ref: ref, Version: 1, State: "draft"}
-	}
-}
-
-func (tx *transaction) stagePlan(body string, previous *planVersion) (*planVersion, error) {
-	if len(body) > maxPlanBytes || strings.TrimSpace(body) == "" {
-		return nil, fmt.Errorf("plan must be nonempty Markdown up to %d bytes", maxPlanBytes)
-	}
+func (tx *transaction) stagePlan(draftID string, previous *planVersion) (*planVersion, error) {
 	ref := id("p")
 	v := &planVersion{ID: ref, Ref: ref, Version: 1, State: "draft", Author: tx.me.ID, CreatedAt: time.Now().Unix()}
 	if previous != nil {
@@ -53,15 +34,16 @@ func (tx *transaction) stagePlan(body string, previous *planVersion) (*planVersi
 			previous.State = "superseded"
 		}
 	}
-	if tx.Plans == nil {
-		tx.Plans = make(map[string]string)
+	tx.planDir = filepath.Join("plans", tx.ID, v.ID, fmt.Sprintf("v%d", v.Version))
+	if err := tx.importPlan(v, draftID); err != nil {
+		return nil, err
 	}
 	if tx.PlanVersions == nil {
 		tx.PlanVersions = make(map[string]*planVersion)
 	}
-	tx.Plans[ref] = hash(body)
+
 	tx.PlanVersions[ref] = v
-	tx.plan = &pendingPlan{ref: ref, body: body}
+
 	tx.dirty = true
 	return v, nil
 }
@@ -80,14 +62,13 @@ func (tx *transaction) approvePlan(v *planVersion) {
 }
 
 func (t *team) planPath(ref string) string {
-	v := t.PlanVersions[ref]
-	return filepath.Join("plans", t.ID, v.ID, fmt.Sprintf("v%d.md", v.Version))
+	return t.Documents[ref].Path
 }
 
-// Write only after request validation and SQL staging. The bus cannot see a
-// snapshot until its team and request receipt have been committed together.
-func (tx *transaction) commitWithPlan() error {
-	if tx.plan == nil {
+// Files are private and flushed before their references and replay receipt
+// become visible together. Never overwrite an existing published snapshot.
+func (tx *transaction) commitFiles() error {
+	if len(tx.files) == 0 {
 		return tx.db.Commit()
 	}
 	root, err := os.OpenRoot(tx.home)
@@ -95,63 +76,101 @@ func (tx *transaction) commitWithPlan() error {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	path := tx.planPath(tx.plan.ref)
-	if err := root.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return fmt.Errorf("create plan directory: %w", err)
-	}
-	// The team's SQLite write lock is held and stagePlan only allocates the
-	// next version. A regular file already at this unpublished path can be
-	// left by a crash between Sync and Commit. Preserve it off the live path.
-	if v := tx.PlanVersions[tx.plan.ref]; v.Version > 1 {
-		if info, e := root.Lstat(path); e == nil && info.Mode().IsRegular() {
-			if err := root.Rename(path, path+".uncommitted-"+id("")); err != nil {
-				return fmt.Errorf("preserve uncommitted plan: %w", err)
+	if dir := tx.planDir; dir != "" {
+		if err := markdown.Dir(root, filepath.Dir(dir), true); err != nil {
+			return err
+		}
+		if info, err := root.Lstat(dir); err == nil {
+			if !info.IsDir() {
+				return errors.New("invalid snapshot directory")
+			}
+			if err := root.Rename(dir, dir+".uncommitted-"+id("")); err != nil {
+				return err
 			}
 		}
 	}
-	f, err := root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return fmt.Errorf("create plan snapshot: %w", err)
+	if dir := tx.stageDraft; dir != "" {
+		for _, sub := range []string{"sections", "tasks"} {
+			if err := markdown.Dir(root, filepath.Join(dir, sub), true); err != nil {
+				return err
+			}
+		}
 	}
-	_, err = f.WriteString(tx.plan.body)
-	if err == nil {
-		err = f.Sync()
+	var written []string
+	committed := false
+	defer func() {
+		if !committed {
+			for _, path := range written {
+				_ = root.Remove(path)
+			}
+		}
+	}()
+	for path, body := range tx.files {
+		if err := markdown.Dir(root, filepath.Dir(path), true); err != nil {
+			return err
+		}
+		if path == tx.resultFile {
+			// First publication of this execution, under the team write lock.
+			if info, err := root.Lstat(path); err == nil && info.Mode().IsRegular() {
+				if err := root.Rename(path, path+".uncommitted-"+id("")); err != nil {
+					return err
+				}
+			}
+		}
+		f, err := root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		written = append(written, path)
+		_, err = f.WriteString(body)
+		if err == nil {
+			err = f.Sync()
+		}
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
 	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
+	if err := tx.db.Commit(); err != nil {
+		return err
 	}
-	if err == nil {
-		err = tx.db.Commit()
-	}
-	if err != nil {
-		_ = root.Remove(path)
-		_ = root.Remove(filepath.Dir(path))
-		return fmt.Errorf("save plan snapshot: %w", err)
+	committed = true
+	if tx.usedDraft != "" {
+		_ = root.RemoveAll(tx.usedDraft)
 	}
 	return nil
 }
 
-func (tx *transaction) readPlan(ref string) (string, error) {
-	digest, ok := tx.Plans[ref]
-	if !ok || tx.PlanVersions[ref] == nil {
-		return "", errors.New("unknown plan reference")
-	}
+func (tx *transaction) verifyFiles(refs []string) error {
 	root, err := os.OpenRoot(tx.home)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer func() { _ = root.Close() }()
-	path := tx.planPath(ref)
-	info, err := root.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxPlanBytes {
-		return "", errors.New("plan snapshot missing or invalid")
+	for _, ref := range refs {
+		d, ok := tx.Documents[ref]
+		if !ok {
+			return errors.New("unknown file reference")
+		}
+		if err := markdown.Verify(root, d.Path, d.Digest); err != nil {
+			return fmt.Errorf("plan snapshot: %w", err)
+		}
 	}
-	data, err := root.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("read plan snapshot: %w", err)
+	return nil
+}
+
+func (tx *transaction) checkPlan(ref string) error {
+	v := tx.PlanVersions[ref]
+	if v == nil {
+		return errors.New("unknown plan reference")
 	}
-	if hash(string(data)) != digest {
-		return "", errors.New("plan snapshot changed since delegation")
+	refs := []string{ref}
+	for _, r := range v.Files {
+		if r != ref {
+			refs = append(refs, r)
+		}
 	}
-	return string(data), nil
+	return tx.verifyFiles(refs)
 }

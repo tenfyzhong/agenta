@@ -48,6 +48,7 @@ type Host interface {
 	Contains(ctx context.Context, dir, branch, base, commit string) error
 	Prepare(context.Context, Launch, []string) (string, string, error)
 	Start(context.Context, Launch) (string, string, error)
+	CloseWorker(ctx context.Context, session, block string) error
 	Rename(context.Context, string, string) error
 	Verify(context.Context, string, string, string) (string, error)
 	Wake(context.Context, string, string, string) error
@@ -59,6 +60,7 @@ type wakeWindow struct {
 }
 
 type Broker struct {
+	pages         pageCache
 	origins       origin.Resolver
 	db            *sql.DB
 	home          string
@@ -82,6 +84,7 @@ type team struct {
 	ID, Root, Anchor, OriginBlock string
 	TeamTitle                     string `json:",omitempty"`
 	SessionTitle, RexSession      string
+	PendingCloses                 map[string]workerClose `json:",omitempty"`
 	MainAgent, MainSession        string
 	RootWakeSeq                   int64 `json:",omitempty"`
 	RootWakeAt                    int64 `json:",omitempty"`
@@ -89,12 +92,14 @@ type team struct {
 	RootWakeFailures              int   `json:",omitempty"`
 	Members                       []*member
 	Tasks                         []*task
-	Plans                         map[string]string       `json:",omitempty"` // Reference to Markdown digest.
+	Documents                     map[string]document
+	Drafts                        map[string]draft
 	PlanVersions                  map[string]*planVersion `json:",omitempty"`
 
 	DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 }
 type member struct {
+	RetryDelivery                                            string
 	Worker, Model, Effort, Profile                           string `json:",omitempty"`
 	RoleInstructions                                         string `json:",omitempty"`
 	SyncBranch, SyncFrom, SyncTo                             string
@@ -102,11 +107,18 @@ type member struct {
 	Title                                                    string
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
 	Online, Busy, Held, Starting                             bool
+	ExitTask                                                 string `json:",omitempty"`
+	ExitAfter                                                int64  `json:",omitempty"`
 	Index, Depth                                             int
 	DashboardUpdated                                         int64
 	PlanReads                                                map[string]planRead `json:",omitempty"`
 }
 type task struct {
+	InputRevision                                                   int
+	ReadEvidence                                                    map[string]string `json:",omitempty"`
+	Batch, Assignment, AckedRef                                     string
+	FileTask                                                        bool
+	Changed                                                         int64
 	TargetBranch, TargetBase, ParentTask, ParentRun                 string
 	IntegrationHead, IntegrationBatch, AppliedCommit                string
 	Conflict                                                        *workspace.Conflict `json:",omitempty"`
@@ -123,22 +135,26 @@ type task struct {
 	DashboardCreated, DashboardAssigned, DashboardStarted, DashboardFinished int64
 }
 type version struct {
-	Task    string `json:"task"`
-	Ref     string `json:"ref"`
-	Summary string `json:"summary"`
-	Commit  string `json:"commit,omitempty"`
+	ResultPath   string `json:"result_path,omitempty"`
+	Verification string `json:"verification,omitempty"`
+	Task         string `json:"task"`
+	Ref          string `json:"ref"`
+	Summary      string `json:"summary"`
+	Commit       string `json:"commit,omitempty"`
 }
 type transaction struct {
 	*team
-	me           *member
-	db           *sql.Tx
-	host         Host
-	dirty        bool
-	home         string
-	plan         *pendingPlan
-	requireTitle bool
-	mainConflict bool
-	previousTeam []byte
+	me                                         *member
+	db                                         *sql.Tx
+	host                                       Host
+	dirty                                      bool
+	home                                       string
+	files                                      map[string]string
+	resultFile, planDir, stageDraft, usedDraft string
+	pages                                      *pageCache
+	requireTitle                               bool
+	mainConflict                               bool
+	previousTeam                               []byte
 }
 
 func id(prefix string) string {
@@ -383,7 +399,7 @@ func (tx *transaction) loadTeam(key string) error {
 	if err := json.Unmarshal(tx.previousTeam, &t); err != nil {
 		return err
 	}
-	t.loadLegacyPlans()
+
 	tx.team = &t
 	return nil
 }
@@ -486,7 +502,7 @@ func (tx *transaction) commit(b *Broker) error {
 			return err
 		}
 	}
-	if err := tx.commitWithPlan(); err != nil {
+	if err := tx.commitFiles(); err != nil {
 		return err
 	}
 	if tx.dirty {
@@ -572,7 +588,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 		return nil, false, err
 	}
 	defer func() { _ = db.Rollback() }()
-	tx := &transaction{db: db, host: b.host, home: b.home}
+	tx := &transaction{pages: &b.pages, db: db, host: b.host, home: b.home}
 	if err := tx.identify(r); err != nil {
 		return nil, false, err
 	}
@@ -598,7 +614,13 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 		v, err = tx.listTemplates(r.Method, r.Params)
 	case "delegate":
 		v, err = tx.delegate(ctx, r.Params)
-	case "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply":
+	case "plan.confirm":
+		v, err = tx.confirm(r.Params)
+	case "result.prepare":
+		v, err = tx.prepareDraft(true, r.Params)
+	case "collect", "ack":
+		v, err = tx.collect(r.Method, r.Params)
+	case "plan.prepare", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply":
 		v, err = tx.managePlan(r.Method, r.Params)
 	case "send":
 		v, err = tx.send(r.Params)

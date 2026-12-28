@@ -326,7 +326,7 @@ func (c *e2eClient) delegate(agent string) fields {
 
 func (c *e2eClient) complete(text string) fields {
 	c.t.Helper()
-	return c.call("complete", fields{"text": text})
+	return c.call("complete", fields{"summary": text})
 }
 
 func (c *e2eClient) one(page fields) fields {
@@ -366,4 +366,17 @@ func (c *e2eClient) empty() {
 	if events, ok := page["events"].([]any); !ok || len(events) != 0 {
 		c.t.Fatalf("expected empty inbox: %v", page)
 	}
+}
+
+func (c *e2eClient) draft(body string) any {
+	d := c.call("plan.prepare", fields{})
+	if err := os.WriteFile(d["plan_file"].(string), []byte(body), 0600); err != nil {
+		c.t.Fatal(err)
+	}
+	return d["draft_id"]
+}
+func (c *e2eClient) approved(body string) any {
+	ref := c.call("plan.create", fields{"draft_id": c.draft(body)})["plan_ref"]
+	c.call("plan.approve", fields{"plan_ref": ref})
+	return ref
 }

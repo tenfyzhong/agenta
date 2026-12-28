@@ -1,4 +1,4 @@
-import { deliveryID, lifecycleReport, parseDelivery, publicReply, run, setDeliveryTitle } from '../process.mjs';
+import { deliveryID, lifecycleReport, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle } from '../process.mjs';
 
 export function openCodeLifecycle(context, invoke = run, { managed = !!process.env.AGENTA_TOKEN } = {}) {
     let session;
@@ -34,7 +34,10 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
             void report('interrupt', session, previous.turn);
         }
         const assignment = parseDelivery(text);
-        if (!assignment) return;
+        if (!assignment) {
+            if (managed) await reportTakeover(report, session, last);
+            return;
+        }
         if (assignment.id === submitted) submitted = undefined;
         session = sessionID;
         active = { turn: inboxID, assistants: new Set(), parts: new Map(), remaining: 60000 };

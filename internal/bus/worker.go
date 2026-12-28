@@ -10,6 +10,10 @@ import (
 	"github.com/tenfyzhong/agenta/internal/delivery"
 )
 
+func (j *task) finished() bool {
+	return dashboardFinal(j.State) && !(j.State == "done" && j.Hold)
+}
+
 func (tx *transaction) failTask(j *task, a *member, state, reason string) error {
 	if err := tx.cancelChildren(j); err != nil {
 		return err
@@ -30,16 +34,19 @@ func (tx *transaction) failTask(j *task, a *member, state, reason string) error 
 	_, err := tx.emit(message{From: a.ID, To: j.Owner, Kind: "task." + state, Text: j.Reason, Task: j.ID, Execution: j.Execution})
 	return err
 }
-func (tx *transaction) publish(j *task, text, commit string) error {
+func (tx *transaction) publish(j *task, text, commit string, p report) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("provide nonempty text")
 	}
-	ref := id("r")
-	_, err := tx.db.Exec("INSERT INTO results VALUES(?,?,?,?,?,?,?,unixepoch())", ref, tx.ID, j.ID, j.Execution, tx.me.ID, text, commit)
+	ref, err := tx.stageReport(j, text, p)
 	if err != nil {
 		return err
 	}
-	j.Result = version{Task: j.ID, Ref: ref, Summary: short(text, 480), Commit: commit}
+	_, err = tx.db.Exec("INSERT INTO results VALUES(?,?,?,?,?,?,?,unixepoch())", ref, tx.ID, j.ID, j.Execution, tx.me.ID, short(text, 480), commit)
+	if err != nil {
+		return err
+	}
+	j.Result = version{Task: j.ID, Ref: ref, Summary: short(text, 480), Verification: p.Verification, Commit: commit}
 	tx.dirty = true
 	// Never rewrite a running task's inputs behind its back.
 	changed := map[string]bool{j.ID: true}
@@ -74,7 +81,7 @@ func (tx *transaction) publish(j *task, text, commit string) error {
 	}
 	return nil
 }
-func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
+func (tx *transaction) finish(ctx context.Context, text string, p report) (any, error) {
 	a := tx.me
 	if a.Current == "" {
 		return nil, errors.New("no current delivery. Call receive first")
@@ -98,7 +105,7 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 		return object{"status": "answered"}, err
 	}
 	j := tx.task(m.Task)
-	if j == nil || j.Execution != m.Execution || j.Message != m.ID || j.Worker != a.ID || (j.State != "running" && j.State != "awaiting_plan" && j.State != "awaiting_children") {
+	if j == nil || j.Execution != m.Execution || j.Message != m.ID || j.Worker != a.ID || (j.State != "running" && j.State != "awaiting_result" && j.State != "awaiting_plan" && j.State != "awaiting_children") {
 		return nil, errors.New("inactive execution")
 	}
 	if j.Hold {
@@ -120,8 +127,16 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 	if j.Mode == "write" && commit == "" {
 		return nil, errors.New("missing verified worker commit")
 	}
-	if err = tx.publish(j, text, commit); err != nil {
+	if err = tx.publish(j, text, commit, p); err != nil {
 		return nil, err
+	}
+	j.ReadEvidence = map[string]string{}
+	for _, ref := range tx.required(j) {
+		method := "paged"
+		if a.PlanReads[ref].SelfConfirmed {
+			method = "self_confirmed"
+		}
+		j.ReadEvidence[ref] = method
 	}
 	j.State = j.acceptedState()
 	// A worker can produce several pending results in one batch. Only its
@@ -133,13 +148,17 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 	}
 	a.Active = ""
 	a.Current = ""
+	a.ExitTask = j.ID
 	if j.State != "pending_integration" || j.ParentTask != "" {
 		err = tx.resultNotice(j)
 	}
 	return object{"task": j.ID, "ref": j.Result.Ref, "status": j.State}, err
 }
 
-type hookEvent struct{ Kind, Session, Turn, Text, Delivery string }
+type hookEvent struct {
+	ContinuationActive                  bool `json:"continuation_active,omitempty"`
+	Kind, Session, Turn, Text, Delivery string
+}
 
 func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	a := tx.me
@@ -158,11 +177,22 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			return nil, errors.New("specify a worker")
 		}
 		a.Held = method == "hold"
+		a.ExitAfter = 0
 		tx.dirty = true
 		return object{"agent": a.ID, "held": a.Held}, nil
 	}
 	if a.Parent == "" {
 		return nil, errors.New("only a worker can perform this operation")
+	}
+	if method == "complete" {
+		var result report
+		if err := decode(raw, &result); err != nil {
+			return nil, err
+		}
+		if len(result.Summary) > 2048 || len(result.Verification) > 1024 {
+			return nil, errors.New("use result.prepare for long reports")
+		}
+		return tx.finish(ctx, result.Summary, result)
 	}
 	var p hookEvent
 	if e := decode(raw, &p); e != nil {
@@ -183,8 +213,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		}
 		a.Current = m.ID
 		return object{"prompt": tx.prompt(m)}, tx.setState(m.ID, "delivering")
-	case "complete":
-		return tx.finish(ctx, p.Text)
+
 	case "block", "fail":
 		if p.Text == "" {
 			return nil, errors.New("reason text is required")
@@ -206,6 +235,11 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		return ignored, nil
 	}
 	if p.Kind == "start" {
+		a.ExitAfter = 0
+		if a.Current == "" {
+			// A manual turn takes ownership of the interactive session.
+			a.cancelExit()
+		}
 		if p.Session != "" && a.Session != p.Session {
 			a.Session = p.Session
 			a.PlanReads = nil
@@ -233,6 +267,13 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		return ignored, nil
 	}
 	switch p.Kind {
+	case "takeover":
+		if p.Turn == "" || p.Turn != a.Turn || a.ExitTask == "" {
+			return ignored, nil
+		}
+		a.cancelExit()
+		tx.dirty = true
+		return ok, nil
 	case "stop":
 		if !a.Busy {
 			return ignored, nil
@@ -242,10 +283,20 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		if a.Current == "" || a.TurnDelivery != a.Current {
 			return ok, nil
 		}
-		if p.Text == "" {
+		if strings.TrimSpace(p.Text) == "" {
+			if j := tx.task(a.Active); j != nil && j.Message == a.Current {
+				if (a.Provider == "agy" || a.Provider == "antigravity") && !p.ContinuationActive && a.RetryDelivery != a.Current {
+					a.Busy = true
+					a.RetryDelivery = a.Current
+					return object{"status": "continue"}, nil
+				}
+				j.State, j.Reason = "awaiting_result", "No visible final response. Complete the current delivery or retry it."
+				_, err := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: j.Reason})
+				return object{"status": j.State}, err
+			}
 			return object{"status": "awaiting_result"}, nil
 		}
-		res, e := tx.finish(ctx, p.Text)
+		res, e := tx.finish(ctx, p.Text, report{})
 		if e != nil {
 			// Preserve a failed handoff for inspection and an explicit retry.
 			m, err := tx.message(a.Current)
@@ -282,18 +333,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		a.Busy = false
 		tx.dirty = true
 		if p.Kind == "exit" {
-			a.Online = false
-			if tx.Anchor == a.Block {
-				tx.Anchor = ""
-				for _, peer := range tx.Members {
-					if peer.Online && peer.Block != "" {
-						tx.Anchor = peer.Block
-					}
-				}
-			}
-			a.Session = ""
-			a.PlanReads = nil
-			if _, err := tx.db.Exec("DELETE FROM identities WHERE actor=?", a.ID); err != nil {
+			if err := tx.markOffline(a); err != nil {
 				return nil, err
 			}
 		}
@@ -312,6 +352,24 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		return ok, nil
 	}
 	return ignored, nil
+}
+
+func (tx *transaction) markOffline(a *member) error {
+	a.cancelExit()
+	a.Online = false
+	if tx.Anchor == a.Block {
+		tx.Anchor = ""
+		for _, peer := range tx.Members {
+			if peer.Online && peer.Block != "" {
+				tx.Anchor = peer.Block
+			}
+		}
+	}
+	a.Session = ""
+	a.PlanReads = nil
+	tx.dirty = true
+	_, err := tx.db.Exec("DELETE FROM identities WHERE actor=?", a.ID)
+	return err
 }
 
 // Redelivery keeps the execution, worktree, Git base and dependency snapshot.
@@ -404,7 +462,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if j.State == "awaiting_children" && !tx.childrenReady(j) {
 			return nil, errChildrenPending
 		}
-		if j.State == "awaiting_plan" || j.State == "awaiting_children" {
+		if j.State == "awaiting_result" || j.State == "awaiting_plan" || j.State == "awaiting_children" {
 			if err := tx.redeliver(j); err != nil {
 				return nil, err
 			}
@@ -443,6 +501,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 				return nil, err
 			}
 			j.IntegrationHead, j.IntegrationBatch, j.AppliedCommit = "", "", ""
+			j.Result, j.AckedRef, j.ReadEvidence = version{}, "", nil
 			j.Conflict = nil
 			j.State = "waiting"
 			j.Hold = false
@@ -472,6 +531,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, e
 		}
 		j.Snapshot = updated
+		j.InputRevision++
 		j.Hold = false
 		j.Reason = ""
 		if j.State == "stale" {
@@ -506,7 +566,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			}
 			j.AppliedCommit = p.Commit
 		}
-		if err := tx.publish(j, p.Text, p.Commit); err != nil {
+		if err := tx.publish(j, p.Text, p.Commit, report{}); err != nil {
 			return nil, err
 		}
 	}

@@ -34,11 +34,13 @@ func writeCompletion(args []string, out io.Writer) error {
 // Keep this path independent of the workspace, the daemon and credentials.
 func completionWords(args []string) []string {
 	if len(args) == 0 {
-		return []string{"call", "completion", "dashboard", "status", "wait", "setup", "start", "serve", "stop",
+		return []string{"call", "plan", "completion", "dashboard", "status", "wait", "setup", "start", "serve", "stop",
 			"paths", "worker", "hook", "help", "version", "-h", "--help", "-v", "--version"}
 	}
 	if len(args) == 1 {
 		switch args[0] {
+		case "plan":
+			return []string{"import", "show"}
 		case "call":
 			return bus.PublicMethods()
 		case "completion":
@@ -81,11 +83,11 @@ func setupWords(args []string) []string {
 	if !slices.Contains(args, "--dry-run") {
 		words = append(words, "--dry-run")
 	}
-	if slices.Contains(args, "all") {
+	if slices.Contains(args, "--remove-agy-hooks") || slices.Contains(args, "all") {
 		return words
 	}
 	if len(args) == 0 || len(args) == 1 && args[0] == "--dry-run" {
-		words = append(words, "all")
+		words = append(words, "all", "--remove-agy-hooks")
 	}
 	for _, client := range setup.Clients() {
 		if !slices.Contains(args, client) {

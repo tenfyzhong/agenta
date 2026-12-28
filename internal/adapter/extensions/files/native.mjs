@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, run, setDeliveryTitle, visibleText, watchTeam } from './process.mjs';
+import { deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle, visibleText, watchTeam } from './process.mjs';
 
 const kind = Symbol.for('TypeBox.Kind');
 const optional = Symbol.for('TypeBox.Optional');
@@ -50,6 +50,10 @@ export function attach(api, provider, invoke = run, {
         if (waiting) return;
         waiting = true;
         try {
+            if (managed && last && !active && !submitted && context?.ui?.getEditorText?.()) {
+                await reportTakeover(report, session, last);
+                return;
+            }
             if (!ready()) return;
             if (!offered) {
                 const next = await invoke(['call', 'next'], {});
@@ -123,7 +127,10 @@ export function attach(api, provider, invoke = run, {
             active = undefined;
             void report('interrupt', session, previous.turn);
         }
-        if (!delivery) return;
+        if (!delivery) {
+            if (managed) await reportTakeover(report, session, last);
+            return;
+        }
         if (delivery === submitted) submitted = undefined;
         active = { delivery, turn: randomUUID(), reply: '', aborted: false, failed: false };
         if (managed) void setDeliveryTitle(assignment.title, title => api.setSessionName?.(title));
@@ -158,7 +165,7 @@ export function attach(api, provider, invoke = run, {
     api.registerTool({
         name: 'agenta',
         label: 'Agenta',
-        description: 'Delegate work to other coding agents/CLIs (codex, claude/Claude Code, agy/Antigravity, opencode, pi, omp) or configured roles/workers whenever asked to use another agent, even without naming Agenta. Use receive for work. Discover via roles.list and workers.list. For delegate role/worker/agent, set title or tasks[].title to a short English summary. Root sets team_title. Write tasks need an approved plan. See help {topic:"plan"}.',
+        description: 'Delegate work to other coding agents/CLIs (codex, claude/Claude Code, agy/Antigravity, opencode, pi, omp) or configured roles/workers even without naming Agenta. Use receive for work. Discover roles.list and workers.list. For delegate role/worker/agent, set title or tasks[].title to a short English summary. Root sets team_title. Write tasks need an approved plan. See help {topic:"plan"}. Use plan.prepare and local Markdown, delegate by task_key, collect by batch and ack results.',
         parameters: paramsSchema,
         async execute(_id, { method, params = {} }, signal) {
             if (typeof method !== 'string' || method.length > 32 || !/^[a-z][a-z-]*(?:\.[a-z][a-z-]*)*$/.test(method)) {

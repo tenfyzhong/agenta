@@ -44,13 +44,13 @@ func TestWaitEventsBlocksUntilNewEventWithoutAcknowledging(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	w := root.worker(h.launches[0])
 	w.call("receive", nil)
-	w.call("complete", obj{"text": "Feature built"})
+	w.call("complete", obj{"summary": "Feature built"})
 
 	select {
 	case err := <-errCh:
 		t.Fatalf("WaitEvents failed: %v", err)
 	case res := <-done:
-		if res.Team != teamID || len(res.Events) != 1 || res.Events[0].Kind != "task.result" {
+		if res.Team != teamID || len(res.Events) != 1 || res.Events[0].Kind != "task.result" || res.Events[0].Batch != resp["batch"] || res.Events[0].Ref == "" {
 			t.Fatalf("unexpected WaitEvents result: %+v", res)
 		}
 		if !res.AllDone || res.Cursor == 0 || !strings.Contains(res.Prompt, teamID) {
@@ -87,7 +87,7 @@ func TestWaitEventsSuppressesPushWithGracePeriod(t *testing.T) {
 
 	w := root.worker(h.launches[0])
 	w.call("receive", nil)
-	w.call("complete", obj{"text": "Done"})
+	w.call("complete", obj{"summary": "Done"})
 	root.tick()
 
 	if len(h.wakes()) != 0 {
@@ -109,7 +109,7 @@ func TestWaitEventsWorkerTokenWaitsForChildTask(t *testing.T) {
 	root.tick()
 	child := root.worker(h.launches[1])
 	child.call("receive", nil)
-	child.call("complete", obj{"text": "Child finding"})
+	child.call("complete", obj{"summary": "Child finding"})
 
 	res, err := root.b.WaitEvents(context.Background(), WaitRequest{
 		Token: h.launches[0].Token,

@@ -135,6 +135,8 @@ or the first `g` of a command.
 | `h` | Go back one level inside a team. In the team list, toggle history. |
 | `Tab` | Switch between tasks and workers. Wide terminals show both lists. |
 | `Enter` | Open the selected team or focus the selected worker's Rex pane |
+| `P` or `R` | Browse plans, task files and sections or published results |
+| `Enter` or click in the file list | Preview the selected Markdown file. Press `q` to return to the list |
 | `p` or click `Plan` | Open the selected task's or worker's implementation plan read-only in your default editor |
 | `d` | Inspect a task or worker, including reasons, plan link, timestamps and available results |
 | `g` | Show task dependencies after a short pause for a possible second `g` |
@@ -165,6 +167,14 @@ view a read-only copy of the Markdown snapshot in your default editor
 (`$VISUAL` or `$EDITOR`, falling back to your login shell's editor or a
 standard terminal viewer). The original file under `plans/` is never
 modified.
+
+The Plans view includes drafts before delegation and historical approvals.
+The Results view keeps reports after worker exit. Use `/` to filter by
+title, filename, reference, batch or status, then `j` and `k` to select.
+Press `p` in either view to open a private read-only copy. Dashboard updates
+carry document metadata. A preview reads and checks the selected local file
+only when opened. Viewing it does not confirm a worker read or acknowledge
+a result on behalf of the parent.
 
 ### Open the dashboard with a shortcut
 

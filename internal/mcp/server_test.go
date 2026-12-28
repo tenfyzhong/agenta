@@ -82,7 +82,7 @@ func TestStreamableHTTPTool(t *testing.T) {
 		for _, part := range []string{
 			"agenta", "codex", "claude", "Claude Code", "agy", "Antigravity",
 			"opencode", "pi, omp", "without mentioning Agenta", "shell",
-			"roles.list", "workers.list", "workspace", `help {topic:"plan"}`,
+			"roles.list", "workers.list", "workspace", "plan.prepare", "collect", "ack", `help {topic:"plan"}`,
 		} {
 			if !strings.Contains(instructions, part) {
 				t.Errorf("server instructions are missing %q", part)

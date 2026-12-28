@@ -55,7 +55,7 @@ func TestHelpTopicListsFieldsAndExample(t *testing.T) {
 	if reply.Topic != "delegate" || !strings.Contains(reply.Summary, "approved plan") || len(raw) > 800 {
 		t.Fatalf("unexpected topic response: %s", raw)
 	}
-	for _, name := range []string{"agent", "worker", "model", "effort", "task", "title", "team_title", "session_title", "tasks", "tasks.title", "tasks.depends_on", "count", "mode", "role", "review", "queue", "plan", "plan_ref"} {
+	for _, name := range []string{"agent", "worker", "model", "effort", "task", "title", "team_title", "session_title", "tasks", "tasks.title", "tasks.depends_on", "count", "mode", "role", "review", "queue", "task_key", "plan_ref"} {
 		if !slices.Contains(reply.Fields, name) {
 			t.Errorf("delegate topic is missing %q", name)
 		}
@@ -89,9 +89,9 @@ func TestHelpFieldReturnsOnlyRequestedDetails(t *testing.T) {
 		{"delegate", "mode", []string{"working branch", "automatically"}},
 		{"integrate", "task", []string{"integration_blocked", "root"}},
 		{"publish", "commit", []string{"reachable"}},
-		{"delegate", "plan", []string{"Markdown", "65536 bytes", "nonblank", "all submitted tasks", "plan_ref", "root", "user"}},
-		{"delegate", "plan_ref", []string{"same team", "Omit plan", "approved", "inherit"}},
-		{"plan.create", "plan", []string{"Markdown", "65536 bytes"}},
+		{"delegate", "task_key", []string{"tasks/", "plan_ref"}},
+		{"delegate", "plan_ref", []string{"same team", "approved", "inherit"}},
+		{"plan.create", "draft_id", []string{"Markdown", "plan.prepare"}},
 		{"plan.revise", "plan_ref", []string{"latest", "revision", "root"}},
 		{"plan.approve", "plan_ref", []string{"latest", "explicit", "user", "root"}},
 		{"plan.list", "after", []string{"cursor"}},

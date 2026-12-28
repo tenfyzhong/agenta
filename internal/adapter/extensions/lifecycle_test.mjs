@@ -226,12 +226,13 @@ for (const provider of ['pi', 'omp']) {
         assert.match(host.tool.description, /help \{topic:"plan"\}/);
         assert.match(host.tool.description, /title or tasks\[\]\.title to a short English summary/);
         assert.match(host.tool.description, /team_title/);
+        assert.match(host.tool.description, /plan.prepare.*task_key.*collect.*ack/);
         assert.ok(host.tool.description.length <= 500);
     });
 
     test(provider + ' routes dotted methods and rejects malformed names', async () => {
         const host = fixture(provider);
-        const params = { plan: '# Export CSV' };
+        const params = { draft_id: 'draft' };
         await host.tool.execute('request', { method: 'plan.create', params });
         await host.tool.execute('request', { method: 'roles.list' });
         await host.tool.execute('request', { method: 'workers.list' });
@@ -260,10 +261,20 @@ for (const provider of ['pi', 'omp']) {
         host.ctx.draft = 'human draft';
         await host.worker.poll();
         assert.deepEqual(host.sent, []);
+        assert.deepEqual(host.reported.at(-1), { ...host.reported[1], kind: 'takeover', text: '' });
         host.ctx.draft = '';
         await host.worker.poll();
         await host.worker.poll();
         assert.deepEqual(host.sent, ['Validate access checks\nAgenta delivery next2. Read the task.']);
+    });
+
+    test(provider + ' keeps the worker open on manual follow-up without forwarding the prompt', async () => {
+        const host = fixture(provider);
+        await host.emit('session_start', {});
+        await host.emit('message_start', { message: { role: 'user', content: 'Agenta delivery task1. Read.' } });
+        await host.emit(provider === 'pi' ? 'agent_settled' : 'agent_end', {});
+        await host.emit('message_start', { message: { role: 'user', content: 'private question' } });
+        assert.deepEqual(host.reported.at(-1), { ...host.reported[1], kind: 'takeover', text: '' });
     });
 
     test(provider + ' names a managed session for each titled assignment', async () => {
@@ -335,10 +346,14 @@ test('OpenCode reports only a matching delivered user message and native executi
     await events.get('session.step.started')({ data: { sessionID: 'session', assistantMessageID: 'reply' } });
     await events.get('session.text.ended')({ data: { sessionID: 'session', assistantMessageID: 'reply', ordinal: 0, text: 'Public result' } });
     await events.get('session.execution.succeeded')({ data: { sessionID: 'session' } });
+    const original = pending.text;
+    pending.text = 'private question';
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'manual' } });
     await close();
     assert.deepEqual(reported.map(event => [event.kind, event.session, event.turn, event.text]), [
-        ['start', 'session', 'message', pending.text],
+        ['start', 'session', 'message', original],
         ['stop', 'session', 'message', 'Public result'],
+        ['takeover', 'session', 'message', ''],
         ['exit', 'session', 'message', ''],
     ]);
 });

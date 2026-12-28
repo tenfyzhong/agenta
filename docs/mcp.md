@@ -43,7 +43,7 @@ Run setup from any directory. Each configured entry works across workspaces.
 Setup replaces the `agenta` server entry in each selected client's settings and
 installs root wake-up extensions for Pi (`extensions/agenta`), OMP
 (`extensions/agenta`) and OpenCode (`plugins/agenta` registered in `cli.json`).
-No shell lifecycle hooks are added to any client.
+Antigravity setup adds scoped [worker hooks](native.md) for managed CLI sessions.
 Other servers, plugins, hooks and unrelated settings are preserved. Setup checks the files
 before issuing credentials, refuses symlinks and malformed documents, and
 replaces each changed file atomically with owner-only permissions. Close
@@ -83,15 +83,15 @@ can find the parent conversation from a saved delegation result. No setup
 change is needed for clients that already use the local MCP endpoint.
 
 `agenta setup agy` configures the MCP endpoint and includes
-`X-Agenta-Host` to identify Antigravity. Earlier versions also installed
-an `agenta-origin` group in `~/.gemini/config/hooks.json`. You can remove
-that group and reload Antigravity. Keep the MCP entry and any separate worker
-lifecycle hook groups.
+`X-Agenta-Host` to identify Antigravity. It also installs `agenta-worker`
+in `~/.gemini/config/hooks.json`. Preview paths with `agenta setup --dry-run agy`
+or remove just that group with `agenta setup --remove-agy-hooks`.
 
 ## Automatic resume after delegation
 
 Delegated worker tasks often outlive a single `receive` poll. Agenta supports
-automatic handoff back to every supported main agent without adding shell hooks:
+automatic handoff to supported main agents. Use `receive` on wake, `collect`
+with the batch ID to inspect durable reports and `ack` for each processed ref.
 
 - **Codex (App and CLI)** and **OpenCode (server)**: When queued root events
   arrive (`task.result`, `task.review`, `task.rebase_conflict`,
@@ -155,6 +155,11 @@ shares the tab. The second pane opens to the right. The third opens below
 the left pane, leaving the right column full height. The fourth opens below
 the right pane to complete a 2×2 grid. The fifth starts a new tab without
 taking focus.
+
+An idle worker [exits automatically](usage.md#operations-and-boundaries)
+after its task reaches `done`. Use `hold` to keep a worker available for
+manual follow-up. Once it exits, delegate to its original `queue` to start
+a new session.
 
 The first worker launch also opens a read-only [dashboard](dashboard.md) in
 the first tab by default, ahead of the worker tabs. The dashboard uses the

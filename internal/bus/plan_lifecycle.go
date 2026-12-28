@@ -11,7 +11,7 @@ func missingPlan() error {
 	return callError("plan_required", "Write tasks require a shared implementation plan.",
 		"Summarize the agreed solution, design decisions, constraints and acceptance criteria as Markdown. See help with topic plan.",
 		"Ask the user to review a draft from plan.create. The team root can record consent with plan.approve.",
-		"Retry delegate with the approved plan_ref, or include the already agreed plan as the root.")
+		"Retry delegate with the approved plan_ref.")
 }
 
 func requireApproved(v *planVersion) error {
@@ -28,9 +28,13 @@ func requireApproved(v *planVersion) error {
 }
 
 // A later approval does not revoke previously authorized assignments.
-// Check the snapshot on dispatch and delivery, including queues restored
-// from versions of Agenta that did not require a plan for writes.
+// Recheck the exact assignment on dispatch and before publication.
 func (tx *transaction) checkTaskPlan(j *task) error {
+	if !j.FileTask {
+		if err := tx.verifyFiles([]string{j.Assignment}); err != nil {
+			return err
+		}
+	}
 	if j.PlanRef == "" {
 		if j.Mode == "write" {
 			return callError("plan_required", "The saved write task has no plan.",
@@ -38,7 +42,10 @@ func (tx *transaction) checkTaskPlan(j *task) error {
 		}
 		return nil
 	}
-	if _, err := tx.readPlan(j.PlanRef); err != nil {
+	if tx.PlanVersions[j.PlanRef] == nil {
+		return errors.New("unknown plan reference")
+	}
+	if err := tx.verifyFiles(tx.required(j)); err != nil {
 		return err
 	}
 	if v := tx.PlanVersions[j.PlanRef]; j.Mode == "write" && v.ApprovedBy == "" {
@@ -49,24 +56,7 @@ func (tx *transaction) checkTaskPlan(j *task) error {
 
 // A queue identifies workers, not their instructions. Only an active parent
 // task supplies an implicit plan, even when a worker is reused.
-func (tx *transaction) preparePlan(mode string, body, ref *string) (string, error) {
-	if body != nil && ref != nil {
-		return "", errors.New("specify plan or plan_ref, not both")
-	}
-	if body != nil {
-		if mode == "write" && tx.me.Parent != "" {
-			return "", callError("plan_review_required", "Only the team root can submit an agreed write plan.",
-				"Inherit the current task's plan or supply an approved plan_ref.")
-		}
-		v, err := tx.stagePlan(*body, nil)
-		if err != nil {
-			return "", err
-		}
-		if mode == "write" {
-			tx.approvePlan(v)
-		}
-		return v.Ref, nil
-	}
+func (tx *transaction) preparePlan(mode string, ref *string) (string, error) {
 	var inherited string
 	if parent := tx.task(tx.me.Active); parent != nil && parent.State == "running" && parent.Worker == tx.me.ID {
 		inherited = parent.PlanRef
@@ -80,7 +70,7 @@ func (tx *transaction) preparePlan(mode string, body, ref *string) (string, erro
 		}
 		ref = &inherited
 	}
-	if _, err := tx.readPlan(*ref); err != nil {
+	if err := tx.checkPlan(*ref); err != nil {
 		return "", err
 	}
 	v := tx.PlanVersions[*ref]
@@ -132,16 +122,21 @@ func (tx *transaction) managePlan(method string, raw json.RawMessage) (any, erro
 	if tx.me.Parent != "" {
 		return nil, errors.New("only the team root can create, revise or approve a plan")
 	}
+	if method == "plan.prepare" {
+		return tx.prepareDraft(false, raw)
+	}
 	if method == "plan.create" {
-		var p struct{ Plan string }
+		var p struct {
+			Draft string `json:"draft_id"`
+		}
 		if err := decode(raw, &p); err != nil {
 			return nil, err
 		}
-		return tx.stagePlan(p.Plan, nil)
+		return tx.stagePlan(p.Draft, nil)
 	}
 	var p struct {
 		planReference
-		Plan string
+		Draft string `json:"draft_id"`
 	}
 	if method == "plan.approve" {
 		if err := decode(raw, &p.planReference); err != nil {
@@ -150,7 +145,7 @@ func (tx *transaction) managePlan(method string, raw json.RawMessage) (any, erro
 	} else if err := decode(raw, &p); err != nil {
 		return nil, err
 	}
-	if _, err := tx.readPlan(p.Ref); err != nil {
+	if err := tx.checkPlan(p.Ref); err != nil {
 		return nil, err
 	}
 	v := tx.PlanVersions[p.Ref]
@@ -161,7 +156,7 @@ func (tx *transaction) managePlan(method string, raw json.RawMessage) (any, erro
 		}
 	}
 	if method == "plan.revise" {
-		return tx.stagePlan(p.Plan, v)
+		return tx.stagePlan(p.Draft, v)
 	}
 	tx.approvePlan(v)
 	return v, nil
@@ -207,7 +202,7 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	if j == nil || j.Owner != tx.me.ID {
 		return nil, errors.New("operation requires the delegating parent")
 	}
-	if _, err := tx.readPlan(ref); err != nil {
+	if err := tx.checkPlan(ref); err != nil {
 		return nil, err
 	}
 	v := tx.PlanVersions[ref]
@@ -223,7 +218,7 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	switch j.State {
 	case "waiting", "paused", "blocked", "failed":
 		// Preserve the parent's scheduling decision and all dependencies.
-	case "running", "assigned", "awaiting_plan":
+	case "running", "assigned", "awaiting_result", "awaiting_plan":
 		if err := tx.redeliver(j); err != nil {
 			return nil, err
 		}
@@ -231,6 +226,11 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 		return nil, errors.New("apply a plan to queued, active, blocked or failed work")
 	}
 	j.PlanRef = ref
+	if j.FileTask {
+		if err := tx.bindTask(j); err != nil {
+			return nil, err
+		}
+	}
 	tx.dirty = true
 	return object{"task": j.ID, "state": j.State, "plan_ref": v.Ref, "plan_id": v.ID, "plan_version": v.Version}, nil
 }

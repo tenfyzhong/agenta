@@ -90,7 +90,7 @@ func TestRootWakeCoalescesEventsAndAdvancesWatermark(t *testing.T) {
 	for i, l := range h.launches {
 		w := root.worker(l)
 		w.call("receive", nil)
-		w.call("complete", obj{"text": "Finished task " + string(rune('A'+i))})
+		w.call("complete", obj{"summary": "Finished task " + string(rune('A'+i))})
 	}
 
 	root.tick()
@@ -143,7 +143,7 @@ func TestRootWakeCoalescesEventsAndAdvancesWatermark(t *testing.T) {
 	// Deliver to reused worker (simulate direct receive + complete).
 	w0 := root.worker(h.launches[0])
 	w0.call("receive", nil)
-	w0.call("complete", obj{"text": "Finished task C"})
+	w0.call("complete", obj{"summary": "Finished task C"})
 	root.tick()
 
 	if len(h.wakes()) != 2 {
@@ -159,7 +159,7 @@ func TestRootWakeSkippedWhenEventsAlreadyReceived(t *testing.T) {
 	root.tick()
 	w := root.worker(h.launches[0])
 	w.call("receive", nil)
-	w.call("complete", obj{"text": "Done"})
+	w.call("complete", obj{"summary": "Done"})
 
 	// Root receives before Tick runs.
 	rec := root.call("receive", nil)
@@ -179,7 +179,7 @@ func TestRootWakeCoversReviewAndRebaseConflict(t *testing.T) {
 		root.tick()
 		w := root.worker(h.launches[0])
 		w.call("receive", nil)
-		w.call("complete", obj{"text": "Ready for review"})
+		w.call("complete", obj{"summary": "Ready for review"})
 		root.tick()
 
 		wakes := h.wakes()
@@ -198,7 +198,7 @@ func TestRootWakeCoversReviewAndRebaseConflict(t *testing.T) {
 				Conflict: &workspace.Conflict{Dir: "/tmp/conflict", Files: []string{"main.go"}, Commit: commits[0]},
 			}, errors.New("rebase conflict")
 		}
-		plan := root.call("plan.create", obj{"plan": "# Plan\nImplement feature"})
+		plan := root.call("plan.create", obj{"draft_id": root.draft("# Plan\nImplement feature")})
 		root.call("plan.approve", obj{"plan_ref": plan["plan_ref"]})
 		root.call("delegate", obj{
 			"agent":    "agy",
@@ -211,7 +211,7 @@ func TestRootWakeCoversReviewAndRebaseConflict(t *testing.T) {
 		w := root.worker(h.launches[0])
 		w.call("receive", nil)
 		w.call("read", obj{"ref": plan["plan_ref"], "view": "full"})
-		w.call("complete", obj{"text": "Committed"})
+		w.call("complete", obj{"summary": "Committed"})
 		root.tick()
 
 		wakes := h.wakes()
@@ -233,7 +233,7 @@ func TestRootWakeSuppressedByActiveWatcher(t *testing.T) {
 	release := root.b.WatchTeam(teamID)
 	w := root.worker(h.launches[0])
 	w.call("receive", nil)
-	w.call("complete", obj{"text": "Done"})
+	w.call("complete", obj{"summary": "Done"})
 
 	root.tick()
 	if len(h.wakes()) != 0 {
@@ -256,7 +256,7 @@ func TestRootWakeRetriesAfterFailureAndBackoff(t *testing.T) {
 	root.tick()
 	w := root.worker(h.launches[0])
 	w.call("receive", nil)
-	w.call("complete", obj{"text": "Done"})
+	w.call("complete", obj{"summary": "Done"})
 
 	root.tick()
 	if len(h.wakes()) != 1 {
@@ -323,7 +323,7 @@ func TestRootWakeSkipsUnsupportedHosts(t *testing.T) {
 			root.tick()
 			w := root.worker(h.launches[0])
 			w.call("receive", nil)
-			w.call("complete", obj{"text": "Done"})
+			w.call("complete", obj{"summary": "Done"})
 			root.tick()
 			if len(h.wakes()) != 0 {
 				t.Fatalf("expected 0 push wakes for %s, got %#v", tc.agent, h.wakes())
@@ -347,7 +347,7 @@ func TestRootWakeSuppressedDuringBlockingReceive(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	w := root.worker(h.launches[0])
 	w.call("receive", nil)
-	w.call("complete", obj{"text": "Fix applied"})
+	w.call("complete", obj{"summary": "Fix applied"})
 
 	// Tick immediately while root is blocked in receive(wait_ms=5000).
 	root.tick()
@@ -375,7 +375,7 @@ func TestRootWakeDebounceCoalescesAndRespectsReceive(t *testing.T) {
 	root.tick()
 	w := root.worker(h.launches[0])
 	w.call("receive", nil)
-	w.call("complete", obj{"text": "Done"})
+	w.call("complete", obj{"summary": "Done"})
 
 	// Immediate tick within debounce window must defer wake.
 	root.tick()

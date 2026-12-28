@@ -52,6 +52,12 @@ turns. A process crash may prevent an exit event. If a follow-up was offered
 but its submission could not be confirmed, the extension leaves it for
 inspection without repeating the input.
 
+After a completed delivery, a manual prompt cancels the pending
+[automatic exit](usage.md#operations-and-boundaries). Pi and OMP also
+detect drafts during inbox polling. Only the session and turn identifiers
+are needed for this notification. Use `hold` before typing in OpenCode
+to keep the pane open while you draft a message.
+
 Exercise the adapters with `go test ./internal/adapter/extensions` and
 `node --test internal/adapter/extensions/lifecycle_test.mjs`. The
 `native_smoke_test.mjs` suite can also run against the installed Pi and OMP

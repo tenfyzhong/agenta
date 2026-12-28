@@ -78,8 +78,11 @@ to name the overall goal. Use `read` with `{"ref":"team"}` to see both
 | Method | Common params | Behavior |
 | --- | --- | --- |
 | `roles.list`, `workers.list` | Optional `after` | Discover [templates and CLI options](workers.md) for this workspace. |
-| `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` or `plan` for writes | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
-| `plan.create`, `plan.approve`, `plan.revise` | `plan` for Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
+| `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` for writes, optional `task_key` | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
+| `plan.prepare`, `plan.create`, `plan.approve`, `plan.revise` | `draft_id` for local Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
+| `plan.confirm` | `ref`, `digest` | Confirm a full local read of one required file. |
+| `result.prepare`, `complete` | `summary`, optional `verification` and `result_ref` on completion | Publish a worker report. |
+| `collect`, `ack` | `batch` and a result `ref` for acknowledgment | Inspect batch progress, then mark processed results. |
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
 | `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, plan, discussion, message or result. |
@@ -110,12 +113,10 @@ that one operation. Do not reuse it for different requests.
 
 ## Parallel implementation
 
-After the user has agreed to the exact Markdown below, the team root can
-submit it inline. This call queues two independent tasks followed by a third.
-Members share a queue and retain their own native sessions. In this example
-`developer` is a display label when no matching role is configured.
-For a plan already stored in Agenta, use its approved `plan_ref`
-instead of copying the Markdown into another plan.
+The root can queue two independent tasks followed by a third after the
+user approves the shared plan. Members share a queue and retain their own
+native sessions. In this example `developer` is a display label when no
+matching role is configured.
 
 ```json
 {
@@ -126,7 +127,7 @@ instead of copying the Markdown into another plan.
     "count": 2,
     "role": "developer",
     "mode": "write",
-    "plan": "# Login\nUse the existing password library. Keep credentials out of logs. Include a failed-login test.",
+    "plan_ref": "<approved-plan-ref>",
     "tasks": [
       {
         "key": "model",
@@ -163,7 +164,7 @@ revision to the user and wait for explicit agreement before recording approval.
 Use the same team session and workspace throughout.
 
 ```sh
-agenta call plan.create '{"plan":"# Login\nKeep the current API. Test failed logins."}'
+agenta plan import ./login-plan
 agenta call read '{"ref":"<plan-ref>","view":"full"}'
 ```
 
@@ -177,12 +178,12 @@ agenta call delegate '{"queue":"<queue-id>","plan_ref":"<plan-ref>","title":"Cov
 
 Write tasks require an approved revision. Read-only tasks may omit the plan
 or review a draft. Each assignment carries only a reference. A worker receiving
-`plan_read_required` must fetch every page with `read` and `view: "full"`
-before reporting results. Each session can reuse a fully read revision.
+`plan_read_required` must read each required file locally and attest with
+`plan.confirm`, or follow all `read` pages with `view: "full"`. Each session can reuse a fully read revision.
 
 An approved revision stays pinned to existing tasks. Use `plan.revise` to
 propose changes, then `plan.approve` and `plan.apply` to update selected work.
-Agenta stores each version under `plans/<team-id>/<plan-id>/vN.md` in the data
+Agenta stores each version under `plans/<team-id>/<plan-id>/vN/` in the data
 directory. See [Plan review and delivery](plans.md) for the review
 boundary, version history and recovery.
 
@@ -272,15 +273,27 @@ task ID.
 
 ## Operations and boundaries
 
-- Use the original terminal for manual input. Use `hold` and `release` with
-  an owned `agent` ID to suspend or resume automatic deliveries. Workers can
-  call these methods for themselves. `cancel` invalidates an execution and
+- Once a task reaches `done`, Agenta gives an idle worker three seconds to
+  pick up more work before closing its Rex pane. Rex removes the tab when
+  its last pane closes. Other panes and the dashboard stay open. Workers
+  stay available during review, integration, active turns and pending
+  deliveries. Blocked or failed tasks remain available for inspection.
+- To keep a worker open, call `hold` before it finishes. A manual turn
+  reported by the CLI in the idle pane also cancels automatic exit for
+  that assignment. Some CLIs cannot report an unsent draft.
+  After exit, use `read` to inspect saved results or `delegate` with the
+  original `queue` to start another task. A new session keeps the queue
+  settings. Include any context it needs from earlier results.
+- Use the original terminal for manual input. Pass an owned `agent` ID to
+  `hold` or `release` to suspend or resume automatic deliveries and automatic
+  exit. Workers can call these methods for themselves.
+  `cancel` invalidates an execution and
   queues a cancellation notice. Stop a running native command in Rex when
   immediate interruption is needed.
 - Worker delivery starts with an opaque message ID. A matching lifecycle event
   confirms the turn. Workers use `receive` to load the task and context.
   If a native hook cannot capture the final answer, use `complete` with
-  `{"text":"Result and verification evidence"}`. Report blockers with
+  `{"summary":"Result","verification":"Checks performed"}`. Report blockers with
   `block` or `fail` and a reason in `text`.
 - An ambiguous launch or submission is never blindly repeated. Inspect the
   native pane and the task's delivery state. Missing hooks may require manual
@@ -311,12 +324,14 @@ defaults. Relative XDG values are ignored.
 | --- | --- | --- |
 | Data directory | `~/.local/share/agenta` | `$XDG_DATA_HOME/agenta` |
 | Configuration directory | `~/.config/agenta` | `$XDG_CONFIG_HOME/agenta` |
+| Result directory | `~/.local/share/agenta/results` | `results/` under the data directory |
+| Short assignments | `~/.local/share/agenta/assignments` | `assignments/` under the data directory |
 | Plan directory | `~/.local/share/agenta/plans` | `plans/` under the data directory |
 
 `AGENTA_HOME` sets the exact data directory and takes precedence over
 `XDG_DATA_HOME`. The database (`bus.sqlite`), extension assets and local service
 files follow this setting. Configuration stays independent. Back up
-[shared plans](#shared-plans) alongside the database.
+[shared plans](#shared-plans), assignments and results alongside the database.
 
 If neither data override is set and `~/.local/share/agenta/bus.sqlite` is
 absent, Agenta continues to use an existing `bus.sqlite` under the previous OS config

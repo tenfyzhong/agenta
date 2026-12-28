@@ -9,10 +9,11 @@ import (
 )
 
 type Event struct {
-	Kind    string
-	Session string
-	Turn    string
-	Text    string
+	ContinuationActive bool
+	Kind               string
+	Session            string
+	Turn               string
+	Text               string
 }
 
 var ignored = Event{Kind: "ignore"}

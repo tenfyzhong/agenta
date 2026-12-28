@@ -63,35 +63,14 @@ hook. The bus must treat missing completion evidence as unknown.
 
 ## Antigravity CLI
 
-Agenta launches `agy --prompt-interactive` in the original terminal. To enable
-automatic lifecycle observation, merge the following group into a trusted
-workspace's `.agents/hooks.json` or the global `~/.gemini/config/hooks.json`.
-Preserve existing hook groups. The guard scopes the group to workers launched
-by Agenta. Review it in `/hooks` and start a new CLI session.
-
-```json
-{
-  "agenta": {
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "if [ -n \"${AGENTA_TOKEN:-}\" ] && [ -n \"${AGENTA_BIN:-}\" ]; then exec \"$AGENTA_BIN\" hook agy; fi"
-      }
-    ],
-    "Stop": [
-      {
-        "type": "command",
-        "command": "if [ -n \"${AGENTA_TOKEN:-}\" ] && [ -n \"${AGENTA_BIN:-}\" ]; then exec \"$AGENTA_BIN\" hook agy; fi"
-      }
-    ]
-  }
-}
-```
-
-Antigravity loads hooks from its hook files and installed plugins. The
-`--settings` flag does not install hooks. For a parent session, run
-`agenta setup agy` and verify the Agenta entry in `/mcp`. These
-lifecycle hooks apply to workers launched by Agenta.
+Agenta launches `agy --prompt-interactive` in the original terminal.
+`agenta setup agy` configures MCP and installs the `agenta-worker` group
+in `~/.gemini/config/hooks.json`. It adds `PreInvocation` and `Stop` commands
+guarded by the worker credential prefix and an absolute executable
+`AGENTA_BIN`. Existing groups are preserved. A conflicting custom group
+stops setup before any files are changed. Review hook trust in `/hooks`
+and start a new CLI session. Use `agenta setup --remove-agy-hooks` to
+remove only the managed hooks. Add `--dry-run` to preview either command.
 
 The CLI and App share global MCP settings. Agenta passes a temporary
 `--settings` overlay file to managed CLI sessions. It preserves existing
@@ -100,14 +79,17 @@ the worker uses `agenta call` with its own identity, and trusts the worker's
 workspace directory for that session without editing `settings.json`. The
 worker removes the temporary file on exit.
 In Antigravity App, check **Plugins → Installed → MCP Servers**. Use
-`agy mcp remove agenta` when you want to remove the global entry. Remove the
-`agenta` group from the hook file to turn off lifecycle capture.
+`agy mcp remove agenta` when you want to remove the global entry.
 
 The native stop payload has no assistant text. When the CLI's local transcript
 has a complete matching explicit user step, Agenta can project its turn ID and
 latest visible model response. The adapter takes at most 4 MiB from the
 expected conversation's transcript and omits tool output and thinking. Missing,
 incompatible, or partially written transcripts yield no automatic response.
+When a matching Stop has no final answer, the hook requests one continuation
+to submit an explicit report. If the answer is still missing, the broker
+retains the assignment in `awaiting_result` and alerts its parent. The
+worker can complete it, or the parent can retry the same execution.
 Antigravity does not reliably emit a stop event on every interruption and has
 no CLI session-end hook in the documented lifecycle.
 
@@ -116,10 +98,11 @@ no CLI session-end hook in the documented lifecycle.
 ## Explicit completion
 
 If a worker cannot capture completion via hooks, it can return its own result
-as JSON from inside the managed worker environment.
+from the managed worker environment. Use [result.prepare](plans.md) first
+for a long report.
 
 ```fish
-printf '%s\n' '{"text":"The tests passed."}' | agenta call complete
+printf '%s\n' '{"summary":"Tests passed","verification":"go test ./..."}' | agenta call complete
 ```
 
 The adapter tests use recorded-format JSON examples and a fake Codex queue

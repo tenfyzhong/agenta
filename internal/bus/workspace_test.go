@@ -131,7 +131,7 @@ func newGitDAG(t *testing.T) gitDAGFixture {
 	owner, host, root, base := fixture.owner, fixture.host, fixture.root, fixture.base
 	delegated := owner.call("delegate", obj{
 		"agent": "pi", "count": 2, "mode": "write",
-		"plan": "# Independent changes\nWrite the two files independently, then combine the verified commits.",
+		"plan_ref": owner.approved("# Independent changes\nWrite the two files independently, then combine the verified commits."),
 		"tasks": []obj{
 			{"key": "one", "task": "Write one.txt"},
 			{"key": "two", "task": "Write two.txt"},
@@ -185,7 +185,7 @@ func (f gitDAGFixture) joinState() obj {
 
 func (f gitDAGFixture) complete(worker client, task, text string) {
 	f.owner.t.Helper()
-	result := worker.call("complete", obj{"text": text})
+	result := worker.call("complete", obj{"summary": text})
 	if result["status"] != "pending_integration" || result["task"] != task {
 		f.owner.t.Fatalf("task %s did not wait for integration: %v", task, result)
 	}
@@ -370,7 +370,7 @@ func TestWriteDAGRefreshRetainsEditsAndUsesNewIntegratedBase(t *testing.T) {
 		t.Fatalf("upstream revision changed the active snapshot without refresh: before=%v, after=%v", before, held)
 	}
 	gitDAGFile(t, target.Dir, "base.txt", "preserve this stale draft\n")
-	if _, err := worker.run("complete", obj{"text": "An outdated result"}); err == nil || !strings.Contains(err.Error(), "dependency changed") {
+	if _, err := worker.run("complete", obj{"summary": "An outdated result"}); err == nil || !strings.Contains(err.Error(), "dependency changed") {
 		t.Fatalf("stale completion should fail before examining the checkout: %v", err)
 	}
 	f.owner.bad("refresh", obj{"task": f.join})
@@ -401,7 +401,7 @@ func TestWriteIntegrationRetriesAfterRootIsClean(t *testing.T) {
 	f := newGitDAGRepo(t)
 	delegated := f.owner.call("delegate", obj{
 		"agent": "pi", "mode": "write", "task": "Write worker.txt",
-		"plan": "# Worker output\nAdd worker.txt and verify its contents.",
+		"plan_ref": f.owner.approved("# Worker output\nAdd worker.txt and verify its contents."),
 	})
 	task := delegated["task"].(string)
 	f.owner.tick()
@@ -454,7 +454,7 @@ func TestWriteRebaseConflictResolvesInIsolatedWorktree(t *testing.T) {
 	f := newGitDAGRepo(t)
 	task := f.owner.call("delegate", obj{
 		"agent": "pi", "mode": "write", "task": "Revise base content",
-		"plan": "# Worker output\nUpdate base.txt and verify its contents.",
+		"plan_ref": f.owner.approved("# Worker output\nUpdate base.txt and verify its contents."),
 	})["task"].(string)
 	f.owner.tick()
 	if len(f.host.launches) != 1 {
@@ -537,7 +537,7 @@ func TestWriteIntegrationKeepsRootStableDuringRead(t *testing.T) {
 	f := newGitDAGRepo(t)
 	write := f.owner.call("delegate", obj{
 		"agent": "pi", "mode": "write", "task": "Write worker.txt",
-		"plan": "# Worker output\nAdd worker.txt and verify its contents.",
+		"plan_ref": f.owner.approved("# Worker output\nAdd worker.txt and verify its contents."),
 	})["task"].(string)
 	read := f.owner.call("delegate", obj{"agent": "pi", "task": "Read base.txt"})["task"].(string)
 	f.owner.tick()
@@ -578,7 +578,7 @@ func TestWriteIntegrationKeepsRootStableDuringRead(t *testing.T) {
 		t.Fatalf("parent HEAD moved while reader was active: got %s, want %s", got, f.base)
 	}
 	f.assertNoResults()
-	reader.call("complete", obj{"text": "Reviewed base.txt"})
+	reader.call("complete", obj{"summary": "Reviewed base.txt"})
 	if got := f.owner.take(); got["type"] != "task.result" || got["task"] != read {
 		t.Fatalf("unexpected read result: %v", got)
 	}

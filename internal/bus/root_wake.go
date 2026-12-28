@@ -54,6 +54,7 @@ func rootDelegateNext(mainAgent string, writeMode bool) string {
 	default:
 		base = "Run watch_command in the background (or call receive) to resume when worker events arrive."
 	}
+	base += " Use collect with the returned batch, read long results by ref and ack each processed result."
 	if writeMode {
 		return base + " Use receive until task.result for every task. Resolve task.rebase_conflict in the indicated worktree and call integrate. Review task.review before accept."
 	}
@@ -114,7 +115,7 @@ func rootWakePrompt(t *team, msgs []message) string {
 	}
 	summary := rootWakeSummary(t, msgs)
 	return fmt.Sprintf(
-		"%s: %d new %s ready (%s). Call the agenta tool with workspace %q and method \"receive\" to inspect all queued events and continue.",
+		"%s: %d new %s ready (%s). Call the agenta tool with workspace %q and method \"receive\" to inspect all queued events and continue. Use collect by batch and ack each processed result ref.",
 		header, len(msgs), noun, summary, t.Root,
 	)
 }

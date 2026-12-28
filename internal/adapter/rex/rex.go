@@ -38,6 +38,21 @@ func Rename(ctx context.Context, blockID, title string) error {
 	return (adapter{call: callRex}).rename(ctx, blockID, title)
 }
 
+// CloseWorker closes only the recorded worker pane, even on a shared tab.
+func CloseWorker(ctx context.Context, session, block string) error {
+	if !hasSessionID(session) || !hasBlockID(block) {
+		return errors.New("closing a Rex worker requires full session and block IDs")
+	}
+	target, err := (adapter{call: callRex}).resolve(ctx, "block", block)
+	if err != nil || target.BlockID == "" {
+		return err
+	}
+	if target.SessionID != session || target.BlockID != block {
+		return errors.New("the Rex worker target changed")
+	}
+	return callRex(ctx, "block.close", map[string]string{"session_id": session, "block_id": block}, &struct{}{})
+}
+
 // Alive reports whether the process started in blockID has yet to exit.
 func Alive(ctx context.Context, blockID string) (bool, error) {
 	return (adapter{call: callRex}).alive(ctx, blockID)

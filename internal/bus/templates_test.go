@@ -135,7 +135,7 @@ func TestRoleAccessLimit(t *testing.T) {
 	r, h, _ := setup(t)
 	r.call("delegate", obj{"role": "writer", "task": "inspect"})
 	r.bad("delegate", obj{"role": "writer", "mode": "write", "task": "edit"})
-	r.call("delegate", obj{"role": "writer", "mode": "write", "plan": "Approved", "task": "edit"})
+	r.call("delegate", obj{"role": "writer", "mode": "write", "plan_ref": r.approved("Approved"), "task": "edit"})
 	r.tick()
 	if len(h.launches) != 2 || h.launches[0].Mode != "read" || h.launches[1].Mode != "write" {
 		t.Fatal(h.launches)
@@ -201,7 +201,7 @@ func TestRoleValidationBeforeReservation(t *testing.T) {
 		{"role": "missing"}, {"worker": "unknown"}, {"role": "missing", "worker": "dev"},
 		{"role": "backend", "worker": "ui"}, {"agent": "agy", "worker": "dev"},
 		{"worker": "dev", "effort": "bogus"}, {"agent": "codex", "model": "--help"},
-		{"role": "reviewer", "mode": "write", "plan": "approved"},
+		{"role": "reviewer", "mode": "write", "plan_ref": r.approved("approved")},
 		{"role": "backend", "mode": "write"}, {"role": "backend", "mode": "other"},
 	} {
 		p["task"] = "review"
@@ -214,7 +214,7 @@ func TestRoleValidationBeforeReservation(t *testing.T) {
 	r.tick()
 	a := r.worker(h.launches[0])
 	a.take()
-	if _, err := a.run("delegate", obj{"role": "backend", "task": "write", "mode": "write", "plan": "write now"}); err == nil || !strings.Contains(err.Error(), "read-only") {
+	if _, err := a.run("delegate", obj{"role": "backend", "task": "write", "mode": "write"}); err == nil || !strings.Contains(err.Error(), "read-only") {
 		t.Fatalf("nested access check: %v", err)
 	}
 }
@@ -264,7 +264,7 @@ func TestQueuePinsRoleAcrossConfigChangesAndRestart(t *testing.T) {
 		if m["text"] != task || m["role_instructions"] != "Private role checklist" {
 			t.Fatal(m)
 		}
-		a.call("complete", obj{"text": "ok"})
+		a.call("complete", obj{"summary": "ok"})
 		r.tick()
 	}
 	if len(h.launches) != 1 {

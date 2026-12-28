@@ -7,7 +7,7 @@ import (
 
 func requireUnreadPlan(t *testing.T, worker client) {
 	t.Helper()
-	got, err := worker.run("complete", obj{"text": "Implemented and verified"})
+	got, err := worker.run("complete", obj{"summary": "Implemented and verified"})
 	if err == nil || !strings.Contains(err.Error(), "Read the entire assigned plan") {
 		t.Fatalf("unread plan allowed completion: response %v, error %v", got, err)
 	}
@@ -30,7 +30,7 @@ func readFullPlan(worker client, ref any) string {
 func TestPlanReadRequiresConsecutiveFullPages(t *testing.T) {
 	root, host, db := setup(t)
 	body := "# Plan\n" + strings.Repeat("✓", 9200)
-	initial := root.call("delegate", obj{"agent": "pi", "task": "Implement", "mode": "write", "plan": body})
+	initial := root.call("delegate", obj{"agent": "pi", "task": "Implement", "mode": "write", "plan_ref": root.approved(body)})
 	ref := initial["plan_ref"]
 	root.tick()
 	worker := root.worker(host.launches[0])
@@ -80,7 +80,7 @@ func TestPlanReadRequiresConsecutiveFullPages(t *testing.T) {
 	if first["text"].(string)+second["text"].(string)+last["text"].(string) != body {
 		t.Fatal("plan pagination changed its contents")
 	}
-	if result := worker.call("complete", obj{"text": "Verified"}); result["status"] != "pending_integration" {
+	if result := worker.call("complete", obj{"summary": "Verified"}); result["status"] != "pending_integration" {
 		t.Fatalf("read plan did not unlock completion: %v", result)
 	}
 }
@@ -88,7 +88,7 @@ func TestPlanReadRequiresConsecutiveFullPages(t *testing.T) {
 func TestPlanReadIsScopedToSnapshotAndWorkerSession(t *testing.T) {
 	root, host, _ := setup(t)
 	initial := root.call("delegate", obj{
-		"agent": "pi", "mode": "write", "count": 2, "plan": "# Plan",
+		"agent": "pi", "mode": "write", "count": 2, "plan_ref": root.approved("# Plan"),
 		"tasks": []obj{{"key": "one", "task": "First task"}, {"key": "two", "task": "Second task"}},
 	})
 	ref := initial["plan_ref"]
@@ -99,19 +99,19 @@ func TestPlanReadIsScopedToSnapshotAndWorkerSession(t *testing.T) {
 	readFullPlan(first, ref)
 	second.call("read", obj{"ref": ref})
 	requireUnreadPlan(t, second)
-	first.call("complete", obj{"text": "Done with the first task"})
+	first.call("complete", obj{"summary": "Done with the first task"})
 
 	root.call("delegate", obj{"queue": initial["queue"], "plan_ref": ref, "task": "Same plan"})
 	root.tick()
 	first.take()
-	first.call("complete", obj{"text": "Reused the plan"})
+	first.call("complete", obj{"summary": "Reused the plan"})
 
-	revised := root.call("delegate", obj{"queue": initial["queue"], "plan": "# New plan", "task": "New plan"})
+	revised := root.call("delegate", obj{"queue": initial["queue"], "plan_ref": root.approved("# New plan"), "task": "New plan"})
 	root.tick()
 	first.take()
 	requireUnreadPlan(t, first)
 	readFullPlan(first, revised["plan_ref"])
-	first.call("complete", obj{"text": "Read the new plan"})
+	first.call("complete", obj{"summary": "Read the new plan"})
 
 	first.call("event", obj{"kind": "exit"})
 	root.call("delegate", obj{"queue": initial["queue"], "plan_ref": ref, "task": "Read in a new session"})
@@ -123,12 +123,12 @@ func TestPlanReadIsScopedToSnapshotAndWorkerSession(t *testing.T) {
 	replacement.take()
 	requireUnreadPlan(t, replacement)
 	readFullPlan(replacement, ref)
-	replacement.call("complete", obj{"text": "Read in the new session"})
+	replacement.call("complete", obj{"summary": "Read in the new session"})
 }
 
 func TestPlanReadGuardsNativeHookDeliveryAndCanRetry(t *testing.T) {
 	root, host, _ := setup(t)
-	delegation := root.call("delegate", obj{"agent": "pi", "plan": "# Reviewed constraints", "task": "Read-only review"})
+	delegation := root.call("delegate", obj{"agent": "pi", "plan_ref": root.approved("# Reviewed constraints"), "task": "Read-only review"})
 	root.tick()
 	worker := root.worker(host.launches[0])
 	worker.call("event", obj{"kind": "start", "session": "native", "turn": "1", "text": host.launches[0].Prompt})

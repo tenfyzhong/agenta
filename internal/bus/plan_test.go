@@ -11,7 +11,7 @@ import (
 func TestSharedPlanHandOff(t *testing.T) {
 	root, host, db := setup(t)
 	body := "# User lookup\n" + strings.Repeat("Use the existing API. ✓\n", 360)
-	request := obj{"agent": "codex", "count": 2, "plan": body,
+	request := obj{"agent": "codex", "count": 2, "plan_ref": root.approved(body),
 		"tasks": []obj{{"key": "api", "task": "Implement"}, {"key": "tests", "task": "Test"}}}
 	retry := root
 	retry.r.RequestID = "initial-plan"
@@ -25,7 +25,7 @@ func TestSharedPlanHandOff(t *testing.T) {
 	}
 	team := root.call("read", obj{"ref": "team"})["team"].(string)
 	planDir := filepath.Join(filepath.Dir(db), "plans", team)
-	path := filepath.Join(planDir, ref, "v1.md")
+	path := filepath.Join(planDir, ref, "v1", "plan.md")
 	if entries, err := os.ReadDir(planDir); err != nil || len(entries) != 1 {
 		t.Fatalf("expected one shared plan: %v %v", entries, err)
 	}
@@ -89,9 +89,9 @@ func TestPlanReferenceScopeAndIntegrity(t *testing.T) {
 	if msg := worker.take(); msg["plan_ref"] != nil || plain["plan_ref"] != nil || strings.Contains(host.launches[0].Prompt, "plan_ref") {
 		t.Fatal("plan metadata leaked into a plain assignment")
 	}
-	worker.call("complete", obj{"text": "done"})
+	worker.call("complete", obj{"summary": "done"})
 	queue := plain["queue"]
-	created := root.call("delegate", obj{"queue": queue, "task": "second", "plan": "# Original"})
+	created := root.call("delegate", obj{"queue": queue, "task": "second", "plan_ref": root.approved("# Original")})
 	ref := created["plan_ref"].(string)
 	reuse := obj{"agent": "claude", "task": "review", "plan_ref": ref}
 	if again := root.call("delegate", reuse); again["plan_ref"] != ref {
@@ -108,10 +108,9 @@ func TestPlanReferenceScopeAndIntegrity(t *testing.T) {
 	other.r.Root = "different team"
 	other.bad("read", obj{"ref": ref})
 	other.bad("delegate", reuse)
-	root.bad("delegate", obj{"queue": queue, "task": "third", "plan": "# New", "plan_ref": ref})
 	root.bad("delegate", obj{"queue": queue, "task": "third", "plan_ref": "p../../bad"})
 	team := root.call("read", obj{"ref": "team"})["team"].(string)
-	path := filepath.Join(filepath.Dir(db), "plans", team, ref, "v1.md")
+	path := filepath.Join(filepath.Dir(db), "plans", team, ref, "v1", "plan.md")
 	if err := os.WriteFile(path, []byte("# Tampered"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -125,10 +124,10 @@ func TestPlanReferenceScopeAndIntegrity(t *testing.T) {
 
 func TestPlanPersistenceFailureDoesNotQueueTasks(t *testing.T) {
 	root, host, db := setup(t)
-	for _, invalid := range []any{"", "   ", 10, strings.Repeat("x", 65537)} {
-		root.bad("delegate", obj{"agent": "pi", "task": "test", "plan": invalid})
+	for _, invalid := range []string{"", "   "} {
+		root.bad("plan.create", obj{"draft_id": root.draft(invalid)})
 	}
-	root.bad("delegate", obj{"agent": "pi", "plan": "# Orphan", "tasks": []obj{{"key": "x", "task": "cycle", "depends_on": []string{"x"}}}})
+	root.bad("delegate", obj{"agent": "pi", "tasks": []obj{{"key": "x", "task": "cycle", "depends_on": []string{"x"}}}})
 	dir := filepath.Join(filepath.Dir(db), "plans")
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("invalid request wrote a plan: %v", err)
@@ -137,7 +136,7 @@ func TestPlanPersistenceFailureDoesNotQueueTasks(t *testing.T) {
 	if err := os.Symlink(outside, dir); err != nil {
 		t.Fatal(err)
 	}
-	root.bad("delegate", obj{"agent": "pi", "task": "test", "plan": "# Private"})
+	root.bad("plan.create", obj{"draft_id": root.draft("# Private")})
 	root.tick()
 	team := root.call("read", obj{"ref": "team"})
 	if len(host.launches) != 0 || len(team["members"].([]any)) != 1 || team["tasks"] != nil {

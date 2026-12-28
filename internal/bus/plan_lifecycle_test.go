@@ -31,7 +31,7 @@ func TestPlanDraftReviewAndAtomicWriteGate(t *testing.T) {
 	}
 	retry := root
 	retry.r.RequestID = "draft"
-	args := obj{"plan": "# Shared contract"}
+	args := obj{"draft_id": root.draft("# Shared contract")}
 	draft := retry.call("plan.create", args)
 	ref := draft["plan_ref"]
 	if ref == nil || draft["plan_id"] == nil || draft["state"] != "draft" || draft["version"] != float64(1) || strings.Contains(asJSON(draft), "Shared contract") || retry.call("plan.create", args)["plan_ref"] != ref {
@@ -44,7 +44,7 @@ func TestPlanDraftReviewAndAtomicWriteGate(t *testing.T) {
 	if len(host.launches) != 0 || team["tasks"] != nil || len(team["members"].([]any)) != 1 {
 		t.Fatal("a rejected request reserved workers or work")
 	}
-	for _, bad := range []obj{{}, {"plan": " "}, {"plan": strings.Repeat("x", 65537)}, {"plan": "x", "state": "approved"}} {
+	for _, bad := range []obj{{}, {"draft_id": root.draft(" ")}, {"draft_id": root.draft("x"), "state": "approved"}} {
 		root.bad("plan.create", bad)
 	}
 	other := root
@@ -52,7 +52,7 @@ func TestPlanDraftReviewAndAtomicWriteGate(t *testing.T) {
 	for _, method := range []string{"plan.history", "plan.approve", "plan.revise"} {
 		p := obj{"plan_ref": ref}
 		if method == "plan.revise" {
-			p["plan"] = "other"
+			p["draft_id"] = root.draft("other")
 		}
 		other.bad(method, p)
 	}
@@ -81,9 +81,9 @@ func TestPlanDraftReviewAndAtomicWriteGate(t *testing.T) {
 			t.Fatal(m)
 		}
 		w.bad("plan.approve", obj{"plan_ref": ref})
-		w.bad("plan.revise", obj{"plan_ref": ref, "plan": "override"})
-		w.bad("plan.create", obj{"plan": "new"})
-		w.bad("delegate", obj{"mode": "write", "agent": "pi", "task": "bypass", "plan": "unauthorized"})
+		w.bad("plan.revise", obj{"plan_ref": ref, "draft_id": root.draft("override")})
+		w.bad("plan.create", obj{"draft_id": root.draft("new")})
+		w.bad("plan.prepare", nil)
 		w.call("read", obj{"ref": ref, "view": "full"})
 		child := w.call("delegate", obj{"mode": "write", "agent": "pi", "task": "implement a detail"})
 		if child["plan_ref"] != ref {
@@ -94,7 +94,7 @@ func TestPlanDraftReviewAndAtomicWriteGate(t *testing.T) {
 
 func TestPlanVersionPinningAndExplicitReassignment(t *testing.T) {
 	root, host, db := setup(t)
-	batch := root.call("delegate", obj{"mode": "write", "agent": "pi", "task": "run", "plan": "# One"})
+	batch := root.call("delegate", obj{"mode": "write", "agent": "pi", "task": "run", "plan_ref": root.approved("# One")})
 	first := batch["plan_ref"].(string)
 	task := batch["task"]
 	next := root.call("delegate", obj{"queue": batch["queue"], "task": "queued", "plan_ref": first})
@@ -103,15 +103,15 @@ func TestPlanVersionPinningAndExplicitReassignment(t *testing.T) {
 	old := w.take()
 	w.call("read", obj{"ref": first, "view": "full"})
 	w.call("event", obj{"kind": "start", "turn": "original", "text": host.launches[0].Prompt})
-	draft := root.call("plan.revise", obj{"plan_ref": first, "plan": "# Two"})
+	draft := root.call("plan.revise", obj{"plan_ref": first, "draft_id": root.draft("# Two")})
 	second := draft["plan_ref"].(string)
 	if first == second || draft["state"] != "draft" || draft["version"] != float64(2) {
 		t.Fatal(draft)
 	}
-	root.bad("plan.revise", obj{"plan_ref": first, "plan": "stale"})
+	root.bad("plan.revise", obj{"plan_ref": first, "draft_id": root.draft("stale")})
 	root.bad("plan.approve", obj{"plan_ref": first})
 	root.bad("plan.apply", obj{"task": task, "plan_ref": second})
-	if data, err := os.ReadFile(filepath.Join(filepath.Dir(db), "plans", host.launches[0].Team, draft["plan_id"].(string), "v2.md")); err != nil || string(data) != "# Two" {
+	if data, err := os.ReadFile(filepath.Join(filepath.Dir(db), "plans", host.launches[0].Team, draft["plan_id"].(string), "v2", "plan.md")); err != nil || string(data) != "# Two" {
 		t.Fatalf("version file: %q, %v", data, err)
 	}
 	root.call("plan.approve", obj{"plan_ref": second})
@@ -146,24 +146,24 @@ func TestPlanVersionPinningAndExplicitReassignment(t *testing.T) {
 	if got := w.call("event", obj{"kind": "stop", "turn": "original", "text": "old output"}); got["status"] != "ok" {
 		t.Fatalf("old turn published: %v", got)
 	}
-	w.bad("complete", obj{"text": "old output"})
+	w.bad("complete", obj{"summary": "old output"})
 	msg := w.take()
 	if msg["id"] == old["id"] || msg["plan_ref"] != second || msg["plan_read_required"] != true {
 		t.Fatal(msg)
 	}
-	w.bad("complete", obj{"text": "unread"})
+	w.bad("complete", obj{"summary": "unread"})
 	w.call("read", obj{"ref": second, "view": "full"})
-	w.bad("complete", obj{"text": "still waiting on the delegated write"})
+	w.bad("complete", obj{"summary": "still waiting on the delegated write"})
 	w.call("cancel", obj{"task": child["task"]})
-	w.call("complete", obj{"text": "followed v2"})
+	w.call("complete", obj{"summary": "followed v2"})
 	root.bad("plan.apply", obj{"task": task, "plan_ref": first})
 }
 
 func TestPlanHistoryPaginationAndIntegrity(t *testing.T) {
 	root, _, db := setup(t)
-	p := root.call("plan.create", obj{"plan": "start"})
+	p := root.call("plan.create", obj{"draft_id": root.draft("start")})
 	for i := 2; i <= 24; i++ {
-		p = root.call("plan.revise", obj{"plan_ref": p["plan_ref"], "plan": fmt.Sprintf("# %d", i)})
+		p = root.call("plan.revise", obj{"plan_ref": p["plan_ref"], "draft_id": root.draft(fmt.Sprintf("# %d", i))})
 	}
 	args := obj{"plan_ref": p["plan_ref"]}
 	page := root.call("plan.history", args)
@@ -177,39 +177,28 @@ func TestPlanHistoryPaginationAndIntegrity(t *testing.T) {
 	}
 	root.bad("plan.list", obj{"after": -1})
 	team := root.call("read", obj{"ref": "team"})["team"].(string)
-	path := filepath.Join(filepath.Dir(db), "plans", team, p["plan_id"].(string), "v24.md")
+	path := filepath.Join(filepath.Dir(db), "plans", team, p["plan_id"].(string), "v24", "plan.md")
 	if err := os.WriteFile(path, []byte("tampered"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	root.bad("plan.approve", obj{"plan_ref": p["plan_ref"]})
-	root.bad("plan.revise", obj{"plan_ref": p["plan_ref"], "plan": "# replaced"})
-}
-
-func TestLegacyPlanSnapshotsRetainTheirReferences(t *testing.T) {
-	r, _, _ := setup(t)
-	first := r.call("delegate", obj{"agent": "pi", "task": "inspect", "plan": "old"})["plan_ref"]
-	// The previous release stored only the reference-to-digest map.
-	if _, err := r.b.db.Exec("UPDATE teams SET state=CAST(json_remove(state, '$.PlanVersions') AS BLOB)"); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.call("read", obj{"ref": first, "view": "full"}); got["text"] != "old" || got["version"] != float64(1) || got["state"] != "draft" {
-		t.Fatal(got)
-	}
-	r.call("plan.approve", obj{"plan_ref": first})
-	r.call("delegate", obj{"agent": "pi", "mode": "write", "task": "use old plan", "plan_ref": first})
+	root.bad("plan.revise", obj{"plan_ref": p["plan_ref"], "draft_id": root.draft("# replaced")})
 }
 
 func TestPlanRevisionRecoversUncommittedSnapshot(t *testing.T) {
 	root, _, db := setup(t)
-	p := root.call("plan.create", obj{"plan": "original"})
+	p := root.call("plan.create", obj{"draft_id": root.draft("original")})
 	team := root.call("read", obj{"ref": "team"})["team"].(string)
 	dir := filepath.Join(filepath.Dir(db), "plans", team, p["plan_id"].(string))
-	future := filepath.Join(dir, "v2.md")
+	future := filepath.Join(dir, "v2")
 	// Simulate interruption after flushing Markdown but before committing SQLite.
-	if err := os.WriteFile(future, []byte("unfinished"), 0600); err != nil {
+	if err := os.Mkdir(future, 0700); err != nil {
 		t.Fatal(err)
 	}
-	args := obj{"plan_ref": p["plan_ref"], "plan": "replacement"}
+	if err := os.WriteFile(filepath.Join(future, "plan.md"), []byte("unfinished"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := obj{"plan_ref": p["plan_ref"], "draft_id": root.draft("replacement")}
 	next := root.call("plan.revise", args)
 	if readFullPlan(root, next["plan_ref"]) != "replacement" || readFullPlan(root, p["plan_ref"]) != "original" {
 		t.Fatal("revision failed to preserve both versions")
@@ -218,13 +207,13 @@ func TestPlanRevisionRecoversUncommittedSnapshot(t *testing.T) {
 	if err != nil || len(found) != 1 {
 		t.Fatalf("expected preserved orphan: %v, %v", found, err)
 	}
-	if body, err := os.ReadFile(found[0]); err != nil || string(body) != "unfinished" {
+	if body, err := os.ReadFile(filepath.Join(found[0], "plan.md")); err != nil || string(body) != "unfinished" {
 		t.Fatalf("unexpected orphan: %v, %v", body, err)
 	}
-	if err := os.Symlink(future, filepath.Join(dir, "v3.md")); err != nil {
+	if err := os.Symlink(future, filepath.Join(dir, "v3")); err != nil {
 		t.Fatal(err)
 	}
-	root.bad("plan.revise", obj{"plan_ref": next["plan_ref"], "plan": "symlink"})
+	root.bad("plan.revise", obj{"plan_ref": next["plan_ref"], "draft_id": root.draft("symlink")})
 	if readFullPlan(root, next["plan_ref"]) != "replacement" {
 		t.Fatal("published plan was overwritten")
 	}
@@ -232,9 +221,9 @@ func TestPlanRevisionRecoversUncommittedSnapshot(t *testing.T) {
 
 func TestWritePlanValidatedAtDispatchAndCompletion(t *testing.T) {
 	root, host, db := setup(t)
-	job := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "implement", "plan": "agreed"})
+	job := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "implement", "plan_ref": root.approved("agreed")})
 	team := root.call("read", obj{"ref": "team"})["team"].(string)
-	file := filepath.Join(filepath.Dir(db), "plans", team, job["plan_id"].(string), "v1.md")
+	file := filepath.Join(filepath.Dir(db), "plans", team, job["plan_id"].(string), "v1", "plan.md")
 	write := func(body string) {
 		t.Helper()
 		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
@@ -256,44 +245,21 @@ func TestWritePlanValidatedAtDispatchAndCompletion(t *testing.T) {
 	w.take()
 	readFullPlan(w, job["plan_ref"])
 	write("changed again")
-	w.bad("complete", obj{"text": "wrong version"})
+	w.bad("complete", obj{"summary": "wrong version"})
 	write("agreed")
-	w.call("complete", obj{"text": "verified"})
-}
-
-func TestLegacyUnplannedWriteBlocksUntilAssigned(t *testing.T) {
-	root, host, _ := setup(t)
-	job := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "implement", "plan": "agreed"})
-	// An older service allowed this task into the queue with no plan.
-	if _, err := root.b.db.Exec("UPDATE teams SET state=CAST(json_remove(state, '$.Tasks[0].PlanRef') AS BLOB)"); err != nil {
-		t.Fatal(err)
-	}
-	root.tick()
-	if len(host.launches) != 0 {
-		t.Fatal("launched legacy task without a plan")
-	}
-	event := root.take()
-	if event["type"] != "task.blocked" || !strings.Contains(asJSON(event), "plan_required") {
-		t.Fatal(event)
-	}
-	root.call("plan.apply", obj{"task": job["task"], "plan_ref": job["plan_ref"]})
-	root.call("retry", obj{"task": job["task"]})
-	root.tick()
-	if len(host.launches) != 1 {
-		t.Fatal("no launch after recovery")
-	}
+	w.call("complete", obj{"summary": "verified"})
 }
 
 func TestPlanChangeWaitsForNativeTurn(t *testing.T) {
 	for _, end := range []string{"stop", "interrupt"} {
 		t.Run(end, func(t *testing.T) {
 			root, h, _ := setup(t)
-			batch := root.call("delegate", obj{"agent": "pi", "mode": "write", "plan": "old", "task": "implement"})
+			batch := root.call("delegate", obj{"agent": "pi", "mode": "write", "plan_ref": root.approved("old"), "task": "implement"})
 			root.tick()
 			worker := root.worker(h.launches[0])
 			worker.call("event", obj{"kind": "start", "turn": "old", "text": h.launches[0].Prompt})
 			worker.take()
-			v2 := root.call("plan.revise", obj{"plan_ref": batch["plan_ref"], "plan": "new"})
+			v2 := root.call("plan.revise", obj{"plan_ref": batch["plan_ref"], "draft_id": root.draft("new")})
 			root.call("plan.approve", obj{"plan_ref": v2["plan_ref"]})
 			root.call("plan.apply", obj{"task": batch["task"], "plan_ref": v2["plan_ref"]})
 			if end == "stop" && len(events(worker.call("receive", nil))) != 0 {
@@ -321,7 +287,7 @@ func TestUnreadNativeResultKeepsExecutionForRetry(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		t.Run(fmt.Sprintf("retry=%t", retry), func(t *testing.T) {
 			root, host, _ := setup(t)
-			batch := root.call("delegate", obj{"agent": "pi", "mode": "write", "plan": "expected", "task": "write"})
+			batch := root.call("delegate", obj{"agent": "pi", "mode": "write", "plan_ref": root.approved("expected"), "task": "write"})
 			root.tick()
 			w := root.worker(host.launches[0])
 			w.call("event", obj{"kind": "start", "turn": "old", "text": host.launches[0].Prompt})
@@ -338,7 +304,7 @@ func TestUnreadNativeResultKeepsExecutionForRetry(t *testing.T) {
 				}
 			}
 			readFullPlan(w, batch["plan_ref"])
-			if got := w.call("complete", obj{"text": "reviewed earlier commit"}); got["status"] != "pending_integration" {
+			if got := w.call("complete", obj{"summary": "reviewed earlier commit"}); got["status"] != "pending_integration" {
 				t.Fatal(got)
 			}
 		})

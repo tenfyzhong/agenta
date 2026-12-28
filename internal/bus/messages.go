@@ -4,12 +4,17 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
 type message struct {
+	Batch            string              `json:"batch,omitempty"`
+	Assignment       *document           `json:"assignment,omitempty"`
+	Required         []document          `json:"required,omitempty"`
+	ResultPath       string              `json:"result_path,omitempty"`
 	Role             string              `json:"role,omitempty"`
 	RoleInstructions string              `json:"role_instructions,omitempty"`
 	AppliedCommit    string              `json:"applied_commit,omitempty"`
@@ -52,9 +57,11 @@ func (tx *transaction) message(mid string) (message, error) {
 	return scan(tx.db.QueryRow(selectMsg+"AND m.id=?", tx.ID, mid))
 }
 func (tx *transaction) emit(m message) (message, error) {
-	if tx.member(m.To) == nil {
+	recipient := tx.member(m.To)
+	if recipient == nil {
 		return m, errors.New("unknown recipient")
 	}
+	recipient.ExitAfter = 0
 	if m.Thread == "" {
 		m.Thread = id("th")
 	}
@@ -153,6 +160,8 @@ type receiveParams struct {
 	After            int64
 }
 
+const unreadStates = `'queued','delivering','uncertain','delivered'`
+
 func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 	if p.Limit == 0 {
 		p.Limit = 10
@@ -160,7 +169,7 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 	if p.Limit < 1 || p.Limit > 50 || p.After < 0 {
 		return nil, false, errors.New("invalid limit or cursor")
 	}
-	q := selectMsg + "AND d.actor=? AND d.state IN ('queued','delivering','uncertain','delivered') AND m.seq>?"
+	q := selectMsg + "AND d.actor=? AND d.state IN (" + unreadStates + ") AND m.seq>?"
 	args := []any{tx.ID, tx.me.ID, p.After}
 	for _, f := range []struct{ k, v string }{{"reply", p.Reply}, {"task", p.Task}, {"sender", p.From}, {"kind", p.Type}} {
 		if f.v != "" {
@@ -205,6 +214,9 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 	}
 	for i := range ms {
 		m := &ms[i]
+		if j := tx.task(m.Task); j != nil {
+			m.Batch = j.Batch
+		}
 		if m.Kind == "task.assign" {
 			j := tx.task(m.Task)
 			if j == nil || j.Worker != tx.me.ID || j.Execution != m.Execution {
@@ -212,14 +224,22 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 			}
 			tx.me.Current = m.ID
 			j.State = "running"
-			m.Context = j.Snapshot
+			m.Context = slices.Clone(j.Snapshot)
+			for i, v := range m.Context {
+				m.Context[i].ResultPath = tx.describe(v.Ref).Path
+			}
+			assignment := tx.describe(j.Assignment)
+			m.Assignment = &assignment
+			for _, ref := range tx.required(j) {
+				m.Required = append(m.Required, tx.describe(ref))
+			}
 			m.Title = j.Title
 			m.Mode = j.Mode
 			m.Role, m.RoleInstructions = tx.me.Role, tx.me.RoleInstructions
 			m.PlanRef = j.PlanRef
 			if version := tx.PlanVersions[j.PlanRef]; version != nil {
 				m.PlanVersion = version.Version
-				m.PlanReadRequired = !tx.hasReadPlan(tx.me, j.PlanRef)
+				m.PlanReadRequired = !tx.hasReadAssignment(tx.me, j)
 			}
 		}
 		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "task.integration_blocked" || m.Kind == "task.rebase_conflict" {
@@ -233,6 +253,7 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 		}
 		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
 			m.Ref = m.Text
+			m.ResultPath = tx.describe(m.Ref).Path
 			m.Text = ""
 			var body string
 			if e := tx.db.QueryRow("SELECT body FROM results WHERE team=? AND ref=?", tx.ID, m.Ref).Scan(&body); e != nil {
@@ -289,7 +310,7 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 				members = append(members, memberInfo(a))
 			}
 			for _, t := range tx.Tasks {
-				info := object{"id": t.ID, "key": t.Key, "title": t.Title, "state": t.State, "worker": t.Worker, "hold": t.Hold}
+				info := object{"batch": t.Batch, "id": t.ID, "key": t.Key, "title": t.Title, "state": t.State, "worker": t.Worker, "hold": t.Hold}
 				t.addIntegrationInfo(info)
 				tasks = append(tasks, info)
 			}
@@ -315,28 +336,37 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			}
 			delivery = m.State
 		}
-		out := object{"id": t.ID, "key": t.Key, "title": t.Title, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
+		out := object{"batch": t.Batch, "assignment": tx.describe(t.Assignment), "id": t.ID, "key": t.Key, "title": t.Title, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
 		t.addIntegrationInfo(out)
+		if len(t.ReadEvidence) > 0 {
+			out["reads"] = t.ReadEvidence
+		}
 		if t.PlanRef != "" {
 			out["plan_ref"] = t.PlanRef
 			if v := tx.PlanVersions[t.PlanRef]; v != nil {
 				out["plan_id"], out["plan_version"] = v.ID, v.Version
 			}
 			if a := tx.member(t.Worker); a != nil {
-				out["plan_read_required"] = !tx.hasReadPlan(a, t.PlanRef)
+				out["plan_read_required"] = !tx.hasReadAssignment(a, t)
 			}
 		}
 		return out, nil
 	}
-	if strings.HasPrefix(p.Ref, "p") {
-		text, err := tx.readPlan(p.Ref)
+	if d, ok := tx.Documents[p.Ref]; ok && d.Kind != "result" {
+		out := object{"ref": p.Ref, "document": tx.describe(p.Ref)}
+		if v := tx.PlanVersions[d.PlanRef]; v != nil {
+			out["plan_id"], out["plan_ref"], out["version"], out["state"] = v.ID, v.Ref, v.Version, v.State
+			if d.Kind == "plan" && p.View != "full" {
+				out["files"] = v.Files
+			}
+		}
+		cursor, err := tx.readPage(p.Ref, p.View, p.After, out)
 		if err != nil {
 			return nil, err
 		}
-		v := tx.PlanVersions[p.Ref]
-		out := object{"ref": p.Ref, "plan_id": v.ID, "plan_ref": p.Ref, "version": v.Version, "state": v.State}
-		cursor := addTextPage(out, text, p.View, p.After)
-		tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
+		if d.PlanRef != "" {
+			tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
+		}
 		return out, nil
 	}
 	if strings.HasPrefix(p.Ref, "th") || p.View == "threads" {
@@ -371,8 +401,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		if j := tx.task(task); j != nil && j.Result.Ref == p.Ref && j.AppliedCommit != "" {
 			out["applied_commit"] = j.AppliedCommit
 		}
-		addTextPage(out, text, p.View, p.After)
-		return out, nil
+		out["document"] = tx.describe(p.Ref)
+		_, err := tx.readPage(p.Ref, p.View, p.After, out)
+		return out, err
 	}
 	m, err := tx.message(p.Ref)
 	allowed := m.From == tx.me.ID || m.To == tx.me.ID || m.Task != "" && strings.HasPrefix(m.Kind, "message.")
@@ -383,21 +414,15 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 	return m, nil
 }
 
-func addTextPage(out object, text, view string, after int64) int64 {
-	body, cursor := page(text, view, after)
-	out["text"] = body
-	if cursor != 0 {
-		out["cursor"] = cursor
-	}
-	return cursor
-}
-
 func page(text, view string, after int64) (string, int64) {
+	return runePage([]rune(text), view, after)
+}
+func runePage(runes []rune, view string, after int64) (string, int64) {
 	limit := int64(480)
 	if view == "full" {
 		limit = 4096
 	}
-	runes := []rune(text)
+
 	start := min(after, int64(len(runes)))
 	end := min(start+limit, int64(len(runes)))
 	if end < int64(len(runes)) {

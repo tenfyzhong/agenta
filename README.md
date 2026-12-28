@@ -43,6 +43,8 @@ Run setup once from any directory. It saves the global Agenta MCP entry and
 its bearer token in each selected client's user settings, and installs root
 wake-up extensions for Pi, OMP and OpenCode. Preview the paths
 with `agenta setup --dry-run` and keep those files out of version control.
+Selecting Antigravity also installs [managed worker hooks](docs/native.md).
+Use `agenta setup --remove-agy-hooks` to remove that hook group.
 
 If you previously configured Agenta in the project, remove the old `agenta`
 entry from files such as `.codex/config.toml` or `.agents/mcp_config.json`.
@@ -102,13 +104,20 @@ or press `g` to see what it is waiting for. Run `agenta dashboard` to find an
 active team. In the team picker, press `h` to show or hide past teams,
 `/` to search and `l`, `o` or Enter to open the selected team. Use `j` and
 `k` to move, `gg` to jump to the top and `G` to jump to the bottom.
+Press `P` to browse implementation plans and `R` to browse published
+results. Press Enter to preview a document or `p` for a read-only editor.
 See the [dashboard guide](docs/dashboard.md) for shortcuts and JSON output.
 
-Continue in the same session.
+After a task reaches `done`, an idle worker exits automatically. Rex closes
+its pane and removes an empty worker tab. The dashboard keeps the results.
+For a follow-up, ask your main agent to reuse the queue.
 
-> Ask the same Codex worker which configuration errors lack test coverage.
+> Reuse the Codex queue to check which configuration errors lack test coverage.
 
 For code changes, start on a clean working branch and review the plan first.
+Use [Markdown task files](docs/plans.md) for long plans. A parent can
+`collect` by batch, inspect full reports and `ack` each processed result
+after the workers exit.
 
 > Use Agenta to draft a plan for the missing tests. Wait for my approval,
 > then ask Codex to implement the plan in a separate Git worktree.

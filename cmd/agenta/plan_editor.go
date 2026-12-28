@@ -12,42 +12,38 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/tenfyzhong/agenta/internal/board"
+	"github.com/tenfyzhong/agenta/internal/markdown"
 )
 
 const (
-	planReadMaxBytes   = 65536
 	editorProbeMarker  = "__AGENTA_EDITOR_ENV__"
 	editorProbeTimeout = 2 * time.Second
 )
 
-// prepareReadOnlyPlanCommand copies a saved plan inside home/plans into a
-// 0400 temporary file and returns a command that opens it read-only in the
-// user's default editor. Operating on a read-only copy prevents any editor
-// from altering Agenta's canonical plan snapshot and breaking its digest check.
-func prepareReadOnlyPlanCommand(home, planPath string) (*exec.Cmd, func(), error) {
-	if home == "" || !filepath.IsAbs(home) || planPath == "" || !filepath.IsAbs(planPath) {
-		return nil, nil, errors.New("plan path must be an absolute path inside the Agenta plans directory")
+func (c dashboardClient) Preview(doc board.Document) (string, error) {
+	if !filepath.IsAbs(c.home) || !filepath.IsAbs(doc.Path) {
+		return "", errors.New("expected absolute document path")
 	}
-	plansDir := filepath.Join(home, "plans")
-	rel, err := filepath.Rel(plansDir, planPath)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-		return nil, nil, errors.New("plan path must stay inside the Agenta plans directory")
+	rel, err := filepath.Rel(c.home, doc.Path)
+	if err != nil || !filepath.IsLocal(rel) || filepath.Ext(rel) != ".md" || !slices.Contains([]string{"plans", "assignments", "results"}, strings.Split(rel, string(filepath.Separator))[0]) {
+		return "", errors.New("invalid document path")
 	}
-	root, err := os.OpenRoot(plansDir)
+	root, err := os.OpenRoot(c.home)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open plans directory: %w", err)
+		return "", err
 	}
 	defer func() { _ = root.Close() }()
+	return markdown.Read(root, rel, doc.Digest)
+}
 
-	info, err := root.Lstat(rel)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > planReadMaxBytes {
-		return nil, nil, errors.New("plan file is unavailable or invalid")
-	}
-	data, err := root.ReadFile(rel)
+// Open a read-only copy so editors cannot alter the canonical snapshot.
+func prepareReadOnlyPlanCommand(home, planPath, digest string) (*exec.Cmd, func(), error) {
+	body, err := (dashboardClient{home: home}).Preview(board.Document{Path: planPath, Digest: digest})
 	if err != nil {
-		return nil, nil, fmt.Errorf("read plan file: %w", err)
+		return nil, nil, err
 	}
-
 	argv, env, err := resolveDefaultEditor()
 	if err != nil {
 		return nil, nil, err
@@ -59,9 +55,9 @@ func prepareReadOnlyPlanCommand(home, planPath string) (*exec.Cmd, func(), error
 	}
 	cleanup := func() { _ = os.RemoveAll(tmpDir) }
 
-	name := readonlyPlanFilename(rel)
+	name := readonlyPlanFilename(planPath)
 	copyPath := filepath.Join(tmpDir, name)
-	if err := os.WriteFile(copyPath, data, 0o400); err != nil {
+	if err := os.WriteFile(copyPath, []byte(body), 0o400); err != nil {
 		cleanup()
 		return nil, nil, fmt.Errorf("write read-only plan copy: %w", err)
 	}

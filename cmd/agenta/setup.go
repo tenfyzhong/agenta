@@ -14,17 +14,19 @@ import (
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
 
-const setupUsage = "agenta setup [--dry-run] [all|CLIENT ...]"
+const setupUsage = "agenta setup [--dry-run] [all|CLIENT ...|--remove-agy-hooks]"
 
 func runSetup(ctx context.Context, args []string, out io.Writer) error {
 	var names []string
-	dry := false
+	dry, remove := false, false
 	for _, arg := range args {
 		switch arg {
+		case "--remove-agy-hooks":
+			remove = true
 		case "--dry-run":
 			dry = true
 		case "-h", "--help":
-			_, err := fmt.Fprintln(out, "Usage: "+setupUsage+"\nConfigure global MCP settings and root wake extensions for this user. Omit names to detect clients.\nSupported clients: "+strings.Join(setup.Clients(), ", ")+".")
+			_, err := fmt.Fprintln(out, "Usage: "+setupUsage+"\nConfigure global MCP settings, root wake extensions and scoped Antigravity worker hooks. Use --remove-agy-hooks to remove only the worker group. Omit names to detect clients.\nSupported clients: "+strings.Join(setup.Clients(), ", ")+".")
 			return err
 		default:
 			names = append(names, arg)
@@ -32,6 +34,16 @@ func runSetup(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if os.Getenv("AGENTA_TOKEN") != "" {
 		return errors.New("managed workers cannot configure desktop MCP access")
+	}
+	if remove {
+		if len(names) != 0 {
+			return errors.New("use --remove-agy-hooks without client names")
+		}
+		result, err := setup.RemoveWorkerHooks(dry)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(result)
 	}
 	q := transport.Request{Method: setupMethod, Root: namedSession()}
 	var endpoint string
