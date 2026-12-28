@@ -50,8 +50,10 @@ func recordE2ETerminal(root string) error {
 			return fmt.Errorf("expected one Rex query")
 		}
 		return reply.Encode(fields{"results": []fields{{"status": "resolved", "target": fields{
-			"block_id": request.Queries[0], "session_id": rexFixtureSession, "window_id": "window:e2e",
+			"block_id": request.Queries[0], "session_id": rexFixtureSession, "window_id": rexFixtureWindow,
 		}}}})
+	case "session.view":
+		return rexFixtureView()
 	case "session.new_split", "session.new_window":
 		terminal := request.Layout.Block.Options
 		if slices.Contains(terminal.Command, "dashboard") {

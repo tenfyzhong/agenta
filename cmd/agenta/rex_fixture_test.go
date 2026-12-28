@@ -18,7 +18,14 @@ const (
 	rexFixtureSession = "session:fixture"
 	rexFixtureWorker  = "block:fixture-worker"
 	rexFixtureBoard   = "block:fixture-dashboard"
+	rexFixtureWindow  = "window:fixture"
 )
+
+func rexFixtureView() error {
+	layer := fields{"layout": fields{"block_id": rexFixtureAnchor}}
+	window := fields{"window_id": rexFixtureWindow, "layers": []fields{layer}}
+	return json.NewEncoder(os.Stdout).Encode(fields{"windows": []fields{window}})
+}
 
 // Implement the Rex calls used to add a worker and dashboard to the fixture session.
 // Running the worker synchronously lets the fixture reap it on exit.
@@ -39,9 +46,11 @@ func runRexFixture(workspace string) error {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{
 			"results": []map[string]any{{
 				"status": "resolved",
-				"target": map[string]string{"block_id": rexFixtureAnchor, "session_id": rexFixtureSession, "window_id": "window:fixture"},
+				"target": map[string]string{"block_id": rexFixtureAnchor, "session_id": rexFixtureSession, "window_id": rexFixtureWindow},
 			}},
 		})
+	case "session.view":
+		return rexFixtureView()
 	case "session.new_split":
 		return launchRexFixtureWorker(workspace)
 	case "session.list_blocks":

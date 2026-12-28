@@ -14,8 +14,6 @@ import (
 	"unicode"
 )
 
-const workersPerTab = 3
-
 // Launch describes a single worker. Team and Member are display titles.
 // Argv[0] and Dir must be absolute paths.
 // Argv is saved in the Rex terminal configuration and must contain no secrets.
@@ -29,7 +27,7 @@ type Launch struct {
 // terminal notification method for this adapter.
 var ErrNotificationUnsupported = errors.New("the Rex adapter does not support out-of-band terminal notifications")
 
-// Start launches a worker beside Anchor or in a new tab and returns its
+// Start launches a worker in Anchor's tab or a new tab and returns its
 // block and session IDs. A first worker with no target gets a new session.
 func Start(ctx context.Context, l Launch) (blockID, sessionID string, err error) {
 	return (adapter{call: callRex}).start(ctx, l)
@@ -101,10 +99,14 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 
 	req := map[string]any{"session_id": sessionID, "layout": layout, "focus": false}
 	method := "session.new_window"
-	if anchor.WindowID != "" && (l.Index == 0 || l.Index%workersPerTab != 0) {
+	anchorID, direction, err := a.workerSplit(ctx, anchor)
+	if err != nil {
+		return "", "", err
+	}
+	if anchorID != "" {
 		method = "session.new_split"
-		req["anchor_id"] = anchor.BlockID
-		req["direction"] = "horizontal"
+		req["anchor_id"] = anchorID
+		req["direction"] = direction
 		req["side"] = "after"
 	} else if tabLabel != "" {
 		req["window_label"] = tabLabel
@@ -118,6 +120,76 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 		return "", "", err
 	}
 	return blockID, sessionID, nil
+}
+
+// The latest worker identifies the tab, but the next split may be in the
+// opposite column. Use the live tiled layout so closed panes free their slots.
+func (a adapter) workerSplit(ctx context.Context, anchor target) (id, direction string, err error) {
+	if anchor.WindowID == "" {
+		return "", "", nil
+	}
+	var view struct {
+		Windows []struct {
+			ID     string `json:"window_id"`
+			Layers []struct{ Layout layoutNode }
+		}
+	}
+	if err := a.call(ctx, "session.view", map[string]string{"session_id": anchor.SessionID}, &view); err != nil {
+		return "", "", err
+	}
+	for _, w := range view.Windows {
+		if w.ID == anchor.WindowID && len(w.Layers) > 0 {
+			layout := w.Layers[0].Layout
+			if layout.contains(anchor.BlockID) {
+				id, direction = layout.nextSplit()
+			}
+			break
+		}
+	}
+	return id, direction, nil
+}
+
+type layoutNode struct {
+	BlockID string `json:"block_id"`
+	Split   *struct {
+		ID            string `json:"split_id"`
+		Direction     string
+		Before, After layoutNode
+	}
+}
+
+func (n layoutNode) contains(block string) bool {
+	if n.Split == nil {
+		return n.BlockID == block
+	}
+	return n.Split.Before.contains(block) || n.Split.After.contains(block)
+}
+
+func (n layoutNode) stackedPair() bool {
+	s := n.Split
+	return s != nil && s.Direction == "vertical" && hasBlockID(s.Before.BlockID) && hasBlockID(s.After.BlockID)
+}
+
+// Create two columns, then fill the bottom row from left to right. Leave
+// full grids and custom layouts intact by starting a new tab.
+func (n layoutNode) nextSplit() (id, direction string) {
+	if n.Split == nil {
+		return n.BlockID, "horizontal"
+	}
+	if n.stackedPair() && hasRexID(n.Split.ID, "split:") {
+		// The other column closed. Split beside the whole remaining pair.
+		return n.Split.ID, "horizontal"
+	}
+	if n.Split.Direction == "horizontal" {
+		left, right := n.Split.Before, n.Split.After
+		if hasBlockID(left.BlockID) && (hasBlockID(right.BlockID) || right.stackedPair()) {
+			return left.BlockID, "vertical"
+		}
+		if left.stackedPair() && hasBlockID(right.BlockID) {
+			return right.BlockID, "vertical"
+		}
+	}
+	return "", ""
 }
 
 func validateLaunch(l Launch) error {
