@@ -165,7 +165,7 @@ func RootFiles(client string) (map[string][]byte, error) {
 			"process.mjs": proc,
 		}, nil
 	case "opencode":
-		index, err := assets.ReadFile("files/opencode/index.mjs")
+		index, err := assets.ReadFile("files/opencode/root.mjs")
 		if err != nil {
 			return nil, err
 		}
@@ -178,9 +178,10 @@ func RootFiles(client string) (map[string][]byte, error) {
 			return nil, err
 		}
 		rewritten := strings.ReplaceAll(string(index), "'../process.mjs'", "'./process.mjs'")
+		rewrittenPkg := strings.ReplaceAll(string(pkg), `"agenta-opencode"`, `"agenta-opencode-root"`)
 		return map[string][]byte{
 			"index.mjs":    []byte(rewritten),
-			"package.json": pkg,
+			"package.json": []byte(rewrittenPkg),
 			"process.mjs":  proc,
 		}, nil
 	default:

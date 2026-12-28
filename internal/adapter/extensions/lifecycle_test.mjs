@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { attach, attachRoot } from './files/native.mjs';
 import { openCodeLifecycle } from './files/opencode/index.mjs';
+import { openCodeRootLifecycle } from './files/opencode/root.mjs';
 import { deliveryID, run } from './files/process.mjs';
 
 async function commandFixture(t, body = 'cat >/dev/null\ncat "$0.stderr" >&2\nexit 1\n') {
@@ -455,7 +456,7 @@ test('OpenCode root plugin watches delegated teams and wakes the idle session', 
         watches.push(entry);
         return { stop() { stopped++; } };
     };
-    const close = openCodeLifecycle(context, async () => ({}), { managed: false, watch });
+    const close = openCodeRootLifecycle(context, { managed: false, watch });
     await events.get('session.part.updated')?.({
         data: {
             sessionID: 'ses_root1',
@@ -479,4 +480,14 @@ test('OpenCode root plugin watches delegated teams and wakes the idle session', 
 
     await close();
     assert.equal(stopped, 1);
+});
+
+test('OpenCode root plugin no-ops inside managed workers', async () => {
+    const subscribed = [];
+    const context = {
+        data: { on(name) { subscribed.push(name); return () => {}; } },
+    };
+    const close = openCodeRootLifecycle(context, { managed: true });
+    assert.deepEqual(subscribed, []);
+    await close();
 });
