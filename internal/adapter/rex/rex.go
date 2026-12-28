@@ -436,12 +436,64 @@ func callRex(ctx context.Context, method string, req, out any) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("the Rex server %s failed: %w", method, err)
+		var detail, code string
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			detail, code = parseRexStderr(exitErr.Stderr)
+		}
+		return &rexAPIError{method: method, detail: detail, code: code, err: err}
 	}
 	if err := json.Unmarshal(response, out); err != nil {
 		return fmt.Errorf("decode Rex %s response: %w", method, err)
 	}
 	return nil
+}
+
+type rexAPIError struct {
+	method string
+	detail string
+	code   string
+	err    error
+}
+
+func (e *rexAPIError) Error() string {
+	if e.detail != "" {
+		return fmt.Sprintf("the Rex server %s failed: %s", e.method, e.detail)
+	}
+	return fmt.Sprintf("the Rex server %s failed: %v", e.method, e.err)
+}
+
+func (e *rexAPIError) Unwrap() error {
+	return e.err
+}
+
+func parseRexStderr(stderr []byte) (detail, code string) {
+	var line string
+	for _, raw := range strings.Split(string(stderr), "\n") {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			line = trimmed
+			break
+		}
+	}
+	if line == "" {
+		return "", ""
+	}
+	line = strings.TrimPrefix(line, "Error: ")
+	if strings.HasPrefix(line, `stream response "`) {
+		if _, rest, ok := strings.Cut(line, `" failed: `); ok {
+			line = rest
+		}
+	}
+	if idx := strings.LastIndex(line, " (status="); idx != -1 && strings.HasSuffix(line, ")") {
+		meta := line[idx+2 : len(line)-1]
+		for _, field := range strings.Fields(meta) {
+			if value, ok := strings.CutPrefix(field, "code="); ok {
+				code = value
+			}
+		}
+		line = strings.TrimSpace(line[:idx])
+	}
+	return line, code
 }
 
 func rexExecutable() (string, error) {

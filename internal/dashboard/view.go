@@ -59,7 +59,9 @@ func (m *model) frame(width, height int) (header, footer []string, table teamTab
 		footer = append(footer, accent.Render("Search ")+CleanText(string(query))+caret)
 	}
 	if m.notice != "" {
-		footer = append(footer, notice.Render(CleanText(m.notice)))
+		for _, line := range strings.Split(ansi.Wrap(CleanText(m.notice), width, ""), "\n") {
+			footer = append(footer, notice.Render(line))
+		}
 	}
 	footer = append(footer, muted.Render(m.controls()))
 	if !inlineStatus && (m.team != "" || height > len(header)+len(footer)+1) {

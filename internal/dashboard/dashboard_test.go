@@ -778,3 +778,28 @@ func TestDocumentBrowser(t *testing.T) {
 		t.Fatal("wrong document")
 	}
 }
+
+func TestFocusErrorNoticeWrapsWithoutTruncation(t *testing.T) {
+	m := fixtureModel(t)
+	m.send(tea.WindowSizeMsg{Width: 72, Height: 20})
+	m.send(focusMsg{
+		generation: m.generation,
+		err:        errors.New("Rex.app is not accepting actions. Turn on Remote Control in its Settings under General."),
+	})
+	view := ansi.Strip(m.View())
+	normalized := strings.Join(strings.Fields(view), " ")
+	for _, want := range []string{"Cannot open terminal", "Rex.app is not accepting actions.", "Turn on Remote Control in its Settings under General."} {
+		if !strings.Contains(normalized, want) {
+			t.Fatalf("wrapped notice missing %q:\n%s", want, view)
+		}
+	}
+	lines := strings.Split(view, "\n")
+	if len(lines) != 20 {
+		t.Fatalf("rendered %d lines, want 20", len(lines))
+	}
+	for i, line := range lines {
+		if width := ansi.StringWidth(line); width > 72 {
+			t.Fatalf("line %d exceeds terminal width: %q (%d cells)", i, line, width)
+		}
+	}
+}

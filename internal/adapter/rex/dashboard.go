@@ -141,10 +141,13 @@ func (a adapter) selectWindow(ctx context.Context, session, window string) error
 		if hasBlockID(caller) {
 			resolved, err := a.resolve(ctx, "block", caller)
 			if err == nil && resolved.BlockID == caller {
+				if resolved.SessionID == session && resolved.WindowID == window {
+					return nil
+				}
 				blocks, err := a.listBlocks(ctx, resolved.SessionID)
 				if err == nil {
 					for _, block := range blocks {
-						if block.BlockID == caller {
+						if block.BlockID == caller && hasRexID(block.Owner, "client:") {
 							client = block.Owner
 							break
 						}
@@ -183,7 +186,14 @@ func (a adapter) selectWindow(ctx context.Context, session, window string) error
 		"client_id": client, "action": "session.select",
 		"args": map[string]string{"session_id": session, "window_id": window},
 	}
-	return a.call(ctx, "client.perform", req, &struct{}{})
+	if err := a.call(ctx, "client.perform", req, &struct{}{}); err != nil {
+		var apiErr *rexAPIError
+		if errors.As(err, &apiErr) && apiErr.code == "refused" && apiErr.detail != "" {
+			return errors.New(apiErr.detail)
+		}
+		return err
+	}
+	return nil
 }
 
 type dashboardBlock struct {
