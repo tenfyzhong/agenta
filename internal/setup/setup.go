@@ -49,9 +49,12 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 	}
 	root := filepath.Join(config, "plugins")
 	checkout := os.Getenv("AGENTA_PLUGIN_SOURCE") == "checkout"
-	files, err := planPlugin(root, checkout, slices.Contains(clients, "codex") || slices.Contains(clients, "claude"))
-	if err != nil {
-		return nil, err
+	files := make(map[string]fileEdit)
+	if checkout {
+		files, err = planPlugin(root)
+		if err != nil {
+			return nil, err
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {

@@ -63,17 +63,10 @@ func jsonAsset(v any) []byte {
 	return append(body, '\n')
 }
 
-func planPlugin(root string, checkout, worker bool) (map[string]fileEdit, error) {
-	assets := make(map[string][]byte)
-	if checkout {
-		var err error
-		assets, err = pluginFiles()
-		if err != nil {
-			return nil, err
-		}
-	} else if worker {
-		// Managed workers invoke the wrapper from the matching CLI build.
-		assets[packageDir+"/hooks/worker.sh"] = []byte(agenta.WorkerHook)
+func planPlugin(root string) (map[string]fileEdit, error) {
+	assets, err := pluginFiles()
+	if err != nil {
+		return nil, err
 	}
 	files := make(map[string]fileEdit, len(assets))
 	for rel, body := range assets {

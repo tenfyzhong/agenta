@@ -24,10 +24,10 @@ permissions. For a hard filesystem access boundary, run the worker in an
 environment where the OS enforces that boundary. Review the worktree permissions
 and available tools when choosing an execution environment.
 
-The Codex and Claude Code plugins include a shared worker hook. Agenta
-registers it at launch for managed workers only. This leaves the main
-session's prompt path untouched. A standalone worker without a matching
-plugin invokes the same handler directly through its Agenta binary.
+At launch, Agenta injects `agenta hook codex` or `agenta hook claude`
+directly into each managed worker's settings. The command uses the absolute
+path of the running Agenta binary and works without an installed plugin.
+The main session's prompt path stays unchanged.
 
 ## Codex
 

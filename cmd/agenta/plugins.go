@@ -84,7 +84,7 @@ func runPluginCommand(ctx context.Context, command string, args []string, out io
 			if client.Name == "claude" {
 				fmt.Fprintf(out, "  Hook      SessionStart (%s)\n", filepath.Join(dir, "hooks/claude-session.mjs"))
 			}
-			fmt.Fprintf(out, "  Hook      Worker lifecycle (%s)\n", filepath.Join(dir, "hooks/worker.sh"))
+			fmt.Fprintf(out, "  Launch    agenta hook %s (managed workers only)\n", client.Name)
 		case "agy":
 			fmt.Fprintf(out, "  Hooks     PreInvocation, Stop (%s)\n", filepath.Join(dir, "hooks.json"))
 		case "pi", "omp":

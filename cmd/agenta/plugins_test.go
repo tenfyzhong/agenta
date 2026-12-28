@@ -20,7 +20,7 @@ func TestInstallDryRunIgnoresWorkspace(t *testing.T) {
 	if err := run(t.Context(), []string{"install", "--dry-run", "all"}, nil, &out); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Would install", "codex", "claude", "agy", "opencode", "pi", "omp", "Skill", "extensions/pi.ts", "extensions/omp.ts", "Hook", "message_end", "SessionStart", "PreInvocation",
+	for _, want := range []string{"Would install", "codex", "claude", "agy", "opencode", "pi", "omp", "Skill", "extensions/pi.ts", "extensions/omp.ts", "agenta hook codex", "agenta hook claude", "message_end", "SessionStart", "PreInvocation",
 		"https://github.com/tenfyzhong/agenta", "codex plugin marketplace add tenfyzhong/agenta --ref main", "claude plugin marketplace add tenfyzhong/agenta@main", "codex plugin add agenta@agenta", "claude plugin install agenta@agenta",
 		"agy plugin install https://github.com/tenfyzhong/agenta/tree/main/plugins/agenta", "pi install git:github.com/tenfyzhong/agenta@main", "omp plugin marketplace add tenfyzhong/agenta", "github:tenfyzhong/agenta#main::path:plugins/agenta", "omp plugin install agenta@agenta --force", "opencode/cli.json", "plugins[].package"} {
 		if !strings.Contains(out.String(), want) || strings.HasPrefix(out.String(), "{") {

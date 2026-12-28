@@ -5,13 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/tenfyzhong/agenta/internal/adapter/native"
 )
 
 type pluginCalls struct{ args []string }
@@ -52,6 +49,7 @@ func TestInstallCheckoutPluginForEveryHost(t *testing.T) {
 		".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json",
 		"plugins/agenta/.codex-plugin/plugin.json", "plugins/agenta/.claude-plugin/plugin.json",
 		"plugins/agenta/package.json", "plugins/agenta/.antigravity-plugin/plugin.json",
+		"plugins/agenta/hooks/claude.json", "plugins/agenta/hooks/claude-session.mjs",
 		"plugins/agenta/hooks.json", "plugins/agenta/skills/agenta/SKILL.md",
 		"plugins/agenta/extensions/pi.ts", "plugins/agenta/extensions/omp.ts",
 		"plugins/agenta/opencode/root.mjs",
@@ -59,27 +57,6 @@ func TestInstallCheckoutPluginForEveryHost(t *testing.T) {
 		raw, err := os.ReadFile(filepath.Join(root, f))
 		if err != nil || filepath.Ext(f) == ".json" && !json.Valid(raw) {
 			t.Errorf("broken plugin %s: %v %s", f, err, raw)
-		}
-	}
-	// Lifecycle handlers are activated by the managed launch, never by
-	// registering a global prompt hook in the user's main session.
-	workerHook := filepath.Join(common, "hooks", "worker.sh")
-	for _, host := range []string{"codex", "claude"} {
-		argv, err := native.Command(host, "/opt/agenta", "Agenta delivery a1.", "read")
-		if err != nil || !strings.Contains(strings.Join(argv, " "), workerHook) {
-			t.Errorf("%s did not load the installed worker hook: %v %v", host, argv, err)
-		}
-	}
-	for _, token := range []string{"", "credential-test"} {
-		command := exec.Command("/bin/sh", workerHook, "codex", "/bin/echo")
-		command.Env = []string{"AGENTA_TOKEN=" + token}
-		result, err := command.Output()
-		want := "{}"
-		if token != "" {
-			want = "hook codex"
-		}
-		if err != nil || strings.TrimSpace(string(result)) != want {
-			t.Fatalf("worker hook: %q %v, want %q", result, err, want)
 		}
 	}
 	for _, hostDir := range []string{".codex", ".claude", ".pi/agent", ".omp/agent", ".gemini/config"} {
@@ -150,8 +127,8 @@ func TestGitHubInstallUpdateAndRemoval(t *testing.T) {
 	if err != nil || !strings.Contains(string(data), "github:tenfyzhong/agenta#main::path:plugins/agenta") {
 		t.Fatalf("OpenCode source: %s %v", data, err)
 	}
-	if _, err := os.Stat(filepath.Join(root, packageDir, "package.json")); !os.IsNotExist(err) {
-		t.Fatal("installed a local marketplace")
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatal("GitHub installation created local plugin files")
 	}
 	var actions []string
 	run := func(_ context.Context, _ string, host string, args ...string) ([]byte, error) {

@@ -28,13 +28,14 @@ Use `make plugin HOSTS="pi omp"` to select clients.
 
 Restart affected clients after installing or updating. A client may ask you
 to review hook permissions. Rerun `agenta install` to refresh the plugins.
-The CLI also provides the managed worker hook for Codex and Claude Code
-and writes the OpenCode skill in its native skill directory.
+For [managed workers](native.md), Agenta injects `agenta hook codex` or
+`agenta hook claude` at launch. The Claude Code plugin separately registers
+`SessionStart` to identify the main session.
 
 | Client | Installation | Integration |
 | --- | --- | --- |
-| Codex | `agenta install codex` | Native Agenta plugin. Main sessions use native conversation identity and queue. Managed workers use scoped lifecycle hooks. |
-| Claude Code | `agenta install claude` | Native Agenta plugin and session identity hook. Managed workers use scoped lifecycle hooks. |
+| Codex | `agenta install codex` | Native Agenta plugin. Main sessions use native conversation identity and queue. Agenta injects lifecycle hooks at worker launch. |
+| Claude Code | `agenta install claude` | Native Agenta plugin and session identity hook. Agenta injects lifecycle hooks at worker launch. |
 | Antigravity | `agenta install agy` | Native Agenta plugin with scoped worker hooks. Main sessions use the wait command returned by dispatch. |
 | Pi | `agenta install pi` | Native Pi package with the skill and extension. |
 | OMP | `agenta install omp` | Native OMP marketplace plugin with the skill and extension. |
