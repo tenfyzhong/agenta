@@ -1,6 +1,6 @@
-import { deliveryID, lifecycleReport, parseDelivery, publicReply, run, setDeliveryTitle } from '../process.mjs';
+import { deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, run, setDeliveryTitle, watchTeam } from '../process.mjs';
 
-export function openCodeLifecycle(context, invoke = run, { managed = !!process.env.AGENTA_TOKEN } = {}) {
+export function openCodeLifecycle(context, invoke = run, { managed = !!process.env.AGENTA_TOKEN, watch = watchTeam } = {}) {
     let session;
     let active;
     let last;
@@ -10,6 +10,9 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
     let submitted;
     const acknowledged = new Set();
     const disposers = [];
+    const rootWatchers = new Map();
+    const rootPending = new Map();
+    let rootRetry;
     const notify = (error) => context.ui.toast?.show({
         title: 'Agenta', message: error.message, variant: 'warning',
     });
@@ -64,9 +67,61 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
         last.assistants.clear();
         await report(kind, session, last.turn, reply);
     }
-    on('session.execution.succeeded', () => finish('stop'));
-    on('session.execution.failed', () => finish('interrupt'));
-    on('session.execution.interrupted', () => finish('interrupt'));
+    on('session.execution.succeeded', ({ sessionID }) => { void finish('stop'); if (!managed) void flushRoot(sessionID); });
+    on('session.execution.failed', ({ sessionID }) => { void finish('interrupt'); if (!managed) void flushRoot(sessionID); });
+    on('session.execution.interrupted', ({ sessionID }) => { void finish('interrupt'); if (!managed) void flushRoot(sessionID); });
+
+    async function flushRoot(sessionID) {
+        if (closed || managed || !sessionID) return;
+        const prompt = rootPending.get(sessionID);
+        if (!prompt) return;
+        if (context.data.session.status?.(sessionID) !== 'idle') {
+            if (!rootRetry) {
+                rootRetry = setTimeout(() => {
+                    rootRetry = undefined;
+                    for (const sid of rootPending.keys()) void flushRoot(sid);
+                }, 1000);
+                rootRetry.unref?.();
+            }
+            return;
+        }
+        rootPending.delete(sessionID);
+        try {
+            await context.client?.session?.prompt?.({ sessionID, text: prompt });
+        } catch (error) {
+            notify(error);
+        }
+    }
+
+    function watchRootTeam(sessionID, team, cursor) {
+        if (closed || managed || !sessionID) return;
+        const existing = rootWatchers.get(team);
+        if (existing && existing.cursor >= cursor) return;
+        existing?.handle.stop();
+        const handle = watch(team, cursor, (event) => {
+            if (closed) return;
+            if (typeof event?.cursor === 'number' && rootWatchers.has(team)) {
+                rootWatchers.get(team).cursor = Math.max(rootWatchers.get(team).cursor, event.cursor);
+            }
+            if (typeof event?.prompt === 'string' && event.prompt.trim() !== '') {
+                rootPending.set(sessionID, event.prompt);
+                void flushRoot(sessionID);
+            }
+            if (event?.all_done) {
+                rootWatchers.get(team)?.handle.stop();
+                rootWatchers.delete(team);
+            }
+        });
+        rootWatchers.set(team, { sessionID, cursor, handle });
+    }
+
+    if (!managed) {
+        on('session.part.updated', ({ sessionID, part }) => {
+            if (!part || part.type !== 'tool' || part.name !== 'mcp__agenta__agenta' || part.state?.status !== 'completed') return;
+            const receipt = parseDelegateReceipt(part.state.content);
+            if (receipt) watchRootTeam(sessionID, receipt.team, receipt.cursor);
+        });
+    }
 
     function ready() {
         const route = context.ui.router.current();
@@ -111,6 +166,11 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
     const close = async () => {
         if (closed) return;
         closed = true;
+        clearTimeout(rootRetry);
+        rootRetry = undefined;
+        for (const entry of rootWatchers.values()) entry.handle.stop();
+        rootWatchers.clear();
+        rootPending.clear();
         for (const dispose of disposers) if (typeof dispose === 'function') dispose();
         if (session && (active || last)) await report('exit', session, (active ?? last).turn);
     };

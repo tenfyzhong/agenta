@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { deliveryID, lifecycleReport, parseDelivery, publicReply, run, setDeliveryTitle, visibleText } from './process.mjs';
+import { deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, run, setDeliveryTitle, visibleText, watchTeam } from './process.mjs';
 
 const kind = Symbol.for('TypeBox.Kind');
 const optional = Symbol.for('TypeBox.Optional');
@@ -175,4 +175,103 @@ export function attach(api, provider, invoke = run, {
         },
     });
     return { poll };
+}
+
+function isAgentaTool(provider, name) {
+    if (name === 'agenta') return true;
+    if (provider === 'pi') return name === 'mcp__agenta__agenta';
+    if (provider === 'omp') return name === 'mcp__agenta_agenta';
+    return false;
+}
+
+export function attachRoot(api, provider, {
+    managed = !!process.env.AGENTA_TOKEN,
+    watch = watchTeam,
+} = {}) {
+    if (managed) return {};
+    let context;
+    let pendingPrompt = '';
+    let sending = false;
+    let stopped = false;
+    let retryTimer;
+    const watchers = new Map();
+
+    function ready() {
+        return !stopped && !sending && pendingPrompt !== ''
+            && context?.isIdle?.() === true
+            && context.hasPendingMessages?.() === false
+            && context.ui?.getEditorText?.() === '';
+    }
+
+    function scheduleFlush() {
+        if (stopped || retryTimer || !pendingPrompt) return;
+        retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            void flush();
+        }, 1000);
+        retryTimer.unref?.();
+    }
+
+    async function flush() {
+        if (!pendingPrompt || stopped) return;
+        if (!ready()) {
+            scheduleFlush();
+            return;
+        }
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        sending = true;
+        const prompt = pendingPrompt;
+        pendingPrompt = '';
+        try {
+            await api.sendUserMessage(prompt);
+        } catch (error) {
+            context?.ui?.notify?.(error.message, 'warning');
+        } finally {
+            sending = false;
+            if (pendingPrompt) scheduleFlush();
+        }
+    }
+
+    function startWatch(team, cursor) {
+        if (stopped) return;
+        const existing = watchers.get(team);
+        if (existing && existing.cursor >= cursor) return;
+        existing?.handle.stop();
+        const handle = watch(team, cursor, (event) => {
+            if (stopped) return;
+            if (typeof event?.cursor === 'number' && watchers.has(team)) {
+                watchers.get(team).cursor = Math.max(watchers.get(team).cursor, event.cursor);
+            }
+            if (typeof event?.prompt === 'string' && event.prompt.trim() !== '') {
+                pendingPrompt = event.prompt;
+                void flush();
+            }
+            if (event?.all_done) {
+                watchers.get(team)?.handle.stop();
+                watchers.delete(team);
+            }
+        });
+        watchers.set(team, { cursor, handle });
+    }
+
+    api.on('session_start', (_event, current) => {
+        context = current;
+    });
+    api.on('message_end', ({ message }) => {
+        if (stopped || message?.role !== 'toolResult' || !isAgentaTool(provider, message.toolName)) return;
+        const receipt = parseDelegateReceipt(visibleText(message.content));
+        if (receipt) startWatch(receipt.team, receipt.cursor);
+    });
+    api.on(provider === 'pi' ? 'agent_settled' : 'agent_end', () => {
+        void flush();
+    });
+    api.on('session_shutdown', () => {
+        stopped = true;
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        for (const entry of watchers.values()) entry.handle.stop();
+        watchers.clear();
+    });
+    return { flush };
 }

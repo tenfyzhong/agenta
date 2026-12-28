@@ -134,6 +134,28 @@ func TestSetUpSupportedAgents(t *testing.T) {
 			t.Errorf("unnecessary rewrite of %s", r.Name)
 		}
 	}
+
+	// Verify Pi, OMP and OpenCode root extensions were installed and reported.
+	for _, rel := range []string{
+		".pi/agent/extensions/agenta/index.ts",
+		".pi/agent/extensions/agenta/native.mjs",
+		".omp/agent/extensions/agenta/index.ts",
+		".omp/agent/extensions/agenta/native.mjs",
+		".config/opencode/plugins/agenta/index.mjs",
+		".config/opencode/plugins/agenta/package.json",
+		".config/opencode/cli.json",
+	} {
+		if _, err := os.Stat(filepath.Join(home, rel)); err != nil {
+			t.Errorf("missing installed root extension asset %s: %v", rel, err)
+		}
+	}
+	cliData, err := os.ReadFile(filepath.Join(home, ".config/opencode/cli.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(cliData, []byte(filepath.Join(home, ".config/opencode/plugins/agenta"))) {
+		t.Fatalf("expected OpenCode cli.json to register Agenta plugin, got %s", cliData)
+	}
 }
 
 func TestSetupLeavesAntigravityHooksUntouched(t *testing.T) {
@@ -265,5 +287,49 @@ func TestSetupDoesNotOverwriteConcurrentEdit(t *testing.T) {
 	_, err = Configure([]string{"claude"}, false, func(string) (Credential, error) { return Credential{}, errors.New("offline") })
 	if err == nil {
 		t.Fatal("missing provisioning error")
+	}
+}
+
+func TestSetupPreservesOpenCodeCLIPluginsAndRefusesSymlinks(t *testing.T) {
+	home := setupHome(t)
+	cliPath := filepath.Join(home, ".config/opencode/cli.json")
+	writeConfig(t, cliPath, "{\n  \"plugins\": [\n    \"github:tenfyzhong/agentix#main::path:plugins/agentix-bridge\"\n  ]\n}\n")
+
+	results, err := Configure([]string{"opencode"}, false, issue)
+	if err != nil || len(results) != 1 || !results[0].Changed || results[0].ExtensionPath == "" {
+		t.Fatalf("opencode setup: %+v, %v", results, err)
+	}
+	data, err := os.ReadFile(cliPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Plugins []any `json:"plugins"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Plugins) != 2 || doc.Plugins[0] != "github:tenfyzhong/agentix#main::path:plugins/agentix-bridge" {
+		t.Fatalf("existing plugin lost or duplicated: %s", data)
+	}
+	// Idempotent re-run must not duplicate the plugin entry.
+	results, err = Configure([]string{"opencode"}, false, issue)
+	if err != nil || results[0].Changed {
+		t.Fatalf("expected idempotent opencode re-run, got %+v, %v", results, err)
+	}
+
+	// Refuse symlinked cli.json before issuing credentials.
+	home2 := setupHome(t)
+	cli2 := filepath.Join(home2, ".config/opencode/cli.json")
+	writeConfig(t, cli2+".target", `{"plugins":[]}`)
+	if err := os.Symlink(cli2+".target", cli2); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Configure([]string{"opencode"}, false, func(string) (Credential, error) {
+		t.Fatal("unexpected credential provisioning on symlinked cli.json")
+		return Credential{}, nil
+	})
+	if err == nil {
+		t.Fatal("expected symlink rejection for cli.json")
 	}
 }

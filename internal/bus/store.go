@@ -54,16 +54,18 @@ type Host interface {
 }
 
 type Broker struct {
-	origins  origin.Resolver
-	db       *sql.DB
-	home     string
-	host     Host
-	tick     sync.Mutex
-	mu       sync.Mutex
-	signal   chan struct{}
-	waiting  map[string]string
-	accessMu sync.RWMutex
-	clients  map[string]Access
+	origins      origin.Resolver
+	db           *sql.DB
+	home         string
+	host         Host
+	tick         sync.Mutex
+	mu           sync.Mutex
+	signal       chan struct{}
+	waiting      map[string]string
+	watchers     map[string]int
+	watcherGrace map[string]time.Time
+	accessMu     sync.RWMutex
+	clients      map[string]Access
 }
 
 type team struct {
@@ -71,6 +73,10 @@ type team struct {
 	TeamTitle                     string `json:",omitempty"`
 	SessionTitle, RexSession      string
 	MainAgent, MainSession        string
+	RootWakeSeq                   int64 `json:",omitempty"`
+	RootWakeAt                    int64 `json:",omitempty"`
+	RootWakeFailedSeq             int64 `json:",omitempty"`
+	RootWakeFailures              int   `json:",omitempty"`
 	Members                       []*member
 	Tasks                         []*task
 	Plans                         map[string]string       `json:",omitempty"` // Reference to Markdown digest.
@@ -194,6 +200,64 @@ func (b *Broker) notify() {
 	b.signal = make(chan struct{})
 }
 func (b *Broker) watch() <-chan struct{} { b.mu.Lock(); defer b.mu.Unlock(); return b.signal }
+
+// WatchTeam registers an active event watcher for teamID so server-side root
+// push notifications are suppressed while the watcher is connected.
+func (b *Broker) WatchTeam(teamID string) func() {
+	if teamID == "" {
+		return func() {}
+	}
+	b.mu.Lock()
+	if b.watchers == nil {
+		b.watchers = make(map[string]int)
+	}
+	b.watchers[teamID]++
+	b.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			if b.watchers[teamID] <= 1 {
+				delete(b.watchers, teamID)
+			} else {
+				b.watchers[teamID]--
+			}
+			b.mu.Unlock()
+		})
+	}
+}
+
+func (b *Broker) hasWatcher(teamID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.watchers[teamID] > 0 {
+		return true
+	}
+	if until, ok := b.watcherGrace[teamID]; ok {
+		if time.Now().Before(until) {
+			return true
+		}
+		delete(b.watcherGrace, teamID)
+	}
+	return false
+}
+
+// ExtendWatcher keeps push suppression active briefly between segmented wait
+// polls or right as a one-shot watcher hands control back to the main agent.
+func (b *Broker) ExtendWatcher(teamID string, d time.Duration) {
+	if teamID == "" || d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	if b.watcherGrace == nil {
+		b.watcherGrace = make(map[string]time.Time)
+	}
+	until := time.Now().Add(d)
+	if until.After(b.watcherGrace[teamID]) {
+		b.watcherGrace[teamID] = until
+	}
+	b.mu.Unlock()
+}
 
 func (t *team) member(key string) *member {
 	for _, m := range t.Members {

@@ -54,8 +54,11 @@ and model quota. Check its native approval prompts in Rex.
 
 Open **Agenta Dashboard** in the team's Rex session. From any shell,
 `agenta dashboard --all` lets you choose a team, including previous teams.
-For a single snapshot use `agenta status --team <team-id> --json`. The
-[dashboard guide](dashboard.md) explains task counts, worker activity and
+For a single snapshot use `agenta status --team <team-id> --json`. To wait
+asynchronously for unread events without acknowledging them (used by
+background watchers and root wake extensions), run
+`agenta wait --team <team-id> [--after <seq>] [--until any|all_done] [--stream]`.
+The [dashboard guide](dashboard.md) explains task counts, worker activity and
 terminal navigation.
 
 ## One MCP tool

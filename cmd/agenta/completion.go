@@ -34,7 +34,7 @@ func writeCompletion(args []string, out io.Writer) error {
 // Keep this path independent of the workspace, the daemon and credentials.
 func completionWords(args []string) []string {
 	if len(args) == 0 {
-		return []string{"call", "completion", "dashboard", "status", "mcp", "start", "serve", "stop",
+		return []string{"call", "completion", "dashboard", "status", "wait", "setup", "start", "serve", "stop",
 			"paths", "worker", "hook", "help", "version", "-h", "--help", "-v", "--version"}
 	}
 	if len(args) == 1 {
@@ -45,19 +45,35 @@ func completionWords(args []string) []string {
 			return slices.Sorted(maps.Keys(completionFiles))
 		case "hook":
 			return []string{"codex", "claude", "agy", "agy-origin", "event"}
-		case "mcp":
-			return []string{"setup"}
 		}
 	}
 	switch args[0] {
-	case "mcp":
-		if len(args) >= 2 && args[1] == "setup" {
-			return setupWords(args[2:])
-		}
+	case "setup":
+		return setupWords(args[1:])
 	case "dashboard", "status":
 		return dashboardWords(args)
+	case "wait":
+		return waitWords(args[1:])
 	}
 	return nil
+}
+
+func waitWords(args []string) []string {
+	if len(args) > 0 {
+		switch args[len(args)-1] {
+		case "--until":
+			return []string{"any", "all_done"}
+		case "--team", "--after", "--timeout":
+			return nil
+		}
+	}
+	words := []string{"--help", "-h"}
+	for _, flag := range []string{"--team", "--after", "--until", "--stream", "--timeout"} {
+		if !slices.Contains(args, flag) {
+			words = append(words, flag)
+		}
+	}
+	return words
 }
 
 func setupWords(args []string) []string {

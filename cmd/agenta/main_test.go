@@ -447,7 +447,7 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 	}
 	credentials := func(dir string) mcpTestConfig {
 		t.Helper()
-		command := exec.CommandContext(ctx, binary, "mcp", "setup", "claude")
+		command := exec.CommandContext(ctx, binary, "setup", "claude")
 		command.Env = append(daemonEnvironment(os.Environ(), home), "AGENTA_MCP_PORT=0")
 		return testMCPSetup(t, command, dir)
 	}
@@ -555,7 +555,7 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 			t.Fatalf("approval failed: %s", approved)
 		}
 	})
-	for _, method := range []string{"stop", "event", "next", "offline", "mcp.setup", "mcp.endpoint", "dashboard.list", "dashboard.snapshot", "dashboard.watch"} {
+	for _, method := range []string{"stop", "event", "next", "offline", "mcp.setup", "mcp.endpoint", "dashboard.list", "dashboard.snapshot", "dashboard.watch", "wait.poll"} {
 		result, err := session.CallTool(ctx, &protocol.CallToolParams{
 			Name: "agenta", Arguments: map[string]string{"method": method},
 		})

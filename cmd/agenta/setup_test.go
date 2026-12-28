@@ -19,22 +19,22 @@ func TestMCPCommands(t *testing.T) {
 	t.Setenv("AGENTA_HOME", home)
 	t.Setenv("AGENTA_TOKEN", "")
 	t.Setenv("AGENTA_WORKSPACE", filepath.Join(home, "missing"))
-	for _, args := range [][]string{{"help"}, {"mcp", "setup", "--help"}} {
+	for _, args := range [][]string{{"help"}, {"setup", "--help"}} {
 		var out bytes.Buffer
 		if err := run(t.Context(), args, nil, &out); err != nil {
 			t.Fatal(err)
 		}
 		help := strings.ToLower(out.String())
-		if !strings.Contains(help, "agenta mcp setup") || !strings.Contains(help, "global") ||
+		if !strings.Contains(help, "agenta setup") || !strings.Contains(help, "global") ||
 			strings.Contains(help, "mcp config") || strings.Contains(help, "mcp revoke") {
 			t.Errorf("unexpected help for %v: %s", args, help)
 		}
 	}
-	for _, op := range []string{"config", "revoke", "unknown"} {
+	for _, op := range []string{"setup", "config", "revoke", "unknown"} {
 		var out bytes.Buffer
 		err := run(t.Context(), []string{"mcp", op}, nil, &out)
-		if err == nil || !strings.Contains(err.Error(), "agenta mcp setup") || out.Len() != 0 {
-			t.Errorf("mcp %s should only suggest setup, got %v", op, err)
+		if err == nil || !strings.Contains(err.Error(), "agenta setup") || out.Len() != 0 {
+			t.Errorf("mcp %s should direct to agenta setup, got %v", op, err)
 		}
 	}
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
@@ -48,7 +48,7 @@ func TestSetupDryRunIgnoresWorkspace(t *testing.T) {
 	t.Setenv("AGENTA_TOKEN", "")
 	t.Setenv("CODEX_HOME", root)
 	var out bytes.Buffer
-	if err := run(t.Context(), []string{"mcp", "setup", "--dry-run", "codex"}, nil, &out); err != nil {
+	if err := run(t.Context(), []string{"setup", "--dry-run", "codex"}, nil, &out); err != nil {
 		t.Fatal(err)
 	}
 	if !json.Valid(out.Bytes()) || strings.Contains(out.String(), `"workspace"`) {
@@ -79,7 +79,7 @@ func TestSetupDesktopClients(t *testing.T) {
 		defer cancel()
 		_ = command(stop, "stop").Run()
 	})
-	dry, err := command(ctx, "mcp", "setup", "--dry-run", "all").Output()
+	dry, err := command(ctx, "setup", "--dry-run", "all").Output()
 	if err != nil || !bytes.Contains(dry, []byte("codex")) || !bytes.Contains(dry, []byte("opencode")) {
 		t.Fatalf("preview setup: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestSetupDesktopClients(t *testing.T) {
 	}
 	setup := func(dir string) {
 		t.Helper()
-		cmd := command(ctx, "mcp", "setup", "all")
+		cmd := command(ctx, "setup", "all")
 		cmd.Dir = dir
 		cmd.Env = append(cmd.Env, "AGENTA_WORKSPACE="+filepath.Join(dir, "missing"))
 		out, err := cmd.CombinedOutput()
@@ -154,7 +154,7 @@ func TestWorkerCannotSetUpClients(t *testing.T) {
 	t.Setenv("AGENTA_HOME", filepath.Join(t.TempDir(), "data"))
 	t.Setenv("AGENTA_TOKEN", "managed-worker")
 	var out bytes.Buffer
-	err := run(t.Context(), []string{"mcp", "setup", "all"}, nil, &out)
+	err := run(t.Context(), []string{"setup", "all"}, nil, &out)
 	if err == nil || !strings.Contains(err.Error(), "worker") || out.Len() != 0 {
 		t.Fatalf("expected worker rejection, got %v", err)
 	}

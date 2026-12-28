@@ -33,7 +33,7 @@ func testAntigravityHTTP(t *testing.T, ctx context.Context, binary, home, worksp
 	t.Helper()
 	user := t.TempDir()
 	env := []string{"HOME=" + user, "AGENTA_HOME=" + home, "AGENTA_MCP_PORT=0", "PATH=" + os.Getenv("PATH")}
-	setup := exec.CommandContext(ctx, binary, "mcp", "setup", "agy")
+	setup := exec.CommandContext(ctx, binary, "setup", "agy")
 	setup.Env = env
 	if out, err := setup.CombinedOutput(); err != nil {
 		t.Fatalf("setup agy: %v %s", err, out)

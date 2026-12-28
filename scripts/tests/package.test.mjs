@@ -67,8 +67,8 @@ test('make release produces a checksummed, runnable standalone archive', t => {
     });
     assert.equal(cli('version').trim(), '1.2.3');
     assert.equal(JSON.parse(cli('paths')).data, join(dir, '.local/share/agenta'));
-    assert.match(cli('help'), /agenta mcp setup/);
-    const preview = JSON.parse(cli('mcp', 'setup', '--dry-run', 'all'));
+    assert.match(cli('help'), /agenta setup/);
+    const preview = JSON.parse(cli('setup', '--dry-run', 'all'));
     assert.equal(preview.dry_run, true);
     assert.deepEqual(preview.clients.map(client => client.agent).sort(),
         ['agy', 'claude', 'codex', 'omp', 'opencode', 'pi']);

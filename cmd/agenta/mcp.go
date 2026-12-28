@@ -30,7 +30,7 @@ func dashboardMethod(method string) bool {
 }
 
 func ownerMethod(method string) bool {
-	return method == stopMethod || strings.HasPrefix(method, "mcp.") || dashboardMethod(method)
+	return method == stopMethod || strings.HasPrefix(method, "mcp.") || dashboardMethod(method) || waitMethod(method)
 }
 
 // Credentials are provisioned only through the private Unix socket.
@@ -94,7 +94,7 @@ func mcpOrigin(access bus.Access, call mcptool.Call) (requestOrigin, error) {
 		return requestOrigin{}, err
 	}
 	if o.directory != "" && o.directory != directory {
-		return requestOrigin{}, errors.New("this credential is restricted to another workspace. Run agenta mcp setup to configure global access")
+		return requestOrigin{}, errors.New("this credential is restricted to another workspace. Run agenta setup to configure global access")
 	}
 	o.directory = directory
 	return o, nil

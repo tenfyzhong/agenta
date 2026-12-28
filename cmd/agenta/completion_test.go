@@ -25,15 +25,16 @@ func TestCompletion(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ before, want, omit string }{
-		{"", "call completion dashboard status mcp start serve stop paths worker hook help version --help --version", "__complete"},
+		{"", "call completion dashboard status wait setup start serve stop paths worker hook help version --help --version", "__complete mcp"},
 		{"completion", "bash zsh fish", "tcsh"},
 		{"call", "help delegate roles.list workers.list plan.create plan.apply receive", "plan event offline dashboard.list"},
 		{"call help", "", "delegate"},
 		{"hook", "codex agy claude agy-origin event", "pi"},
-		{"mcp", "setup", "config revoke"},
-		{"mcp setup", "all --dry-run codex claude agy opencode pi omp", ""},
-		{"mcp setup --dry-run codex", "claude pi", "all --dry-run codex"},
-		{"mcp setup all", "--dry-run", "all claude"},
+		{"setup", "all --dry-run codex claude agy opencode pi omp", ""},
+		{"setup --dry-run codex", "claude pi", "all --dry-run codex"},
+		{"setup all", "--dry-run", "all claude"},
+		{"wait", "--team --after --until --stream --timeout", ""},
+		{"wait --until", "any all_done", "--stream"},
 		{"dashboard", "--team --all", "--json"},
 		{"status --all", "--json", "--team --all"},
 		{"status --team", "", "--all --team --json"},
@@ -119,7 +120,7 @@ func TestCompletionShells(t *testing.T) {
 			for _, tc := range []struct{ before, want string }{
 				{"da", "dashboard"}, {"completion z", "zsh"},
 				{"status --team=my-team --j", "--json"},
-				{"mcp se", "setup"}, {"mcp setup --dry-run co", "codex"}, {"call plan.cr", "plan.create"}, {"status --j", "--json"},
+				{"se", "setup"}, {"setup --dry-run co", "codex"}, {"wa", "wait"}, {"call plan.cr", "plan.create"}, {"status --j", "--json"},
 			} {
 				cmd := exec.CommandContext(t.Context(), shell.name, append(shell.args, strings.Fields(tc.before)...)...)
 				cmd.Dir = dir

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 
 const deliveryMarker = /^Agenta delivery ([A-Za-z0-9]+)\./;
 const titledDelivery = /^([A-Za-z0-9][A-Za-z0-9 .,+&()_:\/#-]{0,71})\nAgenta delivery ([A-Za-z0-9]+)\./;
@@ -117,5 +118,55 @@ export function lifecycleReport(invoke, notify) {
         const event = { kind, session, turn, text };
         pending = pending.then(() => invoke(['hook', 'event'], event)).catch(notify);
         return pending;
+    };
+}
+
+export function parseDelegateReceipt(raw) {
+    let value = raw;
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!trimmed.startsWith('{')) return;
+        try {
+            value = JSON.parse(trimmed);
+        } catch {
+            return;
+        }
+    }
+    if (!value || typeof value !== 'object') return;
+    if (typeof value.team !== 'string' || !value.team.startsWith('g')) return;
+    if (typeof value.watch_command !== 'string' || !value.watch_command.startsWith('agenta wait')) return;
+    const cursor = typeof value.cursor === 'number' && Number.isInteger(value.cursor) && value.cursor >= 0 ? value.cursor : 0;
+    return { team: value.team, cursor };
+}
+
+export function watchTeam(team, after, onEvent, onError) {
+    const args = ['wait', '--team', team, '--after', String(after || 0), '--stream'];
+    const child = spawn(process.env.AGENTA_BIN || 'agenta', args, {
+        stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const rl = createInterface({ input: child.stdout });
+    let closed = false;
+    rl.on('line', (line) => {
+        if (closed) return;
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        try {
+            onEvent(JSON.parse(trimmed));
+        } catch {
+            // Ignore malformed lines.
+        }
+    });
+    child.on('error', (err) => {
+        if (!closed && onError) onError(err);
+    });
+    return {
+        stop() {
+            if (closed) return;
+            closed = true;
+            rl.close();
+            if (child.exitCode === null && child.signalCode === null) {
+                child.kill('SIGTERM');
+            }
+        },
     };
 }

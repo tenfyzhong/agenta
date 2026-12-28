@@ -14,9 +14,9 @@ import (
 	"github.com/tenfyzhong/agenta/internal/transport"
 )
 
-const setupUsage = "agenta mcp setup [--dry-run] [all|CLIENT ...]"
+const setupUsage = "agenta setup [--dry-run] [all|CLIENT ...]"
 
-func setupMCP(ctx context.Context, args []string, out io.Writer) error {
+func runSetup(ctx context.Context, args []string, out io.Writer) error {
 	var names []string
 	dry := false
 	for _, arg := range args {
@@ -24,7 +24,7 @@ func setupMCP(ctx context.Context, args []string, out io.Writer) error {
 		case "--dry-run":
 			dry = true
 		case "-h", "--help":
-			_, err := fmt.Fprintln(out, "Usage: "+setupUsage+"\nConfigure global MCP settings for this user. Omit names to detect clients.\nSupported clients: "+strings.Join(setup.Clients(), ", ")+".")
+			_, err := fmt.Fprintln(out, "Usage: "+setupUsage+"\nConfigure global MCP settings and root wake extensions for this user. Omit names to detect clients.\nSupported clients: "+strings.Join(setup.Clients(), ", ")+".")
 			return err
 		default:
 			names = append(names, arg)

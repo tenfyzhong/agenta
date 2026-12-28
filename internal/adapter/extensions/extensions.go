@@ -142,6 +142,52 @@ func mergeConfig(name, field string, update func(map[string]any) error) (string,
 	return string(body), err
 }
 
+// RootFiles returns the bundled root-session wake extension files for client,
+// or nil when the client does not use an installed extension.
+func RootFiles(client string) (map[string][]byte, error) {
+	switch client {
+	case "pi", "omp":
+		entry, err := assets.ReadFile("files/root-" + client + ".ts")
+		if err != nil {
+			return nil, err
+		}
+		native, err := assets.ReadFile("files/native.mjs")
+		if err != nil {
+			return nil, err
+		}
+		proc, err := assets.ReadFile("files/process.mjs")
+		if err != nil {
+			return nil, err
+		}
+		return map[string][]byte{
+			"index.ts":    entry,
+			"native.mjs":  native,
+			"process.mjs": proc,
+		}, nil
+	case "opencode":
+		index, err := assets.ReadFile("files/opencode/index.mjs")
+		if err != nil {
+			return nil, err
+		}
+		pkg, err := assets.ReadFile("files/opencode/package.json")
+		if err != nil {
+			return nil, err
+		}
+		proc, err := assets.ReadFile("files/process.mjs")
+		if err != nil {
+			return nil, err
+		}
+		rewritten := strings.ReplaceAll(string(index), "'../process.mjs'", "'./process.mjs'")
+		return map[string][]byte{
+			"index.mjs":    []byte(rewritten),
+			"package.json": pkg,
+			"process.mjs":  proc,
+		}, nil
+	default:
+		return nil, nil
+	}
+}
+
 func installAssets() (string, error) {
 	dataDir, err := paths.DataDir()
 	if err != nil {

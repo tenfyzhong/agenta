@@ -251,6 +251,11 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 	}
 	if cur == 0 {
 		cur = p.After
+	} else if tx.me.Parent == "" && cur > tx.RootWakeSeq {
+		tx.RootWakeSeq = cur
+		tx.RootWakeFailedSeq = 0
+		tx.RootWakeFailures = 0
+		tx.dirty = true
 	}
 	return object{"events": ms, "cursor": cur}, len(ms) == 0, nil
 }
@@ -430,5 +435,5 @@ func (tx *transaction) pending(a *member) (message, error) {
 	if a.Busy || a.Held || a.Current != "" || !a.Online {
 		return message{}, sql.ErrNoRows
 	}
-	return scan(tx.db.QueryRow(selectMsg+` AND d.actor=? AND d.state='queued' AND m.kind IN ('message.question','message.send','message.reply','task.assign','decision.request','decision.response','task.result','task.blocked','task.failed') ORDER BY m.seq LIMIT 1`, tx.ID, a.ID))
+	return scan(tx.db.QueryRow(selectMsg+` AND d.actor=? AND d.state='queued' AND m.kind IN ('message.question','message.send','message.reply','task.assign','decision.request','decision.response','task.result','task.review','task.blocked','task.failed') ORDER BY m.seq LIMIT 1`, tx.ID, a.ID))
 }

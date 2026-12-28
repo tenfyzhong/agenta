@@ -26,7 +26,7 @@ Use `brew services stop tenfyzhong/tap/agenta` to stop it.
 Homebrew installs completions for Bash, Zsh and Fish. With
 [Homebrew shell completion](https://docs.brew.sh/Shell-Completion) enabled,
 open a new shell and press Tab after `agenta call plan.` or
-`agenta mcp setup `. Completion works while the service is stopped.
+`agenta setup `. Completion works while the service is stopped.
 
 To load completions manually for the current session, run the command
 for your shell.
@@ -37,18 +37,19 @@ for your shell.
 | Zsh (after `compinit`) | `source <(agenta completion zsh)` |
 | Fish | `agenta completion fish \| source` |
 
-## Configure MCP
+## Configure clients
 
 Run setup once from any directory. It saves the global Agenta MCP entry and
-its bearer token in each selected client's user settings. Preview the paths
-with `agenta mcp setup --dry-run` and keep those files out of version control.
+its bearer token in each selected client's user settings, and installs root
+wake-up extensions for Pi, OMP and OpenCode. Preview the paths
+with `agenta setup --dry-run` and keep those files out of version control.
 
 If you previously configured Agenta in the project, remove the old `agenta`
 entry from files such as `.codex/config.toml` or `.agents/mcp_config.json`.
 Project settings can override the new connection.
 
 ```sh
-agenta mcp setup
+agenta setup
 ```
 
 Agenta detects Codex, Claude Code, Antigravity, OpenCode, Pi and OMP.
@@ -59,7 +60,7 @@ client calls the tool.
 To configure only selected clients, specify their names.
 
 ```sh
-agenta mcp setup codex claude agy
+agenta setup codex claude agy
 ```
 
 The default MCP URL is `http://127.0.0.1:2200/mcp`. To change the port,
@@ -74,7 +75,7 @@ Then restart the service and rerun setup to update the clients.
 
 ```sh
 brew services restart tenfyzhong/tap/agenta
-agenta mcp setup
+agenta setup
 ```
 
 See the [MCP guide](docs/mcp.md) for upgrades, credentials and workspace
