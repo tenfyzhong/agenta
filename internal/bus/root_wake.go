@@ -121,7 +121,7 @@ func rootWakePrompt(t *team, msgs []message) string {
 
 func (b *Broker) wakeRoot(ctx context.Context, k string) error {
 	waker, ok := b.host.(rootWaker)
-	if !ok || b.hasWatcher(k) {
+	if !ok {
 		return nil
 	}
 	var agent, session, prompt, summary, rootID string
@@ -159,9 +159,16 @@ func (b *Broker) wakeRoot(ctx context.Context, k string) error {
 		return nil
 	})
 	if err != nil || maxSeq == 0 {
+		b.clearWakeDebounce(k)
 		return err
 	}
-	if b.hasWatcher(k) {
+	if active, rem := b.watcherRemaining(k); active {
+		if rem > 0 {
+			b.scheduleWake(k, rem+50*time.Millisecond)
+		}
+		return nil
+	}
+	if b.deferWake(k, maxSeq) {
 		return nil
 	}
 	wakeErr := waker.WakeRoot(ctx, agent, session, prompt)

@@ -53,19 +53,28 @@ type Host interface {
 	Wake(context.Context, string, string, string) error
 }
 
+type wakeWindow struct {
+	seq     int64
+	readyAt time.Time
+}
+
 type Broker struct {
-	origins      origin.Resolver
-	db           *sql.DB
-	home         string
-	host         Host
-	tick         sync.Mutex
-	mu           sync.Mutex
-	signal       chan struct{}
-	waiting      map[string]string
-	watchers     map[string]int
-	watcherGrace map[string]time.Time
-	accessMu     sync.RWMutex
-	clients      map[string]Access
+	origins       origin.Resolver
+	db            *sql.DB
+	home          string
+	host          Host
+	tick          sync.Mutex
+	mu            sync.Mutex
+	signal        chan struct{}
+	waiting       map[string]string
+	watchers      map[string]int
+	watcherGrace  map[string]time.Time
+	wakeDebounce  map[string]wakeWindow
+	wakeTimers    map[string]*time.Timer
+	closed        bool
+	rootWakeDelay time.Duration
+	accessMu      sync.RWMutex
+	clients       map[string]Access
 }
 
 type team struct {
@@ -181,7 +190,7 @@ func Open(path string, host Host) (*Broker, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	b := &Broker{db: db, home: filepath.Dir(path), host: host, signal: make(chan struct{}), clients: make(map[string]Access)}
+	b := &Broker{db: db, home: filepath.Dir(path), host: host, signal: make(chan struct{}), rootWakeDelay: 2 * time.Second, clients: make(map[string]Access)}
 	if err = b.loadClients(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -192,7 +201,16 @@ func Open(path string, host Host) (*Broker, error) {
 	}
 	return b, nil
 }
-func (b *Broker) Close() error { return b.db.Close() }
+func (b *Broker) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	for k, timer := range b.wakeTimers {
+		timer.Stop()
+		delete(b.wakeTimers, k)
+	}
+	b.mu.Unlock()
+	return b.db.Close()
+}
 func (b *Broker) notify() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -228,18 +246,97 @@ func (b *Broker) WatchTeam(teamID string) func() {
 }
 
 func (b *Broker) hasWatcher(teamID string) bool {
+	active, _ := b.watcherRemaining(teamID)
+	return active
+}
+
+func (b *Broker) watcherRemaining(teamID string) (bool, time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.watchers[teamID] > 0 {
-		return true
+		return true, 0
 	}
 	if until, ok := b.watcherGrace[teamID]; ok {
-		if time.Now().Before(until) {
-			return true
+		if rem := time.Until(until); rem > 0 {
+			return true, rem
 		}
 		delete(b.watcherGrace, teamID)
 	}
+	return false, 0
+}
+
+func (b *Broker) scheduleWake(teamID string, delay time.Duration) {
+	if teamID == "" || delay <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if b.wakeTimers == nil {
+		b.wakeTimers = make(map[string]*time.Timer)
+	}
+	if existing, ok := b.wakeTimers[teamID]; ok {
+		existing.Stop()
+	}
+	b.wakeTimers[teamID] = time.AfterFunc(delay, func() {
+		b.mu.Lock()
+		closed := b.closed
+		delete(b.wakeTimers, teamID)
+		b.mu.Unlock()
+		if !closed {
+			b.notify()
+		}
+	})
+}
+
+func (b *Broker) deferWake(teamID string, seq int64) bool {
+	if b.rootWakeDelay <= 0 {
+		return false
+	}
+	b.mu.Lock()
+	if b.wakeDebounce == nil {
+		b.wakeDebounce = make(map[string]wakeWindow)
+	}
+	now := time.Now()
+	w, ok := b.wakeDebounce[teamID]
+	if !ok || seq > w.seq && now.Before(w.readyAt) {
+		if !ok {
+			w = wakeWindow{seq: seq, readyAt: now.Add(b.rootWakeDelay)}
+		} else {
+			w.seq = seq
+		}
+		b.wakeDebounce[teamID] = w
+		rem := time.Until(w.readyAt)
+		b.mu.Unlock()
+		b.scheduleWake(teamID, max(rem, 10*time.Millisecond))
+		return true
+	}
+	if now.Before(w.readyAt) {
+		rem := time.Until(w.readyAt)
+		b.mu.Unlock()
+		b.scheduleWake(teamID, max(rem, 10*time.Millisecond))
+		return true
+	}
+	delete(b.wakeDebounce, teamID)
+	b.mu.Unlock()
 	return false
+}
+
+func (b *Broker) clearWakeDebounce(teamID string) {
+	b.mu.Lock()
+	delete(b.wakeDebounce, teamID)
+	b.mu.Unlock()
+}
+
+func (b *Broker) lookupRootTeam(ctx context.Context, root, directory string) string {
+	if root == "" || directory == "" {
+		return ""
+	}
+	var teamID string
+	_ = b.db.QueryRowContext(ctx, "SELECT team FROM identities WHERE key=?", rootKey(root, directory)).Scan(&teamID)
+	return teamID
 }
 
 // ExtendWatcher keeps push suppression active briefly between segmented wait
@@ -424,6 +521,17 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 		}
 		if p.Wait < 0 || p.Wait > 30000 {
 			return nil, errors.New("wait_ms must be between 0 and 30000")
+		}
+		if p.Wait > 0 && r.Token == "" {
+			if teamID := b.lookupRootTeam(ctx, r.Root, r.Directory); teamID != "" {
+				release := b.WatchTeam(teamID)
+				defer func() {
+					if ctx.Err() == nil {
+						b.ExtendWatcher(teamID, watcherGraceWindow)
+					}
+					release()
+				}()
+			}
 		}
 	}
 	registered := false

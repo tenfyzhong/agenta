@@ -54,6 +54,7 @@ func setupRootWake(t *testing.T, agent, session string) (client, *wakeFakeHost) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	b.rootWakeDelay = 0
 	t.Cleanup(func() { _ = b.Close() })
 	root := client{t, b, Request{
 		Root:        "thread:" + session,
@@ -328,6 +329,65 @@ func TestRootWakeSkipsUnsupportedHosts(t *testing.T) {
 				t.Fatalf("expected 0 push wakes for %s, got %#v", tc.agent, h.wakes())
 			}
 		})
+	}
+}
+
+func TestRootWakeSuppressedDuringBlockingReceive(t *testing.T) {
+	const threadID = "019a8888-8888-7888-8888-888888888888"
+	root, h := setupRootWake(t, "Codex", threadID)
+
+	root.call("delegate", obj{"agent": "agy", "title": "Fix Bug", "task": "Apply fix"})
+	root.tick()
+
+	recDone := make(chan obj, 1)
+	go func() {
+		recDone <- root.call("receive", obj{"wait_ms": 5000})
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	w := root.worker(h.launches[0])
+	w.call("receive", nil)
+	w.call("complete", obj{"text": "Fix applied"})
+
+	// Tick immediately while root is blocked in receive(wait_ms=5000).
+	root.tick()
+
+	select {
+	case rec := <-recDone:
+		if len(events(rec)) != 1 {
+			t.Fatalf("expected blocking receive to collect 1 event, got %#v", rec)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocking receive")
+	}
+
+	if len(h.wakes()) != 0 {
+		t.Fatalf("expected blocking receive to suppress redundant server push, got %#v", h.wakes())
+	}
+}
+
+func TestRootWakeDebounceCoalescesAndRespectsReceive(t *testing.T) {
+	const threadID = "019a9999-9999-7999-8999-999999999999"
+	root, h := setupRootWake(t, "Codex", threadID)
+	root.b.rootWakeDelay = 80 * time.Millisecond
+
+	root.call("delegate", obj{"agent": "agy", "title": "Debounce Task", "task": "Work"})
+	root.tick()
+	w := root.worker(h.launches[0])
+	w.call("receive", nil)
+	w.call("complete", obj{"text": "Done"})
+
+	// Immediate tick within debounce window must defer wake.
+	root.tick()
+	if len(h.wakes()) != 0 {
+		t.Fatalf("expected wake to be deferred within debounce window, got %#v", h.wakes())
+	}
+
+	// After debounce window elapses, tick wakes root once.
+	time.Sleep(100 * time.Millisecond)
+	root.tick()
+	if len(h.wakes()) != 1 {
+		t.Fatalf("expected 1 wake after debounce window, got %#v", h.wakes())
 	}
 }
 
