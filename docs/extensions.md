@@ -14,36 +14,31 @@ visible during execution.
 | OMP 19.8 | Load the bundled extension with `--trusted-extension` | Submit through the native API when idle and the editor is empty |
 | OpenCode 2 | Load a TUI plugin with inline CLI configuration and run a standalone server | Use `/agenta-inbox` or **Receive next Agenta task** from the command palette in the worker session |
 
-OpenCode runs in standalone mode so it can use the managed worker's HTTP
-credentials. After shell startup, Agenta merges its plugin, MCP endpoint
-and mode permissions into the exported `OPENCODE_CLI_CONFIG_CONTENT` and
-`OPENCODE_CONFIG_CONTENT` settings for that worker.
-The OpenCode adapter waits for an explicit command
-before submitting a follow-up because its TUI plugin interface does not expose
-a supported draft check. The adapter does not edit the native composer.
-[OpenCode CLI plugins](https://opencode.ai/docs/build/plugins/cli/) ·
-[MCP server configuration](https://opencode.ai/docs/mcp-servers/#remote)
+OpenCode workers run in standalone mode. After shell startup, Agenta
+merges its plugin and mode permissions into the exported
+`OPENCODE_CLI_CONFIG_CONTENT` and `OPENCODE_CONFIG_CONTENT` settings for
+that worker. The OpenCode worker waits for an explicit follow-up command
+because its TUI plugin API has no draft check.
+[OpenCode CLI plugins](https://opencode.ai/docs/build/plugins/cli/)
 
 Extension files use owner-only permissions under `extensions/` in the
 [Agenta data directory](usage.md#data-and-configuration), normally
-`~/.local/share/agenta/extensions`. Worker startup leaves the user's config files intact.
-Pi and OMP expose the `agenta` tool through their extension APIs. OpenCode
-connects to the shared MCP URL with a worker bearer token from its
-environment. Managed Pi write sessions exclude the parent Agenta tools.
-OMP expands the worker's `AGENTA_TOKEN` in the HTTP header when present
-and uses its configured desktop token otherwise. Each adapter invokes the bundled
-Agenta executable for lifecycle observations. The worker receives the task
-instructions through Agenta using a short delivery ID.
+`~/.local/share/agenta/extensions`. Worker startup leaves the user's
+config files intact. Each adapter invokes the Agenta executable with the
+worker's local identity. Pi, OMP and restricted OpenCode workers can invoke
+Agenta through a scoped native tool that forwards requests to the same CLI.
+The worker receives a short delivery ID, then retrieves its task and plan
+through Agenta.
+
 The extensions set the native session title when the provider exposes a
 supported title API. This also applies when a reused worker takes a new task.
 
 Agenta requires an [approved plan](plans.md) before dispatching write tasks.
-Pi and OMP accept the same `plan.*` method names as MCP. Workers inherit
-their active plan when delegating and cannot approve revisions. Provider
-permissions still govern the tools a worker may use. Read mode limits Pi and OMP
-tools and adds deny rules for editing, shell commands, subagents, and Code
-Mode in OpenCode. These are application-level controls. Extensions, provider
-rules, and subprocesses run with the user's local privileges.
+Workers inherit their active plan when delegating and cannot approve
+revisions. Provider permissions govern the tools a worker may use. Read mode
+limits Pi and OMP tools and adds deny rules for editing, shell commands,
+subagents and Code Mode in OpenCode. These are application-level controls.
+Extensions, provider rules and subprocesses run with the user's local privileges.
 
 Pi reports completion after its native settled event. OMP uses its terminal
 agent-end event. OpenCode watches native inbox and execution events for the
@@ -62,6 +57,5 @@ Exercise the adapters with `go test ./internal/adapter/extensions` and
 `node --test internal/adapter/extensions/lifecycle_test.mjs`. The
 `native_smoke_test.mjs` suite can also run against the installed Pi and OMP
 CLIs with `AGENTA_TEST_NATIVE=1`. Its temporary config and RPC discovery do
-not make a model request. The same setting lets the Go suite check that
-OpenCode recognizes the inline MCP declaration. OpenCode's full native TUI
-and MCP round trip still need an end-to-end check.
+not make a model request. Use the [plugin guide](plugins.md) to install the
+main-session extension and skill.

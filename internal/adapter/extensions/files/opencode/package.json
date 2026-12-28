@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "exports": {
-    "./tui": "./index.mjs"
+    ".": "./index.js",
+    "./tui": "./tui.js"
   }
 }

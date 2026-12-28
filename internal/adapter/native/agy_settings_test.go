@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func TestWorkerSettingsAddsAgentaDenyRuleAndTrustedWorkspace(t *testing.T) {
+func TestWorkerSettingsPreservesPermissionsAndTrustsWorkspace(t *testing.T) {
 	workspace := filepath.Join(t.TempDir(), "worktree")
 	if err := os.MkdirAll(workspace, 0700); err != nil {
 		t.Fatal(err)
@@ -36,17 +36,17 @@ func TestWorkerSettingsAddsAgentaDenyRuleAndTrustedWorkspace(t *testing.T) {
 	for _, tc := range []struct {
 		name, existing, want string
 	}{
-		{"absent", "", `{"permissions":{"deny":["mcp(agenta/*)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`},
-		{"no permissions", `{"agentMode":"plan"}`, `{"permissions":{"deny":["mcp(agenta/*)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`},
+		{"absent", "", `{"permissions":{},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`},
+		{"no permissions", `{"agentMode":"plan"}`, `{"permissions":{},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`},
 		{
 			"preserve existing permissions and trusted workspaces",
-			`{"agentMode":"plan","permissions":{"allow":["command(git)"],"deny":["command(rm)"],"ask":["mcp(*)"],"other":{"value":true}},"trustedWorkspaces":["/existing/repo"]}`,
-			`{"permissions":{"allow":["command(git)"],"deny":["command(rm)","mcp(agenta/*)"],"ask":["mcp(*)"],"other":{"value":true}},"trustedWorkspaces":` + trustedJSON(append([]string{"/existing/repo"}, wantTrusted...)...) + `}`,
+			`{"agentMode":"plan","permissions":{"allow":["command(git)"],"deny":["command(rm)"],"ask":["command(ls)"],"other":{"value":true}},"trustedWorkspaces":["/existing/repo"]}`,
+			`{"permissions":{"allow":["command(git)"],"deny":["command(rm)"],"ask":["command(ls)"],"other":{"value":true}},"trustedWorkspaces":` + trustedJSON(append([]string{"/existing/repo"}, wantTrusted...)...) + `}`,
 		},
 		{
 			"existing deny rule and trusted workspace",
-			`{"permissions":{"deny":["command(rm)","mcp(agenta/*)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`,
-			`{"permissions":{"deny":["command(rm)","mcp(agenta/*)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`,
+			`{"permissions":{"deny":["command(rm)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`,
+			`{"permissions":{"deny":["command(rm)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -135,7 +135,7 @@ func TestInstalledAgyAcceptsWorkerSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agyTestSettings(t, `{"permissions":{"deny":["command(rm)"],"ask":["mcp(*)"]},"trustedWorkspaces":["/existing/repo"]}`)
+	agyTestSettings(t, `{"permissions":{"deny":["command(rm)"],"ask":["command(ls)"]},"trustedWorkspaces":["/existing/repo"]}`)
 	dataDir := t.TempDir()
 	settings, err := WorkerSettings(dataDir, dataDir)
 	if err != nil {

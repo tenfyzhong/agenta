@@ -10,7 +10,7 @@ import (
 )
 
 func TestNativeDashboardIdentityNeverChangesTeamRouting(t *testing.T) {
-	for _, route := range []string{"http:transport-only", "session:named-setup", "rex:block-1"} {
+	for _, route := range []string{"workspace", "session:named-setup", "rex:block-1"} {
 		t.Run(route, func(t *testing.T) { checkNativeDashboardIdentity(t, route) })
 	}
 }
@@ -39,7 +39,8 @@ func checkNativeDashboardIdentity(t *testing.T, route string) {
 	for _, entry := range []obj{
 		{"type": "session", "id": "native-parent", "cwd": root.r.Directory},
 		{"type": "session_info", "name": "Planning"},
-		{"type": "message", "message": obj{"role": "toolResult", "toolName": "mcp__agenta__agenta", "details": reply, "content": []obj{{"type": "text", "text": string(data)}}}},
+		{"type": "message", "message": obj{"role": "assistant", "content": []obj{{"id": "call-agenta", "type": "toolCall", "name": "bash", "arguments": obj{"command": "agenta call delegate"}}}}},
+		{"type": "message", "message": obj{"role": "toolResult", "toolName": "bash", "toolCallId": "call-agenta", "content": []obj{{"type": "text", "text": string(data)}}}},
 	} {
 		if err := enc.Encode(entry); err != nil {
 			t.Fatal(err)
@@ -70,6 +71,6 @@ func checkNativeDashboardIdentity(t *testing.T, route string) {
 	}
 	root.call("delegate", obj{"agent": "codex", "title": "Next step", "task": "Another task"})
 	if got := dashboardSnapshot(t, root.b, id).Team.Total; got != 2 {
-		t.Fatalf("existing MCP connection lost its team: %d", got)
+		t.Fatalf("existing CLI session lost its team: %d", got)
 	}
 }

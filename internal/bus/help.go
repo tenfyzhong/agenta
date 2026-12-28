@@ -13,13 +13,14 @@ type helpTopic struct {
 	fields   map[string]string
 	example  json.RawMessage
 	guidance []string
+	guide    bool
 }
 
 var helpTopics = map[string]helpTopic{
 	"help": {
-		summary: "Discover a method or look up one field.",
+		summary: "Discover a guide, a callable method, or one field.",
 		fields: map[string]string{
-			"topic": "Method name. Omit to list topics.",
+			"topic": "Guide or method name. Omit to list topics.",
 			"field": "Field name within the topic. Use dotted names for nested fields.",
 		},
 	},
@@ -32,14 +33,14 @@ var helpTopics = map[string]helpTopic{
 		fields:  map[string]string{"after": "Optional cursor from the previous workers.list page."},
 	},
 	"delegate": {
-		summary: "Choose role, worker or agent, or reuse a queue. Supply task_key with plan_ref, a short task, or tasks. Collect by the returned batch. Write tasks need an approved plan and rebase automatically onto the root working branch. See help with topic plan.",
+		summary: "Choose role, worker or agent, or reuse a queue. Supply task_key with plan_ref, a short task, or tasks. Collect by the returned batch. Write tasks need an approved plan and rebase automatically onto the root working branch. See agenta help plan.",
 		fields: map[string]string{
 			"agent":            "Worker backend. One of codex, claude, agy, omp, pi, or opencode.",
 			"task":             "Short instruction up to 4096 bytes. For longer work use task_key.",
-			"title":            "Short public English summary of the implementation, required over MCP and for managed workers. Use 1 to 72 ASCII characters starting with a letter or digit. Shown in Rex and used for the worker worktree.",
+			"title":            "Short public English summary of the implementation, required for managed workers. Use 1 to 72 ASCII characters starting with a letter or digit. Shown in Rex and used for the worker worktree.",
 			"team_title":       "On first delegation the root should summarize the team's goal for the dashboard and new Rex session label in one public line of up to 120 characters. The first supplied title is kept.",
 			"session_title":    "Original conversation title, in its original language. Optional root-only fallback when the host does not expose it.",
-			"tasks.title":      "Public English summary for this entry. Same rules as title. Required for each task over MCP and for managed workers.",
+			"tasks.title":      "Public English summary for this entry. Same rules as title. Required for each task delegated by a managed worker.",
 			"tasks":            "An array of 1 to 128 tasks with distinct keys.",
 			"tasks.key":        "An identifier unique within this submitted task list.",
 			"tasks.task":       "Short instructions. Omit to load tasks/<key>.md from plan_ref.",
@@ -59,6 +60,7 @@ var helpTopics = map[string]helpTopic{
 		example: json.RawMessage(`{"agent":"codex","team_title":"CLI usability","title":"Review CLI Output","task":"Review the CLI output"}`),
 	},
 	"plan": {
+		guide:   true,
 		summary: "Use plan.prepare, write the Markdown files, then submit draft_id to plan.create. Show that revision to the user, then record their explicit approval with plan.approve. Reuse the approved plan_ref in each write batch. Use plan.revise to propose an update, plan.apply to move unfinished tasks to the approved revision, plan.list to find plans, or plan.history to see revisions.",
 		guidance: []string{
 			"Write shared instructions to plan.md. Give each tasks/<key>.md YAML front matter with key, title and optional requires (section keys), followed by steps, boundaries and verification. Put shared detail in sections/<key>.md.",
@@ -70,7 +72,25 @@ var helpTopics = map[string]helpTopic{
 			"Describe responsibilities and dependencies in the Task Breakdown.",
 			"Specify expected behavior and verification in Acceptance Criteria.",
 		},
-		example: json.RawMessage(`{"method":"plan.create","params":` + examplePlanParams + `}`),
+		example: json.RawMessage(`{"method":"plan.prepare","params":{"title":"Implement CLI help"}}`),
+	},
+	"team": {
+		guide:   true,
+		summary: "Send related tasks together with agenta call delegate. Use count to choose parallel workers. A task with depends_on waits for its prerequisites.",
+		guidance: []string{
+			"Give each task a key and scope. For write tasks use agenta help plan. Supply plan_ref and omit tasks[].task when using tasks/<key>.md.",
+			"Save the returned batch and follow next. On wake run agenta call receive, then see agenta help collect.",
+		},
+		example: json.RawMessage(`{"method":"delegate","params":{"agent":"agy","count":2,"team_title":"Review CLI rollout","tasks":[{"key":"help","title":"Inspect Help","task":"Check CLI help"},{"key":"docs","title":"Verify Docs","task":"Compare the docs against the help findings","depends_on":["help"]}]}}`),
+	},
+	"worker": {
+		guide:   true,
+		summary: "Run agenta call receive in the managed worker. Use the agenta tool as the CLI bridge in clients with restricted shell access.",
+		guidance: []string{
+			"Follow task.assign and role_instructions within the assigned mode. Follow each cursor for mandatory files under required. Alternatively read each local file in full and submit its ref and digest with plan.confirm.",
+			"Verify the work. For substantial reports reserve a file with result.prepare and pass its result_ref to complete. Report blockers with block or fail.",
+		},
+		example: json.RawMessage(`{"method":"receive","params":{}}`),
 	},
 	"plan.create": {
 		summary: "Save a draft Markdown plan and return its plan_id and immutable plan_ref. Only the team root can create a plan. Review it with the user before delegating write tasks.",
@@ -160,6 +180,7 @@ var helpTopics = map[string]helpTopic{
 		},
 	},
 	"integrate": {
+		example: json.RawMessage(`{"task":"t..."}`),
 		summary: "On task.rebase_conflict, reconcile both changes in conflict.dir, verify and stage only conflict.files. Call integrate once per batch. Agenta continues the rebase. For other blocks, fix the reported problem first.",
 		fields: map[string]string{
 			"task":   "Use a root agent’s integration_blocked task ID to continue the batch without rerunning workers.",
@@ -170,7 +191,7 @@ var helpTopics = map[string]helpTopic{
 	"plan.confirm":   {summary: "Attest to a local full read of an assigned file. Broker-paged reads are tracked independently.", fields: map[string]string{"ref": "Required document reference.", "digest": "Exact digest from required."}},
 	"result.prepare": {summary: "Reserve a private result.md for the active execution. Write the report to path before complete."},
 	"complete":       {summary: "Report after reading all required files, verifying work and resolving child writes. For long reports use result.prepare first.", fields: map[string]string{"summary": "Required short conclusion up to 2048 bytes.", "result_ref": "Optional result.prepare reference.", "verification": "Checks performed and outcomes, up to 1024 bytes."}},
-	"collect":        {summary: "Read a repeatable batch snapshot. Only the delegating parent may collect. Use ack after processing each result.", fields: map[string]string{"batch": "From delegate or receive.", "view": "summary (default), changes since a revision, or full for a result ref.", "after": "Previous revision for changes or cursor for full.", "offset": "Next offset for list pages.", "ref": "Current result reference for full."}},
+	"collect":        {example: json.RawMessage(`{"batch":"b..."}`), summary: "Read a repeatable batch snapshot. Only the delegating parent may collect. Use ack after processing each result.", fields: map[string]string{"batch": "From delegate or receive.", "view": "summary (default), changes since a revision, or full for a result ref.", "after": "Previous revision for changes or cursor for full.", "offset": "Next offset for list pages.", "ref": "Current result reference for full."}},
 	"ack":            {summary: "Record processing independently from receive and review.", fields: map[string]string{"batch": "Owned batch.", "ref": "Current result ref."}},
 	"block": {
 		summary: "Report an obstacle to the active task.",
@@ -198,21 +219,35 @@ func workerReportHelp(summary string) helpTopic {
 // PublicMethods lists documented calls without opening a broker.
 func PublicMethods() []string {
 	return slices.DeleteFunc(slices.Sorted(maps.Keys(helpTopics)), func(name string) bool {
-		return name == "plan" // Guide, not a callable method.
+		return helpTopics[name].guide
 	})
 }
 
-func help(raw json.RawMessage) (any, error) {
+// HelpResponse holds only the selected level of command help.
+type HelpResponse struct {
+	Topics      []string        `json:"topics,omitempty"`
+	Usage       string          `json:"usage,omitempty"`
+	Topic       string          `json:"topic,omitempty"`
+	Summary     string          `json:"summary,omitempty"`
+	Fields      []string        `json:"fields,omitempty"`
+	Field       string          `json:"field,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Example     json.RawMessage `json:"example,omitempty"`
+	Guidance    []string        `json:"guidance,omitempty"`
+}
+
+// Help describes the selected guide, public method or field without a broker.
+func Help(raw json.RawMessage) (HelpResponse, error) {
 	var params map[string]*string
 	if len(raw) != 0 {
 		if err := json.Unmarshal(raw, &params); err != nil || params == nil {
-			return nil, errors.New("help params must be an object with string topic and field values")
+			return HelpResponse{}, errors.New("help params must be an object with string topic and field values")
 		}
 	}
 	var topicName, field string
 	for key, value := range params {
 		if value == nil {
-			return nil, fmt.Errorf("help field %q must be a string", key)
+			return HelpResponse{}, fmt.Errorf("help field %q must be a string", key)
 		}
 		switch key {
 		case "topic":
@@ -220,39 +255,36 @@ func help(raw json.RawMessage) (any, error) {
 		case "field":
 			field = *value
 		default:
-			return nil, fmt.Errorf("unknown help parameter %q", key)
+			return HelpResponse{}, fmt.Errorf("unknown help parameter %q", key)
 		}
 	}
+	return LookupHelp(topicName, field)
+}
+
+// LookupHelp describes one named topic or one of its fields.
+func LookupHelp(topicName, field string) (HelpResponse, error) {
 	if topicName == "" {
 		if field != "" {
-			return nil, errors.New("help field requires a topic")
+			return HelpResponse{}, errors.New("help field requires a topic")
 		}
-		return map[string]any{
-			"topics": slices.Sorted(maps.Keys(helpTopics)),
-			"usage":  "Pass topic to list its fields. Add field to read one field.",
+		return HelpResponse{
+			Topics: slices.Sorted(maps.Keys(helpTopics)),
+			Usage:  "Pass topic to list its fields. Add field to read one field.",
 		}, nil
 	}
 	topic, ok := helpTopics[topicName]
 	if !ok {
-		return nil, fmt.Errorf("unknown help topic %q", topicName)
+		return HelpResponse{}, fmt.Errorf("unknown help topic %q", topicName)
 	}
 	if field != "" {
 		description, ok := topic.fields[field]
 		if !ok {
-			return nil, fmt.Errorf("unknown field %q for help topic %q", field, topicName)
+			return HelpResponse{}, fmt.Errorf("unknown field %q for help topic %q", field, topicName)
 		}
-		return map[string]string{"topic": topicName, "field": field, "description": description}, nil
+		return HelpResponse{Topic: topicName, Field: field, Description: description}, nil
 	}
-	fields := slices.Sorted(maps.Keys(topic.fields))
-	if fields == nil {
-		fields = []string{}
-	}
-	reply := map[string]any{"topic": topicName, "summary": topic.summary, "fields": fields}
-	if topic.example != nil {
-		reply["example"] = topic.example
-	}
-	if len(topic.guidance) > 0 {
-		reply["guidance"] = topic.guidance
-	}
-	return reply, nil
+	return HelpResponse{
+		Topic: topicName, Summary: topic.summary, Fields: slices.Sorted(maps.Keys(topic.fields)),
+		Example: topic.example, Guidance: topic.guidance,
+	}, nil
 }

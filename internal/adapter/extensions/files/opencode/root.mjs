@@ -1,4 +1,4 @@
-import { parseDelegateReceipt, watchTeam } from '../process.mjs';
+import { isShellTool, parseDelegateReceipt, visibleText, watchTeam } from '../process.mjs';
 
 export function openCodeRootLifecycle(context, { managed = !!process.env.AGENTA_TOKEN, watch = watchTeam } = {}) {
     if (managed) return async () => {};
@@ -63,8 +63,8 @@ export function openCodeRootLifecycle(context, { managed = !!process.env.AGENTA_
     };
 
     on('session.part.updated', ({ sessionID, part }) => {
-        if (!part || part.type !== 'tool' || part.name !== 'mcp__agenta__agenta' || part.state?.status !== 'completed') return;
-        const receipt = parseDelegateReceipt(part.state.content);
+        if (!part || part.type !== 'tool' || !isShellTool(part.name) || part.state?.status !== 'completed') return;
+        const receipt = parseDelegateReceipt(visibleText(part.state.content));
         if (receipt) startWatch(sessionID, receipt.team, receipt.cursor);
     });
     on('session.execution.succeeded', ({ sessionID }) => { void flush(sessionID); });

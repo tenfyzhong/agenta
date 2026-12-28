@@ -11,29 +11,31 @@ import (
 	"time"
 )
 
+const piShellDelegate = `{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","id":"call-agenta","arguments":{"command":"agenta call delegate"}}]}}`
+
 func TestPiSessionLookup(t *testing.T) {
 	home, workspace := piFamilyLookupEnvironment(t)
 	agentDir := filepath.Join(home, "pi-custom")
 	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
 	root := filepath.Join(agentDir, "sessions", "--project--")
-	result := `{"type":"message","message":{"role":"toolResult","toolName":"mcp__agenta__agenta","content":[{"type":"text","text":"{\"status\":\"queued\",\"task\":\"task-selected\",\"queue\":\"queue-selected\"}"}]}}`
+	result := `{"type":"message","message":{"role":"toolResult","toolName":"bash","toolCallId":"call-agenta","content":[{"type":"text","text":"{\"status\":\"queued\",\"task\":\"task-selected\",\"queue\":\"queue-selected\"}"}]}}`
 	writePiFamilyLog(t, root, "session.jsonl", piFamilyHeader(t, "pi-session", workspace),
-		`{"type":"session_info","name":"Previous title"}`, result, `{"type":"session_info","name":"Saved Pi title"}`)
-	writePiFamilyLog(t, root, "unrelated.jsonl", piFamilyHeader(t, "other-session", workspace),
-		strings.Replace(result, "mcp__agenta__agenta", "mcp__other__agenta", 1),
+		`{"type":"session_info","name":"Previous title"}`, piShellDelegate, result, `{"type":"session_info","name":"Saved Pi title"}`)
+	writePiFamilyLog(t, root, "unrelated.jsonl", piFamilyHeader(t, "other-session", workspace), piShellDelegate,
+		strings.Replace(result, "bash", "read", 1),
 		strings.Replace(result, `"role":"toolResult"`, `"role":"user"`, 1),
 		strings.Replace(result, `"role":"toolResult"`, `"role":"toolResult","isError":true`, 1),
 		strings.Replace(result, "queue-selected", "different-queue", 1))
-	writePiFamilyLog(t, root, "other-workspace.jsonl", piFamilyHeader(t, "other-workspace", t.TempDir()), result)
+	writePiFamilyLog(t, root, "other-workspace.jsonl", piFamilyHeader(t, "other-workspace", t.TempDir()), piShellDelegate, result)
 	fork := strings.TrimSuffix(piFamilyHeader(t, "forked-session", workspace), "}") + `,"timestamp":"2026-01-01T01:00:00Z","parentSession":"session.jsonl"}`
 	priorResult := strings.Replace(result, `"type":"message"`, `"type":"message","timestamp":"2026-01-01T00:00:00Z"`, 1)
-	writePiFamilyLog(t, root, "forked.jsonl", fork, priorResult)
+	writePiFamilyLog(t, root, "forked.jsonl", fork, piShellDelegate, priorResult)
 
 	q := Query{Agent: "Pi", Workspace: workspace, Task: "task-selected", Queue: "queue-selected"}
 	requirePiFamilyMatch(t, lookupPi, q, Identity{Agent: "Pi", Session: "pi-session", Title: "Saved Pi title"})
 
 	q.Since = time.Now().Unix()
-	writePiFamilyLog(t, root, "older.jsonl", piFamilyHeader(t, "older-session", workspace), result)
+	writePiFamilyLog(t, root, "older.jsonl", piFamilyHeader(t, "older-session", workspace), piShellDelegate, result)
 	old := time.Unix(q.Since-60, 0)
 	if err := os.Chtimes(filepath.Join(root, "older.jsonl"), old, old); err != nil {
 		t.Fatal(err)
@@ -49,17 +51,14 @@ func TestOMPSessionLookup(t *testing.T) {
 	base := filepath.Join(home, ".omp")
 	root := filepath.Join(base, "profiles", "mine", "agent", "sessions", "--project--")
 	t.Setenv("OMP_PROFILE", "mine")
-	result := `{"type":"message","message":{"role":"toolResult","toolName":"bash","isError":true,"details":{"toolCommands":[{"tool":"mcp__agenta_agenta","mode":"execute","exitCode":0,"inner":{"serverName":"agenta","mcpToolName":"agenta","structuredContent":{"status":"queued","task":"task-selected","queue":"queue-selected"}}}]}}}`
+	result := `{"type":"message","message":{"role":"toolResult","toolName":"bash","toolCallId":"call-agenta","content":[{"type":"text","text":"{\"status\":\"queued\",\"task\":\"task-selected\",\"queue\":\"queue-selected\"}"}]}}`
 	writePiFamilyLog(t, root, "selected.jsonl",
 		`{"type":"title","v":1,"title":"Original OMP title","updatedAt":"2026-01-01T00:00:00Z"}`,
-		piFamilyHeader(t, "omp-session", workspace), result,
+		piFamilyHeader(t, "omp-session", workspace), piShellDelegate, result,
 		`{"type":"title_change","title":"Latest OMP title","timestamp":"2026-01-01T01:00:00Z"}`)
 	writePiFamilyLog(t, root, "unrelated.jsonl", piFamilyHeader(t, "wrong-session", workspace),
-		strings.Replace(result, `"exitCode":0`, `"exitCode":1`, 1),
-		strings.Replace(result, `"mode":"execute"`, `"mode":"help"`, 1),
-		strings.Replace(result, `"serverName":"agenta"`, `"serverName":"other"`, 1),
 		`{"type":"message","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"{\"status\":\"queued\",\"task\":\"task-selected\",\"queue\":\"queue-selected\"}"}]}}`)
-	writePiFamilyLog(t, filepath.Join(root, "selected"), "worker.jsonl", piFamilyHeader(t, "worker-session", workspace), result)
+	writePiFamilyLog(t, filepath.Join(root, "selected"), "worker.jsonl", piFamilyHeader(t, "worker-session", workspace), piShellDelegate, result)
 
 	q := Query{Agent: "OMP", Workspace: workspace, Task: "task-selected", Queue: "queue-selected"}
 	requirePiFamilyMatch(t, lookupOMP, q, Identity{Agent: "OMP", Session: "omp-session", Title: "Latest OMP title"})
@@ -67,16 +66,6 @@ func TestOMPSessionLookup(t *testing.T) {
 	requirePiFamilyMatch(t, lookupOMP, q, Identity{Agent: "OMP", Session: "omp-session", Title: "Latest OMP title"})
 	q.Session = "omp-session"
 	requirePiFamilyMatch(t, lookupOMP, q, Identity{Agent: "OMP", Session: "omp-session", Title: "Latest OMP title"})
-}
-
-func TestOMPDirectSessionLookup(t *testing.T) {
-	home, workspace := piFamilyLookupEnvironment(t)
-	t.Setenv("PI_CONFIG_DIR", filepath.Join(home, "omp-custom"))
-	root := filepath.Join(home, "omp-custom", "agent", "sessions")
-	direct := `{"type":"message","message":{"role":"toolResult","toolName":"mcp__agenta_agenta","details":{"serverName":"agenta","mcpToolName":"agenta","rawContent":[{"type":"text","text":"{\"status\":\"queued\",\"task\":\"task-selected\",\"queue\":\"queue-selected\"}"}]}}}`
-	writePiFamilyLog(t, root, "direct.jsonl", piFamilyHeader(t, "omp-direct", workspace), direct)
-	q := Query{Agent: "OMP", Workspace: workspace, Task: "task-selected", Queue: "queue-selected"}
-	requirePiFamilyMatch(t, lookupOMP, q, Identity{Agent: "OMP", Session: "omp-direct"})
 }
 
 func TestOMPLookupPrefersNewerTitleSlot(t *testing.T) {

@@ -20,8 +20,8 @@ func TestRexExecutableConfigPrecedence(t *testing.T) {
 	}{
 		{name: "environment overrides invalid config", useXDG: true, config: "invalid", env: true, want: "env"},
 		{name: "XDG config overrides PATH", useXDG: true, config: "valid", want: "config"},
-		{name: "MCP port and Rex executable share the XDG config", useXDG: true, config: "combined", want: "config"},
-		{name: "MCP port alone falls back to PATH", useXDG: true, config: "mcp", want: "path"},
+		{name: "Dashboard setting and Rex executable share the XDG config", useXDG: true, config: "combined", want: "config"},
+		{name: "Dashboard setting alone falls back to PATH", useXDG: true, config: "dashboard", want: "path"},
 		{name: "home config overrides PATH", config: "valid", want: "config"},
 		{name: "missing config falls back to PATH", useXDG: true, want: "path"},
 		{name: "empty file falls back to PATH", useXDG: true, config: "empty", want: "path"},
@@ -34,13 +34,13 @@ func TestRexExecutableConfigPrecedence(t *testing.T) {
 				t.Setenv("AGENTA_REX_BIN", envBin)
 			}
 			switch tc.config {
-			case "valid", "combined", "mcp":
+			case "valid", "combined", "dashboard":
 				settings := map[string]any{}
-				if tc.config != "mcp" {
+				if tc.config != "dashboard" {
 					settings["rex_bin"] = configBin
 				}
 				if tc.config != "valid" {
-					settings["mcp_port"] = 2201
+					settings["dashboard"] = true
 				}
 				config, err := toml.Marshal(settings)
 				if err != nil {
@@ -82,7 +82,7 @@ func TestRexExecutableRejectsInvalidConfig(t *testing.T) {
 		{name: "empty path", config: "rex_bin = ''", field: "rex_bin"},
 		{name: "relative path", config: "rex_bin = 'bin/rex'", field: "rex_bin"},
 		{name: "invalid UTF-8", config: "rex_bin = '\xff'", field: "UTF-8"},
-		{name: "duplicate port", config: "mcp_port = 2201\nmcp_port = 2202", field: "mcp_port"},
+		{name: "duplicate dashboard setting", config: "dashboard = true\ndashboard = false", field: "dashboard"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, _ := rexExecutableFixture(t, true)

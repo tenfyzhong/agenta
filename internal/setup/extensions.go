@@ -5,96 +5,40 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/tailscale/hujson"
-	"github.com/tenfyzhong/agenta/internal/adapter/extensions"
 )
 
-type extensionPlan struct {
-	dir     string
-	files   map[string]fileEdit
-	cliPath string
-	cliEdit fileEdit
-}
-
-func prepareExtension(name, mcpPath string) (*extensionPlan, error) {
-	assets, err := extensions.RootFiles(name)
+func planOpenCode(files map[string]fileEdit, base, pkg string) error {
+	skillPath := filepath.Join(base, skillFile)
+	before, info, err := readConfig(skillPath)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if len(assets) == 0 {
-		return nil, nil
+	if info != nil && !bytes.Contains(before, []byte("<!-- Managed by agenta setup -->")) {
+		return fmt.Errorf("refusing to replace unmanaged skill at %s", skillPath)
 	}
-	base := filepath.Dir(mcpPath)
-	plan := &extensionPlan{files: make(map[string]fileEdit, len(assets))}
-	switch name {
-	case "pi", "omp":
-		plan.dir = filepath.Join(base, "extensions", "agenta")
-	case "opencode":
-		plan.dir = filepath.Join(base, "plugins", "agenta")
-		plan.cliPath = filepath.Join(base, "cli.json")
-	default:
-		return nil, nil
+	files[skillPath] = fileEdit{before: before, after: append([]byte(""), skill...), info: info}
+	edit := files[skillPath]
+	edit.after = append(edit.after, []byte("\n<!-- Managed by agenta setup -->\n")...)
+	files[skillPath] = edit
+	path := filepath.Join(base, "cli.json")
+	before, info, err = readConfig(path)
+	if err != nil {
+		return err
 	}
-	for _, rel := range slices.Sorted(maps.Keys(assets)) {
-		path := filepath.Join(plan.dir, rel)
-		before, info, err := readConfig(path)
-		if err != nil {
-			return nil, fmt.Errorf("check %s: %w", path, err)
-		}
-		plan.files[path] = fileEdit{before: before, after: assets[rel], info: info}
+	after, err := patchOpenCodeCLI(before, pkg, filepath.Join(base, "plugins", "agenta"))
+	if err != nil {
+		return fmt.Errorf("check %s: %w", path, err)
 	}
-	if plan.cliPath != "" {
-		before, info, err := readConfig(plan.cliPath)
-		if err != nil {
-			return nil, fmt.Errorf("check %s: %w", plan.cliPath, err)
-		}
-		after, err := patchOpenCodeCLI(before, plan.dir)
-		if err != nil {
-			return nil, fmt.Errorf("check %s: %w", plan.cliPath, err)
-		}
-		plan.cliEdit = fileEdit{before: before, after: after, info: info}
-	}
-	return plan, nil
-}
-
-func (p *extensionPlan) changed() bool {
-	if p == nil {
-		return false
-	}
-	for _, edit := range p.files {
-		if edit.changed() {
-			return true
-		}
-	}
-	return p.cliPath != "" && p.cliEdit.changed()
-}
-
-func (p *extensionPlan) save() error {
-	if p == nil {
-		return nil
-	}
-	for _, path := range slices.Sorted(maps.Keys(p.files)) {
-		edit := p.files[path]
-		if edit.changed() {
-			if err := edit.save(path); err != nil {
-				return err
-			}
-		}
-	}
-	if p.cliPath != "" && p.cliEdit.changed() {
-		if err := p.cliEdit.save(p.cliPath); err != nil {
-			return err
-		}
-	}
+	files[path] = fileEdit{before: before, after: after, info: info}
 	return nil
 }
 
-func patchOpenCodeCLI(data []byte, pluginDir string) ([]byte, error) {
+func patchOpenCodeCLI(data []byte, pluginDir, oldDir string) ([]byte, error) {
 	if data == nil {
 		data = []byte("{}")
 	}
@@ -104,30 +48,48 @@ func patchOpenCodeCLI(data []byte, pluginDir string) ([]byte, error) {
 	}
 	standardized := root.Clone()
 	standardized.Standardize()
-	var doc map[string]any
+	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(standardized.Pack(), &doc); err != nil || doc == nil {
 		return nil, errors.New("OpenCode CLI config must contain a JSON object")
 	}
-	var plugins []any
-	if raw, exists := doc["plugins"]; exists && raw != nil {
-		list, ok := raw.([]any)
-		if !ok {
-			return nil, errors.New("plugins must be an array in OpenCode CLI config")
-		}
-		plugins = list
+	var plugins []json.RawMessage
+	if raw := doc["plugins"]; len(raw) > 0 && json.Unmarshal(raw, &plugins) != nil {
+		return nil, errors.New("plugins must be an array in OpenCode CLI config")
 	}
-	for _, entry := range plugins {
-		if obj, ok := entry.(map[string]any); ok {
-			if pkg, _ := obj["package"].(string); pkg == pluginDir {
-				return data, nil
-			}
+	entry := map[string]string{"package": pluginDir}
+	op := map[string]any{"op": "add", "path": "/plugins/-", "value": entry}
+	if plugins == nil {
+		op["path"] = "/plugins"
+		op["value"] = []map[string]string{entry}
+	}
+	found := false
+	var duplicateOps []map[string]any
+	for i, raw := range plugins {
+		var record struct{ Package string }
+		if json.Unmarshal(raw, &record) != nil {
+			continue
+		}
+		path := "/plugins/" + strconv.Itoa(i)
+		switch record.Package {
+		case pluginDir:
+			found = true
+		case oldDir:
+			duplicateOps = append([]map[string]any{{"op": "remove", "path": path}}, duplicateOps...)
 		}
 	}
-	plugins = append(plugins, map[string]any{"package": pluginDir})
-	doc["plugins"] = plugins
-	out, err := json.MarshalIndent(doc, "", "  ")
+	if !found {
+		duplicateOps = append(duplicateOps, op)
+	}
+	if len(duplicateOps) == 0 {
+		return data, nil
+	}
+	body, err := json.Marshal(duplicateOps)
 	if err != nil {
 		return nil, err
 	}
-	return append(out, '\n'), nil
+	if err = root.Patch(body); err != nil {
+		return nil, err
+	}
+	root.Format()
+	return root.Pack(), nil
 }

@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/tenfyzhong/agenta/internal/adapter/extensions"
+	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/config"
 	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/paths"
 	"github.com/tenfyzhong/agenta/internal/transport"
@@ -34,23 +36,20 @@ const usage = `Usage: agenta <command>
   agenta dashboard [--team ID | --all]
                                Watch an active team. Use --all to include team history.
   agenta status [--team ID | --all] [--json]
-                               Print a snapshot or list team summaries.
+                               Show daemon status, a team snapshot or all teams.
   ` + waitUsage + `
                                Wait for queued Agenta events without acknowledging them.
   ` + setupUsage + `
-                               Configure global MCP settings and root wake extensions for detected or selected clients.
-  agenta start                 Start the local service and print its MCP URL.
-  agenta serve                 Run the bus and Streamable HTTP MCP service in the foreground.
+                               Install delegation plugins for detected or selected clients.
   agenta stop                  Stop the local message bus.
   agenta paths                 Show the data, config and plans directories as JSON.
-  agenta worker <ticket>       Launch the worker described by a local ticket.
-  agenta hook <provider>       Forward a worker lifecycle event from stdin.
-  agenta hook agy-origin       Observe an Antigravity MCP call from stdin.
   agenta help                  Show this help.
+  ` + helpUsage + `
+                               Inspect an operation or a single field offline.
   agenta version               Show the installed version.
 
-Run agenta call help for the available bus methods.
-Run agenta call help '{"topic":"plan"}' to prepare an approved plan for write tasks.
+Topics: delegate, plan, team, receive, collect, worker, integrate.
+Run agenta help plan to prepare an approved plan for write tasks.
 `
 
 func main() {
@@ -69,6 +68,9 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 	}
 	switch args[0] {
 	case "help", "-h", "--help":
+		if len(args) > 1 {
+			return runHelp(args[1:], stdout)
+		}
 		_, err := io.WriteString(stdout, usage)
 		return err
 	case "version", "-v", "--version":
@@ -100,50 +102,51 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 		})
 	case "setup":
 		return runSetup(ctx, args[1:], stdout)
-	case "mcp":
-		return errors.New("agenta mcp setup has moved to: " + setupUsage)
-	case "hook":
-		if len(args) == 2 && args[1] == "agy-origin" {
-			if stdin != nil && os.Getenv("AGENTA_TOKEN") == "" {
-				reportAGYOrigin(ctx, stdin)
-			}
-			_, err := io.WriteString(stdout, "{}\n")
-			return err
-		}
-		return runLocal(ctx, args, stdin, stdout)
 	case "dashboard", "status":
 		return runDashboard(ctx, args, stdout)
 	case "wait":
 		return runWait(ctx, args[1:], stdout)
-	case "plan", "serve", "start", "stop", "worker", "call":
+	case "call":
+		return runCall(ctx, args[1:], stdin, stdout)
+	case "plan", "__daemon", "stop", "worker", "hook":
 		return runLocal(ctx, args, stdin, stdout)
 	default:
 		return fmt.Errorf("unknown command %q. Run agenta help for usage", args[0])
 	}
 }
 
-// Only report to an existing service. The hook has no role in deciding
-// whether Antigravity should allow the call.
-func reportAGYOrigin(ctx context.Context, input io.Reader) {
-	receipt, err := origin.ReadReceipt(input)
-	if err != nil || receipt.ID == "" {
-		return
+func runCall(ctx context.Context, args []string, stdin *os.File, out io.Writer) error {
+	if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+		return errors.New("usage: agenta call <method> [JSON]")
+	}
+	method := args[0]
+	if ownerMethod(method) {
+		return fmt.Errorf("%s is reserved for owner control commands", method)
+	}
+	params, err := readCallParams(args[1:], stdin, stdin == nil || terminalFile(stdin))
+	if err != nil {
+		return err
+	}
+	if method == "help" {
+		result, err := bus.Help(params)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(result)
+	}
+	source, err := readOrigin()
+	if err != nil {
+		return err
 	}
 	home, err := paths.DataDir()
 	if err != nil {
-		return
+		return err
 	}
-	local, err := resolveLocalPathsWith(home, checkPrivateDirectory)
+	local, err := resolveLocalPaths(home)
 	if err != nil {
-		return
+		return err
 	}
-	params, err := json.Marshal(receipt)
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	_, _ = transport.Call(ctx, local.socket, transport.Request{Method: originMethod, Params: params})
+	return local.callAndPrint(ctx, source.request(os.Getenv("AGENTA_REQUEST_ID"), method, params), out)
 }
 
 func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) error {
@@ -156,9 +159,9 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		return err
 	}
 	switch args[0] {
-	case "serve":
+	case "__daemon":
 		if len(args) != 1 {
-			return errors.New("usage: agenta serve")
+			return errors.New("unexpected daemon arguments")
 		}
 		return serve(ctx, local.home, local.socket)
 	case "stop":
@@ -166,11 +169,6 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 			return errors.New("usage: agenta stop")
 		}
 		return local.stop(ctx, stdout)
-	case "start":
-		if len(args) != 1 {
-			return errors.New("usage: agenta start")
-		}
-		return local.callAndPrint(ctx, transport.Request{Method: endpointMethod}, stdout)
 	case "worker":
 		if len(args) == 3 && args[1] == "--opencode-config" {
 			cli, server, err := extensions.OpenCodeConfig(args[2])
@@ -193,26 +191,10 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 			return err
 		}
 		return hook(args[1], stdin, stdout, func(method string, params json.RawMessage) (json.RawMessage, error) {
-			return local.call(ctx, origin.request("", "", method, params))
+			return local.call(ctx, origin.request("", method, params))
 		})
 	case "plan":
 		return local.plan(ctx, args[1:], stdout)
-	case "call":
-		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
-			return errors.New("usage: agenta call <method> [JSON]")
-		}
-		if ownerMethod(args[1]) {
-			return fmt.Errorf("%s is reserved for owner control commands", args[1])
-		}
-		params, err := readCallParams(args[2:], stdin, terminalFile(stdin))
-		if err != nil {
-			return err
-		}
-		origin, err := readOrigin()
-		if err != nil {
-			return err
-		}
-		return local.callAndPrint(ctx, origin.request("", os.Getenv("AGENTA_REQUEST_ID"), args[1], params), stdout)
 	default:
 		return fmt.Errorf("unknown local command %q", args[0])
 	}
@@ -288,22 +270,56 @@ func readOrigin() (requestOrigin, error) {
 			o.fallback = "rex:" + anchor
 		}
 	}
-	switch os.Getenv("AGENTA_MAIN_AGENT") {
-	case "pi":
-		o.mainAgent = "Pi"
-	case "omp":
-		o.mainAgent = "OMP"
-	}
+	o.mainAgent, o.mainSession = hostSession()
 	if o.mainAgent != "" {
-		// Native extensions pass display metadata only to their child command.
-		o.mainSession = os.Getenv("AGENTA_MAIN_SESSION")
-		o.sessionTitle = os.Getenv("AGENTA_SESSION_TITLE")
-	} else if thread := os.Getenv("CODEX_THREAD_ID"); origin.IsNativeID(thread) {
-		o.mainAgent, o.mainSession = "Codex", thread
+		o.sessionTitle = origin.DisplayText(os.Getenv("AGENTA_SESSION_TITLE"))
+		if fallback == "" && o.mainSession != "" {
+			o.fallback = "thread:" + o.mainSession
+		}
 	} else {
 		o.mainSession = strings.TrimPrefix(fallback, "session:")
 	}
 	return o, nil
+}
+
+// Prefer explicit host integration metadata to variables inherited from a
+// parent terminal. Only native conversation IDs can be used for push.
+func hostSession() (string, string) {
+	session := origin.DisplayText(os.Getenv("AGENTA_MAIN_SESSION"))
+	switch strings.ToLower(os.Getenv("AGENTA_MAIN_AGENT")) {
+	case "pi":
+		return "Pi", session
+	case "omp":
+		return "OMP", session
+	case "claude", "claude code":
+		return "Claude Code", session
+	case "agy", "antigravity":
+		return "Antigravity", session
+	case "opencode":
+		if origin.ValidOpenCodeID(session) {
+			return "OpenCode", session
+		}
+	case "codex":
+		if origin.IsNativeID(session) {
+			return "Codex", session
+		}
+	}
+	if id := os.Getenv("OPENCODE_SESSION_ID"); origin.ValidOpenCodeID(id) {
+		return "OpenCode", id
+	}
+	if id := origin.DisplayText(os.Getenv("PI_SESSION_ID")); id != "" {
+		if strings.Contains(os.Getenv("PI_SESSION_FILE"), "/.omp/") || os.Getenv("OMP_PROFILE") != "" || os.Getenv("PI_TOOL_CALL_ID") != "" {
+			return "OMP", id
+		}
+		return "Pi", id
+	}
+	if id := os.Getenv("CLAUDE_CODE_SESSION_ID"); origin.IsNativeID(id) {
+		return "Claude Code", id
+	}
+	if id := os.Getenv("CODEX_THREAD_ID"); origin.IsNativeID(id) {
+		return "Codex", id
+	}
+	return "", ""
 }
 
 func canonicalWorkspace(directory string) (string, error) {
@@ -321,16 +337,12 @@ func canonicalWorkspace(directory string) (string, error) {
 	return directory, nil
 }
 
-func (o requestOrigin) request(thread, requestID, method string, params json.RawMessage) transport.Request {
+func (o requestOrigin) request(requestID, method string, params json.RawMessage) transport.Request {
 	if requestID == "" {
 		requestID = rand.Text()
 	}
-	root := o.fallback
-	if o.token == "" && thread != "" {
-		root = "thread:" + thread
-	}
 	return transport.Request{
-		Token: o.token, Root: root, Directory: o.directory, Anchor: o.anchor,
+		Token: o.token, Root: o.fallback, Directory: o.directory, Anchor: o.anchor,
 		MainAgent: o.mainAgent, MainSession: o.mainSession, SessionTitle: o.sessionTitle,
 		Method: method, RequestID: requestID, Params: params,
 	}
@@ -438,6 +450,9 @@ func callWithAutostart(ctx context.Context, socket string, request transport.Req
 }
 
 func (p localPaths) start() error {
+	if _, err := config.Load(); err != nil {
+		return err
+	}
 	binary, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate Agenta executable: %w", err)
@@ -454,7 +469,7 @@ func (p localPaths) start() error {
 	if !info.Mode().IsRegular() || !privateOwner(info) {
 		return errors.New("the Agenta daemon log must be a private regular file owned by the current user")
 	}
-	command := exec.Command(binary, "serve")
+	command := exec.Command(binary, "__daemon")
 	command.Dir = p.home
 	command.Env = daemonEnvironment(command.Environ(), p.home)
 	command.Stdout = log
@@ -472,7 +487,7 @@ func daemonEnvironment(env []string, home string) []string {
 	for _, variable := range env {
 		key, _, _ := strings.Cut(variable, "=")
 		switch key {
-		case "AGENTA_HOME", "AGENTA_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE", "AGENTA_MCP_URL", "AGENTA_MCP_TOKEN",
+		case "AGENTA_HOME", "AGENTA_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE", "CODEX_THREAD_ID", "PI_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_CALL_ID", "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
 			"AGENTA_MAIN_AGENT", "AGENTA_MAIN_SESSION", "AGENTA_SESSION_TITLE",
 			"REX_BLOCK", "REX_CLIENT", "REX_SERVER":
 		default:

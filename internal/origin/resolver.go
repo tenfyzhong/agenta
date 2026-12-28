@@ -21,7 +21,7 @@ type Query struct {
 }
 
 // Identity is display metadata. It must never authorize a request or change
-// the root the MCP client uses to address an existing team.
+// the root identity used to address an existing team.
 type Identity struct{ Agent, Session, Title string }
 
 type cachedIdentity struct {

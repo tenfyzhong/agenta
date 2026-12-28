@@ -90,9 +90,11 @@ func (tx *transaction) prepareDraft(result bool, raw json.RawMessage) (object, e
 	tx.dirty = true
 	path := filepath.Join(tx.home, dir, name)
 	if result {
-		return object{"result_ref": ref, "path": path}, nil
+		return object{"result_ref": ref, "path": path,
+			"next": "Write the report at path. Run agenta call complete with summary, verification and result_ref."}, nil
 	}
-	return object{"draft_id": ref, "directory": filepath.Dir(path), "plan_file": path}, nil
+	return object{"draft_id": ref, "directory": filepath.Dir(path), "plan_file": path,
+		"next": "Write plan_file and any task or section files. See agenta help plan. Run agenta call plan.create with draft_id, or plan.revise with draft_id and plan_ref."}, nil
 }
 
 func parseAssignment(d *document, body string) error {

@@ -26,8 +26,11 @@ func TestDashboardNoServiceDoesNotCreateState(t *testing.T) {
 		if err := run(t.Context(), []string{command, "--help"}, nil, &bytes.Buffer{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := run(t.Context(), []string{command}, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "service unavailable") {
-			t.Errorf("unexpected error for %s: %v", command, err)
+		if command == "status" {
+			var out bytes.Buffer
+			if err := run(t.Context(), []string{command}, nil, &out); err != nil || !strings.Contains(out.String(), "not running") {
+				t.Fatal(out.String(), err)
+			}
 		}
 	}
 	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
@@ -38,7 +41,7 @@ func TestDashboardNoServiceDoesNotCreateState(t *testing.T) {
 func TestDashboardOwnerOnly(t *testing.T) {
 	for _, method := range []string{"dashboard.list", "dashboard.watch_list", "dashboard.snapshot", "dashboard.watch"} {
 		if !ownerMethod(method) {
-			t.Errorf("%s exposed to MCP", method)
+			t.Errorf("%s exposed to generic calls", method)
 		}
 		if _, err := dashboardRequest(t.Context(), nil, transport.Request{Method: method, Token: "worker"}); err == nil || !strings.Contains(err.Error(), "worker") {
 			t.Fatalf("%s: %v", method, err)
@@ -54,6 +57,11 @@ func TestDashboardOwnerOnly(t *testing.T) {
 }
 
 func TestDashboardCLI(t *testing.T) {
+	// Keep origin lookup out of the user’s live session logs.
+	t.Setenv("HOME", t.TempDir())
+	for _, k := range []string{"XDG_DATA_HOME", "CODEX_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(k, "")
+	}
 	t.Setenv("AGENTA_TOKEN", "")
 	t.Setenv("REX_BLOCK", "")
 	t.Setenv("AGENTA_WORKSPACE", "")
@@ -117,8 +125,12 @@ func TestDashboardCLI(t *testing.T) {
 	}
 	c := dashboardClient{socket: local.socket}
 	listVersion := checkDashboardListWatch(t, c, add)
+	first, err := c.List(ctx)
+	if err != nil || len(first) != 1 {
+		t.Fatal(first, err)
+	}
 	var snap board.Snapshot
-	if err := json.Unmarshal([]byte(call("status", "--json")), &snap); err != nil || snap.Team.ID == "" || len(snap.Tasks) != 1 || snap.Tasks[0].Title != "Explore status" {
+	if err := json.Unmarshal([]byte(call("status", "--team", first[0].ID, "--json")), &snap); err != nil || snap.Team.ID == "" || len(snap.Tasks) != 1 || snap.Tasks[0].Title != "Explore status" {
 		t.Fatalf("status = %+v %v", snap, err)
 	}
 	if got := call("status", "--team", snap.Team.ID); !strings.Contains(got, "Explore status") || !strings.Contains(got, "waiting") || !strings.Contains(got, "codex") {
@@ -135,7 +147,7 @@ func TestDashboardCLI(t *testing.T) {
 		!strings.Contains(got, "Main session title  one") || !strings.Contains(got, "Main session title  two") {
 		t.Fatal(got)
 	}
-	for _, args := range [][]string{{"status"}, {"status", "--team", "bad"}, {"status", "--team", snap.Team.ID, "--all"}, {"dashboard", "--json"}, {"dashboard", "--team", "bad"}, {"status", "extra"}} {
+	for _, args := range [][]string{{"status", "--team", "bad"}, {"status", "--team", snap.Team.ID, "--all"}, {"dashboard", "--json"}, {"dashboard", "--team", "bad"}, {"status", "extra"}} {
 		if err := run(ctx, args, nil, &bytes.Buffer{}); err == nil {
 			t.Errorf("expected error for %v", args)
 		}

@@ -29,10 +29,9 @@ agenta version
 agenta paths
 ```
 
-If Homebrew already manages the service, run
-`brew services restart tenfyzhong/tap/agenta` after switching builds.
-Run `agenta setup --dry-run` from any directory to inspect the global
-client settings paths before applying changes.
+After switching builds, run `agenta stop` if an older daemon is running.
+The next delegation starts the daemon from the new executable.
+Run `agenta setup --dry-run` to preview plugin installation.
 
 Both `make install` and `make update` default to `VERSION=local`. Homebrew
 installs the built executable into the Cellar and links it under its own
@@ -45,6 +44,7 @@ link, check `type -a agenta` before moving the older executable.
 | `make install VERSION=stable` | Install the latest release from the [tap](https://github.com/tenfyzhong/homebrew-tap) after the first formula update merges. |
 | `make update VERSION=head` | Fetch and build the latest `main` branch. |
 | `make switch VERSION=local` | Link an installed local build. Also accepts `stable` or `head`. |
+| `make plugin` | Install the Agenta plugin from the checkout's current branch. See the [plugin guide](docs/plugins.md). |
 | `make uninstall` | Uninstall through Homebrew. Agenta configuration and data remain in place. |
 
 ## Run the tests
@@ -64,22 +64,22 @@ node --test internal/adapter/extensions/lifecycle_test.mjs
 ```
 
 Pull requests run the same checks on Linux and macOS. The default integration
-test exercises the daemon, authenticated HTTP MCP, native worker launch, shared plan retrieval and
-result delivery with isolated Rex and Codex substitutes. A separate Linux job
+test exercises the local daemon, native worker launch, shared plan retrieval
+and result delivery with isolated Rex and Codex substitutes. A separate Linux job
 loads extensions in pinned Pi, OMP and OpenCode CLIs without model inference.
 
 ### Run the model-free end-to-end tests
 
 Run `make e2e` to reproduce the required `E2E (model-free)` check on pull
 requests. It builds Agenta and runs the tests without cached results. The
-suite uses temporary homes and Git repositories, the real daemon, CLI and
-loopback HTTP MCP. Local executables stand in for Rex and the six provider
-CLIs. No model requests, account credentials or agent installations are
-needed.
+suite uses temporary homes and Git repositories and runs the real CLI and
+daemon over a private Unix socket. Local executables stand in for Rex and
+the six provider CLIs. No model requests, account credentials or agent
+installations are needed.
 
 | Area | Scenarios |
 | --- | --- |
-| Service and MCP | Startup, shutdown, restart, owner permissions, setup preview and repeat setup, workspace and thread isolation, reserved operations |
+| Daemon and plugins | On-demand startup, idle shutdown, restart, status, setup preview and repeat setup, workspace and thread isolation |
 | Delegation | Codex, Claude, Antigravity, Pi, OMP and OpenCode launch, role and worker selection, overrides, nested delegation and permission limits |
 | Messages | Private notes, task discussions, replies, decisions, filtered and paginated delivery, acknowledgement, request replay across restarts |
 | Scheduling | Priorities, dependency cycles, queue reuse, hold and release, pause and resume, cancellation, retry after blocks, failures and worker exit |
@@ -88,7 +88,7 @@ needed.
 | Dashboard | Automatic opening, worker and team state, review progress, cancellation, history and access restrictions |
 
 A full `TestCollaborationEndToEnd` run compares successful calls with the
-public methods listed by `agenta call help`. Add a scenario when introducing
+public methods listed by `agenta help`. Add a scenario when introducing
 a method. To reproduce one failure, select the subtest by name.
 
 ```sh
@@ -97,17 +97,6 @@ go test -count=1 -v -run '^TestCollaborationEndToEnd$/^parallelWrites$' ./cmd/ag
 
 Use the installed-tool checks below for a real Rex server and native
 extension loading.
-
-### Benchmark MCP
-
-To measure local MCP overhead, run the following benchmark. It uses an
-isolated service on a temporary port and excludes setup time. The first case
-opens a session, calls `help` and closes the session. The second measures
-`help` on an established session.
-
-```sh
-go test ./cmd/agenta -run '^$' -bench '^BenchmarkMCP$' -count=3
-```
 
 ### Test against installed tools
 

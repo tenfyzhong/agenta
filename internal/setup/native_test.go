@@ -1,129 +1,127 @@
 package setup
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
-	"net/http/httptest"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/tenfyzhong/agenta/internal/mcp"
 )
 
-const (
-	setupParentToken = "client_native_fixture"
-	setupWorkerToken = "credential_native_fixture"
-)
-
-func TestInstalledPiLoadsOneClickMCP(t *testing.T) {
-	out := runNativeMCP(t, "pi", "", "mcp", "list", "--json")
-	var result struct {
-		Servers []struct {
-			Name, State string
-			Tools       []string
-		}
+func TestInstalledHostNativePlugin(t *testing.T) {
+	if os.Getenv("AGENTA_TEST_NATIVE") != "1" {
+		t.Skip("set AGENTA_TEST_NATIVE=1 to use installed host CLIs")
 	}
-	if err := json.Unmarshal(out, &result); err != nil {
-		t.Fatalf("decode Pi MCP discovery: %v", err)
-	}
-	if len(result.Servers) != 1 {
-		t.Fatalf("Pi discovered %d MCP servers, want 1", len(result.Servers))
-	}
-	server := result.Servers[0]
-	if server.Name != "agenta" || server.State != "connected" || !slices.Equal(server.Tools, []string{"agenta"}) {
-		t.Fatal("Pi did not discover the authenticated Agenta tool")
-	}
-}
-
-func TestInstalledOMPLoadsOneClickMCP(t *testing.T) {
-	args := []string{"render-system", "--tool-prompts", "--no-project", "--no-skills", "--no-rules"}
-	for _, scope := range []struct {
-		name  string
-		token string
-	}{
-		{"parent", ""},
-		{"worker", setupWorkerToken},
-	} {
-		t.Run(scope.name, func(t *testing.T) {
-			out := runNativeMCP(t, "omp", scope.token, args...)
-			if !strings.Contains(string(out), "mcp__agenta_agenta") {
-				t.Fatalf("OMP did not discover the Agenta tool using the %s credential", scope.name)
+	for _, host := range Clients() {
+		t.Run(host, func(t *testing.T) {
+			if _, err := exec.LookPath(host); err != nil {
+				t.Skipf("%s unavailable: %v", host, err)
+			}
+			home := t.TempDir()
+			if err := os.Mkdir(filepath.Join(home, ".codex"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", home)
+			t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+			t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+			t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(home, ".pi", "agent"))
+			t.Setenv("PI_CONFIG_DIR", "")
+			t.Setenv("OMP_PROFILE", "")
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+			t.Setenv("XDG_DATA_HOME", filepath.Join(home, "data"))
+			t.Setenv("AGENTA_HOME", filepath.Join(home, "state"))
+			t.Setenv("OPENCODE_CONFIG_DIR", "")
+			t.Setenv("OPENCODE_CONFIG", "")
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			for range 2 {
+				r, err := Configure(ctx, []string{host}, false)
+				if err != nil || len(r) != 1 {
+					t.Fatalf("native install: %v %v", r, err)
+				}
+			}
+			args := []string{"plugin", "list"}
+			switch host {
+			case "agy", "claude", "codex":
+				args = append(args, "--json")
+			case "pi":
+				args = []string{"list"}
+			case "opencode":
+				args = nil
+			}
+			if args != nil {
+				raw, err := runPluginCommand(ctx, home, host, args...)
+				if err != nil || !strings.Contains(string(raw), "agenta") {
+					t.Fatalf("native plugin list: %s %v", raw, err)
+				}
+			}
+			if host == "pi" || host == "omp" {
+				verifyNativeSkill(t, ctx, host, home)
+			}
+			if _, err := os.Stat(filepath.Join(home, "state", "bus.sqlite")); !os.IsNotExist(err) {
+				t.Fatal("setup started daemon")
 			}
 		})
 	}
 }
 
-func runNativeMCP(t *testing.T, name, workerToken string, args ...string) []byte {
+func verifyNativeSkill(t *testing.T, ctx context.Context, host, home string) {
 	t.Helper()
-	if os.Getenv("AGENTA_TEST_NATIVE") != "1" {
-		t.Skip("set AGENTA_TEST_NATIVE=1 to exercise the installed CLI")
-	}
-	bin, err := exec.LookPath(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := os.Getenv("PATH")
-	home := t.TempDir()
-	config := filepath.Join(home, "config")
-	agentDir := filepath.Join(home, "agent")
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", config)
-	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
-	t.Setenv("PI_CONFIG_DIR", "")
-	t.Setenv("OMP_PROFILE", "")
-	t.Setenv("PI_PROFILE", "")
-	var authorized atomic.Bool
-	expected := setupParentToken
-	if workerToken != "" {
-		expected = workerToken
-	}
-	handler := mcp.NewHandler(func(_ context.Context, token string) mcp.Handler {
-		if token != expected {
-			return nil
+	t.Setenv("PI_OFFLINE", "1")
+	if host == "omp" {
+		raw, err := runPluginCommand(ctx, home, host, "render-system", "--no-project", "--no-rules")
+		if err != nil || !strings.Contains(string(raw), "Delegate tasks to agy (Antigravity)") {
+			t.Fatalf("OMP did not discover the installed Skill: %v", err)
 		}
-		authorized.Store(true)
-		return func(context.Context, mcp.Call) (any, error) {
-			return map[string]string{"status": "ok"}, nil
-		}
-	})
-	server := httptest.NewServer(handler)
-	t.Cleanup(handler.Close)
-	t.Cleanup(server.Close)
-	if _, err := Configure([]string{name}, false, func(string) (Credential, error) {
-		return Credential{URL: server.URL + "/mcp", Token: setupParentToken}, nil
-	}); err != nil {
-		t.Fatal(err)
+		return
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, args...)
+	args := []string{"--mode", "rpc", "--offline", "--session-dir", filepath.Join(home, "sessions")}
+	args = append(args, "--no-context-files")
+	cmd := exec.CommandContext(ctx, host, args...)
 	cmd.Dir = home
-	cmd.Env = []string{
-		"HOME=" + home,
-		"PATH=" + path,
-		"XDG_CONFIG_HOME=" + config,
-		"XDG_DATA_HOME=" + filepath.Join(home, "data"),
-		"XDG_CACHE_HOME=" + filepath.Join(home, "cache"),
-		"XDG_STATE_HOME=" + filepath.Join(home, "state"),
-		"PI_CODING_AGENT_DIR=" + agentDir,
-		"PI_OFFLINE=1",
-		"OMP_MCP_STARTUP_TIMEOUT_MS=5000",
-	}
-	if workerToken != "" {
-		cmd.Env = append(cmd.Env, "AGENTA_TOKEN="+workerToken)
-	}
-	out, err := cmd.CombinedOutput()
+	var diagnostic bytes.Buffer
+	cmd.Stderr = &diagnostic
+	in, err := cmd.StdinPipe()
 	if err != nil {
-		t.Fatalf("%s MCP discovery: %v\n%s", name, err, out)
+		t.Fatal(err)
 	}
-	if !authorized.Load() {
-		t.Fatalf("%s did not authenticate with the expected bearer", name)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	if _, err := io.WriteString(in, "{\"id\":\"skills\",\"type\":\"get_commands\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewScanner(out)
+	lines.Buffer(make([]byte, 4096), 2<<20)
+	for lines.Scan() {
+		var frame struct {
+			ID   string
+			Data struct {
+				Commands []struct{ Name, Description string }
+			}
+		}
+		if json.Unmarshal(lines.Bytes(), &frame) != nil || frame.ID != "skills" {
+			continue
+		}
+		for _, c := range frame.Data.Commands {
+			if strings.Contains(c.Name, "agenta") && strings.Contains(c.Description, "Antigravity") {
+				return
+			}
+		}
+		t.Fatalf("native %s did not discover the installed Skill: %s", host, lines.Bytes())
+	}
+	_ = cmd.Wait()
+	t.Fatalf("native %s failed to list loaded commands: %v %s", host, lines.Err(), diagnostic.String())
 }

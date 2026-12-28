@@ -25,12 +25,13 @@ func lookupAntigravity(ctx context.Context, q Query, add func(Identity)) error {
 		db := filepath.Join(base, "conversation_summaries.db")
 		try := func(id string) error {
 			const query = "SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?"
+			title, uris := readTitle(ctx, db, query, id)
+			if !matchesWorkspaceURI(uris, q.Workspace) {
+				return nil
+			}
 			if q.Session != "" {
-				title, uris := readTitle(ctx, db, query, id)
-				if matchesWorkspaceURI(uris, q.Workspace) {
-					add(Identity{Agent: "Antigravity", Session: id, Title: title})
-					return nil
-				}
+				add(Identity{Agent: "Antigravity", Session: id, Title: title})
+				return nil
 			}
 			if q.Task == "" || q.Queue == "" {
 				return nil
@@ -44,9 +45,6 @@ func lookupAntigravity(ctx context.Context, q Query, add func(Identity)) error {
 			if !ok || err != nil {
 				return err
 			}
-			// The delegate request's exact workspace links the receipt to the
-			// team even if the host's summary still lists the original checkout.
-			title, _ := readTitle(ctx, db, query, id)
 			add(Identity{Agent: "Antigravity", Session: id, Title: title})
 			return nil
 		}
@@ -81,7 +79,7 @@ func antigravityReceipt(ctx context.Context, log string, q Query) (bool, error) 
 	err := scanWhile(ctx, log, func(line []byte) bool {
 		if len(pending) == 0 {
 			if !bytes.Contains(line, []byte(`"PLANNER_RESPONSE"`)) ||
-				!bytes.Contains(line, []byte(`"call_mcp_tool"`)) && !bytes.Contains(line, []byte(`"mcp_agenta_agenta"`)) {
+				!bytes.Contains(line, []byte(`"run_command"`)) {
 				return true
 			}
 		}
@@ -104,7 +102,7 @@ func antigravityReceipt(ctx context.Context, log string, q Query) (bool, error) 
 				return true
 			}
 			for i, call := range entry.ToolCalls {
-				if antigravityDelegate(call.Name, call.Args, q.Workspace) {
+				if antigravityDelegate(call.Name, call.Args) {
 					if pending == nil {
 						pending = make([]bool, len(entry.ToolCalls))
 					}
@@ -134,30 +132,16 @@ func antigravityReceipt(ctx context.Context, log string, q Query) (bool, error) 
 	return found, err
 }
 
-func antigravityDelegate(tool string, args json.RawMessage, workspace string) bool {
-	switch tool {
-	case "call_mcp_tool":
-		var wrapper struct {
-			ServerName, ToolName string
-			Arguments            json.RawMessage
-		}
-		if json.Unmarshal(args, &wrapper) != nil || wrapper.ServerName != "agenta" || wrapper.ToolName != "agenta" {
-			return false
-		}
-		args = wrapper.Arguments
-	case "mcp_agenta_agenta":
-	default:
-		return false
-	}
-	var call struct{ Method, Workspace string }
-	return json.Unmarshal(args, &call) == nil && call.Method == "delegate" && matchesPath(call.Workspace, workspace)
+func antigravityDelegate(tool string, args json.RawMessage) bool {
+	var call struct{ CommandLine string }
+	return tool == "run_command" && json.Unmarshal(args, &call) == nil && isDelegateCommand(call.CommandLine)
 }
 
 func isAntigravityQueueResult(content string, q Query) bool {
 	first, rest, ok := strings.Cut(content, "\n")
 	second, output, more := strings.Cut(rest, "\n")
 	if ok && more && strings.HasPrefix(first, "Created At: ") && strings.HasPrefix(second, "Completed At: ") {
-		content = output
+		content, _ = strings.CutPrefix(output, "Command output:\n")
 	}
 	return isReceipt([]byte(content), q)
 }

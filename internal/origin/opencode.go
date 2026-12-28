@@ -165,12 +165,13 @@ func openCodeReceiptPart(data []byte, q Query, storedPart bool) bool {
 		Type, Name string
 		State      struct {
 			Status  string
-			Input   struct{ Method string }
+			Input   struct{ Command, Workdir string }
 			Content json.RawMessage
 		}
 	}
 	return json.Unmarshal(data, &part) == nil &&
 		(part.Type == "tool" || storedPart && part.Type == "") &&
-		part.Name == "mcp__agenta__agenta" && part.State.Status == "completed" &&
-		part.State.Input.Method == "delegate" && isReceipt(part.State.Content, q)
+		(part.Name == "shell" || part.Name == "bash") && part.State.Status == "completed" &&
+		(part.State.Input.Workdir == "" || matchesPath(part.State.Input.Workdir, q.Workspace)) &&
+		isDelegateCommand(part.State.Input.Command) && isReceipt(part.State.Content, q)
 }

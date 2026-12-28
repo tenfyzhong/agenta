@@ -14,8 +14,7 @@ Adjust the CLI choices to match your accounts. No template is enabled
 automatically.
 
 Add tables to `~/.config/agenta/config.toml` or
-`$XDG_CONFIG_HOME/agenta/config.toml`. Keep service settings such as
-`mcp_port` at the top. This example uses the default models in your CLI
+`$XDG_CONFIG_HOME/agenta/config.toml`. Keep top-level settings such as `rex_bin` above the tables. This example uses the default models in your CLI
 accounts. To pin one, uncomment the corresponding `model` line and replace
 the placeholder with a model ID available to that account.
 
@@ -89,26 +88,16 @@ entries in name order. If a response includes a `cursor`, pass it as
 ```sh
 agenta call roles.list
 agenta call workers.list
-agenta call help '{"topic":"delegate","field":"effort"}'
+agenta help delegate --field effort
 agenta call delegate '{"role":"backend","title":"Review API","task":"Trace the authentication checks."}'
 ```
 
 The first worker in the role's list is the default. To use another
-candidate, specify its name. For example, the following [MCP call](mcp.md)
+candidate, specify its name. For example, the following CLI call
 selects `codex-deep` and overrides its effort for this queue.
 
-```json
-{
-  "workspace": "/absolute/path/to/project",
-  "method": "delegate",
-  "params": {
-    "role": "backend",
-    "worker": "codex-deep",
-    "effort": "high",
-    "title": "Review Storage Locks",
-    "task": "Find the lock acquisition order and report potential deadlocks."
-  }
-}
+```sh
+agenta call delegate '{"role":"backend","worker":"codex-deep","effort":"high","title":"Review Storage Locks","task":"Find the lock acquisition order and report potential deadlocks."}'
 ```
 
 - Use `worker` alone for a named CLI configuration without role instructions.
@@ -124,7 +113,7 @@ selects `codex-deep` and overrides its effort for this queue.
   contain the runtime member IDs used for messaging. Inspect a member with
   `read` and its ID. A task's `worker` field is the assigned member ID.
 - Reuse the returned `queue` for related work. This preserves its settings
-  and role instructions across service restarts. A queue with several
+  and role instructions across daemon restarts. A queue with several
   members schedules the next task on an available member. To change the
   model, effort, role or worker, start a new queue. New queues read updated
   templates without a daemon restart.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func lookupCodex(ctx context.Context, q Query, add func(Identity)) error {
@@ -127,10 +128,11 @@ func codexReceipt(ctx context.Context, log, session string, q Query) (bool, erro
 				delete(pending, p.CallID)
 			}
 		case "function_call_output":
-			if _, ok := pending[p.CallID]; ok && isReceipt(p.Output, q) {
+			if _, ok := pending[p.CallID]; ok && codexOutputReceipt(p.Output, q) {
 				found = true
 				return false
 			}
+			delete(pending, p.CallID)
 		}
 		return true
 	})
@@ -138,7 +140,7 @@ func codexReceipt(ctx context.Context, log, session string, q Query) (bool, erro
 }
 
 func isCodexAgentaCall(name, namespace string, raw json.RawMessage, workspace string) bool {
-	if !(name == "mcp__agenta__agenta" && namespace == "" || name == "agenta" && namespace == "mcp__agenta") {
+	if (name != "exec_command" && name != "shell_command") || (namespace != "" && namespace != "functions") {
 		return false
 	}
 	raw = bytes.TrimSpace(raw)
@@ -149,7 +151,28 @@ func isCodexAgentaCall(name, namespace string, raw json.RawMessage, workspace st
 		}
 		raw = []byte(arguments)
 	}
-	var args struct{ Method, Workspace string }
-	return json.Unmarshal(raw, &args) == nil && args.Method == "delegate" &&
-		(args.Workspace == "" || matchesPath(args.Workspace, workspace))
+	var args struct{ Cmd, Command, Workdir string }
+	if json.Unmarshal(raw, &args) != nil || (args.Workdir != "" && !matchesPath(args.Workdir, workspace)) {
+		return false
+	}
+	if args.Cmd != "" {
+		return isDelegateCommand(args.Cmd)
+	}
+	return isDelegateCommand(args.Command)
+}
+
+func codexOutputReceipt(raw json.RawMessage, q Query) bool {
+	if isReceipt(raw, q) {
+		return true
+	}
+	var output string
+	if json.Unmarshal(raw, &output) != nil {
+		return false
+	}
+	header, body, ok := strings.Cut(output, "\nFinal output:\n")
+	if !ok {
+		header, body, ok = strings.Cut(output, "\nOutput:\n")
+	}
+	return ok && strings.HasPrefix(header, "Chunk ID: ") &&
+		strings.Contains(header+"\n", "\nProcess exited with code 0\n") && isReceipt([]byte(body), q)
 }

@@ -14,10 +14,7 @@ import (
 	"unicode/utf8"
 )
 
-const (
-	agyMCPDenyRule = "mcp(agenta/*)"
-	maxAgySettings = 2 << 20
-)
+const maxAgySettings = 2 << 20
 
 func trustedWorkspacePaths(workspace string) ([]string, error) {
 	if !filepath.IsAbs(workspace) || !utf8.ValidString(workspace) || strings.ContainsFunc(workspace, unicode.IsControl) {
@@ -35,9 +32,7 @@ func trustedWorkspacePaths(workspace string) ([]string, error) {
 }
 
 // WorkerSettings creates an Antigravity CLI settings overlay for one launch.
-// It preserves existing permissions and trustedWorkspaces, denies the desktop
-// Agenta MCP tool so the worker uses its own identity, and trusts workspace
-// for this session without mutating the user's settings file.
+// It preserves permissions and adds the worker workspace to trustedWorkspaces.
 // The caller must remove it after the worker exits.
 func WorkerSettings(home, workspace string) (string, error) {
 	trustPaths, err := trustedWorkspacePaths(workspace)
@@ -49,7 +44,6 @@ func WorkerSettings(home, workspace string) (string, error) {
 		return "", err
 	}
 	var deny []*string
-	hasRule := false
 	if raw, exists := permissions["deny"]; exists {
 		invalidDeny := errors.New("permissions.deny must be an array of strings in Antigravity settings")
 		if json.Unmarshal(raw, &deny) != nil || deny == nil {
@@ -59,19 +53,7 @@ func WorkerSettings(home, workspace string) (string, error) {
 			if rule == nil {
 				return "", invalidDeny
 			}
-			if *rule == agyMCPDenyRule {
-				hasRule = true
-			}
 		}
-	}
-	if !hasRule {
-		rule := agyMCPDenyRule
-		deny = append(deny, &rule)
-		b, err := json.Marshal(deny)
-		if err != nil {
-			return "", errors.New("encode Antigravity deny rules")
-		}
-		permissions["deny"] = b
 	}
 	for _, p := range trustPaths {
 		if !slices.Contains(trusted, p) {

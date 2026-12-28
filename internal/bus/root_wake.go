@@ -41,24 +41,20 @@ func (tx *transaction) latestActorSeq(actorID string) int64 {
 }
 
 func rootDelegateNext(mainAgent string, writeMode bool) string {
-	var base string
+	var wait string
 	switch strings.ToLower(strings.TrimSpace(mainAgent)) {
-	case "antigravity":
-		base = "Run watch_command in the background (do not poll in a loop) and end your turn; when it exits, call receive to resume."
 	case "claude code", "claude":
-		base = "Run watch_command with --stream in Monitor (or run watch_command in a background shell) and end your turn; call receive when notified."
-	case "codex", "opencode":
-		base = "Agenta will automatically wake this session when worker events arrive. If automatic wake is unavailable, run watch_command in the background and call receive when it exits."
-	case "pi", "omp":
-		base = "If configured via agenta setup, this session will resume automatically when idle; otherwise run watch_command in the background and call receive."
+		wait = "Run watch_command with --stream in Monitor, or run it in a background shell that notifies this session."
+	case "codex", "opencode", "pi", "omp":
+		wait = "Agenta can automatically wake this session after agenta setup. Use watch_command if wake is unavailable."
 	default:
-		base = "Run watch_command in the background (or call receive) to resume when worker events arrive."
+		wait = "Run watch_command in the background if the shell can notify this session. Otherwise wait in the foreground."
 	}
-	base += " Use collect with the returned batch, read long results by ref and ack each processed result."
+	next := wait + " On wake run agenta call receive. See agenta help collect for the batch."
 	if writeMode {
-		return base + " Use receive until task.result for every task. Resolve task.rebase_conflict in the indicated worktree and call integrate. Review task.review before accept."
+		next += " Review task.review before accepting. For task.rebase_conflict see agenta help integrate."
 	}
-	return base
+	return next
 }
 
 func (tx *transaction) rootPending(after int64) ([]message, error) {
@@ -115,7 +111,7 @@ func rootWakePrompt(t *team, msgs []message) string {
 	}
 	summary := rootWakeSummary(t, msgs)
 	return fmt.Sprintf(
-		"%s: %d new %s ready (%s). Call the agenta tool with workspace %q and method \"receive\" to inspect all queued events and continue. Use collect by batch and ack each processed result ref.",
+		"%s: %d new %s ready (%s). In workspace %q, run agenta call receive in this session. Then use agenta help collect for results.",
 		header, len(msgs), noun, summary, t.Root,
 	)
 }

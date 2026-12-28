@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 )
 
+// PluginPackage is relative to the local marketplace root.
+const PluginPackage = "plugins/agenta"
+
 // ConfigDir returns the user configuration directory on both macOS and Linux.
 func ConfigDir() (string, error) {
 	return xdgDir("XDG_CONFIG_HOME", ".config")

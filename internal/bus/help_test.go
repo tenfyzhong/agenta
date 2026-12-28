@@ -9,7 +9,7 @@ import (
 
 func decodeHelp(t *testing.T, params string, dst any) []byte {
 	t.Helper()
-	reply, err := help(json.RawMessage(params))
+	reply, err := Help(json.RawMessage(params))
 	if err != nil {
 		t.Fatalf("help %s: %v", params, err)
 	}
@@ -32,7 +32,7 @@ func TestHelpIndexIsCompactAndOmitsInternalMethods(t *testing.T) {
 	if len(raw) > 512 || reply.Usage == "" {
 		t.Fatalf("unexpected help index: %s", raw)
 	}
-	for _, name := range []string{"help", "delegate", "roles.list", "workers.list", "send", "receive", "read", "complete", "integrate", "release", "plan", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply"} {
+	for _, name := range []string{"help", "delegate", "roles.list", "workers.list", "send", "receive", "read", "complete", "integrate", "release", "team", "worker", "plan", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply"} {
 		if !slices.Contains(reply.Topics, name) {
 			t.Errorf("help index is missing %q", name)
 		}
@@ -143,7 +143,7 @@ func TestPlanHelpDescribesLifecycleAndMarkdown(t *testing.T) {
 			t.Errorf("plan summary is missing %q: %s", part, raw)
 		}
 	}
-	if !strings.Contains(string(reply.Example), "plan.create") {
+	if !strings.Contains(string(reply.Example), "plan.prepare") {
 		t.Errorf("plan help is missing a creation example: %s", raw)
 	}
 	guidance := strings.Join(reply.Guidance, "\n")
@@ -159,8 +159,20 @@ func TestHelpRejectsNonObjectAndUnknownInputs(t *testing.T) {
 		`null`, `[]`, `"delegate"`, `{} {}`, `{"topic":null}`, `{"unexpected":"delegate"}`,
 		`{"topic":"missing"}`, `{"topic":"delegate","field":"missing"}`, `{"field":"topic"}`,
 	} {
-		if _, err := help(json.RawMessage(raw)); err == nil {
+		if _, err := Help(json.RawMessage(raw)); err == nil {
 			t.Errorf("help %s should fail", raw)
 		}
+	}
+}
+
+func TestPublicMethodsExcludeGuides(t *testing.T) {
+	methods := PublicMethods()
+	for _, name := range []string{"team", "plan", "worker"} {
+		if slices.Contains(methods, name) {
+			t.Errorf("guide %q appeared in callable methods", name)
+		}
+	}
+	if !slices.Contains(methods, "plan.prepare") || !slices.Contains(methods, "delegate") {
+		t.Fatal("callable methods are missing")
 	}
 }

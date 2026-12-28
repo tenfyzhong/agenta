@@ -70,6 +70,12 @@ type response struct {
 // Serve handles requests until ctx is canceled. The socket must be an absolute
 // path inside an existing directory owned exclusively by the current user.
 func Serve(ctx context.Context, socket string, handle Handler) error {
+	return ServeUntilIdle(ctx, socket, handle, nil)
+}
+
+// ServeUntilIdle consults nextCheck on startup and after each accept timeout.
+// A zero delay ends the accept loop only when no connections are in flight.
+func ServeUntilIdle(ctx context.Context, socket string, handle Handler, nextCheck func() time.Duration) error {
 	if handle == nil {
 		return errors.New("transport handler is required")
 	}
@@ -104,10 +110,10 @@ func Serve(ctx context.Context, socket string, handle Handler) error {
 
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	return acceptRequests(ctx, listener, handle)
+	return acceptRequests(ctx, listener, handle, nextCheck)
 }
 
-func acceptRequests(ctx context.Context, listener *net.UnixListener, handle Handler) error {
+func acceptRequests(ctx context.Context, listener *net.UnixListener, handle Handler, nextCheck func() time.Duration) error {
 	// Check the same context that closes the listener. Its callback can run
 	// before cancellation has reached the workers' child context.
 	workerCtx, cancel := context.WithCancel(ctx)
@@ -117,7 +123,21 @@ func acceptRequests(ctx context.Context, listener *net.UnixListener, handle Hand
 		cancel()
 		workers.Wait()
 	}()
+	var deadline time.Time
 	for {
+		if nextCheck != nil && (deadline.IsZero() || !time.Now().Before(deadline)) {
+			delay := 100 * time.Millisecond
+			if len(slots) == 0 {
+				delay = nextCheck()
+				if delay <= 0 {
+					return nil
+				}
+			}
+			deadline = time.Now().Add(delay)
+			if err := listener.SetDeadline(deadline); err != nil && ctx.Err() == nil {
+				return err
+			}
+		}
 		select {
 		case slots <- struct{}{}:
 		case <-ctx.Done():
@@ -127,6 +147,10 @@ func acceptRequests(ctx context.Context, listener *net.UnixListener, handle Hand
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
+			}
+			if nextCheck != nil && errors.Is(err, os.ErrDeadlineExceeded) {
+				<-slots
+				continue
 			}
 			return fmt.Errorf("accept transport request: %w", err)
 		}
@@ -232,12 +256,25 @@ func call(ctx context.Context, socket string, req Request, responseLimit int) (j
 	if err := checkSocketDirectory(socket); err != nil {
 		return nil, connectError(err)
 	}
-	info, err := socketInfo(socket)
-	if err != nil {
-		return nil, connectError(err)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("transport socket permissions must be private")
+	// ListenUnix publishes the socket just before chmod. Wait briefly for
+	// startup to finish, without dialing a non-private socket or replaying
+	// any request that may already have reached a handler.
+	for attempt := 0; ; attempt++ {
+		info, err := socketInfo(socket)
+		if err != nil {
+			return nil, connectError(err)
+		}
+		if info.Mode().Perm()&0077 == 0 {
+			break
+		}
+		if attempt >= 5 {
+			return nil, errors.New("transport socket permissions must be private")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	dialer := net.Dialer{Timeout: ioTimeout}
 	conn, err := dialer.DialContext(ctx, "unix", socket)

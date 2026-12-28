@@ -31,8 +31,7 @@ type claudeTranscriptBlock struct {
 	IsError  bool            `json:"is_error"`
 	Content  json.RawMessage `json:"content"`
 	Input    struct {
-		Method    string `json:"method"`
-		Workspace string `json:"workspace"`
+		Command string `json:"command"`
 	} `json:"input"`
 }
 
@@ -77,7 +76,7 @@ func lookupClaudeLog(ctx context.Context, path, session string, q Query, add fun
 		// discovery ignore unrelated conversation text and tool results.
 		if (found || q.Session == "") && !bytes.Contains(line, []byte(`"custom-title"`)) &&
 			!bytes.Contains(line, []byte(`"ai-title"`)) &&
-			(found || !bytes.Contains(line, task) && !bytes.Contains(line, []byte("mcp__agenta__agenta"))) {
+			(found || !bytes.Contains(line, task) && !bytes.Contains(line, []byte(`"tool_use"`))) {
 			return
 		}
 		var entry claudeTranscriptEntry
@@ -118,9 +117,10 @@ func lookupClaudeLog(ctx context.Context, path, session string, q Query, add fun
 					found = true
 				}
 			case q.Session == "" && entry.Type == "user" && block.Type == "tool_result":
-				if calls[block.SourceID] && !block.IsError && isReceipt(block.Content, q) {
+				if calls[block.SourceID] && !block.IsError && matchesPath(entry.CWD, q.Workspace) && isReceipt(block.Content, q) {
 					found = true
 				}
+				delete(calls, block.SourceID)
 			}
 		}
 	})
@@ -136,11 +136,5 @@ func lookupClaudeLog(ctx context.Context, path, session string, q Query, add fun
 }
 
 func (block claudeTranscriptBlock) delegateIn(cwd, workspace string) bool {
-	if block.Name != "mcp__agenta__agenta" || block.Input.Method != "delegate" {
-		return false
-	}
-	if block.Input.Workspace != "" {
-		cwd = block.Input.Workspace
-	}
-	return matchesPath(cwd, workspace)
+	return block.Name == "Bash" && matchesPath(cwd, workspace) && isDelegateCommand(block.Input.Command)
 }

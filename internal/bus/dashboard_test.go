@@ -19,7 +19,7 @@ func TestDashboardMainSessionUsesStableRootIdentity(t *testing.T) {
 		{"named CLI session", "session:review-one", "review-one"},
 		{"Rex origin", "rex:block:source", "block:source"},
 		{"workspace only", "workspace", ""},
-		{"MCP connection", "http:transport-session-id", ""},
+
 		{"empty identity", "session:", ""},
 		{"control sequences", "thread:invalid\x1b[0m", ""},
 		{"oversized identity", "thread:" + strings.Repeat("x", 121), ""},

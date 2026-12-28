@@ -3,16 +3,16 @@
 In Rex, **Agenta Dashboard** is the first tab by default, followed by
 the team's worker tabs. The first successful worker launch for a
 new team opens this tab in the background. It leaves the current focus and
-the [worker pane layout](mcp.md#worker-panes) intact. Press `Esc` or `q` to
+the [worker pane layout](#worker-panes) intact. Press `Esc` or `q` to
 go back one level. From the team list, either key closes the dashboard.
 Press Ctrl+D or Ctrl+C to exit immediately from any view. Workers continue
 running, and you can reopen the dashboard at any time.
 
 ## Find a team
 
-Run these commands as the local user in a regular shell with the Agenta
-service running. After an upgrade, restart the service so its version matches
-the CLI. Opening a viewer never starts the service or creates a team.
+Run these commands as the local user in a regular shell. The interactive
+dashboard starts the daemon on demand, including when opening past teams.
+The `status` commands report existing state and leave a stopped daemon stopped.
 
 ```sh
 agenta dashboard
@@ -37,7 +37,7 @@ The top line reads **Agenta / Active teams** or **Agenta / All teams**.
 The column headings stay on the next line as you scroll and remain visible
 when there are no active teams. **Team title** describes the work of each
 team, so two teams from the same conversation can have different labels.
-The root agent supplies `params.team_title` when it first delegates work.
+The root agent supplies `team_title` when it first delegates work.
 Without a team title, the dashboard uses the first task's public title,
 then the main conversation title. It never excerpts private instructions
 or sends task data to a model.
@@ -79,21 +79,28 @@ appear below the list for the selected team. Narrower windows hide Finished,
 then Created and the team ID. Long names are shortened to keep columns aligned.
 The last line always shows the shortcuts for the current view.
 
-`agenta status` prints a single snapshot. If it cannot identify one team,
-run `agenta status --all` and copy the full ID. With `--json`, a single
-team returns an object with `team`, `tasks`, `workers` and `events`.
+`agenta status` reports daemon state. For a team snapshot, use `--team`
+with the full ID from `agenta status --all`. With `--json`, a single team
+returns an object with `team`, `tasks`, `workers` and `events`.
 `agenta status --all --json` returns an array of team summaries. Each summary
 includes `team_title` for the team (or the first task's public title),
 and `title`, `main_agent` and `main_session` for the main conversation.
 The `session` field is the workers' Rex session, used for navigation. The
 workspace directory remains available as `directory` in JSON.
 
+## Worker panes
+
+Rex tiles up to four panes per tab, counting the parent pane if it shares the
+tab. The second pane opens to the right. The third opens below the left pane
+and the fourth below the right pane. A fifth pane opens a new tab in the
+background. For a follow-up after a worker exits, delegate to the same queue.
+
 ## Native conversations
 
-Agenta uses the parent client's MCP metadata first. If a conversation ID
-is available, it can retrieve the saved title directly. OpenCode supplies
-`ai.opencode/sessionID`. Native Pi and OMP extensions can also supply the
-name and ID directly.
+Agenta uses the conversation identity available to the calling CLI.
+Codex can supply its thread ID, and native plugins can supply their
+session ID and name. When an ID is available Agenta can look up its
+saved title.
 
 | Client | Local source for the native ID and title |
 | --- | --- |
@@ -104,18 +111,17 @@ name and ID directly.
 | OpenCode v2 | Session and tool records in `opencode.db` |
 | Claude Code | Project session logs, custom titles and AI-generated titles |
 
-When the ID is missing, the local service can read structured tool results
-in the client's saved sessions. It looks for a successful Agenta delegation
-matching the first root task ID, queue ID and workspace. A directory or
-timestamp alone cannot identify a conversation. An ambiguous result leaves
-the native ID unknown. The dashboard can still show a named `AGENTA_SESSION`
-or originating Rex block as a fallback.
+When the ID is missing, Agenta can look for a successful CLI delegation
+receipt in a client's saved sessions. The receipt must match the team work.
+A directory or timestamp alone cannot identify a conversation. An ambiguous
+match leaves the native ID unknown. The dashboard can still show a named
+`AGENTA_SESSION` or originating Rex block as a fallback.
 
 Lookup runs on dashboard and status reads. Results are cached in memory
 and refreshed, so names and IDs may appear after the client saves its log.
-The service needs read access to the local client's session data. No
+The daemon needs read access to the local client's session data. No
 conversation hook is required. Agenta never uses the first prompt as a
-title. If there is no saved name, the root can provide `params.session_title`
+title. If there is no saved name, the root can provide `session_title`
 on delegation. Missing fields appear as `—`. Native title changes leave
 the team label and Rex session name intact.
 
@@ -195,9 +201,10 @@ executable's absolute path if the Rex server cannot find it.
 dofile("/absolute/path/to/examples/rex/dashboard.lua")
 ```
 
-Remove the `dofile` line and reload Rex to remove the standalone shortcut. To disable
-automatic tabs, set [`dashboard = false`](usage.md#data-and-configuration)
-in the user configuration and restart the service.
+Remove the `dofile` line and reload Rex to remove the standalone shortcut.
+To disable automatic tabs, set [`dashboard = false`](usage.md#data-and-configuration)
+in the user configuration and run `agenta stop`. The next start applies the
+change.
 
 ## Read the numbers
 
@@ -225,16 +232,16 @@ terminal reports show as unknown. The dashboard follows Agenta workers,
 including nested delegations. Agents started privately inside a provider
 are visible through that provider's own interface.
 
-The service wakes the viewer on committed changes. When idle, the team
+The daemon wakes the viewer on committed changes. When idle, the team
 list refreshes every two seconds to pick up native session metadata.
 A single team's watch renews after 25 seconds. During a disconnect the
 viewer keeps the last snapshot and reconnects automatically. Times are
 Unix seconds in JSON. Zero and a dash in the UI denote unknown times,
 including older records. The event history starts when the upgraded
-service observes a change.
+daemon observes a change.
 
 The private Unix socket serves this view to the local account. Worker
-credentials and HTTP MCP calls cannot use the dashboard operations.
+credentials do not grant access to dashboard operations.
 The viewer never acknowledges messages or captures terminal output.
 Treat snapshots as private because they can include project paths,
 task titles, reasons and result summaries. Use the delegating agent

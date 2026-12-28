@@ -6,19 +6,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
-const DefaultMCPPort = 2200
+const DefaultIdleTimeout = 30 * time.Minute
 
 type Settings struct {
 	RexBin           string
-	MCPPort          int
+	IdleTimeout      time.Duration
 	DisableDashboard bool
 }
 
@@ -42,26 +42,6 @@ func Load() (Settings, error) {
 		return Settings{}, fmt.Errorf("parse Agenta config %q: %w", path, err)
 	}
 	return settings, nil
-}
-
-// MCPPort resolves the environment override, configured port and default in
-// that order. An environment override of zero requests a temporary port.
-func MCPPort() (int, error) {
-	if value := os.Getenv("AGENTA_MCP_PORT"); value != "" {
-		port, err := strconv.ParseUint(value, 10, 16)
-		if err != nil {
-			return 0, errors.New("AGENTA_MCP_PORT must be a number from 0 to 65535")
-		}
-		return int(port), nil
-	}
-	settings, err := Load()
-	if err != nil {
-		return 0, err
-	}
-	if settings.MCPPort != 0 {
-		return settings.MCPPort, nil
-	}
-	return DefaultMCPPort, nil
 }
 
 func decode(data []byte) (Settings, error) {
@@ -106,12 +86,22 @@ func decodeSettings(fields map[string]any) (Settings, error) {
 				return Settings{}, errors.New("rex_bin must be a string containing an absolute path without NUL bytes")
 			}
 			settings.RexBin = path
-		case "mcp_port":
-			port, ok := value.(int64)
-			if !ok || port < 1 || port > 65535 {
-				return Settings{}, errors.New("mcp_port must be an integer from 1 to 65535")
+		case "daemon":
+			table, ok := value.(map[string]any)
+			if !ok {
+				return Settings{}, errors.New("daemon must be a table")
 			}
-			settings.MCPPort = int(port)
+			for k, v := range table {
+				if k != "idle_timeout" {
+					return Settings{}, fmt.Errorf("unknown field daemon.%s", k)
+				}
+				raw, _ := v.(string)
+				timeout, err := time.ParseDuration(raw)
+				if err != nil || timeout <= 0 {
+					return Settings{}, errors.New("daemon.idle_timeout must be a positive duration such as 60s")
+				}
+				settings.IdleTimeout = timeout
+			}
 		case "workers", "roles":
 			if _, ok := value.(map[string]any); !ok {
 				return Settings{}, fmt.Errorf("%s must be a table", key)

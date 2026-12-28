@@ -48,10 +48,6 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 		argv := []string{binary, "-e", filepath.Join(dir, "pi.ts")}
 		if mode == "read" {
 			argv = append(argv, "--no-mcp", "--tools", "read,grep,find,ls,agenta")
-		} else {
-			// This extension owns the worker's bus identity. Keep the desktop
-			// Agenta server out of Pi's tool list without removing other servers.
-			argv = append(argv, "--exclude-tools", "mcp__agenta__*")
 		}
 		return append(argv, prompt), nil
 	}
@@ -73,41 +69,15 @@ func OpenCodeConfig(mode string) (string, string, error) {
 		return "", "", err
 	}
 	plugin := filepath.Join(dir, "opencode")
-	mcpURL := os.Getenv("AGENTA_MCP_URL")
-	if mcpURL == "" {
-		return "", "", errors.New("missing Agenta MCP endpoint")
-	}
 	cli, err := mergeConfig("OPENCODE_CLI_CONFIG_CONTENT", "plugins", func(config map[string]any) error {
-		plugins, ok := config["plugins"].([]any)
-		if !ok && config["plugins"] != nil {
-			return errors.New("plugins must be an array")
-		}
-		config["plugins"] = append(plugins, map[string]any{"package": plugin})
-		return nil
+		return addOpenCodePlugin(config, plugin)
 	})
 	if err != nil {
 		return "", "", err
 	}
-	server, err := mergeConfig("OPENCODE_CONFIG_CONTENT", "mcp", func(config map[string]any) error {
-		mcp, ok := config["mcp"].(map[string]any)
-		if !ok {
-			if config["mcp"] != nil {
-				return errors.New("mcp must be an object")
-			}
-			mcp = make(map[string]any)
-			config["mcp"] = mcp
-		}
-		servers, ok := mcp["servers"].(map[string]any)
-		if !ok {
-			if mcp["servers"] != nil {
-				return errors.New("mcp.servers must be an object")
-			}
-			servers = make(map[string]any)
-			mcp["servers"] = servers
-		}
-		servers["agenta"] = map[string]any{
-			"type": "remote", "url": mcpURL, "oauth": false, "codemode": false,
-			"headers": map[string]string{"Authorization": "Bearer {env:AGENTA_TOKEN}"},
+	server, err := mergeConfig("OPENCODE_CONFIG_CONTENT", "worker settings", func(config map[string]any) error {
+		if err := addOpenCodePlugin(config, plugin); err != nil {
+			return err
 		}
 		if mode != "read" {
 			return nil
@@ -126,6 +96,25 @@ func OpenCodeConfig(mode string) (string, string, error) {
 		return "", "", err
 	}
 	return cli, server, nil
+}
+
+func addOpenCodePlugin(config map[string]any, plugin string) error {
+	plugins, ok := config["plugins"].([]any)
+	if !ok && config["plugins"] != nil {
+		return errors.New("plugins must be an array")
+	}
+	for _, existing := range plugins {
+		if path, ok := existing.(string); ok && path == plugin {
+			return nil
+		}
+		if entry, ok := existing.(map[string]any); ok {
+			if path, ok := entry["package"].(string); ok && path == plugin {
+				return nil
+			}
+		}
+	}
+	config["plugins"] = append(plugins, map[string]any{"package": plugin})
+	return nil
 }
 
 func mergeConfig(name, field string, update func(map[string]any) error) (string, error) {
@@ -169,7 +158,7 @@ func RootFiles(client string) (map[string][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		pkg, err := assets.ReadFile("files/opencode/package.json")
+		pkg, err := assets.ReadFile("files/opencode/root-package.json")
 		if err != nil {
 			return nil, err
 		}
@@ -177,11 +166,15 @@ func RootFiles(client string) (map[string][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		tui, err := assets.ReadFile("files/opencode/tui.js")
+		if err != nil {
+			return nil, err
+		}
 		rewritten := strings.ReplaceAll(string(index), "'../process.mjs'", "'./process.mjs'")
-		rewrittenPkg := strings.ReplaceAll(string(pkg), `"agenta-opencode"`, `"agenta-opencode-root"`)
 		return map[string][]byte{
 			"index.mjs":    []byte(rewritten),
-			"package.json": []byte(rewrittenPkg),
+			"package.json": pkg,
+			"tui.js":       tui,
 			"process.mjs":  proc,
 		}, nil
 	default:

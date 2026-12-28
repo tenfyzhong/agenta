@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/tenfyzhong/agenta/internal/adapter/native"
 	"github.com/tenfyzhong/agenta/internal/board"
@@ -230,26 +228,10 @@ func runRexIntegrationCodex(workspace string) error {
 	if err := hook("UserPromptSubmit", "prompt", prompt); err != nil {
 		return err
 	}
-	endpoint := os.Getenv("AGENTA_MCP_URL")
-	if endpoint == "" || !strings.Contains(strings.Join(os.Args, " "), endpoint) {
-		return fmt.Errorf("worker did not get its managed HTTP endpoint")
-	}
-	if u, err := url.Parse(endpoint); err != nil || u.Port() != os.Getenv("AGENTA_MCP_PORT") {
-		return fmt.Errorf("worker cannot restart the daemon on its managed port")
-	}
-	session, err := (mcpTestConfig{endpoint, os.Getenv("AGENTA_TOKEN")}).connect(ctx)
+	out, err := exec.CommandContext(ctx, bin, "call", "receive").Output()
 	if err != nil {
-		return fmt.Errorf("connect worker: %w", err)
+		return fmt.Errorf("receive assignment through CLI: %w", err)
 	}
-	defer func() { _ = session.Close() }()
-	result, err := session.CallTool(ctx, &protocol.CallToolParams{
-		Name: "agenta", Meta: protocol.Meta{"threadId": "untrusted-worker-thread"},
-		Arguments: json.RawMessage(`{"method":"receive"}`),
-	})
-	if err != nil || result.IsError || len(result.Content) != 1 {
-		return fmt.Errorf("receive worker assignment through HTTP: %v", err)
-	}
-	out := []byte(result.Content[0].(*protocol.TextContent).Text)
 	var assignment rexIntegrationMessage
 	if err := json.Unmarshal(out, &assignment); err != nil {
 		return fmt.Errorf("decode worker assignment: %w", err)
@@ -440,7 +422,6 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		"XDG_DATA_HOME=" + data,
 		"XDG_CONFIG_HOME=" + config,
 		"AGENTA_SESSION=fixture-root",
-		"AGENTA_MCP_PORT=0",
 		"GORACE=atexit_sleep_ms=0",
 		"FIXTURE_BIN=" + fakeBin,
 		"FIXTURE_SHELL=" + shell,
@@ -470,7 +451,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 	if err := os.WriteFile(filepath.Join(config, "agenta", "config.toml"), cfg, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	serve := exec.CommandContext(ctx, binary, "serve")
+	serve := exec.CommandContext(ctx, binary, "__daemon")
 	serve.Dir, serve.Env = workspace, env
 	startRexIntegrationProcess(t, ctx, serve, "Agenta", logpath, filepath.Join(home, "bus.sock"))
 
@@ -509,10 +490,6 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		delegate["agent"] = "agy"
 	}
 	if scenario.role {
-		// The named CLI session registers the Rex anchor, and MCP setup
-		// uses the same session name for desktop calls without a thread ID.
-		call("read", `{"ref":"self"}`)
-		call = rexFixtureMCPCall(t, ctx, binary, workspace, env)
 		checkRexFixtureRole(t, call)
 		delete(delegate, "agent")
 		delete(delegate, "mode")
@@ -675,39 +652,6 @@ instructions = "roles/backend.md"
 	}
 	if err := os.WriteFile(filepath.Join(dir, "roles", "backend.md"), []byte(rexIntegrationRoleText+"\n"), 0o600); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func rexFixtureMCPCall(t *testing.T, ctx context.Context, binary, workspace string, env []string) func(string, string) []byte {
-	t.Helper()
-	setup := exec.CommandContext(ctx, binary, "setup", "claude")
-	setup.Dir, setup.Env = workspace, env
-	cfg := testMCPSetup(t, setup, t.TempDir())
-	session := testMCPConnect(t, ctx, cfg)
-	return func(method, params string) []byte {
-		t.Helper()
-		result, err := session.CallTool(ctx, &protocol.CallToolParams{
-			Name: "agenta",
-			Arguments: map[string]any{
-				"workspace": workspace,
-				"method":    method,
-				"params":    json.RawMessage(params),
-			},
-		})
-		if err != nil {
-			t.Fatalf("MCP call %s: %v", method, err)
-		}
-		if len(result.Content) != 1 {
-			t.Fatalf("MCP call %s returned %d content entries", method, len(result.Content))
-		}
-		content, ok := result.Content[0].(*protocol.TextContent)
-		if !ok {
-			t.Fatalf("MCP call %s returned content type %T", method, result.Content[0])
-		}
-		if result.IsError {
-			t.Fatalf("MCP call %s: %s", method, content.Text)
-		}
-		return []byte(content.Text)
 	}
 }
 
