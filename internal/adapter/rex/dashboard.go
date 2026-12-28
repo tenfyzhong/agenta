@@ -13,7 +13,7 @@ const dashboardLabel = "Agenta Dashboard"
 // Serialize the existence check and creation across callers in the service.
 var dashboardWindows sync.Mutex
 
-// OpenDashboard makes a dedicated tab for the team's dashboard if needed.
+// OpenDashboard places the team's dedicated dashboard tab first, creating it if needed.
 // It preserves the selected tab and has no effect on the worker layout.
 func OpenDashboard(ctx context.Context, session, team, dir, executable, home string) error {
 	dashboardWindows.Lock()
@@ -43,7 +43,7 @@ func (a adapter) openDashboard(ctx context.Context, session, team, dir, executab
 	}
 	for _, block := range blocks {
 		if block.Label == label && block.placed() {
-			return nil
+			return a.placeDashboardFirst(ctx, session, block.WindowID)
 		}
 	}
 
@@ -62,8 +62,32 @@ func (a adapter) openDashboard(ctx context.Context, session, team, dir, executab
 	if !hasRexID(result.WindowID, "window:") {
 		return errors.New("the Rex server did not return the created window ID")
 	}
-	_, err = result.singleBlock()
-	return err
+	if _, err := result.singleBlock(); err != nil {
+		return err
+	}
+	return a.placeDashboardFirst(ctx, session, result.WindowID)
+}
+
+func (a adapter) placeDashboardFirst(ctx context.Context, session, window string) error {
+	// session.list_blocks is sorted by block ID. Only session.view gives tab order.
+	var view struct {
+		Windows []struct {
+			ID string `json:"window_id"`
+		}
+	}
+	if err := a.call(ctx, "session.view", map[string]string{"session_id": session}, &view); err != nil {
+		return err
+	}
+	if len(view.Windows) == 0 || !hasRexID(view.Windows[0].ID, "window:") {
+		return errors.New("the Rex server did not return the first window ID")
+	}
+	first := view.Windows[0].ID
+	if first == window {
+		return nil
+	}
+	return a.call(ctx, "session.move_window", map[string]string{
+		"session_id": session, "window_id": window, "before_window_id": first,
+	}, &struct{}{})
 }
 
 // SessionForBlock finds the session that currently contains a full block ID.

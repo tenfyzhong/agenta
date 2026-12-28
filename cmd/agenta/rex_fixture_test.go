@@ -18,7 +18,14 @@ const (
 	rexFixtureSession = "session:fixture"
 	rexFixtureWorker  = "block:fixture-worker"
 	rexFixtureBoard   = "block:fixture-dashboard"
+	rexFixtureWindow  = "window:fixture"
 )
+
+func rexFixtureView() error {
+	layer := fields{"layout": fields{"block_id": rexFixtureAnchor}}
+	window := fields{"window_id": rexFixtureWindow, "layers": []fields{layer}}
+	return json.NewEncoder(os.Stdout).Encode(fields{"windows": []fields{window}})
+}
 
 // Implement the Rex calls used to add a worker and dashboard to the fixture session.
 // Running the worker synchronously lets the fixture reap it on exit.
@@ -39,9 +46,11 @@ func runRexFixture(workspace string) error {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{
 			"results": []map[string]any{{
 				"status": "resolved",
-				"target": map[string]string{"block_id": rexFixtureAnchor, "session_id": rexFixtureSession, "window_id": "window:fixture"},
+				"target": map[string]string{"block_id": rexFixtureAnchor, "session_id": rexFixtureSession, "window_id": rexFixtureWindow},
 			}},
 		})
+	case "session.view":
+		return rexFixtureView()
 	case "session.new_split":
 		return launchRexFixtureWorker(workspace)
 	case "session.list_blocks":
@@ -57,6 +66,19 @@ func runRexFixture(workspace string) error {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"blocks": []any{}})
 	case "session.new_window":
 		return launchRexFixtureDashboard(workspace)
+	case "session.move_window":
+		var req map[string]string
+		if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
+			return err
+		}
+		if req["session_id"] != rexFixtureSession || req["window_id"] != "window:fixture-dashboard" || req["before_window_id"] != rexFixtureWindow {
+			return fmt.Errorf("unexpected Rex dashboard move: %v", req)
+		}
+		marker := filepath.Join(filepath.Dir(workspace), rexFixtureDashboardMarker)
+		if err := os.Rename(marker+".pending", marker); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(fields{})
 	default:
 		return fmt.Errorf("unexpected Rex fixture method: %s", args[3])
 	}
@@ -97,7 +119,7 @@ func launchRexFixtureDashboard(workspace string) error {
 	}) || block.Label != rexDashboardBlockPrefix+opts.Command[5] {
 		return fmt.Errorf("unexpected Rex fixture dashboard command")
 	}
-	if err := os.WriteFile(filepath.Join(root, rexFixtureDashboardMarker), []byte(opts.Command[5]), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, rexFixtureDashboardMarker+".pending"), []byte(opts.Command[5]), 0o600); err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{

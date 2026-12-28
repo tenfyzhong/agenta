@@ -1,6 +1,7 @@
 # Watch an Agenta team
 
-Open **Agenta Dashboard** in Rex. The first successful worker launch for a
+In Rex, **Agenta Dashboard** is the first tab by default, followed by
+the team's worker tabs. The first successful worker launch for a
 new team opens this tab in the background. It leaves the current focus and
 the three-worker tab layout intact. Press `q` to go back one level. From
 the team list, `q` closes the dashboard. Press Ctrl+D or Ctrl+C to exit

@@ -10,7 +10,7 @@ import (
 func TestOpenDashboardKeepsFocusAndReusesTeamTab(t *testing.T) {
 	launch := validLaunch(t)
 	home := t.TempDir()
-	opens := 0
+	opens, moves := 0, 0
 	a := adapter{call: func(_ context.Context, method string, req, out any) error {
 		switch method {
 		case "session.list_blocks":
@@ -31,14 +31,31 @@ func TestOpenDashboardKeepsFocusAndReusesTeamTab(t *testing.T) {
 				"exit": map[string]any{"on_completion": true},
 			})
 			return json.Unmarshal([]byte(`{"window_id":"window:dashboard","block_ids":["block:dashboard"]}`), out)
+		case "session.view":
+			assertRequest(t, req, map[string]any{"session_id": "session:team"})
+			// The second open finds a reused tab that is no longer first.
+			body := `{"windows":[{"window_id":"window:z"},{"window_id":"window:a"},{"window_id":"window:dashboard"}]}`
+			if moves == 2 {
+				body = `{"windows":[{"window_id":"window:dashboard"},{"window_id":"window:z"},{"window_id":"window:a"}]}`
+			}
+			return json.Unmarshal([]byte(body), out)
+		case "session.move_window":
+			assertRequest(t, req, map[string]any{
+				"session_id": "session:team", "window_id": "window:dashboard", "before_window_id": "window:z",
+			})
+			moves++
+			return nil
 		default:
 			t.Fatalf("unexpected method %q", method)
 			return nil
 		}
 	}}
-	for i := 0; i < 2; i++ {
+	for i, wantMoves := range []int{1, 2, 2} {
 		if err := a.openDashboard(t.Context(), "session:team", "gteam", launch.Dir, launch.Argv[0], home); err != nil {
 			t.Fatal(err)
+		}
+		if moves != wantMoves {
+			t.Fatalf("after open %d moved dashboard to first tab %d times, want %d", i+1, moves, wantMoves)
 		}
 	}
 	if opens != 1 {
