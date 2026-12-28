@@ -149,7 +149,8 @@ labels to the new task title. An existing Rex session used by the parent keeps
 its label.
 
 The first worker launch also opens a read-only [dashboard](dashboard.md) in
-a separate tab by default. The dashboard uses the local service socket.
+the first tab by default, ahead of the worker tabs. The dashboard uses the
+local service socket.
 No dashboard method is exposed to MCP clients.
 
 ## Call the tool

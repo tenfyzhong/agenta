@@ -48,11 +48,12 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	}
 	var boardWindow, boardBlock string
 	viewParams := map[string]string{"session_id": session}
-	waitRexDashboard(t, ctx, "automatic dashboard tab", func(ctx context.Context) (bool, error) {
+	waitRexDashboard(t, ctx, "automatic dashboard in the first tab", func(ctx context.Context) (bool, error) {
 		var view dashboardRexView
 		if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {
 			return false, err
 		}
+		boardWindow, boardBlock = "", ""
 		for _, window := range view.Windows {
 			for _, layer := range window.Layers {
 				for _, block := range layer.Blocks {
@@ -68,6 +69,9 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 					}
 				}
 			}
+		}
+		if boardBlock != "" && view.Windows[0].ID != boardWindow {
+			return false, fmt.Errorf("first tab is %q, want %q", view.Windows[0].Label, rexDashboardWindowLabel)
 		}
 		return boardBlock != "", nil
 	})
