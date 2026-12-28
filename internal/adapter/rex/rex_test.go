@@ -21,34 +21,57 @@ func TestRexLabelCountsCharacters(t *testing.T) {
 	}
 }
 func TestStartUsesAnchorAndGroupsTabs(t *testing.T) {
+	const (
+		left      = `{"block_id":"block:left"}`
+		right     = `{"block_id":"block:right"}`
+		leftPair  = `{"split":{"split_id":"split:left","direction":"vertical","before":` + left + `,"after":{"block_id":"block:lower-left"}}}`
+		rightPair = `{"split":{"direction":"vertical","before":` + right + `,"after":{"block_id":"block:lower-right"}}}`
+	)
+	columns := func(l, r string) string {
+		return `{"split":{"direction":"horizontal","before":` + l + `,"after":` + r + `}}`
+	}
 	for _, tc := range []struct {
-		name   string
-		index  int
-		method string
+		name                                string
+		index                               int
+		previous, layout, anchor, direction string
 	}{
-		{"caller pane", 0, "session.new_split"},
-		{"second worker", 1, "session.new_split"},
-		{"third worker", 2, "session.new_split"},
-		{"overflow tab", 3, "session.new_window"},
-		{"second on overflow tab", 4, "session.new_split"},
-		{"third on overflow tab", 5, "session.new_split"},
-		{"third tab", 6, "session.new_window"},
+		{"caller pane", 0, "block:left", left, "block:left", "horizontal"},
+		{"second worker", 1, "block:left", left, "block:left", "horizontal"},
+		{"third below left", 2, "block:right", columns(left, right), "block:left", "vertical"},
+		{"fourth below right", 3, "block:lower-left", columns(leftPair, right), "block:right", "vertical"},
+		{"fifth opens tab", 4, "block:lower-right", columns(leftPair, rightPair), "", ""},
+		{"second on overflow tab", 5, "block:left", left, "block:left", "horizontal"},
+		{"caller counts toward capacity", 3, "block:lower-right", columns(leftPair, rightPair), "", ""},
+		{"refill left after exit", 3, "block:lower-right", columns(left, rightPair), "block:left", "vertical"},
+		{"restore missing column", 2, "block:lower-left", leftPair, "split:left", "horizontal"},
+		{"other tab still full", 4, "block:left", left, "block:left", "horizontal"},
+		{"anchor moved", 2, "block:moved", columns(left, right), "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			launch := validLaunch(t)
-			launch.Anchor = "block:previous"
+			launch.Anchor = tc.previous
 			launch.Index = tc.index
-			calls := 0
+			wantMethod := "session.new_split"
+			if tc.anchor == "" {
+				wantMethod = "session.new_window"
+			}
 			a := adapter{call: func(_ context.Context, method string, req, out any) error {
-				calls++
 				switch method {
 				case "target.resolve":
-					assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{"block:previous"}})
-					return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:previous","session_id":"session:owned","window_id":"window:owned"}}]}`), out)
-				case tc.method:
+					assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{tc.previous}})
+					return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"`+tc.previous+`","session_id":"session:owned","window_id":"window:owned"}}]}`), out)
+				case "session.view":
+					assertRequest(t, req, map[string]any{"session_id": "session:owned"})
+					return json.Unmarshal([]byte(`{"windows":[
+						{"window_id":"window:other","layers":[{"layout":{"block_id":"block:other"}}]},
+						{"window_id":"window:owned","layers":[{"layout":`+tc.layout+`}]}
+					]}`), out)
+				case wantMethod:
 					want := map[string]any{"session_id": "session:owned", "focus": false}
 					if method == "session.new_split" {
-						want["anchor_id"] = launch.Anchor
+						want["anchor_id"] = tc.anchor
+						want["direction"] = tc.direction
+						want["side"] = "after"
 					} else {
 						want["window_label"] = launch.Member
 					}
@@ -60,8 +83,8 @@ func TestStartUsesAnchorAndGroupsTabs(t *testing.T) {
 					return nil
 				}
 			}}
-			if block, session, err := a.start(context.Background(), launch); block != "block:worker" || session != "session:owned" || err != nil || calls != 2 {
-				t.Fatalf("Start returned %q, %q, %v with %d calls", block, session, err, calls)
+			if block, session, err := a.start(t.Context(), launch); block != "block:worker" || session != "session:owned" || err != nil {
+				t.Fatalf("Start returned %q, %q, %v", block, session, err)
 			}
 		})
 	}

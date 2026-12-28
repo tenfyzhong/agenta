@@ -3,10 +3,10 @@
 In Rex, **Agenta Dashboard** is the first tab by default, followed by
 the team's worker tabs. The first successful worker launch for a
 new team opens this tab in the background. It leaves the current focus and
-the three-worker tab layout intact. Press `q` to go back one level. From
-the team list, `q` closes the dashboard. Press Ctrl+D or Ctrl+C to exit
-immediately from any view. Workers continue running, and you can reopen
-the dashboard at any time.
+the [worker pane layout](mcp.md#worker-panes) intact. Press `q` to go back
+one level. From the team list, `q` closes the dashboard. Press Ctrl+D or
+Ctrl+C to exit immediately from any view. Workers continue running, and
+you can reopen the dashboard at any time.
 
 ## Find a team
 

@@ -148,6 +148,14 @@ its Rex tab label, and reusing an online worker updates both its pane and tab
 labels to the new task title. An existing Rex session used by the parent keeps
 its label.
 
+### Worker panes
+
+Each tab holds up to four tiled panes, including the parent pane if it
+shares the tab. The second pane opens to the right. The third opens below
+the left pane, leaving the right column full height. The fourth opens below
+the right pane to complete a 2×2 grid. The fifth starts a new tab without
+taking focus.
+
 The first worker launch also opens a read-only [dashboard](dashboard.md) in
 the first tab by default, ahead of the worker tabs. The dashboard uses the
 local service socket.

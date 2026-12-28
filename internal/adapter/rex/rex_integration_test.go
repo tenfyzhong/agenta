@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,6 +69,9 @@ func TestRexIntegration(t *testing.T) {
 			t.Fatalf("find worker %d placement: %#v, %v", i, block, err)
 		}
 		placed = append(placed, block)
+		if i < 4 {
+			checkWorkerGrid(t, ctx, sessionID, placed)
+		}
 		deadline := time.Now().Add(3 * time.Second)
 		for {
 			body, err := os.ReadFile(filepath.Join(dir, marker))
@@ -81,13 +85,13 @@ func TestRexIntegration(t *testing.T) {
 		}
 	}
 	firstTabID := placed[0].WindowID
-	secondTabID := placed[3].WindowID
+	secondTabID := placed[4].WindowID
 	if firstTabID == secondTabID {
 		t.Fatal("overflow worker did not start in a separate tab")
 	}
 	for i, block := range placed {
 		windowID := firstTabID
-		if i >= 3 {
+		if i >= 4 {
 			windowID = secondTabID
 		}
 		if block.SessionID != sessionID || block.WindowID != windowID {
@@ -189,5 +193,66 @@ func TestRexIntegration(t *testing.T) {
 			t.Fatalf("tab %s stayed open after its last worker exited", block.WindowID)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Only the right pair remains once the top-left worker closes too.
+	// A new column must go beside the pair, not beside just its lower pane.
+	if err := callRex(ctx, "block.close", map[string]string{"session_id": sessionID, "block_id": placed[0].BlockID}, &struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	replacement, _, err := Start(ctx, Launch{
+		Team: team, Member: "Restore Column", Dir: dir, Session: sessionID,
+		Anchor: placed[3].BlockID, Index: 2, Argv: []string{"/bin/sleep", "30"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkWorkerGrid(t, ctx, sessionID, []target{placed[1], {BlockID: replacement}, placed[3]})
+}
+
+func checkWorkerGrid(t *testing.T, ctx context.Context, sessionID string, placed []target) {
+	t.Helper()
+	type node struct {
+		BlockID string `json:"block_id"`
+		Rect    [4]float64
+		Split   *struct{ Before, After node }
+	}
+	var view struct {
+		Windows []struct {
+			ID     string `json:"window_id"`
+			Layers []struct{ Layout node }
+		}
+	}
+	if err := callRex(ctx, "session.view", map[string]string{"session_id": sessionID}, &view); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][4]float64{}
+	var visit func(node)
+	visit = func(n node) {
+		if n.Split == nil {
+			got[n.BlockID] = n.Rect
+			return
+		}
+		visit(n.Split.Before)
+		visit(n.Split.After)
+	}
+	for _, w := range view.Windows {
+		if w.ID == placed[0].WindowID && len(w.Layers) > 0 {
+			visit(w.Layers[0].Layout)
+		}
+	}
+	// Rex reports x, y, width and height as fractions of the window.
+	rects := [][][4]float64{
+		{{0, 0, 1, 1}},
+		{{0, 0, .5, 1}, {.5, 0, .5, 1}},
+		{{0, 0, .5, .5}, {.5, 0, .5, 1}, {0, .5, .5, .5}},
+		{{0, 0, .5, .5}, {.5, 0, .5, .5}, {0, .5, .5, .5}, {.5, .5, .5, .5}},
+	}
+	want := map[string][4]float64{}
+	for i, block := range placed {
+		want[block.BlockID] = rects[len(placed)-1][i]
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%d panes: got %v, want %v", len(placed), got, want)
 	}
 }
