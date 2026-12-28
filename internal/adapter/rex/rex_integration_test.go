@@ -44,11 +44,12 @@ func TestRexIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	const literal = "worker's argument $(unexpanded)"
+	workerExitGate := filepath.Join(dir, "exit-worker-2")
 	for i := 0; i < 5; i++ {
 		marker := fmt.Sprintf("worker-%d.cwd", i)
 		argv := []string{"/bin/sh", "-c",
-			`pwd -P > "$1" && printf '%s\n' "$2" >> "$1" || exit; if [ "$3" = true ]; then exec /bin/sleep 30; fi`,
-			"rex-fixture", marker, literal, strconv.FormatBool(i != 2)}
+			`pwd -P > "$1" && printf '%s\n' "$2" >> "$1" || exit; if [ "$3" = true ]; then exec /bin/sleep 30; fi; while [ ! -f "$4" ]; do /bin/sleep 0.05; done`,
+			"rex-fixture", marker, literal, strconv.FormatBool(i != 2), workerExitGate}
 		blockID, returnedSession, err := Start(ctx, Launch{
 			Team: team, Member: fmt.Sprintf("Verify Project Startup %d", i+1), Dir: dir,
 			Session: sessionID, Anchor: previous, Index: i, Argv: argv,
@@ -120,17 +121,24 @@ func TestRexIntegration(t *testing.T) {
 	if proc.Child == nil || proc.Foreground == nil || proc.Child.Name == "login" || proc.Foreground.Name == "login" {
 		t.Fatalf("worker terminal wrapped by login: child=%+v foreground=%+v", proc.Child, proc.Foreground)
 	}
+	if err := os.WriteFile(workerExitGate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		alive, err := Alive(ctx, placed[2].BlockID)
 		if err != nil {
 			t.Fatalf("pwd liveness: %v", err)
 		}
-		if !alive {
+		block, err := a.resolve(ctx, "block", placed[2].BlockID)
+		if err != nil {
+			t.Fatalf("resolve exited worker: %v", err)
+		}
+		if !alive && block.BlockID == "" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("completed worker is still marked alive")
+			t.Fatalf("completed worker did not close: alive=%v block=%#v", alive, block)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -139,9 +147,10 @@ func TestRexIntegration(t *testing.T) {
 	if err := callRex(ctx, "block.close", map[string]string{"session_id": sessionID, "block_id": closed.BlockID}, &struct{}{}); err != nil {
 		t.Fatal(err)
 	}
+	reopenedExitGate := filepath.Join(dir, "exit-reopened")
 	blockID, returnedSession, err := Start(ctx, Launch{
 		Team: team, Member: "Reopen Worker", Dir: dir, Session: sessionID,
-		Anchor: closed.BlockID, Index: 2, Argv: []string{"/bin/sleep", "30"},
+		Anchor: closed.BlockID, Index: 2, Argv: []string{"/bin/sh", "-c", `while [ ! -f "$1" ]; do /bin/sleep 0.05; done`, "rex-fixture", reopenedExitGate},
 	})
 	if err != nil || returnedSession != sessionID {
 		t.Fatalf("reopen worker in saved session: %q, %v", returnedSession, err)
@@ -152,5 +161,33 @@ func TestRexIntegration(t *testing.T) {
 	}
 	if err := Rename(ctx, blockID, "Review Startup Checks"); err != nil {
 		t.Fatalf("rename reopened worker: %v", err)
+	}
+	if err := os.WriteFile(reopenedExitGate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		var after struct {
+			Windows []struct {
+				ID string `json:"window_id"`
+			} `json:"windows"`
+		}
+		if err := callRex(ctx, "session.view", map[string]string{"session_id": sessionID}, &after); err != nil {
+			t.Fatalf("inspect session after last worker exit: %v", err)
+		}
+		open := false
+		for _, w := range after.Windows {
+			if w.ID == block.WindowID {
+				open = true
+				break
+			}
+		}
+		if !open {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tab %s stayed open after its last worker exited", block.WindowID)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

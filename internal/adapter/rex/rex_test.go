@@ -363,6 +363,6 @@ func assertWorkerOptions(t *testing.T, raw any, l Launch) {
 	}
 	assertRequest(t, options, map[string]any{
 		"command": argv, "cwd": l.Dir, "shell": "none", "login": false,
-		"exit": map[string]any{"on_completion": false},
+		"exit": map[string]any{"on_completion": true},
 	})
 }

@@ -152,10 +152,10 @@ func validateLaunch(l Launch) error {
 }
 
 func workerLayout(l Launch, label string) map[string]any {
-	return terminalLayout(l.Argv, l.Dir, label, false)
+	return terminalLayout(l.Argv, l.Dir, label)
 }
 
-func terminalLayout(argv []string, dir, label string, closeOnExit bool) map[string]any {
+func terminalLayout(argv []string, dir, label string) map[string]any {
 	return map[string]any{
 		"block": map[string]any{
 			"flavor": "com.superlogical.terminal.shell",
@@ -168,7 +168,7 @@ func terminalLayout(argv []string, dir, label string, closeOnExit bool) map[stri
 				"login":   false,
 				"command": argv,
 				"cwd":     dir,
-				"exit":    map[string]any{"on_completion": closeOnExit},
+				"exit":    map[string]any{"on_completion": true},
 			},
 		},
 	}

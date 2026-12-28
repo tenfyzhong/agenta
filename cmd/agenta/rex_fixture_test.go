@@ -115,6 +115,9 @@ func launchRexFixtureWorker(workspace string) error {
 				Options struct {
 					Command    []string
 					CWD, Shell string
+					Exit       struct {
+						OnCompletion bool `json:"on_completion"`
+					}
 				}
 			}
 		}
@@ -127,7 +130,7 @@ func launchRexFixtureWorker(workspace string) error {
 	}
 	block := req.Layout.Block
 	opts := block.Options
-	if block.Flavor != "com.superlogical.terminal.shell" || opts.CWD != workspace || opts.Shell != "none" || len(opts.Command) == 0 {
+	if block.Flavor != "com.superlogical.terminal.shell" || opts.CWD != workspace || opts.Shell != "none" || len(opts.Command) == 0 || !opts.Exit.OnCompletion {
 		return fmt.Errorf("unexpected Rex fixture terminal configuration")
 	}
 
