@@ -1,6 +1,8 @@
 # Agenta plugins
 
-Install a matching Agenta CLI on your PATH, then install its plugins.
+Put the Agenta CLI on your PATH. Run `agenta install` to install plugins
+from [tenfyzhong/agenta on GitHub](https://github.com/tenfyzhong/agenta).
+The native clients fetch the plugins from the main branch.
 
 ```fish
 agenta install
@@ -24,11 +26,10 @@ with `git pull --ff-only` before the build. A checkout with local changes
 or no upstream uses its current files. Both modes reuse the checkout.
 Use `make plugin HOSTS="pi omp"` to select clients.
 
-The local marketplace and native plugin packages live under
-`$XDG_CONFIG_HOME/agenta/plugins` or `~/.config/agenta/plugins`.
-Keep this directory while any host uses the plugins. Restart the affected
-clients after installing or updating. The host may ask you to review its
-hook permissions. Rerun the same install command to refresh its packages.
+Restart affected clients after installing or updating. A client may ask you
+to review hook permissions. Rerun `agenta install` to refresh the plugins.
+The CLI also provides the managed worker hook for Codex and Claude Code
+and writes the OpenCode skill in its native skill directory.
 
 | Client | Installation | Integration |
 | --- | --- | --- |
@@ -37,34 +38,46 @@ hook permissions. Rerun the same install command to refresh its packages.
 | Antigravity | `agenta install agy` | Native Agenta plugin with scoped worker hooks. Main sessions use the wait command returned by dispatch. |
 | Pi | `agenta install pi` | Native Pi package with the skill and extension. |
 | OMP | `agenta install omp` | Native OMP marketplace plugin with the skill and extension. |
-| OpenCode | `agenta install opencode` | Local OpenCode TUI package in `cli.json`, with the skill in the native skill directory. |
+| OpenCode | `agenta install opencode` | GitHub TUI package in `cli.json`, with the skill in the native skill directory. |
+
+## Native GitHub sources
+
+The installer uses each agent's native GitHub syntax. For a manual install,
+choose the commands for your client.
+
+```fish
+# Codex
+codex plugin marketplace add tenfyzhong/agenta --ref main
+codex plugin add agenta@agenta
+
+# Claude Code
+claude plugin marketplace add tenfyzhong/agenta@main
+claude plugin install agenta@agenta
+
+# Antigravity
+agy plugin install https://github.com/tenfyzhong/agenta/tree/main/plugins/agenta
+
+# Pi
+pi install git:github.com/tenfyzhong/agenta@main
+
+# OMP
+omp plugin marketplace add tenfyzhong/agenta
+omp plugin install agenta@agenta --force
+```
+
+For OpenCode, `agenta install opencode` registers
+`github:tenfyzhong/agenta#main::path:plugins/agenta` in the `plugins` array
+in `cli.json` and installs the skill.
 
 ## Pi and OMP
 
-The repository ships a complete plugin in `plugins/agenta/` and marketplace
-indexes in `.agents/plugins/` and `.claude-plugin/`. The CLI embeds the same
-files so a standalone release can install them offline from the binary.
-Host tools may still contact their own package registries.
-
-Pi loads `extensions/pi.ts` from the local package. OMP loads
+Pi loads `extensions/pi.ts` from the repository package. OMP loads
 `extensions/omp.ts` from the marketplace plugin. Both register
 `session_start`, `message_end` and `session_shutdown`. When a shell tool
 returns a delegation receipt, the extension watches the team and waits
 for `agent_settled` (Pi) or `agent_end` (OMP) before delivering a
 notification to an idle conversation. No separate hook installation is
 needed. Managed workers use their own [launch-time extensions](extensions.md).
-
-To manage the plugin manually instead of using `agenta install`, run these
-commands from the repository root. Keep this checkout in place.
-
-```fish
-pi install "$PWD/plugins/agenta"
-pi list
-
-omp plugin marketplace add "$PWD"
-omp plugin install agenta@agenta
-omp plugin list
-```
 
 ## Uninstall
 
@@ -81,11 +94,10 @@ removes its OpenCode configuration and cleans up matching bundled files.
 files, the Agenta executable, settings, plans and results are preserved.
 Restart affected sessions to unload extensions already in memory.
 
-If you installed directly from a checkout with the manual commands above,
-use the corresponding native managers from that same checkout.
+To remove the GitHub packages manually in Pi or OMP, use their native commands.
 
 ```fish
-pi remove "$PWD/plugins/agenta"
+pi remove git:github.com/tenfyzhong/agenta@main
 omp plugin uninstall agenta@agenta --scope user
 omp plugin marketplace remove agenta
 ```

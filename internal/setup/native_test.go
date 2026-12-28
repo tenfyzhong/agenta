@@ -15,6 +15,8 @@ import (
 )
 
 func TestInstalledHostNativePlugin(t *testing.T) {
+	// Exercise the PR checkout, including changes not yet on GitHub main.
+	t.Setenv("AGENTA_PLUGIN_SOURCE", "checkout")
 	if os.Getenv("AGENTA_TEST_NATIVE") != "1" {
 		t.Skip("set AGENTA_TEST_NATIVE=1 to use installed host CLIs")
 	}

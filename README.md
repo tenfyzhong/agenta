@@ -9,7 +9,8 @@ On macOS or Linux, install [Homebrew](https://brew.sh/), Git and Rex.
 Set up at least one worker CLI and sign in to it. Agenta supports Codex,
 Claude Code, Antigravity CLI, Pi, OMP and OpenCode.
 
-Install Agenta and set up the plugins for your agents.
+Install the CLI with Homebrew, then install plugins from
+[GitHub](https://github.com/tenfyzhong/agenta) for your agents.
 
 ```sh
 brew tap tenfyzhong/tap

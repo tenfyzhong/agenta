@@ -168,7 +168,7 @@ func (p *removalPlan) openCode(base, pkg string) error {
 	if err != nil || info == nil {
 		return err
 	}
-	after, err := patchOpenCodeCLI(data, pkg, "", false)
+	after, err := patchOpenCodeCLI(data, "", pkg, "")
 	if err != nil {
 		return err
 	}
@@ -186,8 +186,10 @@ func (p *removalPlan) native(list func(...string) ([]byte, error), root string) 
 		if err != nil {
 			return err
 		}
-		if hasPiPackage(data, path) {
-			p.commands = append(p.commands, []string{"remove", path})
+		for _, source := range []string{piSource, path} {
+			if hasPiPackage(data, source) {
+				p.commands = append(p.commands, []string{"remove", source})
+			}
 		}
 	case "agy":
 		raw, err := list("plugin", "list", "--json")
@@ -214,7 +216,7 @@ func (p *removalPlan) native(list func(...string) ([]byte, error), root string) 
 					continue
 				}
 				var manifest struct{ Name, Repository string }
-				if json.Unmarshal(data, &manifest) == nil && manifest.Name == pluginName && manifest.Repository == "https://github.com/tenfyzhong/agenta" {
+				if json.Unmarshal(data, &manifest) == nil && manifest.Name == pluginName && manifest.Repository == GitHubURL {
 					p.commands = append(p.commands, []string{"plugin", "uninstall", pluginName})
 					return nil
 				}
@@ -222,7 +224,7 @@ func (p *removalPlan) native(list func(...string) ([]byte, error), root string) 
 			return errors.New("refusing to uninstall an unrelated Antigravity plugin")
 		}
 	case "codex", "claude", "omp":
-		registered, err := marketplaceRegistered(list, p.host, root)
+		registered, err := marketplaceRegistered(list, p.host, root, GitHubURL)
 		if err != nil || !registered {
 			return err
 		}

@@ -22,6 +22,8 @@ type Result struct {
 	Path          string
 	ExtensionPath string
 	ConfigPath    string
+	Source        string
+	Registration  string
 	Commands      [][]string
 	Changed       bool
 }
@@ -46,7 +48,8 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 		return nil, err
 	}
 	root := filepath.Join(config, "plugins")
-	files, err := planPlugin(root)
+	checkout := os.Getenv("AGENTA_PLUGIN_SOURCE") == "checkout"
+	files, err := planPlugin(root, checkout, slices.Contains(clients, "codex") || slices.Contains(clients, "claude"))
 	if err != nil {
 		return nil, err
 	}
@@ -59,9 +62,12 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 	var oldHooksPath string
 	oldRoots := make(map[string]fileEdit)
 	oldRootPaths := make(map[string]string)
+	source, dir := GitHubURL, packageDir
+	if checkout {
+		source, dir = root, filepath.Join(root, packageDir)
+	}
 	for _, host := range clients {
-		dir := filepath.Join(root, packageDir)
-		result := Result{Name: host, Path: filepath.Join(dir, skillFile), ExtensionPath: dir}
+		result := Result{Name: host, Path: filepath.Join(dir, skillFile), ExtensionPath: dir, Source: source}
 		switch host {
 		case "agy":
 			oldHooksPath = filepath.Join(home, ".gemini", "config", "hooks.json")
@@ -82,7 +88,11 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 			}
 			result.Path = filepath.Join(base, skillFile)
 			result.ConfigPath = filepath.Join(base, "cli.json")
-			if err := planOpenCode(files, result.ConfigPath, result.Path, dir); err != nil {
+			result.Registration = openCodeSource
+			if checkout {
+				result.Registration = dir
+			}
+			if err := planOpenCode(files, result.ConfigPath, result.Path, result.Registration, filepath.Join(root, packageDir)); err != nil {
 				return nil, err
 			}
 		}
@@ -97,7 +107,7 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 	for i := range results {
 		result := &results[i]
 		result.Changed = changed
-		if err := result.installPlugin(ctx, root, dryRun, run); err != nil {
+		if err := result.installPlugin(ctx, home, dryRun, run); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", result.Name, err))
 			continue
 		}

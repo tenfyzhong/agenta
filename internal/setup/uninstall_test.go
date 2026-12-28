@@ -9,6 +9,7 @@ import (
 )
 
 func TestRemoveOnlyOwnedResources(t *testing.T) {
+	t.Setenv("AGENTA_PLUGIN_SOURCE", "checkout")
 	home := setupHome(t)
 	root := filepath.Join(home, ".config/agenta/plugins")
 	cli := filepath.Join(home, ".config/opencode/cli.json")
@@ -47,6 +48,7 @@ func TestRemoveOnlyOwnedResources(t *testing.T) {
 }
 
 func TestUninstallChecksOwnershipBeforeMutations(t *testing.T) {
+	t.Setenv("AGENTA_PLUGIN_SOURCE", "checkout")
 	home := setupHome(t)
 	root := filepath.Join(home, ".config/agenta/plugins")
 	if _, err := configure(t.Context(), []string{"opencode"}, false, new(pluginCalls).run); err != nil {
@@ -69,6 +71,7 @@ func TestUninstallChecksOwnershipBeforeMutations(t *testing.T) {
 }
 
 func TestNativeRemovalCommandsAndPreview(t *testing.T) {
+	t.Setenv("AGENTA_PLUGIN_SOURCE", "checkout")
 	home := setupHome(t)
 	root := filepath.Join(home, ".config/agenta/plugins")
 	pkg := filepath.Join(root, packageDir)

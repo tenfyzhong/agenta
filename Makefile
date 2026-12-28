@@ -35,7 +35,7 @@ uninstall:
 plugin:
 	$(NODE) scripts/plugin-source.mjs
 	$(MAKE) build
-	$(call shell-quote,$(OUTPUT)) install $(foreach host,$(HOSTS),$(call shell-quote,$(host)))
+	AGENTA_PLUGIN_SOURCE=checkout $(call shell-quote,$(OUTPUT)) install $(foreach host,$(HOSTS),$(call shell-quote,$(host)))
 
 fmt-check:
 	@set -eu; \

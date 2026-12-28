@@ -14,7 +14,13 @@ import (
 	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
-const pluginName = "agenta"
+const (
+	pluginName     = "agenta"
+	githubRepo     = "tenfyzhong/agenta"
+	GitHubURL      = "https://github.com/" + githubRepo
+	piSource       = "git:github.com/" + githubRepo + "@main"
+	openCodeSource = "github:" + githubRepo + "#main::path:" + packageDir
+)
 const pluginSelector = "agenta@agenta"
 const skillFile = "skills/agenta/SKILL.md"
 const packageDir = paths.PluginPackage
@@ -57,10 +63,17 @@ func jsonAsset(v any) []byte {
 	return append(body, '\n')
 }
 
-func planPlugin(root string) (map[string]fileEdit, error) {
-	assets, err := pluginFiles()
-	if err != nil {
-		return nil, err
+func planPlugin(root string, checkout, worker bool) (map[string]fileEdit, error) {
+	assets := make(map[string][]byte)
+	if checkout {
+		var err error
+		assets, err = pluginFiles()
+		if err != nil {
+			return nil, err
+		}
+	} else if worker {
+		// Managed workers invoke the wrapper from the matching CLI build.
+		assets[packageDir+"/hooks/worker.sh"] = []byte(agenta.WorkerHook)
 	}
 	files := make(map[string]fileEdit, len(assets))
 	for rel, body := range assets {

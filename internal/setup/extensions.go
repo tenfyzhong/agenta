@@ -13,7 +13,7 @@ import (
 	"github.com/tenfyzhong/agenta"
 )
 
-func planOpenCode(files map[string]fileEdit, path, skillPath, pkg string) error {
+func planOpenCode(files map[string]fileEdit, path, skillPath, pkg, localPkg string) error {
 	before, info, err := readConfig(skillPath)
 	if err != nil {
 		return err
@@ -26,7 +26,7 @@ func planOpenCode(files map[string]fileEdit, path, skillPath, pkg string) error 
 	if err != nil {
 		return err
 	}
-	after, err := patchOpenCodeCLI(before, pkg, filepath.Join(filepath.Dir(path), "plugins", "agenta"), true)
+	after, err := patchOpenCodeCLI(before, pkg, localPkg, filepath.Join(filepath.Dir(path), "plugins", "agenta"))
 	if err != nil {
 		return fmt.Errorf("check %s: %w", path, err)
 	}
@@ -34,7 +34,8 @@ func planOpenCode(files map[string]fileEdit, path, skillPath, pkg string) error 
 	return nil
 }
 
-func patchOpenCodeCLI(data []byte, pluginDir, oldDir string, install bool) ([]byte, error) {
+func patchOpenCodeCLI(data []byte, pluginDir, localPkg, oldDir string) ([]byte, error) {
+	install := pluginDir != ""
 	if data == nil {
 		data = []byte("{}")
 	}
@@ -67,7 +68,7 @@ func patchOpenCodeCLI(data []byte, pluginDir, oldDir string, install bool) ([]by
 		}
 		path := "/plugins/" + strconv.Itoa(i)
 		switch record.Package {
-		case pluginDir, filepath.Join(pluginDir, "opencode"), oldDir:
+		case openCodeSource, localPkg, filepath.Join(localPkg, "opencode"), oldDir:
 			if install && record.Package == pluginDir && !found {
 				found = true
 				continue

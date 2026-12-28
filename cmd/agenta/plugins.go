@@ -25,7 +25,7 @@ func runPluginCommand(ctx context.Context, command string, args []string, out io
 		case "--dry-run":
 			dry = true
 		case "-h", "--help":
-			usage, description := installUsage, "Install the delegation Skill, extensions and lifecycle hooks for detected or selected clients.\nUse --dry-run to preview first-time commands and file paths without running clients."
+			usage, description := installUsage, "Install the delegation skill, extensions and hooks from "+setup.GitHubURL+" for detected or selected clients.\nUse --dry-run to preview first-time commands and file paths without running clients."
 			if remove {
 				usage, description = uninstallUsage, "Remove Agenta plugins. Omit client names to clean up shared plugin files as well. Keeps the CLI, configuration and task data."
 			}
@@ -65,7 +65,7 @@ func runPluginCommand(ctx context.Context, command string, args []string, out io
 		if dry {
 			fmt.Fprintln(out, "First-time install preview. No client commands will run or files will change.")
 		}
-		fmt.Fprintf(out, "Embedded plugin package: %s\n", clients[0].ExtensionPath)
+		fmt.Fprintf(out, "Plugin source: %s\n", clients[0].Source)
 	}
 	for _, client := range clients {
 		fmt.Fprintf(out, "\n%s Agenta for %s\n", action, client.Name)
@@ -74,7 +74,7 @@ func runPluginCommand(ctx context.Context, command string, args []string, out io
 			fmt.Fprintf(out, "  Command   %s\n", formatPluginCommand(args))
 		}
 		if client.ConfigPath != "" {
-			fmt.Fprintf(out, "  Config    %s\n  Register  plugins[].package = %s\n", client.ConfigPath, dir)
+			fmt.Fprintf(out, "  Config    %s\n  Register  plugins[].package = %s\n", client.ConfigPath, client.Registration)
 		} else if len(client.Commands) == 0 {
 			fmt.Fprintln(out, "  Reuse     Local package already registered")
 		}
