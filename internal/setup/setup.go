@@ -20,14 +20,16 @@ type Credential struct {
 }
 
 type Result struct {
-	Name    string `json:"agent"`
-	Path    string `json:"path"`
-	Changed bool   `json:"changed"`
+	Name          string `json:"agent"`
+	Path          string `json:"path"`
+	ExtensionPath string `json:"extension_path,omitempty"`
+	Changed       bool   `json:"changed"`
 }
 
 type target struct {
 	Result
 	config   fileEdit
+	ext      *extensionPlan
 	previous string
 }
 
@@ -54,6 +56,13 @@ func Configure(names []string, dryRun bool, issue func(string) (Credential, erro
 		if err != nil {
 			return nil, fmt.Errorf("check %s: %w", f.Path, err)
 		}
+		f.ext, err = prepareExtension(f.Name, f.Path)
+		if err != nil {
+			return nil, err
+		}
+		if f.ext != nil {
+			f.ExtensionPath = f.ext.dir
+		}
 	}
 	var results []Result
 	for i := range files {
@@ -70,13 +79,18 @@ func Configure(names []string, dryRun bool, issue func(string) (Credential, erro
 			if err != nil {
 				return nil, fmt.Errorf("configure %s: %w", f.Path, err)
 			}
-			f.Changed = f.config.changed()
+			f.Changed = f.config.changed() || f.ext.changed()
 		}
 		results = append(results, f.Result)
 	}
 	for i := range files {
 		if f := &files[i]; f.Changed {
-			if err := f.config.save(f.Path); err != nil {
+			if f.config.changed() {
+				if err := f.config.save(f.Path); err != nil {
+					return nil, err
+				}
+			}
+			if err := f.ext.save(); err != nil {
 				return nil, err
 			}
 		}
@@ -147,7 +161,7 @@ func selectClients(names []string) ([]target, error) {
 		files = append(files, target{Result: Result{Name: name, Path: path}})
 	}
 	if len(files) == 0 {
-		return nil, errors.New("no supported clients detected. Specify client names or run agenta mcp setup all")
+		return nil, errors.New("no supported clients detected. Specify client names or run agenta setup all")
 	}
 	return files, nil
 }

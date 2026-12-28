@@ -34,7 +34,7 @@ func BenchmarkMCP(b *testing.B) {
 			b.Error(err)
 		}
 	})
-	config := testMCPSetup(b, command(b.Context(), "mcp", "setup", "claude"), root)
+	config := testMCPSetup(b, command(b.Context(), "setup", "claude"), root)
 	connect := func(b *testing.B) *protocol.ClientSession {
 		b.Helper()
 		s, err := config.connect(b.Context())

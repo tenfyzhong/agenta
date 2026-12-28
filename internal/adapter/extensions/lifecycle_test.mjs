@@ -3,8 +3,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { attach } from './files/native.mjs';
+import { attach, attachRoot } from './files/native.mjs';
 import { openCodeLifecycle } from './files/opencode/index.mjs';
+import { openCodeRootLifecycle } from './files/opencode/root.mjs';
 import { deliveryID, run } from './files/process.mjs';
 
 async function commandFixture(t, body = 'cat >/dev/null\ncat "$0.stderr" >&2\nexit 1\n') {
@@ -375,5 +376,125 @@ test('OpenCode fetches a follow-up only after an explicit idle-session command',
     await command.run();
     assert.equal(requested, 1);
     assert.deepEqual(prompts, [{ sessionID: 'session', text: 'Validate access checks\nAgenta delivery next2. Read the task.' }]);
+    await close();
+});
+
+test('Pi and OMP root extensions watch delegated teams and wake only when idle and editor is empty', async () => {
+    for (const provider of ['pi', 'omp']) {
+        const events = new Map();
+        const sent = [];
+        const watches = [];
+        let stopped = 0;
+        let idle = false;
+        let draft = 'user typing';
+        let registeredTool = false;
+        const ctx = {
+            sessionManager: { getSessionId: () => 'root-session' },
+            isIdle: () => idle,
+            hasPendingMessages: () => false,
+            ui: { getEditorText: () => draft, notify: () => {} },
+        };
+        const api = {
+            on(name, handler) { events.set(name, handler); },
+            registerTool() { registeredTool = true; },
+            async sendUserMessage(prompt) { sent.push(prompt); },
+        };
+        const watch = (team, after, onEvent) => {
+            const entry = { team, after, onEvent };
+            watches.push(entry);
+            return { stop() { stopped++; } };
+        };
+        attachRoot(api, provider, { managed: false, watch });
+        assert.equal(registeredTool, false);
+        await events.get('session_start')?.({}, ctx);
+
+        const toolName = provider === 'pi' ? 'mcp__agenta__agenta' : 'mcp__agenta_agenta';
+        await events.get('message_end')?.({
+            message: {
+                role: 'toolResult',
+                toolName,
+                content: [{ type: 'text', text: JSON.stringify({ team: 'gteam1', cursor: 3, watch_command: 'agenta wait --team gteam1 --after 3' }) }],
+            },
+        }, ctx);
+        assert.equal(watches.length, 1);
+        assert.equal(watches[0].team, 'gteam1');
+        assert.equal(watches[0].after, 3);
+
+        // Emit event while busy and editor has draft -> must wait.
+        watches[0].onEvent({ team: 'gteam1', cursor: 5, prompt: 'Agenta update for team gteam1. Call receive.', events: [{ seq: 5 }], all_done: true });
+        assert.deepEqual(sent, []);
+
+        idle = true;
+        await events.get(provider === 'pi' ? 'agent_settled' : 'agent_end')?.({}, ctx);
+        assert.deepEqual(sent, []);
+
+        draft = '';
+        await events.get(provider === 'pi' ? 'agent_settled' : 'agent_end')?.({}, ctx);
+        assert.deepEqual(sent, ['Agenta update for team gteam1. Call receive.']);
+
+        await events.get('session_shutdown')?.({}, ctx);
+        assert.equal(stopped, 1);
+    }
+});
+
+test('Pi and OMP root extensions no-op inside managed workers', () => {
+    const registered = [];
+    const api = { on(name) { registered.push(name); } };
+    attachRoot(api, 'pi', { managed: true });
+    assert.deepEqual(registered, []);
+});
+
+test('OpenCode root plugin watches delegated teams and wakes the idle session', async () => {
+    const events = new Map();
+    const prompts = [];
+    const watches = [];
+    let stopped = 0;
+    let status = 'running';
+    const context = {
+        ui: { router: { current: () => ({ type: 'session', sessionID: 'ses_root1' }) } },
+        data: {
+            on(name, handler) { events.set(name, handler); return () => events.delete(name); },
+            session: { status: () => status },
+        },
+        client: { session: { async prompt(params) { prompts.push(params); } } },
+    };
+    const watch = (team, after, onEvent) => {
+        const entry = { team, after, onEvent };
+        watches.push(entry);
+        return { stop() { stopped++; } };
+    };
+    const close = openCodeRootLifecycle(context, { managed: false, watch });
+    await events.get('session.part.updated')?.({
+        data: {
+            sessionID: 'ses_root1',
+            part: {
+                type: 'tool',
+                name: 'mcp__agenta__agenta',
+                state: {
+                    status: 'completed',
+                    content: JSON.stringify({ team: 'gteam2', cursor: 1, watch_command: 'agenta wait --team gteam2 --after 1' }),
+                },
+            },
+        },
+    });
+    assert.equal(watches.length, 1);
+    watches[0].onEvent({ team: 'gteam2', cursor: 2, prompt: 'Agenta update for team gteam2.', events: [{ seq: 2 }], all_done: true });
+    assert.deepEqual(prompts, []);
+
+    status = 'idle';
+    await events.get('session.execution.succeeded')?.({ data: { sessionID: 'ses_root1' } });
+    assert.deepEqual(prompts, [{ sessionID: 'ses_root1', text: 'Agenta update for team gteam2.' }]);
+
+    await close();
+    assert.equal(stopped, 1);
+});
+
+test('OpenCode root plugin no-ops inside managed workers', async () => {
+    const subscribed = [];
+    const context = {
+        data: { on(name) { subscribed.push(name); return () => {}; } },
+    };
+    const close = openCodeRootLifecycle(context, { managed: true });
+    assert.deepEqual(subscribed, []);
     await close();
 });

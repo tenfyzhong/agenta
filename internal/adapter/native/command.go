@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
+	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
 const (
@@ -183,6 +184,67 @@ func Wake(ctx context.Context, provider, session, prompt string) error {
 			return fmt.Errorf("queue Codex prompt: %w (%s)", err, detail)
 		}
 		return fmt.Errorf("queue Codex prompt: %w", err)
+	}
+	return nil
+}
+
+// WakeRoot injects a follow-up prompt into a live or idle main-agent session
+// when the host exposes a supported server-side queue or prompt API.
+func WakeRoot(ctx context.Context, agent, session, prompt string) error {
+	if strings.TrimSpace(prompt) == "" || strings.ContainsRune(prompt, 0) {
+		return errors.New("root wake prompt must be nonempty and contain no NUL")
+	}
+	switch strings.ToLower(strings.TrimSpace(agent)) {
+	case codex:
+		return wakeCodexRoot(ctx, session, prompt)
+	case "opencode", "open code":
+		return wakeOpenCodeRoot(ctx, session, prompt)
+	default:
+		return fmt.Errorf("%s: %w", agent, ErrWakeUnsupported)
+	}
+}
+
+func wakeCodexRoot(ctx context.Context, session, prompt string) error {
+	session = strings.TrimSpace(session)
+	if session == "" || strings.HasPrefix(session, "-") || strings.ContainsFunc(session, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) {
+		return errors.New("invalid Codex thread ID")
+	}
+	cmd := exec.CommandContext(ctx, codex, "queue", "--thread", session, "--resume", "--message", prompt)
+	output, err := cmd.CombinedOutput()
+	detail := strings.TrimSpace(string(output))
+	if err != nil {
+		if detail != "" {
+			return fmt.Errorf("queue Codex root prompt: %w (%s)", err, detail)
+		}
+		return fmt.Errorf("queue Codex root prompt: %w", err)
+	}
+	lower := strings.ToLower(detail)
+	if strings.Contains(lower, "warning") && strings.Contains(lower, "resume") {
+		return fmt.Errorf("resume Codex root thread failed (%s)", detail)
+	}
+	return nil
+}
+
+func wakeOpenCodeRoot(ctx context.Context, session, prompt string) error {
+	session = strings.TrimSpace(session)
+	if !origin.ValidOpenCodeID(session) {
+		return errors.New("invalid OpenCode session ID")
+	}
+	payload, err := json.Marshal(struct {
+		Text   string `json:"text"`
+		Resume bool   `json:"resume"`
+	}{Text: prompt, Resume: true})
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "opencode", "api", "session.prompt", "--param", "sessionID="+session, "--data", string(payload))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		if detail := strings.TrimSpace(string(output)); detail != "" {
+			return fmt.Errorf("prompt OpenCode root session: %w (%s)", err, detail)
+		}
+		return fmt.Errorf("prompt OpenCode root session: %w", err)
 	}
 	return nil
 }

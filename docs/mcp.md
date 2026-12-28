@@ -1,7 +1,7 @@
 # Use Agenta from a desktop agent
 
 Agenta exposes one tool named `agenta` over Streamable HTTP. All clients use
-the same local service. Start with the [configuration examples](../README.md#configure-mcp).
+the same local service. Start with the [configuration examples](../README.md#configure-clients).
 
 ## Start and stop
 
@@ -35,13 +35,16 @@ Run setup from any directory. Each configured entry works across workspaces.
 
 | Command | Action |
 | --- | --- |
-| `agenta mcp setup --dry-run` | Check the selected paths without starting a service, issuing tokens or writing files. |
-| `agenta mcp setup` | Detect clients from installed commands, user config files and desktop app data. |
-| `agenta mcp setup codex agy` | Configure only the named clients. |
-| `agenta mcp setup all` | Configure all six, even if their config files do not exist yet. |
+| `agenta setup --dry-run` | Check the selected paths without starting a service, issuing tokens or writing files. |
+| `agenta setup` | Detect clients from installed commands, user config files and desktop app data. |
+| `agenta setup codex agy` | Configure only the named clients. |
+| `agenta setup all` | Configure all six, even if their config files do not exist yet. |
 
-Setup replaces the `agenta` server entry in each selected client's settings.
-Other servers, hooks and unrelated settings are preserved. Setup checks the files
+Setup replaces the `agenta` server entry in each selected client's settings and
+installs root wake-up extensions for Pi (`extensions/agenta`), OMP
+(`extensions/agenta`) and OpenCode (`plugins/agenta` registered in `cli.json`).
+No shell lifecycle hooks are added to any client.
+Other servers, plugins, hooks and unrelated settings are preserved. Setup checks the files
 before issuing credentials, refuses symlinks and malformed documents, and
 replaces each changed file atomically with owner-only permissions. Close
 clients that rewrite their own settings before running setup. If a write
@@ -75,15 +78,34 @@ to disconnect it. Any copies of its token remain valid.
 
 ## Antigravity conversation titles
 
-`agenta mcp setup` only configures MCP. The [dashboard](dashboard.md#native-conversations)
+`agenta setup` does not edit Antigravity hook files. The [dashboard](dashboard.md#native-conversations)
 can find the parent conversation from a saved delegation result. No setup
 change is needed for clients that already use the local MCP endpoint.
 
-`agenta mcp setup agy` configures the MCP endpoint and includes
+`agenta setup agy` configures the MCP endpoint and includes
 `X-Agenta-Host` to identify Antigravity. Earlier versions also installed
 an `agenta-origin` group in `~/.gemini/config/hooks.json`. You can remove
 that group and reload Antigravity. Keep the MCP entry and any separate worker
 lifecycle hook groups.
+
+## Automatic resume after delegation
+
+Delegated worker tasks often outlive a single `receive` poll. Agenta supports
+automatic handoff back to every supported main agent without adding shell hooks:
+
+- **Codex (App and CLI)** and **OpenCode (server)**: When queued root events
+  arrive (`task.result`, `task.review`, `task.rebase_conflict`,
+  `task.integration_blocked`, `task.blocked`, `task.failed`, `decision.request`,
+  or messages), the bus coalesces them and wakes the recorded root thread via
+  `codex queue --thread <id> --resume` or `opencode api session.prompt`.
+- **Pi**, **OMP**, and **OpenCode (standalone)**: The root extension installed
+  by `agenta setup` watches delegated teams with `agenta wait --stream` and
+  submits the wake prompt once the session is idle and the editor is empty.
+- **Antigravity**, **Claude Code**, and fallback hosts: `delegate` returns
+  `team`, `cursor`, `watch_command` (`agenta wait --team <id> --after <seq>`),
+  and host-specific `next` instructions so the main agent can attach a
+  background `agenta wait` (or `--stream` in Monitor) and resume on exit.
+  Active `agenta wait` watchers automatically suppress duplicate server pushes.
 
 ## Workspace and conversation
 

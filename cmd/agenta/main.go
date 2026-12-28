@@ -34,8 +34,10 @@ const usage = `Usage: agenta <command>
                                Watch an active team. Use --all to include team history.
   agenta status [--team ID | --all] [--json]
                                Print a snapshot or list team summaries.
+  ` + waitUsage + `
+                               Wait for queued Agenta events without acknowledging them.
   ` + setupUsage + `
-                               Configure global MCP settings for detected or selected clients.
+                               Configure global MCP settings and root wake extensions for detected or selected clients.
   agenta start                 Start the local service and print its MCP URL.
   agenta serve                 Run the bus and Streamable HTTP MCP service in the foreground.
   agenta stop                  Stop the local message bus.
@@ -95,11 +97,10 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 		return json.NewEncoder(stdout).Encode(map[string]string{
 			"data": data, "config": config, "plans": filepath.Join(data, "plans"),
 		})
+	case "setup":
+		return runSetup(ctx, args[1:], stdout)
 	case "mcp":
-		if len(args) < 2 || args[1] != "setup" {
-			return errors.New("usage: " + setupUsage)
-		}
-		return setupMCP(ctx, args[2:], stdout)
+		return errors.New("agenta mcp setup has moved to: " + setupUsage)
 	case "hook":
 		if len(args) == 2 && args[1] == "agy-origin" {
 			if stdin != nil && os.Getenv("AGENTA_TOKEN") == "" {
@@ -111,6 +112,8 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 		return runLocal(ctx, args, stdin, stdout)
 	case "dashboard", "status":
 		return runDashboard(ctx, args, stdout)
+	case "wait":
+		return runWait(ctx, args[1:], stdout)
 	case "serve", "start", "stop", "worker", "call":
 		return runLocal(ctx, args, stdin, stdout)
 	default:

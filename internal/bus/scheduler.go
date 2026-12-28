@@ -204,15 +204,20 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		}
 	}
 	tx.dirty = true
-	reply := object{"queue": p.Queue, "status": "queued"}
+	reply := object{"team": tx.ID, "queue": p.Queue, "status": "queued"}
 	tx.member(workers[0]).describeWorker(reply)
+	cursor := tx.latestActorSeq(tx.me.ID)
+	reply["cursor"] = cursor
+	if tx.me.Parent == "" {
+		reply["watch_command"] = fmt.Sprintf("agenta wait --team %s --after %d", tx.ID, cursor)
+		reply["next"] = rootDelegateNext(tx.MainAgent, p.Mode == "write")
+	} else {
+		reply["watch_command"] = fmt.Sprintf("agenta wait --after %d", cursor)
+	}
 	if p.Mode == "write" {
 		reply["target_branch"] = branch
 		reply["integration"] = "automatic"
 		reply["strategy"] = "rebase"
-		if tx.me.Parent == "" {
-			reply["next"] = "Use receive until task.result for every task. Resolve task.rebase_conflict in the indicated worktree and call integrate. Review task.review before accept."
-		}
 	}
 	if len(keys) == 1 && len(workers) == 1 {
 		reply["task"], reply["agent"] = keys[p.Tasks[0].Key], workers[0]
@@ -578,7 +583,7 @@ func (b *Broker) wake(ctx context.Context, k string) error {
 			}
 		}
 	}
-	return nil
+	return b.wakeRoot(ctx, k)
 }
 
 func (b *Broker) Run(ctx context.Context, report func(error)) {

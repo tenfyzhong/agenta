@@ -91,6 +91,11 @@ func (h host) Wake(ctx context.Context, provider, session, prompt string) error 
 	defer cancel()
 	return native.Wake(bounded, provider, session, prompt)
 }
+func (h host) WakeRoot(ctx context.Context, agent, session, prompt string) error {
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return native.WakeRoot(bounded, agent, session, prompt)
+}
 func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
 
 type ticketData struct {
@@ -377,6 +382,9 @@ func serve(ctx context.Context, home, socket string) error {
 		}
 		if dashboardMethod(q.Method) {
 			return dashboardRequest(ctx, engine, q)
+		}
+		if waitMethod(q.Method) {
+			return waitRequest(ctx, engine, q)
 		}
 		if ownerMethod(q.Method) {
 			return handleMCPControl(ctx, engine, endpoint, q)

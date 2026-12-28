@@ -571,7 +571,7 @@ instructions = "roles/backend.md"
 
 func rexFixtureMCPCall(t *testing.T, ctx context.Context, binary, workspace string, env []string) func(string, string) []byte {
 	t.Helper()
-	setup := exec.CommandContext(ctx, binary, "mcp", "setup", "claude")
+	setup := exec.CommandContext(ctx, binary, "setup", "claude")
 	setup.Dir, setup.Env = workspace, env
 	cfg := testMCPSetup(t, setup, t.TempDir())
 	session := testMCPConnect(t, ctx, cfg)
