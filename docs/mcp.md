@@ -137,7 +137,10 @@ method accepts an optional `params.after` cursor. Use `params.role` or
 queue can override its model and reasoning effort with `params.model`
 and `params.effort`.
 
-Ask the agent to use Agenta to delegate a task to a configured CLI agent. A
+The MCP server advertises delegation instructions and the supported CLI agents
+(`codex`, `claude`, `agy`, `opencode`, `pi`, `omp`) plus configured roles and
+workers, so you can ask your main session to delegate to another agent directly
+(for example, "Use agy to implement this plan") without naming Agenta. A
 `delegate` call defaults to read-only. For implementation, first call
 `{"method":"help","params":{"topic":"plan"}}` on the same tool.
 Use `mode: "write"` with an approved `plan_ref` after

@@ -45,15 +45,23 @@ type HTTPHandler struct {
 	pending  sync.WaitGroup
 }
 
+const (
+	serverInstructions = `Use the agenta tool whenever the user asks to delegate, run, or hand off work to another coding agent or CLI (codex, claude/Claude Code, agy/Antigravity, opencode, pi, omp) or a configured role/worker, even without mentioning Agenta. Delegate through agenta instead of running those agent CLIs directly in the shell. Map aliases to agent values (Antigravity -> "agy", Claude Code -> "claude"), or inspect roles.list and workers.list. Pass the project's absolute path in workspace, and call help {topic:"plan"} before delegating write tasks.`
+	toolDescription    = `Delegate work to other coding agents/CLIs (codex, claude/Claude Code, agy/Antigravity, opencode, pi, omp) or configured roles/workers. Use whenever the user asks another agent, CLI, role, or worker to handle a task, even without naming Agenta. Pass absolute workspace. Discover templates with roles.list and workers.list. delegate uses role/worker/agent, short English title/tasks[].title, and root team_title,session_title?. Write tasks auto-rebase with an approved plan (help {topic:"plan"}).`
+)
+
 // NewHandler creates an authenticated Streamable HTTP endpoint for 127.0.0.1.
 // Resolve runs for every request. It must return nil for unrecognized tokens.
 func NewHandler(resolve func(context.Context, string) Handler) *HTTPHandler {
 	h := &HTTPHandler{}
 	h.ctx, h.cancel = context.WithCancel(context.Background())
-	h.server = protocol.NewServer(&protocol.Implementation{Name: "agenta", Version: "0.1.0"}, nil)
+	h.server = protocol.NewServer(
+		&protocol.Implementation{Name: "agenta", Version: "0.1.0"},
+		&protocol.ServerOptions{Instructions: serverInstructions},
+	)
 	protocol.AddTool(h.server, &protocol.Tool{
 		Name:        "agenta",
-		Description: `absolute workspace. roles.list workers.list. delegate role/worker/agent short English title/tasks[].title root team_title,session_title? Write tasks auto-rebase approved plan. help {topic:"plan"}`,
+		Description: toolDescription,
 		InputSchema: json.RawMessage(`{
   "type": "object",
   "properties": {

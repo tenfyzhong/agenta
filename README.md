@@ -85,10 +85,12 @@ selection.
 Open Rex and reload the MCP servers in your app. Check that the `agenta`
 tool is available. For Antigravity setup, see the [MCP guide](docs/mcp.md#one-command-setup).
 
-Try a read-only task in chat. Replace Codex with the CLI you configured.
+Try a read-only task in chat. Replace Codex with any configured CLI (`codex`,
+`claude`, `agy`, `opencode`, `pi`, or `omp`), role or worker; you do not need
+to mention Agenta in the prompt.
 
-> Use Agenta to ask Codex how this project loads its configuration. Pass the
-> current project's absolute path as `workspace` and title the task
+> Ask Codex how this project loads its configuration. Pass the current
+> project's absolute path as `workspace` and title the task
 > "Trace Configuration Loading". Report the relevant files and tests
 > without changing anything.
 

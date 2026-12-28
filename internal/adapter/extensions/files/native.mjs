@@ -158,7 +158,7 @@ export function attach(api, provider, invoke = run, {
     api.registerTool({
         name: 'agenta',
         label: 'Agenta',
-        description: 'Use receive for work. roles.list workers.list. For delegate role/worker/agent, set title or tasks[].title to a short English summary. Root sets team_title. Write tasks need an approved plan. See help {topic:"plan"}.',
+        description: 'Delegate work to other coding agents/CLIs (codex, claude/Claude Code, agy/Antigravity, opencode, pi, omp) or configured roles/workers whenever asked to use another agent, even without naming Agenta. Use receive for work. Discover via roles.list and workers.list. For delegate role/worker/agent, set title or tasks[].title to a short English summary. Root sets team_title. Write tasks need an approved plan. See help {topic:"plan"}.',
         parameters: paramsSchema,
         async execute(_id, { method, params = {} }, signal) {
             if (typeof method !== 'string' || method.length > 32 || !/^[a-z][a-z-]*(?:\.[a-z][a-z-]*)*$/.test(method)) {
