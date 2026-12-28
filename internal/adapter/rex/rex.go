@@ -93,10 +93,10 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 		return "", "", errors.New("the Rex anchor block was not found")
 	}
 
-	blockLabel := rexLabel(l.Member)
-	layout := workerLayout(l, blockLabel)
+	tabLabel := rexLabel(l.Member)
+	layout := workerLayout(l, tabLabel)
 	if sessionID == "" {
-		return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), layout)
+		return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), tabLabel, layout)
 	}
 
 	req := map[string]any{"session_id": sessionID, "layout": layout, "focus": false}
@@ -106,6 +106,8 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 		req["anchor_id"] = anchor.BlockID
 		req["direction"] = "horizontal"
 		req["side"] = "after"
+	} else if tabLabel != "" {
+		req["window_label"] = tabLabel
 	}
 	var result windowBlocks
 	if err := a.call(ctx, method, req, &result); err != nil {
@@ -196,11 +198,15 @@ func (w windowBlocks) singleBlock() (string, error) {
 	return w.BlockIDs[0], nil
 }
 
-func (a adapter) createSession(ctx context.Context, label string, layout map[string]any) (blockID, sessionID string, err error) {
+func (a adapter) createSession(ctx context.Context, label, tabLabel string, layout map[string]any) (blockID, sessionID string, err error) {
+	window := map[string]any{"layout": layout}
+	if tabLabel != "" {
+		window["window_label"] = tabLabel
+	}
 	req := map[string]any{
 		"label": label,
 		"initial_windows": []map[string]any{
-			{"layout": layout},
+			window,
 		},
 	}
 	var result struct {
@@ -287,7 +293,14 @@ func (a adapter) rename(ctx context.Context, blockID, title string) error {
 		return errors.New("the Rex worker block was not found")
 	}
 	req := map[string]string{"session_id": block.SessionID, "block_id": blockID, "label": title}
-	return a.call(ctx, "session.set_block_label", req, &struct{}{})
+	if err := a.call(ctx, "session.set_block_label", req, &struct{}{}); err != nil {
+		return err
+	}
+	if hasRexID(block.WindowID, "window:") {
+		windowReq := map[string]string{"session_id": block.SessionID, "window_id": block.WindowID, "label": title}
+		return a.call(ctx, "session.set_window_label", windowReq, &struct{}{})
+	}
+	return nil
 }
 
 func (a adapter) alive(ctx context.Context, blockID string) (bool, error) {

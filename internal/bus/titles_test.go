@@ -72,8 +72,8 @@ func TestTeamTitlePersistsIndependentlyOfConversationAndTasks(t *testing.T) {
 	})
 	root.tick()
 	launch := host.launches[0]
-	if launch.SessionTitle != root.r.SessionTitle || launch.Title != "Build index" {
-		t.Fatal("team title changed a Rex label")
+	if launch.TeamTitle != goal || launch.SessionTitle != root.r.SessionTitle || launch.Title != "Build index" {
+		t.Fatalf("unexpected Rex launch titles: %+v", launch)
 	}
 	child := root.worker(launch)
 	child.take()
@@ -208,4 +208,27 @@ func TestQueueTitlesFollowAssignments(t *testing.T) {
 	if !strings.HasPrefix(p, "Record Cache Misses\nAgenta delivery ") || len(h.launches) != 1 {
 		t.Fatal(p)
 	}
+}
+
+func TestLaunchTeamTitleFallbackForRexSession(t *testing.T) {
+	t.Run("explicit first task title", func(t *testing.T) {
+		root, h, _ := setup(t)
+		root.r.SessionTitle = "Performance review"
+		root.call("delegate", obj{"agent": "codex", "title": "Optimize SQL", "task": "Private"})
+		root.tick()
+		launch := h.launches[0]
+		if launch.TeamTitle != "Optimize SQL" || launch.SessionTitle != "Performance review" || launch.Title != "Optimize SQL" {
+			t.Fatalf("unexpected launch titles: %+v", launch)
+		}
+	})
+	t.Run("untitled legacy task preserves conversation title fallback", func(t *testing.T) {
+		root, h, _ := setup(t)
+		root.r.SessionTitle = "Performance review"
+		root.call("delegate", obj{"agent": "codex", "task": "Private"})
+		root.tick()
+		launch := h.launches[0]
+		if launch.TeamTitle != "" || launch.SessionTitle != "Performance review" || launch.Title != "Review Project" {
+			t.Fatalf("unexpected fallback launch titles: %+v", launch)
+		}
+	})
 }

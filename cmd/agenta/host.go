@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -130,7 +131,7 @@ func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	block, session, err := h.launch(bounded, rex.Launch{
-		Team: l.SessionTitle, Member: l.Title, Dir: l.Dir, Session: l.RexSession, Anchor: l.Anchor, Index: l.Index, Argv: args,
+		Team: cmp.Or(l.TeamTitle, l.SessionTitle), Member: l.Title, Dir: l.Dir, Session: l.RexSession, Anchor: l.Anchor, Index: l.Index, Argv: args,
 	})
 	if err != nil {
 		_ = os.Remove(path)

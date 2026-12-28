@@ -49,8 +49,8 @@ func TestStartUsesAnchorAndGroupsTabs(t *testing.T) {
 					want := map[string]any{"session_id": "session:owned", "focus": false}
 					if method == "session.new_split" {
 						want["anchor_id"] = launch.Anchor
-					} else if _, exists := requestMap(t, req)["window_label"]; exists {
-						t.Fatalf("worker tab should not pin window_label: %#v", req)
+					} else {
+						want["window_label"] = launch.Member
 					}
 					assertRequest(t, req, want)
 					assertWorkerOptions(t, req, launch)
@@ -80,9 +80,7 @@ func TestStartCreatesDedicatedSessionDespiteInheritedAnchor(t *testing.T) {
 		if len(windows) != 1 {
 			t.Fatalf("initial windows = %#v", windows)
 		}
-		if _, exists := requestMap(t, windows[0])["window_label"]; exists {
-			t.Fatalf("initial worker window should not pin window_label: %#v", windows[0])
-		}
+		assertRequest(t, windows[0], map[string]any{"window_label": launch.Member})
 		assertWorkerOptions(t, windows[0], launch)
 		return json.Unmarshal([]byte(`{"session_id":"session:owned","initial_windows":[{"block_ids":["block:worker"]}]}`), out)
 	}}
@@ -101,7 +99,7 @@ func TestStartWithExplicitSessionIgnoresInheritedAnchor(t *testing.T) {
 			assertRequest(t, req, map[string]any{"kinds": []any{"session"}, "queries": []any{"session:chosen"}})
 			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:chosen"}}]}`), out)
 		case "session.new_window":
-			assertRequest(t, req, map[string]any{"session_id": "session:chosen", "focus": false})
+			assertRequest(t, req, map[string]any{"session_id": "session:chosen", "focus": false, "window_label": launch.Member})
 			return json.Unmarshal([]byte(`{"block_ids":["block:worker"]}`), out)
 		default:
 			t.Fatalf("unexpected method %s", method)
@@ -130,10 +128,7 @@ func TestStartReopensTabInSavedSessionAfterAnchorCloses(t *testing.T) {
 			assertRequest(t, req, map[string]any{"kinds": []any{"session"}, "queries": []any{launch.Session}})
 			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:owned"}}]}`), out)
 		case "session.new_window":
-			assertRequest(t, req, map[string]any{"session_id": launch.Session, "focus": false})
-			if _, exists := requestMap(t, req)["window_label"]; exists {
-				t.Fatalf("reopened worker tab should not pin window_label: %#v", req)
-			}
+			assertRequest(t, req, map[string]any{"session_id": launch.Session, "focus": false, "window_label": launch.Member})
 			assertWorkerOptions(t, req, launch)
 			return json.Unmarshal([]byte(`{"block_ids":["block:worker"]}`), out)
 		default:
@@ -214,22 +209,54 @@ func TestStartDoesNotRecreateWhenSessionLookupFails(t *testing.T) {
 }
 
 func TestRenameUpdatesTheExactWorkerLabel(t *testing.T) {
-	a := adapter{call: func(_ context.Context, method string, req, out any) error {
-		switch method {
-		case "target.resolve":
-			assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{"block:owned"}})
-			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:owned","session_id":"session:owned"}}]}`), out)
-		case "session.set_block_label":
-			assertRequest(t, req, map[string]any{"block_id": "block:owned", "session_id": "session:owned", "label": "Inspect Query Plans"})
-			return nil
-		default:
-			t.Fatalf("unexpected method %q", method)
-			return nil
+	t.Run("placed block updates pane and tab labels", func(t *testing.T) {
+		var methods []string
+		a := adapter{call: func(_ context.Context, method string, req, out any) error {
+			methods = append(methods, method)
+			switch method {
+			case "target.resolve":
+				assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{"block:owned"}})
+				return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:owned","session_id":"session:owned","window_id":"window:owned"}}]}`), out)
+			case "session.set_block_label":
+				assertRequest(t, req, map[string]any{"block_id": "block:owned", "session_id": "session:owned", "label": "Inspect Query Plans"})
+				return nil
+			case "session.set_window_label":
+				assertRequest(t, req, map[string]any{"window_id": "window:owned", "session_id": "session:owned", "label": "Inspect Query Plans"})
+				return nil
+			default:
+				t.Fatalf("unexpected method %q", method)
+				return nil
+			}
+		}}
+		if err := a.rename(t.Context(), "block:owned", " Inspect\nQuery Plans "); err != nil {
+			t.Fatal(err)
 		}
-	}}
-	if err := a.rename(t.Context(), "block:owned", " Inspect\nQuery Plans "); err != nil {
-		t.Fatal(err)
-	}
+		if want := []string{"target.resolve", "session.set_block_label", "session.set_window_label"}; !reflect.DeepEqual(methods, want) {
+			t.Fatalf("rename methods = %#v, want %#v", methods, want)
+		}
+	})
+	t.Run("detached block updates only block label", func(t *testing.T) {
+		var methods []string
+		a := adapter{call: func(_ context.Context, method string, req, out any) error {
+			methods = append(methods, method)
+			switch method {
+			case "target.resolve":
+				return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:owned","session_id":"session:owned"}}]}`), out)
+			case "session.set_block_label":
+				assertRequest(t, req, map[string]any{"block_id": "block:owned", "session_id": "session:owned", "label": "Inspect Query Plans"})
+				return nil
+			default:
+				t.Fatalf("unexpected method %q", method)
+				return nil
+			}
+		}}
+		if err := a.rename(t.Context(), "block:owned", "Inspect Query Plans"); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"target.resolve", "session.set_block_label"}; !reflect.DeepEqual(methods, want) {
+			t.Fatalf("rename methods = %#v, want %#v", methods, want)
+		}
+	})
 }
 
 func TestStartRejectsInvalidLaunchBeforeCallingRex(t *testing.T) {
