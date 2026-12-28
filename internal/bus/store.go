@@ -39,7 +39,7 @@ type Launch struct {
 	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
 	Model, Effort, Profile                                               string
 	SyncBranch, SyncFrom, SyncTo                                         string
-	SessionTitle, Title, RexSession                                      string
+	TeamTitle, SessionTitle, Title, RexSession                           string
 	Index                                                                int
 }
 type Host interface {

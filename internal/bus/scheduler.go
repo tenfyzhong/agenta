@@ -377,10 +377,11 @@ func (b *Broker) Tick(ctx context.Context) error {
 				a.Active = j.ID
 				j.Snapshot, _ = tx.inputs(j)
 				deps = commits(j.Snapshot)
+				teamTitle := tx.publicTitle()
 				j.Title = j.displayTitle(a)
 				l = Launch{
 					Team: k, Member: a.ID, Provider: a.Provider, Mode: a.Mode, Task: j.ID, Root: tx.Root, Anchor: tx.Anchor, Index: a.Index,
-					SessionTitle: tx.SessionTitle, Title: j.Title, RexSession: tx.RexSession,
+					TeamTitle: teamTitle, SessionTitle: tx.SessionTitle, Title: j.Title, RexSession: tx.RexSession,
 					Model: a.Model, Effort: a.Effort, Profile: a.Profile,
 				}
 				if a.SyncTo != "" {

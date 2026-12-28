@@ -37,7 +37,7 @@ var helpTopics = map[string]helpTopic{
 			"agent":            "Worker backend. One of codex, claude, agy, omp, pi, or opencode.",
 			"task":             "A single task description. Cannot be combined with tasks.",
 			"title":            "Short public English summary of the implementation, required over MCP and for managed workers. Use 1 to 72 ASCII characters starting with a letter or digit. Shown in Rex and used for the worker worktree.",
-			"team_title":       "On first delegation the root should summarize the team's goal for the dashboard in one public line of up to 120 characters. The first supplied title is kept.",
+			"team_title":       "On first delegation the root should summarize the team's goal for the dashboard and new Rex session label in one public line of up to 120 characters. The first supplied title is kept.",
 			"session_title":    "Original conversation title, in its original language. Optional root-only fallback when the host does not expose it.",
 			"tasks.title":      "Public English summary for this entry. Same rules as title. Required for each task over MCP and for managed workers.",
 			"tasks":            "An array of 1 to 128 tasks with distinct keys.",

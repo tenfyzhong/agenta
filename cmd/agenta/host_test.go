@@ -65,6 +65,26 @@ func TestPrivateOneShotTicket(t *testing.T) {
 	}
 }
 
+func TestStartPrefersTeamTitleForRexSession(t *testing.T) {
+	home := t.TempDir()
+	var got rex.Launch
+	h := host{home: home, binary: "/fake/agenta", launch: func(_ context.Context, l rex.Launch) (string, string, error) {
+		got = l
+		return "block:1", "session:1", nil
+	}}
+	launch := bus.Launch{
+		Member: "a1", Team: "g1", Dir: home, Provider: "codex", Mode: "read",
+		Token: "secret", Prompt: "Agenta delivery m1.",
+		TeamTitle: "MeshX Eval TestGen", SessionTitle: "Eval TestGen Implementation", Title: "Fix TestGen Review Findings",
+	}
+	if _, _, err := h.Start(context.Background(), launch); err != nil {
+		t.Fatal(err)
+	}
+	if got.Team != "MeshX Eval TestGen" || got.Member != "Fix TestGen Review Findings" {
+		t.Fatalf("Rex launch titles = (Team=%q, Member=%q), want (%q, %q)", got.Team, got.Member, launch.TeamTitle, launch.Title)
+	}
+}
+
 func TestProviderOptionsKeepLaunchBoundaries(t *testing.T) {
 	t.Setenv("AGENTA_HOME", t.TempDir())
 	t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")

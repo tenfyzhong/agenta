@@ -111,18 +111,20 @@ On the first delegation, the root agent should set `params.team_title` to a
 short public summary of the team's goal. Use the language of the conversation
 and a single line of up to 120 characters. The first supplied team title is
 saved across restarts. Later assignments and child delegations cannot replace
-it. This label distinguishes teams in the [dashboard](dashboard.md) without
-changing Rex session names, worker labels or worktree paths.
+it. This label identifies the team in the [dashboard](dashboard.md) and names
+a new team's Rex session without changing worker worktree paths.
 
-A new desktop team gets one Rex session named `Agenta <conversation title>`.
-If Agenta cannot read the title from the host, the team root can pass the
-original title as `params.session_title` on its `delegate` call. Keep the
-original language and use one line of up to 120 characters. With neither
-title, the project directory name is used. Agenta chooses the label at
-creation and preserves later manual renames.
+A new desktop team gets one Rex session named `Agenta <team title>`. When
+`params.team_title` is omitted, Agenta falls back to the first task's public
+title, then the conversation title (`params.session_title` or host metadata),
+and finally the project directory name. Keep `params.session_title` in the
+original language on one line of up to 120 characters. Agenta chooses the
+session label at creation and preserves later manual renames.
 Subsequent workers get panes or tabs within the same Rex session, even
-after a worker exits. An existing Rex session used by the parent keeps its
-label.
+after a worker exits. Each new worker tab uses the assigned task's title as
+its Rex tab label, and reusing an online worker updates both its pane and tab
+labels to the new task title. An existing Rex session used by the parent keeps
+its label.
 
 The first worker launch also opens a read-only [dashboard](dashboard.md) in
 a separate tab by default. The dashboard uses the local service socket.

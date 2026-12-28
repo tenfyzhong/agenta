@@ -94,7 +94,7 @@ to mention Agenta in the prompt.
 > "Trace Configuration Loading". Report the relevant files and tests
 > without changing anything.
 
-Look for `Agenta <conversation title>` in Rex. Workers for that team share the
+Look for `Agenta <team title>` in Rex. Workers for that team share the
 session, with tabs and panes labeled by their tasks. Open the **Agenta Dashboard**
 tab to see progress. Select a task and press Enter to visit its worker,
 or press `g` to see what it is waiting for. Run `agenta dashboard` to find an
