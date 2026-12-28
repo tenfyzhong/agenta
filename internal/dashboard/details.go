@@ -2,11 +2,18 @@ package dashboard
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/tenfyzhong/agenta/internal/board"
 )
+
+type docLine struct {
+	text     string
+	planPath string
+}
 
 func panelName(p panel) string {
 	switch p {
@@ -22,30 +29,72 @@ func panelName(p panel) string {
 }
 
 func (m *model) document() []string {
-	var rows []string
+	lines := m.documentLines()
+	rows := make([]string, len(lines))
+	for i, line := range lines {
+		rows[i] = line.text
+	}
+	return rows
+}
+
+func (m *model) documentLines() []docLine {
+	var rows []docLine
 	switch m.panel {
 	case detailsPanel:
 		if m.list == workersPanel {
-			rows = m.workerDetails(m.selectedWorker())
+			rows = m.workerDetailLines(m.selectedWorker())
 		} else {
-			rows = m.taskDetails(m.selectedTask())
+			rows = m.taskDetailLines(m.selectedTask())
 		}
 	case graphPanel:
-		rows = m.graph()
+		rows = plainDocLines(m.graph())
 	case eventsPanel:
-		rows = m.events()
+		rows = plainDocLines(m.events())
 	default:
-		rows = helpRows()
+		rows = plainDocLines(helpRows())
 	}
-	var wrapped []string
+	return wrapDocLines(rows, max(1, m.width))
+}
+
+func plainDocLines(rows []string) []docLine {
+	lines := make([]docLine, len(rows))
+	for i, row := range rows {
+		lines[i] = docLine{text: row}
+	}
+	return lines
+}
+
+func wrapDocLines(rows []docLine, width int) []docLine {
+	var wrapped []docLine
 	for _, row := range rows {
-		wrapped = append(wrapped, strings.Split(ansi.Wrap(row, max(1, m.width), ""), "\n")...)
+		for _, part := range strings.Split(ansi.Wrap(row.text, max(1, width), ""), "\n") {
+			wrapped = append(wrapped, docLine{text: part, planPath: row.planPath})
+		}
 	}
 	return wrapped
 }
 
 func detail(label, value string) string {
 	return muted.Render(label+"  ") + CleanText(fallback(value, "—"))
+}
+
+func planDetail(version int, path string) string {
+	return muted.Render("Plan  ") + link.Render(CleanText(planDisplayLabel(version, path))) + muted.Render("  [click / p]")
+}
+
+func planDisplayLabel(version int, path string) string {
+	display := path
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if path == home {
+			display = "~"
+		} else if rest, ok := strings.CutPrefix(path, home+string(filepath.Separator)); ok {
+			display = "~" + string(filepath.Separator) + rest
+		}
+	}
+	if version > 0 {
+		return fmt.Sprintf("v%d · %s", version, display)
+	}
+	return display
 }
 
 // Keep identifiers together when they fit on a line of their own.
@@ -89,57 +138,60 @@ func (m *model) teamDetails(width int) []string {
 	return rows
 }
 
-func (m *model) taskDetails(task board.Task) []string {
+func (m *model) taskDetailLines(task board.Task) []docLine {
 	if task.ID == "" {
-		return []string{muted.Render("Select a task to view details")}
+		return []docLine{{text: muted.Render("Select a task to view details")}}
 	}
 	worker := m.findWorker(task.Worker)
 	state := stateLabel(task.State)
 	if task.Hold && task.State != "paused" {
 		state += " · Held"
 	}
-	rows := []string{
-		primary.Render(CleanText(m.taskLabel(task.ID))),
-		detail("Status", state),
+	rows := []docLine{
+		{text: primary.Render(CleanText(m.taskLabel(task.ID)))},
+		{text: detail("Status", state)},
 	}
 	if task.Reason != "" {
-		rows = append(rows, detail("Reason", task.Reason))
+		rows = append(rows, docLine{text: detail("Reason", task.Reason)})
 	}
-	rows = append(rows, detail("Worker", m.workerName(worker)), detail("Task ID", task.ID))
+	if task.PlanPath != "" {
+		rows = append(rows, docLine{text: planDetail(task.PlanVersion, task.PlanPath), planPath: task.PlanPath})
+	}
+	rows = append(rows, docLine{text: detail("Worker", m.workerName(worker))}, docLine{text: detail("Task ID", task.ID)})
 	if task.Result != "" {
-		rows = append(rows, detail("Result", task.Result))
+		rows = append(rows, docLine{text: detail("Result", task.Result)})
 	}
 	if task.Parent != "" {
-		rows = append(rows, detail("Parent task", m.taskLabel(task.Parent)))
+		rows = append(rows, docLine{text: detail("Parent task", m.taskLabel(task.Parent))})
 	}
 	if task.Branch != "" {
-		rows = append(rows, detail("Branch", task.Branch))
+		rows = append(rows, docLine{text: detail("Branch", task.Branch)})
 	}
 	if task.Commit != "" {
-		rows = append(rows, detail("Commit", task.Commit))
+		rows = append(rows, docLine{text: detail("Commit", task.Commit)})
 	}
 	if len(task.Dependencies) > 0 {
-		rows = append(rows, detail("Depends on", m.taskLabels(task.Dependencies)))
+		rows = append(rows, docLine{text: detail("Depends on", m.taskLabels(task.Dependencies))})
 	}
 	if len(task.WaitingFor) > 0 {
-		rows = append(rows, detail("Waiting for", m.taskLabels(task.WaitingFor)))
+		rows = append(rows, docLine{text: detail("Waiting for", m.taskLabels(task.WaitingFor))})
 	}
 	rows = append(rows,
-		detail("Created", fullTime(task.Created)),
-		detail("Assigned", fullTime(task.Assigned)),
-		detail("Started", fullTime(task.Started)),
-		detail("Finished", fullTime(task.Finished)),
-		detail("Elapsed since start", durationLabel(unixTime(task.Started), unixTime(task.Finished), m.now)),
+		docLine{text: detail("Created", fullTime(task.Created))},
+		docLine{text: detail("Assigned", fullTime(task.Assigned))},
+		docLine{text: detail("Started", fullTime(task.Started))},
+		docLine{text: detail("Finished", fullTime(task.Finished))},
+		docLine{text: detail("Elapsed since start", durationLabel(unixTime(task.Started), unixTime(task.Finished), m.now))},
 	)
 	if worker.Active != "" && worker.Active != task.ID {
-		rows = append(rows, detail("Worker is now assigned to", m.taskLabel(worker.Active)))
+		rows = append(rows, docLine{text: detail("Worker is now assigned to", m.taskLabel(worker.Active))})
 	}
 	return rows
 }
 
-func (m *model) workerDetails(worker board.Worker) []string {
+func (m *model) workerDetailLines(worker board.Worker) []docLine {
 	if worker.ID == "" {
-		return []string{muted.Render("Select a worker to view details")}
+		return []docLine{{text: muted.Render("Select a worker to view details")}}
 	}
 	terminal := fallback(m.terminalStates[worker.Block], worker.Terminal)
 	if worker.Block == "" || !worker.Online {
@@ -149,23 +201,28 @@ func (m *model) workerDetails(worker board.Worker) []string {
 	} else {
 		terminal = wordsLabel(terminal)
 	}
-	rows := []string{
-		primary.Render(CleanText(m.workerName(worker))),
-		detail("Activity", worker.Activity()),
-		detail("Current task", m.taskLabel(worker.Active)),
-		detail("Worker ID", worker.ID),
-		detail("Provider", worker.Provider),
-		detail("Role", worker.Role),
-		detail("Model", worker.Model),
-		detail("Effort", worker.Effort),
-		detail("Mode", worker.Mode),
-		detail("Directory", worker.Directory),
-		detail("Terminal", terminal),
-		detail("Completed tasks", fmt.Sprint(worker.Completed)),
-		detail("Last activity", fullTime(worker.Updated)),
+	rows := []docLine{
+		{text: primary.Render(CleanText(m.workerName(worker)))},
+		{text: detail("Activity", worker.Activity())},
+		{text: detail("Current task", m.taskLabel(worker.Active))},
 	}
+	if active := m.findTask(worker.Active); active.PlanPath != "" {
+		rows = append(rows, docLine{text: planDetail(active.PlanVersion, active.PlanPath), planPath: active.PlanPath})
+	}
+	rows = append(rows,
+		docLine{text: detail("Worker ID", worker.ID)},
+		docLine{text: detail("Provider", worker.Provider)},
+		docLine{text: detail("Role", worker.Role)},
+		docLine{text: detail("Model", worker.Model)},
+		docLine{text: detail("Effort", worker.Effort)},
+		docLine{text: detail("Mode", worker.Mode)},
+		docLine{text: detail("Directory", worker.Directory)},
+		docLine{text: detail("Terminal", terminal)},
+		docLine{text: detail("Completed tasks", fmt.Sprint(worker.Completed))},
+		docLine{text: detail("Last activity", fullTime(worker.Updated))},
+	)
 	if worker.Held && worker.Activity() != "Held" {
-		rows = append(rows, detail("Delivery", "Held"))
+		rows = append(rows, docLine{text: detail("Delivery", "Held")})
 	}
 	return rows
 }
@@ -294,6 +351,7 @@ func helpRows() []string {
 		detail("h", "Go back inside a team. Toggle history in the team list"),
 		detail("Tab", "Switch between Tasks and Workers"),
 		detail("Enter", "Open the selected worker terminal"),
+		detail("p / click Plan", "Open the attached plan read-only in your default editor"),
 		detail("d", "Show details"),
 		detail("g", "Press once to show task dependencies"),
 		detail("e", "Show recent activity"),

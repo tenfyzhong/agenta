@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"slices"
 	"text/tabwriter"
 	"time"
@@ -64,7 +65,10 @@ func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (
 	}
 }
 
-type dashboardClient struct{ socket string }
+type dashboardClient struct {
+	socket string
+	home   string
+}
 
 // A viewer reconnects to an existing service, never restarting a stopped bus.
 func (c dashboardClient) read(ctx context.Context, method string, query dashboardQuery, result any) error {
@@ -107,6 +111,10 @@ func (dashboardClient) Focus(ctx context.Context, session, block string) error {
 
 func (dashboardClient) Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error) {
 	return rex.Terminals(ctx, session, blocks)
+}
+
+func (c dashboardClient) OpenPlan(path string) (*exec.Cmd, func(), error) {
+	return prepareReadOnlyPlanCommand(c.home, path)
 }
 
 // Prefer an exact parent pane, then its session, then the workspace. A tie
@@ -179,7 +187,7 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	c := dashboardClient{socket: local.socket}
+	c := dashboardClient{socket: local.socket, home: home}
 	teams, err := c.List(ctx)
 	if err != nil {
 		return err

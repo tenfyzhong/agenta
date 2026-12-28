@@ -132,7 +132,8 @@ or the first `g` of a command.
 | `h` | Go back one level inside a team. In the team list, toggle history. |
 | `Tab` | Switch between tasks and workers. Wide terminals show both lists. |
 | `Enter` | Open the selected team or focus the selected worker's Rex pane |
-| `d` | Inspect a task or worker, including reasons, timestamps and available results |
+| `p` or click `Plan` | Open the selected task's or worker's implementation plan read-only in your default editor |
+| `d` | Inspect a task or worker, including reasons, plan link, timestamps and available results |
 | `g` | Show task dependencies after a short pause for a possible second `g` |
 | `e` | Show the latest 200 events, newest first |
 | `b` | Filter tasks that need attention, including failed and held tasks |
@@ -153,6 +154,13 @@ Rex navigation targets the worker's current pane by ID. A worker can
 already be on a later assignment. Check the task details for the current
 assignment. If the pane closed or left the team session, the dashboard
 stays open. Use Rex's tab switcher to return to the dashboard.
+
+When a task or a worker's active task is attached to an implementation plan,
+its details show a clickable `Plan` link. Click the link (or press `p`) to
+view a read-only copy of the Markdown snapshot in your default editor
+(`$VISUAL` or `$EDITOR`, falling back to your login shell's editor or a
+standard terminal viewer). The original file under `plans/` is never
+modified.
 
 ### Open the dashboard with a shortcut
 

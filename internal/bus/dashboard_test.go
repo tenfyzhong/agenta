@@ -3,6 +3,7 @@ package bus
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -379,4 +380,44 @@ func dashboardSnapshot(t *testing.T, b *Broker, teamID string) board.Snapshot {
 		t.Fatal(err)
 	}
 	return snapshot
+}
+
+func TestDashboardSnapshotExposesPlanRefVersionAndPath(t *testing.T) {
+	root, host, _ := setup(t)
+	v1 := root.call("plan.create", obj{"plan": "# Plan v1\n\nImplement step one.\n"})
+	ref1 := v1["plan_ref"].(string)
+	planID := v1["plan_id"].(string)
+	root.call("plan.approve", obj{"plan_ref": ref1})
+	root.call("delegate", obj{
+		"title": "Apply plan v1", "agent": "codex", "mode": "write", "plan_ref": ref1, "task": "Execute v1",
+	})
+	root.call("delegate", obj{
+		"title": "Inspect codebase", "agent": "codex", "mode": "read", "task": "Read without plan",
+	})
+	v2 := root.call("plan.revise", obj{"plan_ref": ref1, "plan": "# Plan v2\n\nUpdated implementation.\n"})
+	ref2 := v2["plan_ref"].(string)
+	root.call("plan.approve", obj{"plan_ref": ref2})
+	root.call("delegate", obj{
+		"title": "Apply plan v2", "agent": "codex", "mode": "write", "plan_ref": ref2, "task": "Execute v2",
+	})
+	root.tick()
+
+	teamID := host.launches[0].Team
+	home := root.b.home
+	snap := dashboardSnapshot(t, root.b, teamID)
+	byTitle := make(map[string]board.Task, len(snap.Tasks))
+	for _, task := range snap.Tasks {
+		byTitle[task.Title] = task
+	}
+	wantV1 := filepath.Join(home, "plans", teamID, planID, "v1.md")
+	if got := byTitle["Apply plan v1"]; got.PlanRef != ref1 || got.PlanVersion != 1 || got.PlanPath != wantV1 {
+		t.Fatalf("write-one plan = (%q, %d, %q), want (%q, 1, %q)", got.PlanRef, got.PlanVersion, got.PlanPath, ref1, wantV1)
+	}
+	wantV2 := filepath.Join(home, "plans", teamID, planID, "v2.md")
+	if got := byTitle["Apply plan v2"]; got.PlanRef != ref2 || got.PlanVersion != 2 || got.PlanPath != wantV2 {
+		t.Fatalf("write-two plan = (%q, %d, %q), want (%q, 2, %q)", got.PlanRef, got.PlanVersion, got.PlanPath, ref2, wantV2)
+	}
+	if got := byTitle["Inspect codebase"]; got.PlanRef != "" || got.PlanVersion != 0 || got.PlanPath != "" {
+		t.Fatalf("read-only task unexpectedly had plan metadata: %+v", got)
+	}
 }

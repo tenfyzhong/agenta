@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -159,7 +160,8 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if len(t.Tasks) == 0 {
 		return board.Snapshot{}, errors.New("dashboard team has no tasks")
 	}
-	snapshot := t.dashboardSnapshot()
+	t.loadLegacyPlans()
+	snapshot := t.dashboardSnapshot(b.home)
 	rows, err := db.QueryContext(ctx, `SELECT happened, task, worker, kind, detail
 		FROM dashboard_events WHERE team=? ORDER BY seq DESC LIMIT ?`, teamID, dashboardEventLimit)
 	if err != nil {
@@ -183,7 +185,7 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	return snapshot, nil
 }
 
-func (t *team) dashboardSnapshot() board.Snapshot {
+func (t *team) dashboardSnapshot(home string) board.Snapshot {
 	snapshot := board.Snapshot{Team: board.Summary{
 		ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
 		TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
@@ -204,6 +206,15 @@ func (t *team) dashboardSnapshot() board.Snapshot {
 			Parent: j.ParentTask, Execution: j.Execution, Branch: j.TargetBranch,
 			Hold: j.Hold, Dependencies: j.Dependencies,
 			Created: j.DashboardCreated, Assigned: j.DashboardAssigned, Started: j.DashboardStarted, Finished: j.DashboardFinished,
+		}
+		if j.PlanRef != "" {
+			if v := t.PlanVersions[j.PlanRef]; v != nil {
+				item.PlanRef = v.Ref
+				item.PlanVersion = v.Version
+				if home != "" {
+					item.PlanPath = filepath.Join(home, t.planPath(j.PlanRef))
+				}
+			}
 		}
 		// Refresh can requeue a completed task while retaining its old
 		// result in the scheduler. Only display results for accepted runs.
