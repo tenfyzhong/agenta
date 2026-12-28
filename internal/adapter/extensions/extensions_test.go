@@ -196,8 +196,12 @@ func TestExtensionAssetsUseDataDirectory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if base := filepath.Dir(dir); base != filepath.Join(want, "extensions") {
-				t.Errorf("extension asset location %q, want a child of %q", dir, filepath.Join(want, "extensions"))
+			bundle := filepath.Dir(dir)
+			if filepath.Base(dir) != "workers" || filepath.Dir(bundle) != filepath.Join(want, "extensions") {
+				t.Errorf("extension asset location %q, want %s/extensions/<digest>/workers", dir, want)
+			}
+			if _, err := os.Stat(filepath.Join(bundle, "native.mjs")); err != nil {
+				t.Fatalf("missing shared module next to workers: %v", err)
 			}
 			if _, err := os.Stat(filepath.Join(dir, "pi.ts")); err != nil {
 				t.Fatalf("extension assets were not installed: %v", err)

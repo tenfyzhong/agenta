@@ -7,15 +7,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/tenfyzhong/agenta/internal/setup"
 )
 
-const setupUsage = "agenta setup [--dry-run] [all|CLIENT ...]"
+const installUsage = "agenta install [--dry-run] [all|CLIENT ...]"
 const uninstallUsage = "agenta uninstall [--dry-run] [all|CLIENT ...]"
 
-func runSetup(ctx context.Context, command string, args []string, out io.Writer) error {
+func runPluginCommand(ctx context.Context, command string, args []string, out io.Writer) error {
 	remove := command == "uninstall"
 	var names []string
 	dry := false
@@ -24,7 +25,7 @@ func runSetup(ctx context.Context, command string, args []string, out io.Writer)
 		case "--dry-run":
 			dry = true
 		case "-h", "--help":
-			usage, description := setupUsage, "Install the delegation Skill, extensions and lifecycle hooks for detected or selected clients."
+			usage, description := installUsage, "Install the delegation Skill, extensions and lifecycle hooks for detected or selected clients.\nUse --dry-run to preview first-time commands and file paths without running clients."
 			if remove {
 				usage, description = uninstallUsage, "Remove Agenta plugins. Omit client names to clean up shared plugin files as well. Keeps the CLI, configuration and task data."
 			}
@@ -60,9 +61,24 @@ func runSetup(ctx context.Context, command string, args []string, out io.Writer)
 	if dry {
 		action = "Would install"
 	}
+	if len(clients) > 0 {
+		if dry {
+			fmt.Fprintln(out, "First-time install preview. No client commands will run or files will change.")
+		}
+		fmt.Fprintf(out, "Embedded plugin package: %s\n", clients[0].ExtensionPath)
+	}
 	for _, client := range clients {
-		fmt.Fprintf(out, "%s Agenta for %s\n  Skill     %s\n", action, client.Name, client.Path)
+		fmt.Fprintf(out, "\n%s Agenta for %s\n", action, client.Name)
 		dir := client.ExtensionPath
+		for _, args := range client.Commands {
+			fmt.Fprintf(out, "  Command   %s\n", formatPluginCommand(args))
+		}
+		if client.ConfigPath != "" {
+			fmt.Fprintf(out, "  Config    %s\n  Register  plugins[].package = %s\n", client.ConfigPath, dir)
+		} else if len(client.Commands) == 0 {
+			fmt.Fprintln(out, "  Reuse     Local package already registered")
+		}
+		fmt.Fprintf(out, "  Skill     %s\n", client.Path)
 		switch client.Name {
 		case "codex", "claude":
 			if client.Name == "claude" {
@@ -85,4 +101,17 @@ func runSetup(ctx context.Context, command string, args []string, out io.Writer)
 		fmt.Fprintln(out, "Restart the configured clients to load the plugins.")
 	}
 	return err
+}
+
+var simplePluginArg = regexp.MustCompile("^[a-zA-Z0-9_./@:+-]+$")
+
+func formatPluginCommand(args []string) string {
+	words := make([]string, len(args))
+	for i, arg := range args {
+		if !simplePluginArg.MatchString(arg) {
+			arg = "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
+		}
+		words[i] = arg
+	}
+	return strings.Join(words, " ")
 }

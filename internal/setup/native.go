@@ -28,17 +28,32 @@ func runPluginCommand(ctx context.Context, dir, host string, args ...string) ([]
 	return output, nil
 }
 
-func installPlugin(ctx context.Context, root, host string, run runPlugin) error {
+// Preview a fresh install without probing or modifying any host. On real
+// installs, report only the actions selected after checking host state.
+func (r *Result) installPlugin(ctx context.Context, root string, dry bool, run runPlugin) error {
+	host := r.Name
 	command := func(args ...string) ([]byte, error) { return run(ctx, root, host, args...) }
+	apply := func(args ...string) error {
+		if !dry {
+			if _, err := command(args...); err != nil {
+				return err
+			}
+		}
+		r.Commands = append(r.Commands, append([]string{host}, args...))
+		return nil
+	}
 	plugin := func(args ...string) error {
-		_, err := command(append([]string{"plugin"}, args...)...)
-		return err
+		return apply(append([]string{"plugin"}, args...)...)
 	}
 	switch host {
 	case "codex", "claude", "omp":
-		registered, err := marketplaceRegistered(command, host, root)
-		if err != nil {
-			return err
+		var registered bool
+		if !dry {
+			var err error
+			registered, err = marketplaceRegistered(command, host, root)
+			if err != nil {
+				return err
+			}
 		}
 		if !registered {
 			if err := plugin("marketplace", "add", root); err != nil {
@@ -55,30 +70,32 @@ func installPlugin(ctx context.Context, root, host string, run runPlugin) error 
 				}
 			}
 			return plugin("install", pluginSelector, "--force")
-		default:
-			raw, err := command("plugin", "list", "--json")
-			if err != nil {
-				return err
+		case "claude":
+			if !dry {
+				raw, err := command("plugin", "list", "--json")
+				if err != nil {
+					return err
+				}
+				installed, err := userPluginInstalled(raw, host)
+				if err != nil {
+					return err
+				}
+				if installed {
+					return plugin("update", pluginSelector, "--scope", "user")
+				}
 			}
-			installed, err := userPluginInstalled(raw, host)
-			if err != nil {
-				return err
-			}
-			if installed {
-				return plugin("update", pluginSelector, "--scope", "user")
-			}
-			return plugin("install", pluginSelector)
 		}
+		return plugin("install", pluginSelector)
 	case "agy":
-		return plugin("install", filepath.Join(root, packageDir))
+		return plugin("install", r.ExtensionPath)
 	case "pi":
-		path := filepath.Join(root, packageDir)
-		listed, err := command("list")
-		if err != nil || hasPiPackage(listed, path) {
-			return err
+		if !dry {
+			listed, err := command("list")
+			if err != nil || hasPiPackage(listed, r.ExtensionPath) {
+				return err
+			}
 		}
-		_, err = command("install", path)
-		return err
+		return apply("install", r.ExtensionPath)
 	case "opencode":
 		// OpenCode's config loads the package's TUI export from a local path.
 		return nil

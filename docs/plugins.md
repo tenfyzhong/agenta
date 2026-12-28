@@ -3,17 +3,20 @@
 Install a matching Agenta CLI on your PATH, then install its plugins.
 
 ```fish
-agenta setup
-agenta setup pi omp
-agenta setup --dry-run all
+agenta install
+agenta install pi omp
+agenta install --dry-run all
 ```
 
-With no client names, setup detects supported executables on PATH. Use
-`all` or explicit client names to select integrations. The preview shows
-the paths setup would use. Setup prints a separate section for each
-configured host with its skill, extension or TUI entry point and hooks.
-The command reports failed clients separately and exits with an error if
-any installation failed. Setup does not start the daemon.
+With no client names, `agenta install` detects supported executables on PATH.
+Use `all` or explicit client names to select integrations. A dry run shows
+first-time installation commands and paths without running clients or writing files.
+
+For each client, the installer prints the commands it ran and the paths to the
+skill, extension or TUI entry point and hooks. For OpenCode it shows the
+`cli.json` path and the `plugins[].package` entry. On repeat installs, the
+report reflects updates or reused registrations. Failed clients are reported
+separately and cause a nonzero exit. Installation does not start the daemon.
 
 In a checkout, `make plugin` builds the checked-out branch and uses that
 binary to install its plugins. A clean branch with an upstream is updated
@@ -25,16 +28,16 @@ The local marketplace and native plugin packages live under
 `$XDG_CONFIG_HOME/agenta/plugins` or `~/.config/agenta/plugins`.
 Keep this directory while any host uses the plugins. Restart the affected
 clients after installing or updating. The host may ask you to review its
-hook permissions. Rerun the same setup command to refresh its packages.
+hook permissions. Rerun the same install command to refresh its packages.
 
 | Client | Installation | Integration |
 | --- | --- | --- |
-| Codex | `agenta setup codex` | Native Agenta plugin. Main sessions use native conversation identity and queue. Managed workers use scoped lifecycle hooks. |
-| Claude Code | `agenta setup claude` | Native Agenta plugin and session identity hook. Managed workers use scoped lifecycle hooks. |
-| Antigravity | `agenta setup agy` | Native Agenta plugin with scoped worker hooks. Main sessions use the wait command returned by dispatch. |
-| Pi | `agenta setup pi` | Native Pi package with the skill and extension. |
-| OMP | `agenta setup omp` | Native OMP marketplace plugin with the skill and extension. |
-| OpenCode | `agenta setup opencode` | Local OpenCode TUI package in `cli.json`, with the skill in the native skill directory. |
+| Codex | `agenta install codex` | Native Agenta plugin. Main sessions use native conversation identity and queue. Managed workers use scoped lifecycle hooks. |
+| Claude Code | `agenta install claude` | Native Agenta plugin and session identity hook. Managed workers use scoped lifecycle hooks. |
+| Antigravity | `agenta install agy` | Native Agenta plugin with scoped worker hooks. Main sessions use the wait command returned by dispatch. |
+| Pi | `agenta install pi` | Native Pi package with the skill and extension. |
+| OMP | `agenta install omp` | Native OMP marketplace plugin with the skill and extension. |
+| OpenCode | `agenta install opencode` | Local OpenCode TUI package in `cli.json`, with the skill in the native skill directory. |
 
 ## Pi and OMP
 
@@ -51,7 +54,7 @@ for `agent_settled` (Pi) or `agent_end` (OMP) before delivering a
 notification to an idle conversation. No separate hook installation is
 needed. Managed workers use their own [launch-time extensions](extensions.md).
 
-To manage the plugin manually instead of using `agenta setup`, run these
+To manage the plugin manually instead of using `agenta install`, run these
 commands from the repository root. Keep this checkout in place.
 
 ```fish

@@ -35,7 +35,7 @@ uninstall:
 plugin:
 	$(NODE) scripts/plugin-source.mjs
 	$(MAKE) build
-	$(call shell-quote,$(OUTPUT)) setup $(foreach host,$(HOSTS),$(call shell-quote,$(host)))
+	$(call shell-quote,$(OUTPUT)) install $(foreach host,$(HOSTS),$(call shell-quote,$(host)))
 
 fmt-check:
 	@set -eu; \
@@ -54,7 +54,7 @@ test:
 
 e2e:
 	$(GO) build -o /dev/null ./cmd/agenta
-	$(GO) test -count=1 -v -run '^Test(CollaborationEndToEnd|DetachedDaemonAndOwnerStop|PlanLifecycleThroughCLI|RexFixture.*EndToEnd|SetupDesktopClients)$$' ./cmd/agenta
+	$(GO) test -count=1 -v -run '^Test(CollaborationEndToEnd|DetachedDaemonAndOwnerStop|PlanLifecycleThroughCLI|RexFixture.*EndToEnd|InstallDesktopClients)$$' ./cmd/agenta
 
 check: fmt-check vet test
 

@@ -13,22 +13,20 @@ import (
 	"github.com/tenfyzhong/agenta"
 )
 
-func planOpenCode(files map[string]fileEdit, base, pkg string) error {
-	skillPath := filepath.Join(base, skillFile)
+func planOpenCode(files map[string]fileEdit, path, skillPath, pkg string) error {
 	before, info, err := readConfig(skillPath)
 	if err != nil {
 		return err
 	}
-	if info != nil && !bytes.Contains(before, []byte("<!-- Managed by agenta setup -->")) {
+	if info != nil && !bytes.Contains(before, []byte("<!-- Managed by Agenta -->")) {
 		return fmt.Errorf("refusing to replace unmanaged skill at %s", skillPath)
 	}
 	files[skillPath] = fileEdit{before: before, after: managedSkill(), info: info}
-	path := filepath.Join(base, "cli.json")
 	before, info, err = readConfig(path)
 	if err != nil {
 		return err
 	}
-	after, err := patchOpenCodeCLI(before, pkg, filepath.Join(base, "plugins", "agenta"), true)
+	after, err := patchOpenCodeCLI(before, pkg, filepath.Join(filepath.Dir(path), "plugins", "agenta"), true)
 	if err != nil {
 		return fmt.Errorf("check %s: %w", path, err)
 	}
@@ -98,5 +96,5 @@ func patchOpenCodeCLI(data []byte, pluginDir, oldDir string, install bool) ([]by
 }
 
 func managedSkill() []byte {
-	return append(bytes.Clone(agenta.Skill), []byte("\n<!-- Managed by agenta setup -->\n")...)
+	return append(bytes.Clone(agenta.Skill), []byte("\n<!-- Managed by Agenta -->\n")...)
 }

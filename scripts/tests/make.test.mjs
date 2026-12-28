@@ -35,11 +35,11 @@ test('make e2e runs uncached fixture and plan tests without installed agents', t
     assert.deepEqual(listed.split('\n').filter(line => line.startsWith('Test')).sort(), [
         'TestCollaborationEndToEnd',
         'TestDetachedDaemonAndOwnerStop',
+        'TestInstallDesktopClients',
         'TestPlanLifecycleThroughCLI',
         'TestRexFixtureDelegationEndToEnd',
         'TestRexFixtureReviewEndToEnd',
         'TestRexFixtureRoleDelegationEndToEnd',
-        'TestSetupDesktopClients',
     ]);
 });
 

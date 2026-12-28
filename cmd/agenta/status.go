@@ -21,7 +21,7 @@ type daemonStatus struct {
 	IdleTimeout string `json:"idle_timeout,omitempty"`
 }
 
-// The status command must work even if setup has never been run. Never
+// The status command must work even without installed plugins. Never
 // create directories or connect through the auto-start path.
 func showDaemonStatus(ctx context.Context, home string, asJSON bool, out io.Writer) error {
 	var state daemonStatus

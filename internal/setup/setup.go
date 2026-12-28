@@ -21,6 +21,8 @@ type Result struct {
 	Name          string
 	Path          string
 	ExtensionPath string
+	ConfigPath    string
+	Commands      [][]string
 	Changed       bool
 }
 
@@ -59,6 +61,7 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 	oldRootPaths := make(map[string]string)
 	for _, host := range clients {
 		dir := filepath.Join(root, packageDir)
+		result := Result{Name: host, Path: filepath.Join(dir, skillFile), ExtensionPath: dir}
 		switch host {
 		case "agy":
 			oldHooksPath = filepath.Join(home, ".gemini", "config", "hooks.json")
@@ -77,15 +80,13 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 			if !filepath.IsAbs(base) {
 				return nil, errors.New("OpenCode config directory must be absolute")
 			}
-			if err := planOpenCode(files, base, dir); err != nil {
+			result.Path = filepath.Join(base, skillFile)
+			result.ConfigPath = filepath.Join(base, "cli.json")
+			if err := planOpenCode(files, result.ConfigPath, result.Path, dir); err != nil {
 				return nil, err
 			}
 		}
-		skillPath := filepath.Join(dir, skillFile)
-		if host == "opencode" {
-			skillPath = filepath.Join(openCodeDir(home), skillFile)
-		}
-		results = append(results, Result{Name: host, Path: skillPath, ExtensionPath: dir})
+		results = append(results, result)
 	}
 	changed, err := saveFiles(files, dryRun)
 	if err != nil {
@@ -96,12 +97,12 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 	for i := range results {
 		result := &results[i]
 		result.Changed = changed
-		if dryRun {
-			configured = append(configured, *result)
+		if err := result.installPlugin(ctx, root, dryRun, run); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", result.Name, err))
 			continue
 		}
-		if err := installPlugin(ctx, root, result.Name, run); err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", result.Name, err))
+		if dryRun {
+			configured = append(configured, *result)
 			continue
 		}
 		if edit := oldRoots[result.Name]; edit.info != nil {
@@ -174,7 +175,7 @@ func selectClients(names []string) ([]string, error) {
 		result = append(result, name)
 	}
 	if len(result) == 0 {
-		return nil, errors.New("no supported clients detected on PATH. Specify client names or run agenta setup --dry-run all")
+		return nil, errors.New("no supported clients detected on PATH. Specify client names or run agenta install --dry-run all")
 	}
 	return result, nil
 }

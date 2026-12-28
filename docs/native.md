@@ -65,7 +65,7 @@ hook. The bus must treat missing completion evidence as unknown.
 ## Antigravity CLI
 
 Agenta launches `agy --prompt-interactive` in the original terminal.
-Install the [Agenta plugin](plugins.md) with `agenta setup agy`.
+Install the [Agenta plugin](plugins.md) with `agenta install agy`.
 Its `PreInvocation` and `Stop` hooks report only from managed workers.
 Review hook trust in `/hooks` and open a new CLI session after installing.
 

@@ -46,7 +46,7 @@ func rootDelegateNext(mainAgent string, writeMode bool) string {
 	case "claude code", "claude":
 		wait = "Run watch_command with --stream in Monitor, or run it in a background shell that notifies this session."
 	case "codex", "opencode", "pi", "omp":
-		wait = "Agenta can automatically wake this session after agenta setup. Use watch_command if wake is unavailable."
+		wait = "Agenta can automatically wake this session after agenta install. Use watch_command if wake is unavailable."
 	default:
 		wait = "Run watch_command in the background if the shell can notify this session. Otherwise wait in the foreground."
 	}

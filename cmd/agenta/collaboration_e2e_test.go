@@ -341,7 +341,7 @@ func testE2EDashboard(r *e2eClient) {
 		}
 	}
 	checkStatus(1, 0)
-	for _, args := range [][]string{{"status", "--all"}, {"dashboard", "--all"}, {"setup", "all"}} {
+	for _, args := range [][]string{{"status", "--all"}, {"dashboard", "--all"}, {"install", "all"}, {"uninstall", "all"}} {
 		if out, err := w.command(args...); err == nil || !strings.Contains(string(out), "worker") {
 			r.t.Fatalf("worker access to %v: %v %s", args, err, out)
 		}

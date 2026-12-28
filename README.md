@@ -14,7 +14,7 @@ Install Agenta and set up the plugins for your agents.
 ```sh
 brew tap tenfyzhong/tap
 brew install tenfyzhong/tap/agenta
-agenta setup
+agenta install
 ```
 
 Agenta starts its local daemon on demand and stops it after 30 minutes of
@@ -25,7 +25,7 @@ inactivity. Run `agenta status` to check whether it is running.
 Homebrew installs completions for Bash, Zsh and Fish. With
 [Homebrew shell completion](https://docs.brew.sh/Shell-Completion) enabled,
 open a new shell and press Tab after `agenta call plan.` or
-`agenta setup `. Completion works while the daemon is stopped.
+`agenta install `. Completion works while the daemon is stopped.
 
 To load completions manually for the current session, run the command
 for your shell.
@@ -36,19 +36,21 @@ for your shell.
 | Zsh (after `compinit`) | `source <(agenta completion zsh)` |
 | Fish | `agenta completion fish \| source` |
 
-## Setup
+## Agent plugins
 
 The Agenta plugin gives your agent a short delegation skill and the
-lifecycle integration its client needs. Setup detects installed clients.
+lifecycle integration its client needs. `agenta install` detects installed clients.
 To select individual clients, name them in the command.
 
 ```sh
-agenta setup codex claude agy
-agenta setup all
+agenta install codex claude agy
+agenta install all
 ```
 
-Setup lists the Skill, extension and hooks installed for each client.
-Run `agenta setup --dry-run` to preview them. Use `agenta uninstall pi omp`
+The installer shows the native commands or configuration entries it used
+and the paths to each client's skill, extensions and hooks.
+Run `agenta install --dry-run` to preview a first-time installation.
+Use `agenta uninstall pi omp`
 to remove selected integrations, or `agenta uninstall` to remove the
 detected plugins and shared package files. Both keep your tasks and CLI.
 
