@@ -3,11 +3,11 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { attach, attachRoot } from './files/native.mjs';
-import { openCodeLifecycle } from './files/opencode/index.mjs';
-import { openCodeRootLifecycle } from './files/opencode/root.mjs';
-import { setupWorkerBridge } from './files/opencode/server.mjs';
-import { deliveryID, run } from './files/process.mjs';
+import { attach, attachRoot } from '../../../plugins/agenta/native.mjs';
+import { openCodeLifecycle } from '../../../plugins/agenta/workers/opencode/index.mjs';
+import { openCodeRootLifecycle } from '../../../plugins/agenta/opencode/root.mjs';
+import { setupWorkerBridge } from '../../../plugins/agenta/workers/opencode/server.mjs';
+import { deliveryID, run } from '../../../plugins/agenta/process.mjs';
 
 async function commandFixture(t, body = 'cat >/dev/null\ncat "$0.stderr" >&2\nexit 1\n') {
     const directory = await mkdtemp(join(tmpdir(), 'agenta-command-'));

@@ -49,26 +49,35 @@ func installPlugin(ctx context.Context, root, host string, run runPlugin) error 
 		case "codex":
 			return plugin("add", pluginSelector)
 		case "omp":
+			if registered {
+				if err := plugin("marketplace", "update", pluginName); err != nil {
+					return err
+				}
+			}
 			return plugin("install", pluginSelector, "--force")
 		default:
 			raw, err := command("plugin", "list", "--json")
 			if err != nil {
 				return err
 			}
-			var installed []struct{ ID, Scope string }
-			if err = json.Unmarshal(raw, &installed); err != nil {
-				return fmt.Errorf("read Claude plugins: %w", err)
+			installed, err := userPluginInstalled(raw, host)
+			if err != nil {
+				return err
 			}
-			if slices.ContainsFunc(installed, func(p struct{ ID, Scope string }) bool { return p.ID == pluginSelector && p.Scope == "user" }) {
+			if installed {
 				return plugin("update", pluginSelector, "--scope", "user")
 			}
 			return plugin("install", pluginSelector)
 		}
 	case "agy":
-		return plugin("install", filepath.Join(root, agyPackageDir))
+		return plugin("install", filepath.Join(root, packageDir))
 	case "pi":
 		path := filepath.Join(root, packageDir)
-		_, err := command("install", path)
+		listed, err := command("list")
+		if err != nil || hasPiPackage(listed, path) {
+			return err
+		}
+		_, err = command("install", path)
 		return err
 	case "opencode":
 		// OpenCode's config loads the package's TUI export from a local path.
@@ -149,4 +158,30 @@ func sameDirectory(first, second string) bool {
 	}
 	b, err := os.Stat(second)
 	return err == nil && os.SameFile(a, b)
+}
+
+type installedPlugin struct{ ID, Scope string }
+
+func userPluginInstalled(raw []byte, host string) (bool, error) {
+	var installed []installedPlugin
+	if host == "omp" {
+		var report struct{ Marketplace []installedPlugin }
+		if err := json.Unmarshal(raw, &report); err != nil {
+			return false, fmt.Errorf("read OMP plugins: %w", err)
+		}
+		installed = report.Marketplace
+	} else if err := json.Unmarshal(raw, &installed); err != nil {
+		return false, fmt.Errorf("read Claude plugins: %w", err)
+	}
+	return slices.ContainsFunc(installed, func(p installedPlugin) bool { return p.ID == pluginSelector && p.Scope == "user" }), nil
+}
+
+func hasPiPackage(raw []byte, path string) bool {
+	for _, line := range strings.Split(string(raw), "\n") {
+		location := strings.TrimSpace(line)
+		if filepath.IsAbs(location) && sameDirectory(location, path) {
+			return true
+		}
+	}
+	return false
 }

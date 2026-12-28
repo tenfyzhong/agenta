@@ -68,10 +68,12 @@ test('make release produces a checksummed, runnable standalone archive', t => {
     assert.equal(cli('version').trim(), '1.2.3');
     assert.equal(JSON.parse(cli('paths')).data, join(dir, '.local/share/agenta'));
     assert.match(cli('help'), /agenta setup/);
-    const preview = JSON.parse(cli('setup', '--dry-run', 'all'));
-    assert.equal(preview.dry_run, true);
-    assert.deepEqual(preview.clients.map(client => client.agent).sort(),
-        ['agy', 'claude', 'codex', 'omp', 'opencode', 'pi']);
+    const preview = cli('setup', '--dry-run', 'all');
+    assert.match(preview, /Would install/);
+    for (const name of ['agy', 'claude', 'codex', 'omp', 'opencode', 'pi']) {
+        assert.ok(preview.includes(name));
+    }
+    assert.match(cli('uninstall', '--help'), /agenta uninstall/);
     assert.ok(!existsSync(join(dir, '.local/share/agenta')));
     assert.ok(!existsSync(join(dir, '.codex/config.toml')));
 });

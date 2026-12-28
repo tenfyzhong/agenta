@@ -4,7 +4,6 @@ package setup
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -18,14 +17,11 @@ import (
 	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
-//go:embed agenta/SKILL.md
-var skill []byte
-
 type Result struct {
-	Name          string `json:"agent"`
-	Path          string `json:"path"`
-	ExtensionPath string `json:"extension_path,omitempty"`
-	Changed       bool   `json:"changed"`
+	Name          string
+	Path          string
+	ExtensionPath string
+	Changed       bool
 }
 
 type fileEdit struct {
@@ -65,7 +61,6 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 		dir := filepath.Join(root, packageDir)
 		switch host {
 		case "agy":
-			dir = filepath.Join(root, agyPackageDir)
 			oldHooksPath = filepath.Join(home, ".gemini", "config", "hooks.json")
 			postInstallHooks, err = oldAgyHooks(oldHooksPath)
 			if err != nil {
@@ -78,7 +73,6 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 			}
 			oldRootPaths[host], oldRoots[host] = path, edit
 		case "opencode":
-			dir = filepath.Join(dir, "opencode")
 			base := openCodeDir(home)
 			if !filepath.IsAbs(base) {
 				return nil, errors.New("OpenCode config directory must be absolute")
@@ -97,17 +91,21 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 	if err != nil {
 		return nil, err
 	}
+	var failures []error
+	var configured []Result
 	for i := range results {
 		result := &results[i]
 		result.Changed = changed
 		if dryRun {
+			configured = append(configured, *result)
 			continue
 		}
 		if err := installPlugin(ctx, root, result.Name, run); err != nil {
-			return nil, err
+			failures = append(failures, fmt.Errorf("%s: %w", result.Name, err))
+			continue
 		}
 		if edit := oldRoots[result.Name]; edit.info != nil {
-			if err := removeOldRootEntry(oldRootPaths[result.Name], edit); err != nil {
+			if err := removeOwnedFile(oldRootPaths[result.Name], edit); err != nil {
 				return nil, err
 			}
 			result.Changed = true
@@ -118,8 +116,9 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 			}
 			result.Changed = true
 		}
+		configured = append(configured, *result)
 	}
-	return results, nil
+	return configured, errors.Join(failures...)
 }
 
 func saveFiles(files map[string]fileEdit, dryRun bool) (bool, error) {

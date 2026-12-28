@@ -40,7 +40,7 @@ func TestInstallNativePluginForEveryHost(t *testing.T) {
 	common := filepath.Join(root, "plugins", "agenta")
 	for _, command := range []string{
 		"codex plugin add agenta@agenta", "claude plugin install agenta@agenta",
-		"agy plugin install " + filepath.Join(root, "antigravity", "agenta"),
+		"agy plugin install " + common,
 		"pi install " + common, "omp plugin install agenta@agenta --force",
 	} {
 		if !slices.Contains(calls.args, command) {
@@ -50,10 +50,10 @@ func TestInstallNativePluginForEveryHost(t *testing.T) {
 	for _, f := range []string{
 		".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json",
 		"plugins/agenta/.codex-plugin/plugin.json", "plugins/agenta/.claude-plugin/plugin.json",
-		"plugins/agenta/package.json", "antigravity/agenta/plugin.json",
-		"antigravity/agenta/hooks.json", "plugins/agenta/skills/agenta/SKILL.md",
-		"plugins/agenta/extensions/pi/index.ts", "plugins/agenta/extensions/omp/index.ts",
-		"plugins/agenta/opencode/package.json",
+		"plugins/agenta/package.json", "plugins/agenta/.antigravity-plugin/plugin.json",
+		"plugins/agenta/hooks.json", "plugins/agenta/skills/agenta/SKILL.md",
+		"plugins/agenta/extensions/pi.ts", "plugins/agenta/extensions/omp.ts",
+		"plugins/agenta/opencode/root.mjs",
 	} {
 		raw, err := os.ReadFile(filepath.Join(root, f))
 		if err != nil || filepath.Ext(f) == ".json" && !json.Valid(raw) {
@@ -98,5 +98,29 @@ func TestSetupPreviewDoesNotInstall(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, "cfg")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
+	}
+}
+
+func TestPluginManifestsExposePiAndOMP(t *testing.T) {
+	files, err := pluginFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"", packageDir + "/"} {
+		var pkg struct {
+			Pi  struct{ Extensions, Skills []string }
+			Omp struct{ Extensions []string }
+		}
+		if err := json.Unmarshal(files[prefix+"package.json"], &pkg); err != nil {
+			t.Fatal(err)
+		}
+		for agent, paths := range map[string][]string{"pi": pkg.Pi.Extensions, "omp": pkg.Omp.Extensions} {
+			if len(paths) != 1 || filepath.Join(prefix, paths[0]) != packageDir+"/extensions/"+agent+".ts" {
+				t.Errorf("incomplete %s package in %s: %v", agent, prefix, paths)
+			}
+		}
+		if len(pkg.Pi.Skills) != 1 || filepath.Join(prefix, pkg.Pi.Skills[0], "agenta/SKILL.md") != packageDir+"/"+skillFile {
+			t.Errorf("missing pi skill in %s", prefix)
+		}
 	}
 }

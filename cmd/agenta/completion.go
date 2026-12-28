@@ -34,7 +34,7 @@ func writeCompletion(args []string, out io.Writer) error {
 // Keep this path independent of the workspace, the daemon and credentials.
 func completionWords(args []string) []string {
 	if len(args) == 0 {
-		return []string{"call", "plan", "completion", "dashboard", "status", "wait", "setup", "stop",
+		return []string{"call", "plan", "completion", "dashboard", "status", "wait", "setup", "uninstall", "stop",
 			"paths", "help", "version", "-h", "--help", "-v", "--version"}
 	}
 	if len(args) == 1 {
@@ -51,7 +51,7 @@ func completionWords(args []string) []string {
 	switch args[0] {
 	case "help":
 		return helpWords(args[1:])
-	case "setup":
+	case "setup", "uninstall":
 		return setupWords(args[1:])
 	case "dashboard", "status":
 		return dashboardWords(args)

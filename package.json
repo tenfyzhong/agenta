@@ -1,0 +1,28 @@
+{
+  "name": "agenta-plugins",
+  "version": "0.0.0-dev",
+  "private": true,
+  "workspaces": [
+    "plugins/agenta"
+  ],
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./plugins/agenta/extensions/pi.ts"
+    ],
+    "skills": [
+      "./plugins/agenta/skills"
+    ]
+  },
+  "omp": {
+    "extensions": [
+      "./plugins/agenta/extensions/omp.ts"
+    ]
+  },
+  "exports": {
+    "./tui": "./plugins/agenta/opencode/root.mjs"
+  }
+}

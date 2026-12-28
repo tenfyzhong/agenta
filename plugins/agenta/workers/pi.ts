@@ -1,4 +1,4 @@
-import { attach } from './native.mjs';
+import { attach } from '../native.mjs';
 
 export default function agenta(api) {
     attach(api, 'pi');

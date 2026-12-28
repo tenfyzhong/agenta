@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,15 +19,9 @@ func TestSetupDryRunIgnoresWorkspace(t *testing.T) {
 	if err := run(t.Context(), []string{"setup", "--dry-run", "all"}, nil, &out); err != nil {
 		t.Fatal(err)
 	}
-	var result struct {
-		Clients []struct{ Agent, Path string }
-	}
-	if err := json.Unmarshal(out.Bytes(), &result); err != nil || len(result.Clients) != 6 {
-		t.Fatalf("unexpected preview: %s", out.Bytes())
-	}
-	for _, host := range result.Clients {
-		if filepath.Base(host.Path) != "SKILL.md" || strings.Contains(host.Path, "missing") {
-			t.Fatal(host)
+	for _, want := range []string{"Would install", "codex", "claude", "agy", "opencode", "pi", "omp", "Skill", "extensions/pi.ts", "extensions/omp.ts", "Hook", "message_end", "SessionStart", "PreInvocation"} {
+		if !strings.Contains(out.String(), want) || strings.HasPrefix(out.String(), "{") {
+			t.Errorf("missing %q in setup preview: %s", want, out.String())
 		}
 	}
 	if _, err := os.Stat(filepath.Join(root, "config")); !os.IsNotExist(err) {
@@ -70,5 +63,44 @@ func TestWorkerCannotSetUpClients(t *testing.T) {
 	err := run(t.Context(), []string{"setup", "all"}, nil, &out)
 	if err == nil || !strings.Contains(err.Error(), "worker") || out.Len() != 0 {
 		t.Fatalf("expected worker rejection, got %v", err)
+	}
+}
+
+func TestUninstallPluginCLI(t *testing.T) {
+	home := t.TempDir()
+	for _, key := range []string{"AGENTA_TOKEN", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("AGENTA_HOME", filepath.Join(home, "state"))
+	var out bytes.Buffer
+	invoke := func(args ...string) {
+		t.Helper()
+		out.Reset()
+		if err := run(t.Context(), args, nil, &out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invoke("setup", "opencode")
+	invoke("uninstall", "--dry-run", "opencode")
+	path := filepath.Join(home, "opencode/skills/agenta/SKILL.md")
+	if _, err := os.Stat(path); err != nil || !strings.Contains(out.String(), "Would remove") {
+		t.Fatalf("preview %s %v", out.String(), err)
+	}
+	invoke("uninstall", "opencode")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("skill left on disk: %v", err)
+	}
+	invoke("uninstall", "opencode")
+	if !strings.Contains(out.String(), "Not installed") {
+		t.Fatal(out.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "state")); !os.IsNotExist(err) {
+		t.Fatal("uninstall started daemon")
+	}
+	t.Setenv("AGENTA_TOKEN", "worker")
+	if err := run(t.Context(), []string{"uninstall", "all"}, nil, &out); err == nil || !strings.Contains(err.Error(), "worker") {
+		t.Fatal(err)
 	}
 }

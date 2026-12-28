@@ -47,7 +47,12 @@ agenta setup codex claude agy
 agenta setup all
 ```
 
-Use `agenta setup --dry-run` to preview the changes. From a source checkout,
+Setup lists the Skill, extension and hooks installed for each client.
+Run `agenta setup --dry-run` to preview them. Use `agenta uninstall pi omp`
+to remove selected integrations, or `agenta uninstall` to remove the
+detected plugins and shared package files. Both keep your tasks and CLI.
+
+From a source checkout,
 use `make plugin` to install the current branch's plugin. See the
 [plugin guide](docs/plugins.md) for host-specific installation and reload steps.
 

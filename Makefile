@@ -39,7 +39,7 @@ plugin:
 
 fmt-check:
 	@set -eu; \
-	unformatted=$$($(GOFMT) -l cmd internal); \
+	unformatted=$$($(GOFMT) -l plugins.go cmd internal); \
 	if [ -n "$$unformatted" ]; then \
 		printf 'Run gofmt on the following files\n%s\n' "$$unformatted" >&2; \
 		exit 1; \

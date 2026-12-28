@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/tenfyzhong/agenta"
 	"github.com/tenfyzhong/agenta/internal/delivery"
 	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/paths"
@@ -117,18 +118,6 @@ func claudeCommand(binary, prompt, permission string) ([]string, error) {
 	return append(args, "--", prompt), nil
 }
 
-// WorkerHook ships with the plugin. Only managed launches register it.
-const WorkerHook = `#!/bin/sh
-case "$1" in
-    claude|codex) ;;
-    *) exit 1 ;;
-esac
-if [ -n "$AGENTA_TOKEN" ]; then
-    exec "$2" hook "$1"
-fi
-printf '{}\n'
-`
-
 func installedWorkerHook() string {
 	config, err := paths.ConfigDir()
 	if err != nil {
@@ -136,10 +125,10 @@ func installedWorkerHook() string {
 	}
 	hook := filepath.Join(config, "plugins", paths.PluginPackage, "hooks", "worker.sh")
 	info, err := os.Lstat(hook)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(WorkerHook)) {
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(agenta.WorkerHook)) {
 		return ""
 	}
-	if data, err := os.ReadFile(hook); err != nil || string(data) != WorkerHook {
+	if data, err := os.ReadFile(hook); err != nil || string(data) != agenta.WorkerHook {
 		return ""
 	}
 	return hook

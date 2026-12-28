@@ -1,0 +1,30 @@
+{
+  "name": "agenta",
+  "version": "0.0.0-dev",
+  "description": "Delegate tasks and collect results with Agenta.",
+  "author": {
+    "name": "tenfyzhong"
+  },
+  "repository": "https://github.com/tenfyzhong/agenta",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/pi.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "omp": {
+    "extensions": [
+      "./extensions/omp.ts"
+    ]
+  },
+  "exports": {
+    "./tui": "./opencode/root.mjs"
+  }
+}

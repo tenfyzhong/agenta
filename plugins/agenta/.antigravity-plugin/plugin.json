@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agenta",
+  "version": "0.0.0-dev",
+  "description": "Delegate tasks and collect results with Agenta.",
+  "author": {
+    "name": "tenfyzhong"
+  },
+  "repository": "https://github.com/tenfyzhong/agenta",
+  "license": "MIT",
+  "displayName": "Agenta"
+}

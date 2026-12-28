@@ -1,0 +1,16 @@
+{
+  "agenta-worker": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "case \"$AGENTA_TOKEN\" in credential*) case \"$AGENTA_BIN\" in /*) if [ -x \"$AGENTA_BIN\" ]; then exec \"$AGENTA_BIN\" hook agy; fi ;; esac ;; esac; printf '{}\\n'"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "case \"$AGENTA_TOKEN\" in credential*) case \"$AGENTA_BIN\" in /*) if [ -x \"$AGENTA_BIN\" ]; then exec \"$AGENTA_BIN\" hook agy; fi ;; esac ;; esac; printf '{}\\n'"
+      }
+    ]
+  }
+}
