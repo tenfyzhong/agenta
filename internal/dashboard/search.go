@@ -17,13 +17,6 @@ func (m *model) hasSearch() bool {
 	return strings.TrimSpace(string(m.searchQuery())) != ""
 }
 
-func (m *model) clearPickerSearch() {
-	if len(m.pickerQuery) > 0 {
-		m.pickerQuery = nil
-		m.updateTeamPicker(m.selectedTeam())
-	}
-}
-
 func (m *model) handleSearch(key tea.KeyMsg) {
 	query := &m.query
 	if m.team == "" {

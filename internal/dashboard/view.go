@@ -202,7 +202,7 @@ func (m *model) controls() string {
 	var hints []string
 	search := "/ Search"
 	if m.hasSearch() {
-		search = "n/N Matches   Esc Clear"
+		search = "n/N Matches   / then Esc Clear"
 	}
 	switch {
 	case m.editing:
@@ -212,16 +212,16 @@ func (m *model) controls() string {
 		if m.showHistory {
 			action = "Active only"
 		}
-		keys = "h " + action + "   j/k Move   l/o/Enter Open   q Quit"
+		keys = "Esc/q Quit   h " + action + "   j/k Move   l/o/Enter Open"
 		hints = []string{search, "gg/G Top/End", "Ctrl+F/B Page", "? Help"}
 	case m.panel == m.list:
-		keys = "h/q Back   j/k Move   l Details   Tab Switch"
+		keys = "h/Esc/q Back   j/k Move   l Details   Tab Switch"
 		hints = []string{"Enter Focus", "p Plan", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
 	case m.panel == detailsPanel:
-		keys = "h/q Back   j/k Scroll   p Plan   Enter Focus"
+		keys = "h/Esc/q Back   j/k Scroll   p Plan   Enter Focus"
 		hints = []string{"gg/G Top/End", "Ctrl+F/B Page", "? Help", "a Teams", "g Graph", "e Events"}
 	default:
-		keys = "h/q Back   j/k Scroll   gg/G Top/End"
+		keys = "h/Esc/q Back   j/k Scroll   gg/G Top/End"
 		hints = []string{"Ctrl+F/B Page", "? Help", "a Teams", "d Details", "g Graph", "e Events"}
 	}
 	if m.team != "" || m.editing {

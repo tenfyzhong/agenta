@@ -124,7 +124,12 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 		}
 		return false, nil
 	})
-	sendKey("q")
+	// Exercise both navigation keys across the live Rex scenarios.
+	backKey := "q"
+	if watchPicker {
+		backKey = "escape"
+	}
+	sendKey(backKey)
 	waitForPicker := func(description string, active bool) {
 		t.Helper()
 		waitRexDashboard(t, ctx, description, func(ctx context.Context) (bool, error) {
@@ -133,7 +138,7 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 				strings.Contains(screen, "LIVE") && strings.Contains(screen, team[:8]) == active, err
 		})
 	}
-	waitForPicker("q returns to the active team", true)
+	waitForPicker(backKey+" returns to the active team list", true)
 	finishWorker := func() {
 		t.Helper()
 		if err := os.WriteFile(gate, []byte(rexFixtureFinishWorker), 0o600); err != nil {
@@ -144,7 +149,7 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 		finishWorker()
 		waitForPicker("completed team leaves the active list without input", false)
 	}
-	sendKey("q")
+	sendKey(backKey)
 	waitRexDashboard(t, ctx, "dashboard quit closes its tab", func(ctx context.Context) (bool, error) {
 		var view dashboardRexView
 		if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {

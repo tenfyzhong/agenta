@@ -309,6 +309,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *model) quit() tea.Cmd {
+	m.cancel()
+	return tea.Quit
+}
+
 func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	// Bubble Tea can deliver quick sequences such as gg or 12j in one event.
 	if key.Type == tea.KeyRunes && len(key.Runes) > 1 && !key.Paste && !key.Alt && !m.editing {
@@ -331,9 +336,8 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	}
 	k := key.String()
 	m.notice = ""
-	if k == "ctrl+c" || k == "ctrl+d" || (k == "q" && m.team == "" && !m.editing) {
-		m.cancel()
-		return tea.Quit
+	if k == "ctrl+c" || k == "ctrl+d" {
+		return m.quit()
 	}
 	if m.editing {
 		m.handleSearch(key)
@@ -341,6 +345,9 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	}
 	if cmd, handled := m.handleMotion(k); handled {
 		return cmd
+	}
+	if k == "esc" {
+		k = "q"
 	}
 	if m.team == "" {
 		return m.handlePicker(k)
@@ -358,13 +365,6 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 			m.switchView(tasksPanel)
 		} else {
 			m.switchView(workersPanel)
-		}
-	case "esc":
-		if m.panel != m.list {
-			m.switchView(m.list)
-		} else {
-			m.query = nil
-			m.syncSelection()
 		}
 	case "l", "o", "d":
 		m.switchView(detailsPanel)
@@ -460,8 +460,8 @@ func (m *model) handlePicker(k string) tea.Cmd {
 		m.updateTeamPicker(selected)
 	case "/":
 		m.editing = true
-	case "esc":
-		m.clearPickerSearch()
+	case "q":
+		return m.quit()
 	case "l", "o", "enter":
 		if team := m.selectedTeam(); team != "" {
 			m.setTeam(team)

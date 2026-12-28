@@ -358,9 +358,9 @@ func helpRows() []string {
 		detail("b", "Toggle tasks requiring attention"),
 		detail("/", "Filter the team list or the task and worker lists"),
 		detail("n / N", "Next or previous match in the filtered list"),
-		detail("Esc", "Return to the list or clear search"),
+		detail("/ then Esc", "Clear the filter"),
 		detail("a", "Choose another team"),
-		detail("q", "Go back one level or quit from the team list"),
+		detail("Esc / q", "Go back one level or quit from the team list"),
 		detail("Ctrl+D / Ctrl+C", "Exit the dashboard from any view"),
 	}
 }
