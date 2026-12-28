@@ -12,7 +12,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,7 +27,7 @@ import (
 const (
 	rexIntegrationAssignment = "Read the integration fixture through the Agenta bus."
 	rexIntegrationPlan       = "# Integration plan\n\nRead the fixture without changing it.\n"
-	rexIntegrationResult     = "The fake Codex received the assignment, read the plan, and completed the task."
+	rexIntegrationResult     = "The worker received the assignment, read the plan, and completed the task."
 	rexIntegrationMarker     = ".agenta-rex-integration-workspace"
 	rexIntegrationRole       = "backend"
 	rexIntegrationRoleText   = "Report the storage and API checks in the result."
@@ -44,7 +46,7 @@ type rexIntegrationMessage struct {
 	}
 }
 
-// The test copies its own executable to private paths named codex and rex
+// The test copies its own executable to private paths named codex, agy and rex
 // to exercise the real launcher with local fixture processes.
 func TestMain(m *testing.M) {
 	// runWorker uses the current executable for the post-login config helper.
@@ -76,7 +78,7 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	if program == "codex" || program == "rex" {
+	if program == "codex" || program == "rex" || program == "agy" {
 		executable, err := os.Executable()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -87,6 +89,8 @@ func TestMain(m *testing.M) {
 			run := runRexIntegrationCodex
 			if program == "rex" {
 				run = runRexFixture
+			} else if program == "agy" {
+				run = runRexIntegrationAgy
 			}
 			if err := run(string(workspace)); err != nil {
 				fmt.Fprintln(os.Stderr, err)
@@ -97,6 +101,33 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(m.Run())
+}
+
+// Exercise explicit completion without a native Stop hook.
+func runRexIntegrationAgy(_ string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	gate, bin := os.Getenv("FIXTURE_DASHBOARD_GATE"), os.Getenv("AGENTA_BIN")
+	if err := waitRexDashboardWorkerState(ctx, gate, rexFixtureRunWorker); err != nil {
+		return err
+	}
+	data, err := exec.CommandContext(ctx, bin, "call", "receive").Output()
+	if err != nil {
+		return err
+	}
+	var assignment rexIntegrationMessage
+	if err := json.Unmarshal(data, &assignment); err != nil || len(assignment.Events) != 1 {
+		return fmt.Errorf("expected one agy assignment: %s", data)
+	}
+	if err := readRexIntegrationPlan(ctx, bin, assignment.Events[0].PlanRef); err != nil {
+		return err
+	}
+	if err := waitRexDashboardWorkerState(ctx, gate, rexFixtureFinishWorker); err != nil {
+		return err
+	}
+	return waitForWorkerExit(ctx, gate, func() error {
+		return exec.CommandContext(ctx, bin, "call", "complete", fmt.Sprintf(`{"text":%q}`, rexIntegrationResult)).Run()
+	})
 }
 
 func runRexIntegrationCodex(workspace string) error {
@@ -242,7 +273,26 @@ func runRexIntegrationCodex(workspace string) error {
 			return err
 		}
 	}
-	return hook("Stop", "last_assistant_message", rexIntegrationResult)
+	return waitForWorkerExit(ctx, gate, func() error {
+		return hook("Stop", "last_assistant_message", rexIntegrationResult)
+	})
+}
+
+func waitForWorkerExit(ctx context.Context, gate string, finish func() error) error {
+	if gate != "" {
+		if err := os.WriteFile(gate+".pid", []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			return err
+		}
+	}
+	if err := finish(); err != nil {
+		return err
+	}
+	if gate != "" {
+		// A real interactive CLI stays at its prompt after reporting a result.
+		<-ctx.Done()
+		return fmt.Errorf("worker did not exit after completion")
+	}
+	return nil
 }
 
 func readRexIntegrationPlan(ctx context.Context, bin, ref string) error {
@@ -266,6 +316,10 @@ func readRexIntegrationPlan(ctx context.Context, bin, ref string) error {
 
 func TestRexDelegationEndToEnd(t *testing.T) {
 	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{})
+}
+
+func TestRexAgyAutoExitEndToEnd(t *testing.T) {
+	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{agy: true})
 }
 
 func TestRexDashboardAutoRefreshEndToEnd(t *testing.T) {
@@ -315,6 +369,7 @@ func TestRexFixtureReviewEndToEnd(t *testing.T) {
 }
 
 type delegationScenario struct {
+	agy          bool
 	role, review bool
 	watchPicker  bool
 }
@@ -372,6 +427,9 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		t.Fatal(err)
 	}
 	copyRexIntegrationExecutable(t, filepath.Join(fakeBin, "codex"))
+	if scenario.agy {
+		copyRexIntegrationExecutable(t, filepath.Join(fakeBin, "agy"))
+	}
 	if err := os.WriteFile(filepath.Join(fakeBin, rexIntegrationMarker), []byte(workspace), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -436,6 +494,9 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 	}
 	if scenario.review {
 		delegate["review"] = true
+	}
+	if scenario.agy {
+		delegate["agent"] = "agy"
 	}
 	if scenario.role {
 		// The named CLI session registers the Rex anchor, and MCP setup
@@ -532,6 +593,39 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 			data, err := os.ReadFile(filepath.Join(root, rexFixtureDashboardMarker))
 			return string(data) == self.Team, err
 		})
+	} else {
+		data, err := os.ReadFile(filepath.Join(root, rexFixtureDashboardGate+".pid"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid, err := strconv.Atoi(string(data))
+		if err != nil || pid <= 0 {
+			t.Fatalf("invalid fixture pid %q", data)
+		}
+		waitRexDashboard(t, ctx, "automatic worker exit with parent pane intact", func(ctx context.Context) (bool, error) {
+			var view dashboardRexView
+			if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", map[string]string{"session_id": status.Team.Session}, &view); err != nil {
+				return false, err
+			}
+			parent := false
+			for _, window := range view.Windows {
+				for _, layer := range window.Layers {
+					for _, block := range layer.Blocks {
+						if block.ID == status.Workers[0].Block {
+							return false, fmt.Errorf("worker pane still open")
+						}
+						parent = parent || block.ID == anchor
+					}
+				}
+			}
+			return parent && syscall.Kill(pid, 0) == syscall.ESRCH, nil
+		})
+		if scenario.agy {
+			waitRexDashboard(t, ctx, "Antigravity worker settings cleanup", func(context.Context) (bool, error) {
+				files, err := filepath.Glob(filepath.Join(home, ".agy-settings-*.json"))
+				return len(files) == 0, err
+			})
+		}
 	}
 }
 

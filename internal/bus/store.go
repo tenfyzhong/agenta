@@ -48,6 +48,7 @@ type Host interface {
 	Contains(ctx context.Context, dir, branch, base, commit string) error
 	Prepare(context.Context, Launch, []string) (string, string, error)
 	Start(context.Context, Launch) (string, string, error)
+	CloseWorker(ctx context.Context, session, block string) error
 	Rename(context.Context, string, string) error
 	Verify(context.Context, string, string, string) (string, error)
 	Wake(context.Context, string, string, string) error
@@ -82,6 +83,7 @@ type team struct {
 	ID, Root, Anchor, OriginBlock string
 	TeamTitle                     string `json:",omitempty"`
 	SessionTitle, RexSession      string
+	PendingCloses                 map[string]workerClose `json:",omitempty"`
 	MainAgent, MainSession        string
 	RootWakeSeq                   int64 `json:",omitempty"`
 	RootWakeAt                    int64 `json:",omitempty"`
@@ -102,6 +104,8 @@ type member struct {
 	Title                                                    string
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
 	Online, Busy, Held, Starting                             bool
+	ExitTask                                                 string `json:",omitempty"`
+	ExitAfter                                                int64  `json:",omitempty"`
 	Index, Depth                                             int
 	DashboardUpdated                                         int64
 	PlanReads                                                map[string]planRead `json:",omitempty"`

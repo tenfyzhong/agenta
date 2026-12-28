@@ -104,9 +104,11 @@ active team. In the team picker, press `h` to show or hide past teams,
 `k` to move, `gg` to jump to the top and `G` to jump to the bottom.
 See the [dashboard guide](docs/dashboard.md) for shortcuts and JSON output.
 
-Continue in the same session.
+After a task reaches `done`, an idle worker exits automatically. Rex closes
+its pane and removes an empty worker tab. The dashboard keeps the results.
+For a follow-up, ask your main agent to reuse the queue.
 
-> Ask the same Codex worker which configuration errors lack test coverage.
+> Reuse the Codex queue to check which configuration errors lack test coverage.
 
 For code changes, start on a clean working branch and review the plan first.
 

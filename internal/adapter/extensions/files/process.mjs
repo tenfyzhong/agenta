@@ -112,6 +112,14 @@ export function publicReply(text) {
     return Buffer.from(text).subarray(0, 60000).toString('utf8');
 }
 
+// Only the previous turn ID is needed to cancel its pending exit.
+// Never send the user's draft or manual prompt to the broker.
+export function reportTakeover(report, session, last) {
+    if (!last || last.takenOver) return;
+    last.takenOver = true;
+    return report('takeover', session, last.turn);
+}
+
 export function lifecycleReport(invoke, notify) {
     let pending = Promise.resolve();
     return (kind, session, turn, text = '') => {

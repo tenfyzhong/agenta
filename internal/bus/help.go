@@ -112,7 +112,7 @@ var helpTopics = map[string]helpTopic{
 		},
 	},
 	"send": {
-		summary: "Queue a team message or reply. A queued message is awaiting delivery.",
+		summary: "Queue a team message or reply. A queued message is awaiting delivery. After a worker exits, delegate to its queue to start a new session.",
 		fields: map[string]string{
 			"to":       "Recipient member ID. A reply uses the original sender and a decision request uses your parent.",
 			"text":     "Message body, from 1 to 65536 bytes.",
@@ -171,8 +171,8 @@ var helpTopics = map[string]helpTopic{
 		fields:  map[string]string{"text": "Reason for blocking the task.", "delivery": "Optional assignment message ID. Only block this delivery."},
 	},
 	"fail":    workerReportHelp("Report the active task as failed."),
-	"hold":    {summary: "Hold automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
-	"release": {summary: "Resume automatic deliveries.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
+	"hold":    {summary: "Suspend automatic deliveries and keep the worker open after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
+	"release": {summary: "Resume automatic deliveries and automatic exit when idle after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
 }
 
 const planMarkdownHelp = "Nonblank Markdown up to 65536 bytes. See help with topic plan for suggested headings."

@@ -94,7 +94,7 @@ func (tx *transaction) recordDashboardChanges() error {
 				return err
 			}
 		}
-		allFinished = allFinished && dashboardFinal(j.State) && !(j.State == "done" && j.Hold)
+		allFinished = allFinished && j.finished()
 	}
 	if !allFinished {
 		tx.DashboardFinished = 0

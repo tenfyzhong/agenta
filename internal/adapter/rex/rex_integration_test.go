@@ -148,8 +148,14 @@ func TestRexIntegration(t *testing.T) {
 	}
 
 	closed := placed[4]
-	if err := callRex(ctx, "block.close", map[string]string{"session_id": sessionID, "block_id": closed.BlockID}, &struct{}{}); err != nil {
+	if err := CloseWorker(ctx, "session:unrelated", closed.BlockID); err == nil {
+		t.Fatal("accepted a worker in another session")
+	}
+	if err := CloseWorker(ctx, sessionID, closed.BlockID); err != nil {
 		t.Fatal(err)
+	}
+	if err := CloseWorker(ctx, sessionID, closed.BlockID); err != nil {
+		t.Fatalf("closing a missing worker should be idempotent: %v", err)
 	}
 	reopenedExitGate := filepath.Join(dir, "exit-reopened")
 	blockID, returnedSession, err := Start(ctx, Launch{
@@ -181,7 +187,7 @@ func TestRexIntegration(t *testing.T) {
 		}
 		open := false
 		for _, w := range after.Windows {
-			if w.ID == block.WindowID {
+			if w.ID == closed.WindowID || w.ID == block.WindowID {
 				open = true
 				break
 			}
@@ -190,14 +196,14 @@ func TestRexIntegration(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("tab %s stayed open after its last worker exited", block.WindowID)
+			t.Fatalf("a worker tab stayed open after its last worker exited: %+v", after.Windows)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Only the right pair remains once the top-left worker closes too.
 	// A new column must go beside the pair, not beside just its lower pane.
-	if err := callRex(ctx, "block.close", map[string]string{"session_id": sessionID, "block_id": placed[0].BlockID}, &struct{}{}); err != nil {
+	if err := CloseWorker(ctx, sessionID, placed[0].BlockID); err != nil {
 		t.Fatal(err)
 	}
 	replacement, _, err := Start(ctx, Launch{

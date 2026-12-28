@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, run, setDeliveryTitle, visibleText, watchTeam } from './process.mjs';
+import { deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle, visibleText, watchTeam } from './process.mjs';
 
 const kind = Symbol.for('TypeBox.Kind');
 const optional = Symbol.for('TypeBox.Optional');
@@ -50,6 +50,10 @@ export function attach(api, provider, invoke = run, {
         if (waiting) return;
         waiting = true;
         try {
+            if (managed && last && !active && !submitted && context?.ui?.getEditorText?.()) {
+                await reportTakeover(report, session, last);
+                return;
+            }
             if (!ready()) return;
             if (!offered) {
                 const next = await invoke(['call', 'next'], {});
@@ -123,7 +127,10 @@ export function attach(api, provider, invoke = run, {
             active = undefined;
             void report('interrupt', session, previous.turn);
         }
-        if (!delivery) return;
+        if (!delivery) {
+            if (managed) await reportTakeover(report, session, last);
+            return;
+        }
         if (delivery === submitted) submitted = undefined;
         active = { delivery, turn: randomUUID(), reply: '', aborted: false, failed: false };
         if (managed) void setDeliveryTitle(assignment.title, title => api.setSessionName?.(title));

@@ -1,0 +1,76 @@
+package bus
+
+import (
+	"context"
+	"log"
+	"time"
+)
+
+type workerClose struct {
+	Session, Block string
+	RetryAfter     int64
+}
+
+func (a *member) cancelExit() {
+	a.ExitTask, a.ExitAfter = "", 0
+}
+
+// Give the final hook time to return and the scheduler a chance to reuse
+// the session. Recheck ownership and the inbox before revoking the token.
+func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
+	if a.ExitTask == "" {
+		return nil
+	}
+	j := tx.task(a.ExitTask)
+	if j == nil || j.State != "done" || j.Hold || a.Parent == "" || !a.Online ||
+		a.Busy || a.Held || a.Starting || a.Current != "" || a.Active != "" ||
+		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
+		return nil
+	}
+	for _, child := range tx.Tasks {
+		if child.Owner == a.ID && !child.finished() {
+			return nil
+		}
+	}
+	var unread bool
+	if err := tx.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM deliveries
+		WHERE actor=? AND state IN (`+unreadStates+`))`, a.ID).Scan(&unread); err != nil || unread {
+		return err
+	}
+	if a.ExitAfter == 0 {
+		a.ExitAfter = time.Now().Add(3 * time.Second).UnixMilli()
+		tx.dirty = true
+	}
+	if delay := time.Until(time.UnixMilli(a.ExitAfter)); delay > 0 {
+		b.scheduleWake("exit:"+a.ID, delay)
+		return nil
+	}
+	// Persist the exact pane with the offline transition. A later assignment
+	// can safely start a new process even if Rex is temporarily unavailable.
+	if err := tx.markOffline(a); err != nil {
+		return err
+	}
+	if tx.PendingCloses == nil {
+		tx.PendingCloses = make(map[string]workerClose)
+	}
+	tx.PendingCloses[a.Block] = workerClose{Session: tx.RexSession, Block: a.Block}
+	return nil
+}
+
+func (b *Broker) closeRetired(ctx context.Context, team string, pane workerClose) error {
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	err := b.host.CloseWorker(bounded, pane.Session, pane.Block)
+	cancel()
+	return b.update(ctx, team, func(tx *transaction) error {
+		if err != nil {
+			log.Printf("close completed worker %s: %v", pane.Block, err)
+			// Retry on the regular liveness probe, without spinning on notifications.
+			pane.RetryAfter = time.Now().Add(15 * time.Second).Unix()
+			tx.PendingCloses[pane.Block] = pane
+		} else {
+			delete(tx.PendingCloses, pane.Block)
+		}
+		tx.dirty = true
+		return nil
+	})
+}

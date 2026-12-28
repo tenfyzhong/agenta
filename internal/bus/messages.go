@@ -52,9 +52,11 @@ func (tx *transaction) message(mid string) (message, error) {
 	return scan(tx.db.QueryRow(selectMsg+"AND m.id=?", tx.ID, mid))
 }
 func (tx *transaction) emit(m message) (message, error) {
-	if tx.member(m.To) == nil {
+	recipient := tx.member(m.To)
+	if recipient == nil {
 		return m, errors.New("unknown recipient")
 	}
+	recipient.ExitAfter = 0
 	if m.Thread == "" {
 		m.Thread = id("th")
 	}
@@ -153,6 +155,8 @@ type receiveParams struct {
 	After            int64
 }
 
+const unreadStates = `'queued','delivering','uncertain','delivered'`
+
 func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 	if p.Limit == 0 {
 		p.Limit = 10
@@ -160,7 +164,7 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 	if p.Limit < 1 || p.Limit > 50 || p.After < 0 {
 		return nil, false, errors.New("invalid limit or cursor")
 	}
-	q := selectMsg + "AND d.actor=? AND d.state IN ('queued','delivering','uncertain','delivered') AND m.seq>?"
+	q := selectMsg + "AND d.actor=? AND d.state IN (" + unreadStates + ") AND m.seq>?"
 	args := []any{tx.ID, tx.me.ID, p.After}
 	for _, f := range []struct{ k, v string }{{"reply", p.Reply}, {"task", p.Task}, {"sender", p.From}, {"kind", p.Type}} {
 		if f.v != "" {

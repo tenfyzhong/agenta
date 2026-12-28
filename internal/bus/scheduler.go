@@ -429,6 +429,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return nil
 				}
 				j.State = "assigned"
+				a.cancelExit()
 				j.Base = head
 				a.Dir = dir
 				a.SyncBranch, a.SyncFrom, a.SyncTo = "", "", ""
@@ -544,8 +545,12 @@ func (t *team) prompt(m message) string {
 func (b *Broker) wake(ctx context.Context, k string) error {
 	type delivery struct{ provider, session, id, prompt string }
 	var pending []delivery
+	var closing []workerClose
 	err := b.update(ctx, k, func(tx *transaction) error {
 		for _, a := range tx.Members {
+			if err := tx.retireIfIdle(b, a); err != nil {
+				return err
+			}
 			if a.Provider != "codex" || a.Session == "" {
 				continue
 			}
@@ -562,10 +567,20 @@ func (b *Broker) wake(ctx context.Context, k string) error {
 			a.Current = m.ID
 			pending = append(pending, delivery{a.Provider, a.Session, m.ID, tx.prompt(m)})
 		}
+		for _, pane := range tx.PendingCloses {
+			if pane.RetryAfter <= time.Now().Unix() {
+				closing = append(closing, pane)
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return err
+	}
+	for _, pane := range closing {
+		if err := b.closeRetired(ctx, k, pane); err != nil {
+			return err
+		}
 	}
 	for _, w := range pending {
 		if err = b.host.Wake(ctx, w.provider, w.session, w.prompt); err != nil {

@@ -156,6 +156,11 @@ the left pane, leaving the right column full height. The fourth opens below
 the right pane to complete a 2×2 grid. The fifth starts a new tab without
 taking focus.
 
+An idle worker [exits automatically](usage.md#operations-and-boundaries)
+after its task reaches `done`. Use `hold` to keep a worker available for
+manual follow-up. Once it exits, delegate to its original `queue` to start
+a new session.
+
 The first worker launch also opens a read-only [dashboard](dashboard.md) in
 the first tab by default, ahead of the worker tabs. The dashboard uses the
 local service socket.

@@ -272,9 +272,21 @@ task ID.
 
 ## Operations and boundaries
 
-- Use the original terminal for manual input. Use `hold` and `release` with
-  an owned `agent` ID to suspend or resume automatic deliveries. Workers can
-  call these methods for themselves. `cancel` invalidates an execution and
+- Once a task reaches `done`, Agenta gives an idle worker three seconds to
+  pick up more work before closing its Rex pane. Rex removes the tab when
+  its last pane closes. Other panes and the dashboard stay open. Workers
+  stay available during review, integration, active turns and pending
+  deliveries. Blocked or failed tasks remain available for inspection.
+- To keep a worker open, call `hold` before it finishes. A manual turn
+  reported by the CLI in the idle pane also cancels automatic exit for
+  that assignment. Some CLIs cannot report an unsent draft.
+  After exit, use `read` to inspect saved results or `delegate` with the
+  original `queue` to start another task. A new session keeps the queue
+  settings. Include any context it needs from earlier results.
+- Use the original terminal for manual input. Pass an owned `agent` ID to
+  `hold` or `release` to suspend or resume automatic deliveries and automatic
+  exit. Workers can call these methods for themselves.
+  `cancel` invalidates an execution and
   queues a cancellation notice. Stop a running native command in Rex when
   immediate interruption is needed.
 - Worker delivery starts with an opaque message ID. A matching lifecycle event

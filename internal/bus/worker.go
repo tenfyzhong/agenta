@@ -10,6 +10,10 @@ import (
 	"github.com/tenfyzhong/agenta/internal/delivery"
 )
 
+func (j *task) finished() bool {
+	return dashboardFinal(j.State) && !(j.State == "done" && j.Hold)
+}
+
 func (tx *transaction) failTask(j *task, a *member, state, reason string) error {
 	if err := tx.cancelChildren(j); err != nil {
 		return err
@@ -133,6 +137,7 @@ func (tx *transaction) finish(ctx context.Context, text string) (any, error) {
 	}
 	a.Active = ""
 	a.Current = ""
+	a.ExitTask = j.ID
 	if j.State != "pending_integration" || j.ParentTask != "" {
 		err = tx.resultNotice(j)
 	}
@@ -158,6 +163,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			return nil, errors.New("specify a worker")
 		}
 		a.Held = method == "hold"
+		a.ExitAfter = 0
 		tx.dirty = true
 		return object{"agent": a.ID, "held": a.Held}, nil
 	}
@@ -206,6 +212,11 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		return ignored, nil
 	}
 	if p.Kind == "start" {
+		a.ExitAfter = 0
+		if a.Current == "" {
+			// A manual turn takes ownership of the interactive session.
+			a.cancelExit()
+		}
 		if p.Session != "" && a.Session != p.Session {
 			a.Session = p.Session
 			a.PlanReads = nil
@@ -233,6 +244,13 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		return ignored, nil
 	}
 	switch p.Kind {
+	case "takeover":
+		if p.Turn == "" || p.Turn != a.Turn || a.ExitTask == "" {
+			return ignored, nil
+		}
+		a.cancelExit()
+		tx.dirty = true
+		return ok, nil
 	case "stop":
 		if !a.Busy {
 			return ignored, nil
@@ -282,18 +300,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		a.Busy = false
 		tx.dirty = true
 		if p.Kind == "exit" {
-			a.Online = false
-			if tx.Anchor == a.Block {
-				tx.Anchor = ""
-				for _, peer := range tx.Members {
-					if peer.Online && peer.Block != "" {
-						tx.Anchor = peer.Block
-					}
-				}
-			}
-			a.Session = ""
-			a.PlanReads = nil
-			if _, err := tx.db.Exec("DELETE FROM identities WHERE actor=?", a.ID); err != nil {
+			if err := tx.markOffline(a); err != nil {
 				return nil, err
 			}
 		}
@@ -312,6 +319,24 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		return ok, nil
 	}
 	return ignored, nil
+}
+
+func (tx *transaction) markOffline(a *member) error {
+	a.cancelExit()
+	a.Online = false
+	if tx.Anchor == a.Block {
+		tx.Anchor = ""
+		for _, peer := range tx.Members {
+			if peer.Online && peer.Block != "" {
+				tx.Anchor = peer.Block
+			}
+		}
+	}
+	a.Session = ""
+	a.PlanReads = nil
+	tx.dirty = true
+	_, err := tx.db.Exec("DELETE FROM identities WHERE actor=?", a.ID)
+	return err
 }
 
 // Redelivery keeps the execution, worktree, Git base and dependency snapshot.

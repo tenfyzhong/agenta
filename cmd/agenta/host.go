@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"syscall"
@@ -101,6 +102,10 @@ func (h host) Alive(ctx context.Context, block string) (bool, error) { return re
 type ticketData struct {
 	Provider, Mode, Token, Prompt, Socket, Dir, MCPURL string
 	Model, Effort, Profile                             string
+}
+
+func (host) CloseWorker(ctx context.Context, session, block string) error {
+	return rex.CloseWorker(ctx, session, block)
 }
 
 func (h host) Rename(ctx context.Context, block, title string) error {
@@ -211,6 +216,11 @@ func runWorker(ctx context.Context, home, key string) error {
 		return err
 	}
 	defer cleanup()
+	// Rex hangs up the terminal on block.close. Let the wrapper reap its
+	// shell and remove temporary settings even when the pane disappears.
+	hangup := make(chan os.Signal, 1)
+	signal.Notify(hangup, syscall.SIGHUP)
+	defer signal.Stop(hangup)
 	return runInShell(cmd, t, binary, home, endpoint.Port())
 }
 

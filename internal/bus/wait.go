@@ -200,7 +200,7 @@ func actorTasksAllDone(t *team, actorID string) bool {
 			continue
 		}
 		owned++
-		if !dashboardFinal(j.State) || (j.State == "done" && j.Hold) {
+		if !j.finished() {
 			return false
 		}
 	}
