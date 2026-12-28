@@ -482,8 +482,8 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return tx.failTask(tx.task(l.Task), a, "blocked", startErr.Error())
 				}
 				tx.RexSession = session
-				// Rex retains the pane even if the process exited before Start
-				// returned. Keep it available for inspection, but never as an anchor.
+				// Record the pane ID even if the worker exited before Start
+				// returned (e.g. a quick failure), but never use it as an anchor.
 				a.Block = block
 				if a.Online {
 					tx.Anchor = block

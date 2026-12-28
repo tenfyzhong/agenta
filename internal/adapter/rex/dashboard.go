@@ -48,7 +48,7 @@ func (a adapter) openDashboard(ctx context.Context, session, team, dir, executab
 	}
 
 	// Closing this dedicated TUI tab should not leave an exited dashboard pane.
-	layout := terminalLayout(launch.Argv, launch.Dir, label, true)
+	layout := terminalLayout(launch.Argv, launch.Dir, label)
 	req := map[string]any{
 		"session_id": session, "window_label": dashboardLabel, "layout": layout, "focus": false,
 	}
