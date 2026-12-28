@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +19,8 @@ type fixtureClient struct {
 		team    string
 		version int64
 	}
-	focused [2]string
+	focused    [2]string
+	openedPlan string
 }
 
 func (*fixtureClient) List(context.Context) ([]board.Summary, error) {
@@ -44,6 +46,11 @@ func (f *fixtureClient) Focus(_ context.Context, session, block string) error {
 
 func (*fixtureClient) Terminals(context.Context, string, []string) (map[string]string, error) {
 	return map[string]string{"block:1": "working"}, nil
+}
+
+func (f *fixtureClient) OpenPlan(path string) (*exec.Cmd, func(), error) {
+	f.openedPlan = path
+	return nil, nil, nil
 }
 
 func fixtureSnapshot() board.Snapshot {
@@ -566,5 +573,132 @@ func TestTerminalPollingSkipsHistoricalWorkers(t *testing.T) {
 	}
 	if len(client.blocks) != 1 || client.blocks[0] != "block:1" {
 		t.Fatalf("terminal query included historical workers: %v", client.blocks)
+	}
+}
+
+func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
+	const planPath = "/tmp/agenta/plans/g1/pplan1/v1.md"
+	m := fixtureModel(t)
+	snap := fixtureSnapshot()
+	snap.Tasks[0].PlanRef = "pplan1"
+	snap.Tasks[0].PlanVersion = 1
+	snap.Tasks[0].PlanPath = planPath
+	snap.Tasks[1].PlanRef = "pplan1"
+	snap.Tasks[1].PlanVersion = 1
+	snap.Tasks[1].PlanPath = planPath
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+	m.send(tea.WindowSizeMsg{Width: 120, Height: 24})
+
+	// Wide-screen overview preview shows Plan and opens it when clicked.
+	overviewLines := strings.Split(ansi.Strip(m.View()), "\n")
+	previewY := -1
+	for i, line := range overviewLines {
+		if strings.Contains(line, "v1.md") {
+			previewY = i
+			break
+		}
+	}
+	if previewY < 0 {
+		t.Fatalf("expected plan link in overview preview:\n%s", strings.Join(overviewLines, "\n"))
+	}
+	cmd := m.send(tea.MouseMsg{X: 10, Y: previewY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if cmd == nil {
+		t.Fatal("clicking plan row in overview preview did not trigger OpenPlan")
+	}
+	m.send(cmd())
+	fc := m.client.(*fixtureClient)
+	if fc.openedPlan != planPath {
+		t.Fatalf("openedPlan = %q, want %q", fc.openedPlan, planPath)
+	}
+	fc.openedPlan = ""
+
+	// Clicking a non-plan row should do nothing.
+	if cmd := m.send(tea.MouseMsg{X: 4, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}); cmd != nil {
+		t.Fatal("clicking header unexpectedly triggered an action")
+	}
+
+	// Open Details panel and click the Plan row.
+	m.key('d')
+	detailLines := strings.Split(ansi.Strip(m.View()), "\n")
+	planY := -1
+	for i, line := range detailLines {
+		if strings.Contains(line, "v1.md") {
+			planY = i
+			break
+		}
+	}
+	if planY < 0 {
+		t.Fatalf("expected plan row in details view:\n%s", strings.Join(detailLines, "\n"))
+	}
+	cmd = m.send(tea.MouseMsg{X: 10, Y: planY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if cmd == nil {
+		t.Fatal("clicking plan row in details view did not trigger OpenPlan")
+	}
+	m.send(cmd())
+	if fc.openedPlan != planPath {
+		t.Fatalf("details click openedPlan = %q, want %q", fc.openedPlan, planPath)
+	}
+	fc.openedPlan = ""
+
+	// Pressing p in details opens the plan.
+	cmd = m.key('p')
+	if cmd == nil {
+		t.Fatal("pressing p in details did not trigger OpenPlan")
+	}
+	m.send(cmd())
+	if fc.openedPlan != planPath {
+		t.Fatalf("shortcut p openedPlan = %q, want %q", fc.openedPlan, planPath)
+	}
+	fc.openedPlan = ""
+
+	// Pressing p on worker details opens the worker's active task plan.
+	m.key('h')
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('d')
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "v1.md") {
+		t.Fatalf("worker details missing active task plan:\n%s", got)
+	}
+	cmd = m.key('p')
+	if cmd == nil {
+		t.Fatal("pressing p in worker details did not trigger OpenPlan")
+	}
+	m.send(cmd())
+	if fc.openedPlan != planPath {
+		t.Fatalf("worker shortcut p openedPlan = %q, want %q", fc.openedPlan, planPath)
+	}
+	fc.openedPlan = ""
+
+	// Pressing p on a task without a plan reports a notice and does not open.
+	m.key('h')
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('j')
+	m.key('j')
+	if cmd := m.key('p'); cmd != nil || !strings.Contains(m.notice, "No implementation plan") {
+		t.Fatalf("expected notice for task without plan, got cmd=%v notice=%q", cmd, m.notice)
+	}
+
+	// Narrow wrapped and scrolled details keep click hit-testing aligned.
+	m.key('k')
+	m.key('k')
+	m.key('d')
+	m.send(tea.WindowSizeMsg{Width: 36, Height: 14})
+	m.key('j')
+	narrowLines := strings.Split(ansi.Strip(m.View()), "\n")
+	wrappedY := -1
+	for i, line := range narrowLines {
+		if strings.Contains(line, "v1.md") {
+			wrappedY = i
+		}
+	}
+	if wrappedY < 0 {
+		t.Fatalf("expected wrapped plan line in narrow scrolled details:\n%s", strings.Join(narrowLines, "\n"))
+	}
+	cmd = m.send(tea.MouseMsg{X: 4, Y: wrappedY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if cmd == nil {
+		t.Fatal("clicking wrapped scrolled plan line did not trigger OpenPlan")
+	}
+	m.send(cmd())
+	if fc.openedPlan != planPath {
+		t.Fatalf("wrapped click openedPlan = %q, want %q", fc.openedPlan, planPath)
 	}
 }

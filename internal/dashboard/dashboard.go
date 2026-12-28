@@ -4,6 +4,7 @@ package dashboard
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -16,12 +17,13 @@ type Client interface {
 	Watch(ctx context.Context, team string, version int64) (board.Snapshot, error)
 	Focus(ctx context.Context, session, block string) error
 	Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error)
+	OpenPlan(path string) (cmd *exec.Cmd, cleanup func(), err error)
 }
 
 func Run(ctx context.Context, client Client, team string, showHistory bool) error {
 	m := newModel(ctx, client, team, showHistory)
 	defer m.cancel()
-	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithAltScreen()).Run()
+	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	return err
 }
 
@@ -71,6 +73,7 @@ type model struct {
 	query          []rune
 	notice         string
 	focusPending   bool
+	openingPlan    bool
 	terminalStates map[string]string
 	workerNames    map[string]string
 	taskLabelsByID map[string]string
@@ -105,6 +108,18 @@ type terminalsMsg struct {
 	states     map[string]string
 }
 
+type planPreparedMsg struct {
+	generation int
+	cmd        *exec.Cmd
+	cleanup    func()
+	err        error
+}
+
+type planClosedMsg struct {
+	generation int
+	err        error
+}
+
 func newModel(ctx context.Context, client Client, team string, showHistory bool) *model {
 	ctx, cancel := context.WithCancel(ctx)
 	m := &model{ctx: ctx, cancel: cancel, client: client, showHistory: showHistory, width: 100, height: 30, now: time.Now()}
@@ -127,6 +142,7 @@ func (m *model) setTeam(team string) {
 	m.editing, m.attention, m.query = false, false, nil
 	m.readingTerms, m.terminalStates, m.nextTerminals = false, nil, time.Time{}
 	m.focusPending = false
+	m.openingPlan = false
 }
 
 func (m *model) Init() tea.Cmd {
@@ -200,6 +216,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 	case tea.KeyMsg:
 		return m, m.handleKey(msg)
+	case tea.MouseMsg:
+		return m, m.handleMouse(msg)
 	case *graphDelay:
 		if msg != nil && m.pendingG == msg {
 			m.pendingG = nil
@@ -254,6 +272,34 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.notice = "Opened " + msg.label
 			}
+		}
+	case planPreparedMsg:
+		if msg.generation != m.generation {
+			if msg.cleanup != nil {
+				msg.cleanup()
+			}
+			break
+		}
+		if msg.err != nil {
+			m.openingPlan = false
+			m.notice = "Cannot open plan · " + msg.err.Error()
+			break
+		}
+		if msg.cmd == nil {
+			m.openingPlan = false
+			break
+		}
+		cleanup, generation := msg.cleanup, msg.generation
+		return m, tea.ExecProcess(msg.cmd, func(err error) tea.Msg {
+			if cleanup != nil {
+				cleanup()
+			}
+			return planClosedMsg{generation: generation, err: err}
+		})
+	case planClosedMsg:
+		m.openingPlan = false
+		if msg.generation == m.generation && msg.err != nil {
+			m.notice = "Cannot open plan · " + msg.err.Error()
 		}
 	}
 	return m, nil
@@ -329,9 +375,34 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	case "/":
 		m.editing = true
 		m.switchView(m.list)
+	case "p":
+		if m.panel == tasksPanel || m.panel == workersPanel || m.panel == detailsPanel {
+			return m.openPlan(m.selectedPlanPath())
+		}
 	case "enter":
 		if m.panel == tasksPanel || m.panel == workersPanel || m.panel == detailsPanel {
 			return m.focus()
+		}
+	}
+	return nil
+}
+
+func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		if !m.editing {
+			m.moveBy(-3)
+		}
+	case tea.MouseButtonWheelDown:
+		if !m.editing {
+			m.moveBy(3)
+		}
+	case tea.MouseButtonLeft:
+		if msg.Action == tea.MouseActionPress && m.team != "" && m.loaded && !m.editing {
+			if path := m.planAt(msg.X, msg.Y); path != "" {
+				m.notice = ""
+				return m.openPlan(path)
+			}
 		}
 	}
 	return nil
@@ -511,6 +582,42 @@ func (m *model) selectedWorker() board.Worker {
 		}
 	}
 	return board.Worker{}
+}
+
+func (m *model) openPlan(path string) tea.Cmd {
+	if m.openingPlan {
+		return nil
+	}
+	if path == "" {
+		m.notice = "No implementation plan is attached to this item"
+		return nil
+	}
+	m.openingPlan = true
+	client, generation := m.client, m.generation
+	return func() tea.Msg {
+		cmd, cleanup, err := client.OpenPlan(path)
+		return planPreparedMsg{generation: generation, cmd: cmd, cleanup: cleanup, err: err}
+	}
+}
+
+func (m *model) selectedPlanPath() string {
+	if m.list == workersPanel {
+		worker := m.selectedWorker()
+		return m.findTask(worker.Active).PlanPath
+	}
+	return m.selectedTask().PlanPath
+}
+
+func (m *model) findTask(id string) board.Task {
+	if id == "" {
+		return board.Task{}
+	}
+	for _, task := range m.snapshot.Tasks {
+		if task.ID == id {
+			return task
+		}
+	}
+	return board.Task{}
 }
 
 func (m *model) findWorker(id string) board.Worker {

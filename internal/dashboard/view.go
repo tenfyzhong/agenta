@@ -13,6 +13,7 @@ import (
 var (
 	primary = lipgloss.NewStyle().Bold(true)
 	accent  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "24", Dark: "117"})
+	link    = lipgloss.NewStyle().Underline(true).Foreground(lipgloss.AdaptiveColor{Light: "24", Dark: "117"})
 	muted   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "243", Dark: "247"})
 	good    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "28", Dark: "120"})
 	notice  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "130", Dark: "221"})
@@ -215,7 +216,10 @@ func (m *model) controls() string {
 		hints = []string{search, "gg/G Top/End", "Ctrl+F/B Page", "? Help"}
 	case m.panel == m.list:
 		keys = "h/q Back   j/k Move   l Details   Tab Switch"
-		hints = []string{"Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+		hints = []string{"Enter Focus", "p Plan", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+	case m.panel == detailsPanel:
+		keys = "h/q Back   j/k Scroll   p Plan   Enter Focus"
+		hints = []string{"gg/G Top/End", "Ctrl+F/B Page", "? Help", "a Teams", "g Graph", "e Events"}
 	default:
 		keys = "h/q Back   j/k Scroll   gg/G Top/End"
 		hints = []string{"Ctrl+F/B Page", "? Help", "a Teams", "d Details", "g Graph", "e Events"}
@@ -411,19 +415,28 @@ func (t teamTable) row(r teamCells) string {
 }
 
 func (m *model) overview(width, room int) []string {
+	lines := m.overviewLines(width, room)
+	rows := make([]string, len(lines))
+	for i, line := range lines {
+		rows[i] = line.text
+	}
+	return rows
+}
+
+func (m *model) overviewLines(width, room int) []docLine {
 	if width < 104 || room < 7 {
 		if m.panel == workersPanel {
-			return m.workerRows(width, room)
+			return plainDocLines(m.workerRows(width, room))
 		}
-		return m.taskRows(width, room)
+		return plainDocLines(m.taskRows(width, room))
 	}
 	leftWidth := (width - 3) * 59 / 100
 	rightWidth := width - 3 - leftWidth
-	preview := m.overviewPreview(width, room)
+	preview := m.overviewPreviewLines(width, room)
 	rowRoom := room - len(preview)
 	tasks := m.taskRows(leftWidth, rowRoom)
 	workers := m.workerRows(rightWidth, rowRoom)
-	rows := make([]string, 0, room)
+	rows := make([]docLine, 0, room)
 	for i := 0; i < max(len(tasks), len(workers)); i++ {
 		left, right := "", ""
 		if i < len(tasks) {
@@ -432,22 +445,64 @@ func (m *model) overview(width, room int) []string {
 		if i < len(workers) {
 			right = workers[i]
 		}
-		rows = append(rows, pad(left, leftWidth)+muted.Render(" │ ")+right)
+		rows = append(rows, docLine{text: pad(left, leftWidth) + muted.Render(" │ ") + right})
 	}
 	return append(rows, preview...)
 }
 
 func (m *model) overviewPreview(width, room int) []string {
+	lines := m.overviewPreviewLines(width, room)
+	rows := make([]string, len(lines))
+	for i, line := range lines {
+		rows[i] = line.text
+	}
+	return rows
+}
+
+func (m *model) overviewPreviewLines(width, room int) []docLine {
 	if width < 104 || room < 13 {
 		return nil
 	}
 	heading := accent.Render("SELECTED TASK")
-	lines := m.taskDetails(m.selectedTask())
+	lines := m.taskDetailLines(m.selectedTask())
 	if m.list == workersPanel {
 		heading = accent.Render("SELECTED WORKER")
-		lines = m.workerDetails(m.selectedWorker())
+		lines = m.workerDetailLines(m.selectedWorker())
 	}
-	return append([]string{muted.Render(strings.Repeat("─", width)), heading}, lines[:min(3, len(lines))]...)
+	preview := []docLine{
+		{text: muted.Render(strings.Repeat("─", width))},
+		{text: heading},
+	}
+	return append(preview, lines[:min(3, len(lines))]...)
+}
+
+func (m *model) planAt(_, y int) string {
+	width, height := max(1, m.width), max(1, m.height)
+	header, footer, _ := m.frame(width, height)
+	room := max(0, height-len(header)-len(footer))
+	if room <= 0 || y < len(header) || y >= len(header)+room {
+		return ""
+	}
+	switch m.panel {
+	case tasksPanel, workersPanel:
+		lines := m.overviewLines(width, room)
+		idx := y - len(header)
+		if idx >= 0 && idx < len(lines) {
+			return lines[idx].planPath
+		}
+	case detailsPanel:
+		if y < len(header)+1 {
+			return ""
+		}
+		doc := m.documentLines()
+		docRoom := max(0, room-1)
+		start := max(0, min(m.scroll, len(doc)-docRoom))
+		idx := start + (y - len(header) - 1)
+		if idx >= 0 && idx < len(doc) {
+			return doc[idx].planPath
+		}
+	}
+	return ""
 }
 
 func rowRange(length, selected, room int) (int, int) {

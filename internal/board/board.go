@@ -43,6 +43,9 @@ type Task struct {
 	Branch       string   `json:"branch"`
 	Commit       string   `json:"commit"`
 	Result       string   `json:"result"`
+	PlanRef      string   `json:"plan_ref,omitempty"`
+	PlanVersion  int      `json:"plan_version,omitempty"`
+	PlanPath     string   `json:"plan_path,omitempty"`
 	Hold         bool     `json:"hold"`
 	Dependencies []string `json:"dependencies"`
 	WaitingFor   []string `json:"waiting_for"`
