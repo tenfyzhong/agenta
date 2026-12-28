@@ -13,27 +13,46 @@ import (
 	"time"
 )
 
-func TestWorkerSettingsOnlyAddsAgentaDenyRule(t *testing.T) {
+func TestWorkerSettingsAddsAgentaDenyRuleAndTrustedWorkspace(t *testing.T) {
+	workspace := filepath.Join(t.TempDir(), "worktree")
+	if err := os.MkdirAll(workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTrusted := []string{workspace}
+	if resolved != workspace {
+		wantTrusted = append(wantTrusted, resolved)
+	}
+	trustedJSON := func(paths ...string) string {
+		b, err := json.Marshal(paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
 	for _, tc := range []struct {
 		name, existing, want string
 	}{
-		{"absent", "", `{"permissions":{"deny":["mcp(agenta/*)"]}}`},
-		{"no permissions", `{"agentMode":"plan"}`, `{"permissions":{"deny":["mcp(agenta/*)"]}}`},
+		{"absent", "", `{"permissions":{"deny":["mcp(agenta/*)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`},
+		{"no permissions", `{"agentMode":"plan"}`, `{"permissions":{"deny":["mcp(agenta/*)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`},
 		{
-			"preserve existing permissions",
-			`{"agentMode":"plan","permissions":{"allow":["command(git)"],"deny":["command(rm)"],"ask":["mcp(*)"],"other":{"value":true}}}`,
-			`{"permissions":{"allow":["command(git)"],"deny":["command(rm)","mcp(agenta/*)"],"ask":["mcp(*)"],"other":{"value":true}}}`,
+			"preserve existing permissions and trusted workspaces",
+			`{"agentMode":"plan","permissions":{"allow":["command(git)"],"deny":["command(rm)"],"ask":["mcp(*)"],"other":{"value":true}},"trustedWorkspaces":["/existing/repo"]}`,
+			`{"permissions":{"allow":["command(git)"],"deny":["command(rm)","mcp(agenta/*)"],"ask":["mcp(*)"],"other":{"value":true}},"trustedWorkspaces":` + trustedJSON(append([]string{"/existing/repo"}, wantTrusted...)...) + `}`,
 		},
 		{
-			"existing deny rule",
-			`{"permissions":{"deny":["command(rm)","mcp(agenta/*)"]}}`,
-			`{"permissions":{"deny":["command(rm)","mcp(agenta/*)"]}}`,
+			"existing deny rule and trusted workspace",
+			`{"permissions":{"deny":["command(rm)","mcp(agenta/*)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`,
+			`{"permissions":{"deny":["command(rm)","mcp(agenta/*)"]},"trustedWorkspaces":` + trustedJSON(wantTrusted...) + `}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			userSettings := agyTestSettings(t, tc.existing)
 			dataDir := t.TempDir()
-			path, err := WorkerSettings(dataDir)
+			path, err := WorkerSettings(dataDir, workspace)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -53,7 +72,7 @@ func TestWorkerSettingsOnlyAddsAgentaDenyRule(t *testing.T) {
 			}
 			var got, want any
 			if json.Unmarshal(content, &got) != nil || json.Unmarshal([]byte(tc.want), &want) != nil || !reflect.DeepEqual(got, want) {
-				t.Fatalf("unexpected overlay: %s", content)
+				t.Fatalf("unexpected overlay:\ngot:  %s\nwant: %s", content, tc.want)
 			}
 			current, err := os.ReadFile(userSettings)
 			if tc.existing == "" {
@@ -67,7 +86,8 @@ func TestWorkerSettingsOnlyAddsAgentaDenyRule(t *testing.T) {
 	}
 }
 
-func TestWorkerSettingsRejectsUnusablePermissions(t *testing.T) {
+func TestWorkerSettingsRejectsUnusableSettingsAndWorkspace(t *testing.T) {
+	workspace := t.TempDir()
 	for _, tc := range []struct{ name, content string }{
 		{"malformed JSON", `{"permissions": "private-value"`},
 		{"settings not an object", `["private-value"]`},
@@ -78,17 +98,30 @@ func TestWorkerSettingsRejectsUnusablePermissions(t *testing.T) {
 		{"null deny list", `{"permissions":{"deny":null}}`},
 		{"null deny rule", `{"permissions":{"deny":[null]}}`},
 		{"invalid deny rule", `{"permissions":{"deny":[{"private-value": true}]}}`},
+		{"trustedWorkspaces not a list", `{"trustedWorkspaces":"private-value"}`},
+		{"null trustedWorkspaces", `{"trustedWorkspaces":null}`},
+		{"null trusted workspace entry", `{"trustedWorkspaces":[null]}`},
+		{"invalid trusted workspace entry", `{"trustedWorkspaces":[{"private-value": true}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agyTestSettings(t, tc.content)
 			dataDir := t.TempDir()
-			path, err := WorkerSettings(dataDir)
+			path, err := WorkerSettings(dataDir, workspace)
 			if err == nil || path != "" || strings.Contains(err.Error(), "private-value") {
 				t.Fatalf("want a redacted error and no overlay, got path=%q error=%v", path, err)
 			}
 			entries, err := os.ReadDir(dataDir)
 			if err != nil || len(entries) != 0 {
 				t.Fatalf("unexpected files after invalid settings: %v (%v)", entries, err)
+			}
+		})
+	}
+	for _, bad := range []string{"", "relative/path", "/bad\npath"} {
+		t.Run("workspace/"+bad, func(t *testing.T) {
+			agyTestSettings(t, "")
+			dataDir := t.TempDir()
+			if path, err := WorkerSettings(dataDir, bad); err == nil || path != "" {
+				t.Fatalf("accepted invalid workspace %q: path=%q err=%v", bad, path, err)
 			}
 		})
 	}
@@ -102,9 +135,9 @@ func TestInstalledAgyAcceptsWorkerSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agyTestSettings(t, `{"permissions":{"deny":["command(rm)"],"ask":["mcp(*)"]}}`)
+	agyTestSettings(t, `{"permissions":{"deny":["command(rm)"],"ask":["mcp(*)"]},"trustedWorkspaces":["/existing/repo"]}`)
 	dataDir := t.TempDir()
-	settings, err := WorkerSettings(dataDir)
+	settings, err := WorkerSettings(dataDir, dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}

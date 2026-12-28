@@ -259,6 +259,15 @@ func TestSystemShellCanReadPrivateWorkerToken(t *testing.T) {
 	}
 }
 
+func TestWorkerShellEnablesJobControlForTTY(t *testing.T) {
+	if !strings.Contains(fishLaunch, "status job-control full") {
+		t.Fatalf("fishLaunch does not enable TTY job control:\n%s", fishLaunch)
+	}
+	if !strings.Contains(posixLaunch, "set -m") {
+		t.Fatalf("posixLaunch does not enable TTY job control:\n%s", posixLaunch)
+	}
+}
+
 func TestWorkerShellResolution(t *testing.T) {
 	for _, name := range []string{"bash", "zsh", "fish"} {
 		for _, test := range []string{"function-only", "path", "unsafe-path", "missing"} {

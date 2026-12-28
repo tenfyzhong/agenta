@@ -141,6 +141,13 @@ func runRexIntegrationCodex(workspace string) error {
 	if err != nil {
 		return fmt.Errorf("prepare expected provider arguments: %w", err)
 	}
+	trust, err := native.TrustArgs("codex", current)
+	if err != nil {
+		return fmt.Errorf("prepare expected codex trust arguments: %w", err)
+	}
+	if sep := slices.Index(expected, "--"); sep >= 0 && len(trust) > 0 {
+		expected = slices.Insert(expected, sep, trust...)
+	}
 	if hasRole {
 		for _, arg := range args {
 			if strings.Contains(arg, rexIntegrationRoleText) {

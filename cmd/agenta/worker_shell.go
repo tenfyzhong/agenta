@@ -74,6 +74,9 @@ set -gx AGENTA_MCP_TOKEN "$AGENTA_TOKEN"
 if not functions -q @provider@
     string match -q '/*' -- (command -s @provider@); or exit 127
 end
+if test -t 0
+    status job-control full 2>/dev/null
+end
 @provider@ $argv[7..] @fd@<&-
 `
 
@@ -91,6 +94,9 @@ case "$(command -v @provider@)" in
     /*|@provider@|alias\ *) ;;
     *) exit 127 ;;
 esac
+if [ -t 0 ]; then
+    set -m 2>/dev/null || true
+fi
 @provider@ "$@"
 `
 

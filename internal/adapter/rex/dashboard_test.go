@@ -27,7 +27,7 @@ func TestOpenDashboardKeepsFocusAndReusesTeamTab(t *testing.T) {
 			block := body["layout"].(map[string]any)["block"].(map[string]any)
 			assertRequest(t, block, map[string]any{"label": "Agenta Dashboard: gteam", "flavor": "com.superlogical.terminal.shell"})
 			assertRequest(t, block["options"], map[string]any{
-				"cwd": launch.Dir, "shell": "none", "command": []any{"/usr/bin/env", "AGENTA_HOME=" + home, launch.Argv[0], "dashboard", "--team", "gteam"},
+				"cwd": launch.Dir, "shell": "none", "login": false, "command": []any{"/usr/bin/env", "AGENTA_HOME=" + home, launch.Argv[0], "dashboard", "--team", "gteam"},
 				"exit": map[string]any{"on_completion": true},
 			})
 			return json.Unmarshal([]byte(`{"window_id":"window:dashboard","block_ids":["block:dashboard"]}`), out)
