@@ -1,4 +1,4 @@
-import { callArgs, run } from '../process.mjs';
+import { callArgs, run } from '../../process.mjs';
 
 // OpenCode read workers cannot run the shell. Expose the same local CLI
 // methods through a worker-scoped native tool with no arbitrary arguments.

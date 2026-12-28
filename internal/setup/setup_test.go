@@ -88,7 +88,7 @@ func TestSetupPreservesOpenCodeCLIPluginsAndRefusesSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"// keep this", "9007199254740993", "unrelated", "plugins/agenta/opencode"} {
+	for _, want := range []string{"// keep this", "9007199254740993", "unrelated", "plugins/agenta"} {
 		if !bytes.Contains(actual, []byte(want)) {
 			t.Fatalf("lost %s: %s", want, actual)
 		}

@@ -4,7 +4,6 @@ package setup
 import (
 	"bytes"
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -18,14 +17,15 @@ import (
 	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
-//go:embed agenta/SKILL.md
-var skill []byte
-
 type Result struct {
-	Name          string `json:"agent"`
-	Path          string `json:"path"`
-	ExtensionPath string `json:"extension_path,omitempty"`
-	Changed       bool   `json:"changed"`
+	Name          string
+	Path          string
+	ExtensionPath string
+	ConfigPath    string
+	Source        string
+	Registration  string
+	Commands      [][]string
+	Changed       bool
 }
 
 type fileEdit struct {
@@ -48,9 +48,13 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 		return nil, err
 	}
 	root := filepath.Join(config, "plugins")
-	files, err := planPlugin(root)
-	if err != nil {
-		return nil, err
+	checkout := os.Getenv("AGENTA_PLUGIN_SOURCE") == "checkout"
+	files := make(map[string]fileEdit)
+	if checkout {
+		files, err = planPlugin(root)
+		if err != nil {
+			return nil, err
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -61,11 +65,14 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 	var oldHooksPath string
 	oldRoots := make(map[string]fileEdit)
 	oldRootPaths := make(map[string]string)
+	source, dir := GitHubURL, packageDir
+	if checkout {
+		source, dir = root, filepath.Join(root, packageDir)
+	}
 	for _, host := range clients {
-		dir := filepath.Join(root, packageDir)
+		result := Result{Name: host, Path: filepath.Join(dir, skillFile), ExtensionPath: dir, Source: source}
 		switch host {
 		case "agy":
-			dir = filepath.Join(root, agyPackageDir)
 			oldHooksPath = filepath.Join(home, ".gemini", "config", "hooks.json")
 			postInstallHooks, err = oldAgyHooks(oldHooksPath)
 			if err != nil {
@@ -78,36 +85,41 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 			}
 			oldRootPaths[host], oldRoots[host] = path, edit
 		case "opencode":
-			dir = filepath.Join(dir, "opencode")
 			base := openCodeDir(home)
 			if !filepath.IsAbs(base) {
 				return nil, errors.New("OpenCode config directory must be absolute")
 			}
-			if err := planOpenCode(files, base, dir); err != nil {
+			result.Path = filepath.Join(base, skillFile)
+			result.ConfigPath = filepath.Join(base, "cli.json")
+			result.Registration = openCodeSource
+			if checkout {
+				result.Registration = dir
+			}
+			if err := planOpenCode(files, result.ConfigPath, result.Path, result.Registration, filepath.Join(root, packageDir)); err != nil {
 				return nil, err
 			}
 		}
-		skillPath := filepath.Join(dir, skillFile)
-		if host == "opencode" {
-			skillPath = filepath.Join(openCodeDir(home), skillFile)
-		}
-		results = append(results, Result{Name: host, Path: skillPath, ExtensionPath: dir})
+		results = append(results, result)
 	}
 	changed, err := saveFiles(files, dryRun)
 	if err != nil {
 		return nil, err
 	}
+	var failures []error
+	var configured []Result
 	for i := range results {
 		result := &results[i]
 		result.Changed = changed
-		if dryRun {
+		if err := result.installPlugin(ctx, home, dryRun, run); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", result.Name, err))
 			continue
 		}
-		if err := installPlugin(ctx, root, result.Name, run); err != nil {
-			return nil, err
+		if dryRun {
+			configured = append(configured, *result)
+			continue
 		}
 		if edit := oldRoots[result.Name]; edit.info != nil {
-			if err := removeOldRootEntry(oldRootPaths[result.Name], edit); err != nil {
+			if err := removeOwnedFile(oldRootPaths[result.Name], edit); err != nil {
 				return nil, err
 			}
 			result.Changed = true
@@ -118,8 +130,9 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 			}
 			result.Changed = true
 		}
+		configured = append(configured, *result)
 	}
-	return results, nil
+	return configured, errors.Join(failures...)
 }
 
 func saveFiles(files map[string]fileEdit, dryRun bool) (bool, error) {
@@ -175,7 +188,7 @@ func selectClients(names []string) ([]string, error) {
 		result = append(result, name)
 	}
 	if len(result) == 0 {
-		return nil, errors.New("no supported clients detected on PATH. Specify client names or run agenta setup --dry-run all")
+		return nil, errors.New("no supported clients detected on PATH. Specify client names or run agenta install --dry-run all")
 	}
 	return result, nil
 }

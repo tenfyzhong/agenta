@@ -9,12 +9,13 @@ On macOS or Linux, install [Homebrew](https://brew.sh/), Git and Rex.
 Set up at least one worker CLI and sign in to it. Agenta supports Codex,
 Claude Code, Antigravity CLI, Pi, OMP and OpenCode.
 
-Install Agenta and set up the plugins for your agents.
+Install the CLI with Homebrew, then install plugins from
+[GitHub](https://github.com/tenfyzhong/agenta) for your agents.
 
 ```sh
 brew tap tenfyzhong/tap
 brew install tenfyzhong/tap/agenta
-agenta setup
+agenta install
 ```
 
 Agenta starts its local daemon on demand and stops it after 30 minutes of
@@ -25,7 +26,7 @@ inactivity. Run `agenta status` to check whether it is running.
 Homebrew installs completions for Bash, Zsh and Fish. With
 [Homebrew shell completion](https://docs.brew.sh/Shell-Completion) enabled,
 open a new shell and press Tab after `agenta call plan.` or
-`agenta setup `. Completion works while the daemon is stopped.
+`agenta install `. Completion works while the daemon is stopped.
 
 To load completions manually for the current session, run the command
 for your shell.
@@ -36,18 +37,25 @@ for your shell.
 | Zsh (after `compinit`) | `source <(agenta completion zsh)` |
 | Fish | `agenta completion fish \| source` |
 
-## Setup
+## Agent plugins
 
 The Agenta plugin gives your agent a short delegation skill and the
-lifecycle integration its client needs. Setup detects installed clients.
+lifecycle integration its client needs. `agenta install` detects installed clients.
 To select individual clients, name them in the command.
 
 ```sh
-agenta setup codex claude agy
-agenta setup all
+agenta install codex claude agy
+agenta install all
 ```
 
-Use `agenta setup --dry-run` to preview the changes. From a source checkout,
+The installer shows the native commands or configuration entries it used
+and the paths to each client's skill, extensions and hooks.
+Run `agenta install --dry-run` to preview a first-time installation.
+Use `agenta uninstall pi omp`
+to remove selected integrations, or `agenta uninstall` to remove the
+detected plugins and shared package files. Both keep your tasks and CLI.
+
+From a source checkout,
 use `make plugin` to install the current branch's plugin. See the
 [plugin guide](docs/plugins.md) for host-specific installation and reload steps.
 

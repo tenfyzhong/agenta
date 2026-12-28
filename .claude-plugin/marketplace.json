@@ -1,0 +1,13 @@
+{
+  "name": "agenta",
+  "owner": {
+    "name": "tenfyzhong"
+  },
+  "plugins": [
+    {
+      "name": "agenta",
+      "source": "./plugins/agenta",
+      "description": "Delegate tasks and collect results with Agenta."
+    }
+  ]
+}

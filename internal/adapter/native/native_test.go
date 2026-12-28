@@ -50,8 +50,8 @@ func TestCommandStartsNativeTUI(t *testing.T) {
 }
 
 func TestCommandScopesNativeHooks(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	const binary = "/work with 'quotes'/agenta"
+	const direct = `exec '/work with '\''quotes'\''/agenta' hook `
 	command, err := Command("claude", binary, "Agenta delivery a1.", "write")
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +70,7 @@ func TestCommandScopesNativeHooks(t *testing.T) {
 	}
 	for _, name := range []string{"UserPromptSubmit", "Stop", "StopFailure", "SessionEnd"} {
 		if got := settings.Hooks[name]; len(got) != 1 || len(got[0].Hooks) != 1 ||
-			got[0].Hooks[0].Type != "command" || !strings.Contains(got[0].Hooks[0].Command, `'/work with '\''quotes'\''/agenta' hook claude`) {
+			got[0].Hooks[0].Type != "command" || got[0].Hooks[0].Command != direct+"claude" {
 			t.Errorf("invalid %s hook: %#v", name, got)
 		}
 	}
@@ -78,9 +78,10 @@ func TestCommandScopesNativeHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"hooks.UserPromptSubmit=", "hooks.Stop=", "hooks.Interrupt=", "hooks.SessionEnd="} {
-		if !slices.ContainsFunc(command, func(arg string) bool { return strings.HasPrefix(arg, key) }) {
-			t.Errorf("missing %s in %q", key, command)
+	for _, event := range []string{"UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"} {
+		want := fmt.Sprintf(`hooks.%s=[{hooks=[{type="command",command=%q}]}]`, event, direct+"codex")
+		if !slices.Contains(command, want) {
+			t.Errorf("missing direct %s hook in %q", event, command)
 		}
 	}
 }

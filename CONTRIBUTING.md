@@ -31,7 +31,7 @@ agenta paths
 
 After switching builds, run `agenta stop` if an older daemon is running.
 The next delegation starts the daemon from the new executable.
-Run `agenta setup --dry-run` to preview plugin installation.
+Run `agenta install --dry-run` to preview plugin installation.
 
 Both `make install` and `make update` default to `VERSION=local`. Homebrew
 installs the built executable into the Cellar and links it under its own
@@ -79,7 +79,7 @@ installations are needed.
 
 | Area | Scenarios |
 | --- | --- |
-| Daemon and plugins | On-demand startup, idle shutdown, restart, status, setup preview and repeat setup, workspace and thread isolation |
+| Daemon and plugins | On-demand startup, idle shutdown, restart, status, install preview, repeat installation and removal, workspace and thread isolation |
 | Delegation | Codex, Claude, Antigravity, Pi, OMP and OpenCode launch, role and worker selection, overrides, nested delegation and permission limits |
 | Messages | Private notes, task discussions, replies, decisions, filtered and paginated delivery, acknowledgement, request replay across restarts |
 | Scheduling | Priorities, dependency cycles, queue reuse, hold and release, pause and resume, cancellation, retry after blocks, failures and worker exit |

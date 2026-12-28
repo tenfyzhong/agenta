@@ -1,4 +1,4 @@
-import { deliveryID, lifecycleReport, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle } from '../process.mjs';
+import { deliveryID, lifecycleReport, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle } from '../../process.mjs';
 
 export function openCodeLifecycle(context, invoke = run, { managed = !!process.env.AGENTA_TOKEN } = {}) {
     let session;

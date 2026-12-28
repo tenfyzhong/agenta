@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -16,7 +15,6 @@ import (
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
 	"github.com/tenfyzhong/agenta/internal/origin"
-	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
 const (
@@ -117,41 +115,9 @@ func claudeCommand(binary, prompt, permission string) ([]string, error) {
 	return append(args, "--", prompt), nil
 }
 
-// WorkerHook ships with the plugin. Only managed launches register it.
-const WorkerHook = `#!/bin/sh
-case "$1" in
-    claude|codex) ;;
-    *) exit 1 ;;
-esac
-if [ -n "$AGENTA_TOKEN" ]; then
-    exec "$2" hook "$1"
-fi
-printf '{}\n'
-`
-
-func installedWorkerHook() string {
-	config, err := paths.ConfigDir()
-	if err != nil {
-		return ""
-	}
-	hook := filepath.Join(config, "plugins", paths.PluginPackage, "hooks", "worker.sh")
-	info, err := os.Lstat(hook)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(WorkerHook)) {
-		return ""
-	}
-	if data, err := os.ReadFile(hook); err != nil || string(data) != WorkerHook {
-		return ""
-	}
-	return hook
-}
-
 func shellHook(binary, provider string) string {
-	quote := func(binary string) string { return "'" + strings.ReplaceAll(binary, "'", `'\''`) + "'" }
-	if hook := installedWorkerHook(); hook != "" {
-		return "exec /bin/sh " + quote(hook) + " " + provider + " " + quote(binary)
-	}
-	// A standalone worker may run without a plugin, or with an older one.
-	return "exec " + quote(binary) + " hook " + provider
+	quoted := "'" + strings.ReplaceAll(binary, "'", `'\''`) + "'"
+	return "exec " + quoted + " hook " + provider
 }
 
 // TrustArgs returns session-scoped CLI overrides that trust workspace for a

@@ -15,6 +15,8 @@ import (
 )
 
 func TestInstalledHostNativePlugin(t *testing.T) {
+	// Exercise the PR checkout, including changes not yet on GitHub main.
+	t.Setenv("AGENTA_PLUGIN_SOURCE", "checkout")
 	if os.Getenv("AGENTA_TEST_NATIVE") != "1" {
 		t.Skip("set AGENTA_TEST_NATIVE=1 to use installed host CLIs")
 	}
@@ -64,6 +66,19 @@ func TestInstalledHostNativePlugin(t *testing.T) {
 			}
 			if host == "pi" || host == "omp" {
 				verifyNativeSkill(t, ctx, host, home)
+				verifyNativeSubscriptions(t, ctx, host, home)
+			}
+			for _, dry := range []bool{true, false, false} {
+				result, err := Uninstall(ctx, []string{host}, dry)
+				if err != nil || len(result.Clients) != 1 {
+					t.Fatalf("native uninstall %s: %+v %v", host, result, err)
+				}
+				if args != nil {
+					raw, err := runPluginCommand(ctx, home, host, args...)
+					if err != nil || strings.Contains(string(raw), "agenta") != dry {
+						t.Fatalf("native inventory after uninstall dry=%t: %s %v", dry, raw, err)
+					}
+				}
 			}
 			if _, err := os.Stat(filepath.Join(home, "state", "bus.sqlite")); !os.IsNotExist(err) {
 				t.Fatal("setup started daemon")
@@ -124,4 +139,73 @@ func verifyNativeSkill(t *testing.T, ctx context.Context, host, home string) {
 	}
 	_ = cmd.Wait()
 	t.Fatalf("native %s failed to list loaded commands: %v %s", host, lines.Err(), diagnostic.String())
+}
+
+// Observe the callbacks registered by the installed extension in a real
+// host process. No command-line extension flags or model calls are used.
+func verifyNativeSubscriptions(t *testing.T, ctx context.Context, host, home string) {
+	t.Helper()
+	t.Setenv("AGENTA_TOKEN", "")
+	dir := filepath.Join(home, "config/agenta/plugins", packageDir)
+	idle := "agent_settled"
+	if host == "omp" {
+		dir = filepath.Join(home, ".omp/plugins/node_modules/agenta")
+		idle = "agent_end"
+	}
+	path := filepath.Join(dir, "extensions", host+".ts")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := filepath.Join(home, "subscribed")
+	t.Setenv("AGENTA_TEST_EVENTS", events)
+	hook := `import {appendFileSync} from 'node:fs';
+function observe(api) {
+    return new Proxy(api, {get(target, key) {
+        if (key !== 'on') return target[key];
+        return (event, handler) => {
+            const result = target.on(event, handler);
+            appendFileSync(process.env.AGENTA_TEST_EVENTS, event + '\n');
+            return result;
+        };
+    }});
+}
+`
+	source := hook + strings.Replace(string(original), "attachRoot(api,", "attachRoot(observe(api),", 1)
+	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.WriteFile(path, original, 0600); err != nil {
+			t.Error(err)
+		}
+	}()
+	cmd := exec.CommandContext(ctx, host, "--mode", "rpc", "--session-dir", filepath.Join(home, "sessions"))
+	cmd.Dir = home
+	var diagnostic bytes.Buffer
+	cmd.Stderr = &diagnostic
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	var body []byte
+	for time.Now().Before(deadline) {
+		body, _ = os.ReadFile(events)
+		if strings.Contains(string(body), "session_shutdown") {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	for _, event := range []string{"session_start", "message_end", idle, "session_shutdown"} {
+		if strings.Count(string(body), event+"\n") != 1 {
+			t.Fatalf("expected a single %s subscription in %s, got %q: %s", event, host, body, diagnostic.String())
+		}
+	}
 }

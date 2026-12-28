@@ -35,11 +35,11 @@ uninstall:
 plugin:
 	$(NODE) scripts/plugin-source.mjs
 	$(MAKE) build
-	$(call shell-quote,$(OUTPUT)) setup $(foreach host,$(HOSTS),$(call shell-quote,$(host)))
+	AGENTA_PLUGIN_SOURCE=checkout $(call shell-quote,$(OUTPUT)) install $(foreach host,$(HOSTS),$(call shell-quote,$(host)))
 
 fmt-check:
 	@set -eu; \
-	unformatted=$$($(GOFMT) -l cmd internal); \
+	unformatted=$$($(GOFMT) -l plugins.go cmd internal); \
 	if [ -n "$$unformatted" ]; then \
 		printf 'Run gofmt on the following files\n%s\n' "$$unformatted" >&2; \
 		exit 1; \
@@ -54,7 +54,7 @@ test:
 
 e2e:
 	$(GO) build -o /dev/null ./cmd/agenta
-	$(GO) test -count=1 -v -run '^Test(CollaborationEndToEnd|DetachedDaemonAndOwnerStop|PlanLifecycleThroughCLI|RexFixture.*EndToEnd|SetupDesktopClients)$$' ./cmd/agenta
+	$(GO) test -count=1 -v -run '^Test(CollaborationEndToEnd|DetachedDaemonAndOwnerStop|PlanLifecycleThroughCLI|RexFixture.*EndToEnd|InstallDesktopClients)$$' ./cmd/agenta
 
 check: fmt-check vet test
 

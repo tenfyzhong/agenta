@@ -1,0 +1,15 @@
+{
+  "name": "agenta",
+  "version": "0.0.0-dev",
+  "description": "Delegate tasks and collect results with Agenta.",
+  "author": {
+    "name": "tenfyzhong"
+  },
+  "repository": "https://github.com/tenfyzhong/agenta",
+  "license": "MIT",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Agenta",
+    "shortDescription": "Delegate tasks and collect results with Agenta."
+  }
+}

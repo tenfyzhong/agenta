@@ -132,8 +132,8 @@ func TestDelegateNextGuidanceByMainAgent(t *testing.T) {
 		{"Claude Code", "Monitor"},
 		{"Codex", "automatically wake"},
 		{"OpenCode", "automatically wake"},
-		{"Pi", "agenta setup"},
-		{"OMP", "agenta setup"},
+		{"Pi", "agenta install"},
+		{"OMP", "agenta install"},
 	} {
 		t.Run(tc.agent, func(t *testing.T) {
 			root, _ := setupRootWake(t, tc.agent, "session-"+strings.ToLower(strings.ReplaceAll(tc.agent, " ", "-")))

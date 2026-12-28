@@ -52,7 +52,7 @@ func oldRootEntry(home, host string) (string, fileEdit, error) {
 	return path, fileEdit{before: before, info: info}, nil
 }
 
-func removeOldRootEntry(path string, edit fileEdit) error {
+func removeOwnedFile(path string, edit fileEdit) error {
 	if edit.info == nil {
 		return nil
 	}

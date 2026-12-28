@@ -14,7 +14,7 @@ for (const provider of ['pi', 'omp']) {
         timeout: 20000,
     }, async (t) => {
         const directory = await mkdtemp(join(tmpdir(), 'agenta-native-'));
-        const extension = fileURLToPath(new URL(`./files/${provider}.ts`, import.meta.url));
+        const extension = fileURLToPath(new URL(`../../../plugins/agenta/workers/${provider}.ts`, import.meta.url));
         const flags = provider === 'pi'
             ? ['-e', extension, '--offline', '--no-context-files']
             : ['--trusted-extension', extension, '--offline', '--no-lsp', '--no-rules'];

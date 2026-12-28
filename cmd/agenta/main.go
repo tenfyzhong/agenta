@@ -39,8 +39,10 @@ const usage = `Usage: agenta <command>
                                Show daemon status, a team snapshot or all teams.
   ` + waitUsage + `
                                Wait for queued Agenta events without acknowledging them.
-  ` + setupUsage + `
+  ` + installUsage + `
                                Install delegation plugins for detected or selected clients.
+  ` + uninstallUsage + `
+                               Remove Agenta plugins and keep task data.
   agenta stop                  Stop the local message bus.
   agenta paths                 Show the data, config and plans directories as JSON.
   agenta help                  Show this help.
@@ -100,8 +102,8 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 		return json.NewEncoder(stdout).Encode(map[string]string{
 			"data": data, "config": config, "plans": filepath.Join(data, "plans"),
 		})
-	case "setup":
-		return runSetup(ctx, args[1:], stdout)
+	case "install", "uninstall":
+		return runPluginCommand(ctx, args[0], args[1:], stdout)
 	case "dashboard", "status":
 		return runDashboard(ctx, args, stdout)
 	case "wait":

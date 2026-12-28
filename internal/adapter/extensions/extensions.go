@@ -3,7 +3,6 @@ package extensions
 
 import (
 	"crypto/sha256"
-	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,12 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/tenfyzhong/agenta"
 	"github.com/tenfyzhong/agenta/internal/delivery"
 	"github.com/tenfyzhong/agenta/internal/paths"
 )
-
-//go:embed files
-var assets embed.FS
 
 // Command returns the executable and arguments for a worker. The bootstrap must
 // contain the delivery ID and may include fixed instructions.
@@ -131,69 +128,22 @@ func mergeConfig(name, field string, update func(map[string]any) error) (string,
 	return string(body), err
 }
 
-// RootFiles returns the bundled root-session wake extension files for client,
-// or nil when the client does not use an installed extension.
-func RootFiles(client string) (map[string][]byte, error) {
-	switch client {
-	case "pi", "omp":
-		entry, err := assets.ReadFile("files/root-" + client + ".ts")
-		if err != nil {
-			return nil, err
-		}
-		native, err := assets.ReadFile("files/native.mjs")
-		if err != nil {
-			return nil, err
-		}
-		proc, err := assets.ReadFile("files/process.mjs")
-		if err != nil {
-			return nil, err
-		}
-		return map[string][]byte{
-			"index.ts":    entry,
-			"native.mjs":  native,
-			"process.mjs": proc,
-		}, nil
-	case "opencode":
-		index, err := assets.ReadFile("files/opencode/root.mjs")
-		if err != nil {
-			return nil, err
-		}
-		pkg, err := assets.ReadFile("files/opencode/root-package.json")
-		if err != nil {
-			return nil, err
-		}
-		proc, err := assets.ReadFile("files/process.mjs")
-		if err != nil {
-			return nil, err
-		}
-		tui, err := assets.ReadFile("files/opencode/tui.js")
-		if err != nil {
-			return nil, err
-		}
-		rewritten := strings.ReplaceAll(string(index), "'../process.mjs'", "'./process.mjs'")
-		return map[string][]byte{
-			"index.mjs":    []byte(rewritten),
-			"package.json": pkg,
-			"tui.js":       tui,
-			"process.mjs":  proc,
-		}, nil
-	default:
-		return nil, nil
-	}
-}
-
 func installAssets() (string, error) {
 	dataDir, err := paths.DataDir()
 	if err != nil {
 		return "", err
 	}
+	assets, err := fs.Sub(agenta.PluginFiles, paths.PluginPackage)
+	if err != nil {
+		return "", err
+	}
 	var files []string
 	digest := sha256.New()
-	err = fs.WalkDir(assets, "files", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
+	err = fs.WalkDir(assets, ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !(strings.HasPrefix(name, "workers/") || name == "native.mjs" || name == "process.mjs") {
 			return err
 		}
-		body, err := assets.ReadFile(name)
+		body, err := fs.ReadFile(assets, name)
 		if err != nil {
 			return err
 		}
@@ -207,16 +157,16 @@ func installAssets() (string, error) {
 	}
 	dir := filepath.Join(dataDir, "extensions", fmt.Sprintf("%x", digest.Sum(nil)[:12]))
 	for _, name := range files {
-		body, err := assets.ReadFile(name)
+		body, err := fs.ReadFile(assets, name)
 		if err != nil {
 			return "", err
 		}
-		path := filepath.Join(dir, strings.TrimPrefix(name, "files/"))
+		path := filepath.Join(dir, name)
 		if err := writeAsset(path, body); err != nil {
 			return "", fmt.Errorf("install Agenta extension: %w", err)
 		}
 	}
-	return dir, nil
+	return filepath.Join(dir, "workers"), nil
 }
 
 func writeAsset(path string, body []byte) error {
