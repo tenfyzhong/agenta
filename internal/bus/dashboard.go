@@ -23,6 +23,28 @@ const dashboardTeams = `SELECT t.state, coalesce(i.key,'') FROM teams t
 
 type originRef struct{ task, queue, key string }
 
+// WatchDashboardList follows all teams, including the first task of a new team.
+// Capture the cursor before reading so a racing commit wakes the next request.
+func (b *Broker) WatchDashboardList(ctx context.Context, after int64) ([]board.Summary, int64, error) {
+	b.mu.Lock()
+	version, changed := b.signalVersion, b.signal
+	b.mu.Unlock()
+	if after == version {
+		// Native session metadata can change without a broker notification.
+		select {
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		case <-changed:
+			b.mu.Lock()
+			version = b.signalVersion
+			b.mu.Unlock()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	teams, err := b.ListDashboard(ctx)
+	return teams, version, err
+}
+
 // ListDashboard returns all existing teams with tasks, ordered by most recent
 // activity. It deliberately avoids actor resolution, which can create a team.
 func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
