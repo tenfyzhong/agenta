@@ -268,6 +268,10 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{})
 }
 
+func TestRexDashboardAutoRefreshEndToEnd(t *testing.T) {
+	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{watchPicker: true})
+}
+
 func TestRexFishFunctionDelegationEndToEnd(t *testing.T) {
 	testRexFishFunctionDelegationEndToEnd(t, false)
 }
@@ -312,6 +316,7 @@ func TestRexFixtureReviewEndToEnd(t *testing.T) {
 
 type delegationScenario struct {
 	role, review bool
+	watchPicker  bool
 }
 
 func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario delegationScenario) {
@@ -470,7 +475,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 	}
 	if !simulated {
 		checkLiveRexDashboard(t, ctx, rexBin, binary, workspace, env, self.Team, assignment.Agent,
-			filepath.Join(root, rexFixtureDashboardGate))
+			filepath.Join(root, rexFixtureDashboardGate), scenario.watchPicker)
 	}
 	var results rexIntegrationMessage
 	if err := json.Unmarshal(call("receive", `{"wait_ms":20000}`), &results); err != nil {

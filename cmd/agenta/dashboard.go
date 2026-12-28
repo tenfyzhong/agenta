@@ -23,13 +23,20 @@ import (
 )
 
 const (
-	dashboardList     = "dashboard.list"
-	dashboardSnapshot = "dashboard.snapshot"
-	dashboardWatch    = "dashboard.watch"
+	dashboardList      = "dashboard.list"
+	dashboardWatchList = "dashboard.watch_list"
+	dashboardSnapshot  = "dashboard.snapshot"
+	dashboardWatch     = "dashboard.watch"
 )
 
 var errWorkerDashboard = errors.New("managed workers cannot access the local dashboard")
 var errDashboardUnavailable = errors.New("Agenta service unavailable. Start it with agenta start")
+var errUnknownDashboardOperation = errors.New("unknown dashboard operation")
+
+type dashboardListing struct {
+	Teams   []board.Summary `json:"teams"`
+	Version int64           `json:"version"`
+}
 
 type dashboardQuery struct {
 	Team    string `json:"team"`
@@ -49,10 +56,14 @@ func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (
 			teams = []board.Summary{}
 		}
 		return transport.SnapshotResult{Value: teams}, err
-	case dashboardSnapshot, dashboardWatch:
+	case dashboardSnapshot, dashboardWatch, dashboardWatchList:
 		var p dashboardQuery
 		if err := json.Unmarshal(q.Params, &p); err != nil {
 			return nil, err
+		}
+		if q.Method == dashboardWatchList {
+			teams, version, err := b.WatchDashboardList(ctx, p.Version)
+			return transport.SnapshotResult{Value: dashboardListing{Teams: teams, Version: version}}, err
 		}
 		var wait time.Duration
 		if q.Method == dashboardWatch {
@@ -61,7 +72,7 @@ func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (
 		snapshot, err := b.WatchDashboard(ctx, p.Team, p.Version, wait)
 		return transport.SnapshotResult{Value: snapshot}, err
 	default:
-		return nil, errors.New("unknown dashboard operation")
+		return nil, errUnknownDashboardOperation
 	}
 }
 
@@ -90,6 +101,17 @@ func (c dashboardClient) List(ctx context.Context) ([]board.Summary, error) {
 	var teams []board.Summary
 	err := c.read(ctx, dashboardList, dashboardQuery{}, &teams)
 	return teams, err
+}
+
+func (c dashboardClient) WatchList(ctx context.Context, version int64) ([]board.Summary, int64, error) {
+	var list dashboardListing
+	err := c.read(ctx, dashboardWatchList, dashboardQuery{Version: version}, &list)
+	if err != nil && err.Error() == errUnknownDashboardOperation.Error() {
+		// Older services only support one-shot reads. Keep polling until upgraded.
+		teams, err := c.List(ctx)
+		return teams, -1, err
+	}
+	return list.Teams, list.Version, err
 }
 
 func (c dashboardClient) Watch(ctx context.Context, team string, version int64) (board.Snapshot, error) {

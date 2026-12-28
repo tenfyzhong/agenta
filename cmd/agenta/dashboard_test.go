@@ -36,7 +36,7 @@ func TestDashboardNoServiceDoesNotCreateState(t *testing.T) {
 }
 
 func TestDashboardOwnerOnly(t *testing.T) {
-	for _, method := range []string{"dashboard.list", "dashboard.snapshot", "dashboard.watch"} {
+	for _, method := range []string{"dashboard.list", "dashboard.watch_list", "dashboard.snapshot", "dashboard.watch"} {
 		if !ownerMethod(method) {
 			t.Errorf("%s exposed to MCP", method)
 		}
@@ -115,7 +115,8 @@ func TestDashboardCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	add("one")
+	c := dashboardClient{socket: local.socket}
+	listVersion := checkDashboardListWatch(t, c, add)
 	var snap board.Snapshot
 	if err := json.Unmarshal([]byte(call("status", "--json")), &snap); err != nil || snap.Team.ID == "" || len(snap.Tasks) != 1 || snap.Tasks[0].Title != "Explore status" {
 		t.Fatalf("status = %+v %v", snap, err)
@@ -124,6 +125,12 @@ func TestDashboardCLI(t *testing.T) {
 		t.Fatal(got)
 	}
 	add("two")
+	// A change between requests must not wait for another notification.
+	catchUp, cancelCatchUp := context.WithTimeout(ctx, time.Second)
+	defer cancelCatchUp()
+	if list, next, err := c.WatchList(catchUp, listVersion); err != nil || next <= listVersion || len(list) != 2 {
+		t.Fatalf("watch missed the second team: %+v, version %d, %v", list, next, err)
+	}
 	if got := call("status", "--all"); strings.Count(got, "CLI diagnostics") != 2 ||
 		!strings.Contains(got, "Main session title  one") || !strings.Contains(got, "Main session title  two") {
 		t.Fatal(got)
@@ -133,7 +140,6 @@ func TestDashboardCLI(t *testing.T) {
 			t.Errorf("expected error for %v", args)
 		}
 	}
-	c := dashboardClient{socket: local.socket}
 	done := make(chan board.Snapshot, 1)
 	wait, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
@@ -168,6 +174,34 @@ func TestDashboardCLI(t *testing.T) {
 	if !slices.ContainsFunc(teams, func(s board.Summary) bool { return s.Title == "two" && s.Cancelled == 1 }) {
 		t.Fatalf("status --all --json excluded the cancelled team: %+v", teams)
 	}
+}
+
+func checkDashboardListWatch(t *testing.T, c dashboardClient, add func(string)) int64 {
+	t.Helper()
+	initial, version, err := c.WatchList(t.Context(), -1)
+	if err != nil || len(initial) != 0 || version < 0 {
+		t.Fatalf("initial team list = %+v, version %d, %v", initial, version, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var teams []board.Summary
+	var next int64
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		teams, next, err = c.WatchList(ctx, version)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("quiet list returned immediately: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	add("one")
+	if err := <-done; err != nil || next <= version || len(teams) != 1 {
+		t.Fatalf("team creation did not wake the list: %+v, version %d, %v", teams, next, err)
+	}
+	return next
 }
 
 func TestDashboardSelection(t *testing.T) {

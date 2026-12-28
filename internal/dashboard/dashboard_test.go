@@ -23,8 +23,55 @@ type fixtureClient struct {
 	openedPlan string
 }
 
-func (*fixtureClient) List(context.Context) ([]board.Summary, error) {
-	return []board.Summary{{ID: "g1", Title: "Team One", Running: 1}, {ID: "g2", Title: "Team Two", Waiting: 1}}, nil
+func fixtureTeams() []board.Summary {
+	return []board.Summary{{ID: "g1", Title: "Team One", Running: 1}, {ID: "g2", Title: "Team Two", Waiting: 1}}
+}
+
+func (*fixtureClient) WatchList(context.Context, int64) ([]board.Summary, int64, error) {
+	return fixtureTeams(), 0, nil
+}
+
+type pickerClient struct {
+	fixtureClient
+	teams []board.Summary
+	after int64
+}
+
+func (c *pickerClient) WatchList(_ context.Context, after int64) ([]board.Summary, int64, error) {
+	c.after = after
+	return c.teams, after + 1, nil
+}
+
+func TestPickerFollowsTeamActivityWithoutInput(t *testing.T) {
+	for _, history := range []bool{false, true} {
+		client := &pickerClient{}
+		m := newModel(t.Context(), client, "", history)
+		t.Cleanup(m.cancel)
+		cmd := m.refresh()
+		refresh := func(after int64, teams ...board.Summary) string {
+			t.Helper()
+			client.teams = teams
+			if cmd == nil {
+				t.Fatal("picker stopped watching")
+			}
+			msg := cmd()
+			if _, ok := msg.(listMsg); !ok || client.after != after {
+				t.Fatalf("expected list watch after %d, got %T after %d", after, msg, client.after)
+			}
+			cmd = m.send(msg)
+			return ansi.Strip(m.View())
+		}
+		refresh(-1)
+		team := board.Summary{ID: "g1", TeamTitle: "Build", Total: 1, Running: 1}
+		if view := refresh(0, team); !strings.Contains(view, "Build") || m.selectedTeam() != "g1" {
+			t.Fatalf("new team missing from picker: %s", view)
+		}
+		team.Running, team.Done = 0, 1
+		view := refresh(1, team)
+		if m.showHistory != history || strings.Contains(view, "Build") != history || strings.Contains(view, "1/1 done") != history {
+			t.Fatalf("picker did not reflect completion (history=%t): %s", history, view)
+		}
+	}
 }
 
 func (f *fixtureClient) Watch(ctx context.Context, team string, version int64) (board.Snapshot, error) {
@@ -196,7 +243,7 @@ func TestTeamPickerCancelsThePriorWatchAndIgnoresLateData(t *testing.T) {
 	if m.loaded || m.team != "" {
 		t.Fatal("late snapshot changed the team picker")
 	}
-	teams, _ := m.client.List(context.Background())
+	teams := fixtureTeams()
 	m.send(listMsg{generation: m.generation, teams: teams})
 	m.key('j')
 	m.send(tea.KeyMsg{Type: tea.KeyEnter})

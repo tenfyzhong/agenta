@@ -108,7 +108,7 @@ func TestVimPagingAndDocumentBounds(t *testing.T) {
 func TestVimOpenAndBack(t *testing.T) {
 	m := fixtureModel(t)
 	m.key('a')
-	teams, _ := m.client.List(m.ctx)
+	teams := fixtureTeams()
 	m.send(listMsg{generation: m.generation, teams: teams})
 	m.key('j')
 	m.key('l')
@@ -169,7 +169,7 @@ func TestVimPrefixAndSearchHints(t *testing.T) {
 		t.Fatal("Esc must cancel the whole pending command")
 	}
 	m.key('a')
-	teams, _ := m.client.List(m.ctx)
+	teams := fixtureTeams()
 	m.send(listMsg{generation: m.generation, teams: teams})
 	m.send(tea.WindowSizeMsg{Width: 120, Height: 10})
 	for _, key := range []string{"j/k", "gg/G", "/ Search", "q Quit"} {

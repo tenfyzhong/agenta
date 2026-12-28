@@ -1,6 +1,7 @@
 # Watch an Agenta team
 
-Open **Agenta Dashboard** in Rex. The first successful worker launch for a
+In Rex, **Agenta Dashboard** is the first tab by default, followed by
+the team's worker tabs. The first successful worker launch for a
 new team opens this tab in the background. It leaves the current focus and
 the [worker pane layout](mcp.md#worker-panes) intact. Press `q` to go back
 one level. From the team list, `q` closes the dashboard. Press Ctrl+D or
@@ -28,7 +29,9 @@ are active. In the picker, press `h` to show current and past teams, including
 completed, cancelled, and failed teams. Press `h` again to show active teams.
 Use `--all` to start in the history view. Use `--team` with a full team ID
 to open a specific team, including one whose worker panes have closed.
-In the picker, `l`, `o` and Enter all open the selected team.
+Both lists update automatically as teams start, make progress and finish.
+The selection stays on the same team while it matches the current filter
+and search. In the picker, `l`, `o` and Enter all open the selected team.
 
 The top line reads **Agenta / Active teams** or **Agenta / All teams**.
 The column headings stay on the next line as you scroll and remain visible
@@ -211,11 +214,13 @@ terminal reports show as unknown. The dashboard follows Agenta workers,
 including nested delegations. Agents started privately inside a provider
 are visible through that provider's own interface.
 
-The service wakes the viewer on committed changes. A quiet watch renews
-after 25 seconds. During a disconnect the viewer keeps the last snapshot
-and reconnects automatically. Times are Unix seconds in JSON. Zero and
-a dash in the UI denote unknown times, including older records. The
-event history starts when the upgraded service observes a change.
+The service wakes the viewer on committed changes. When idle, the team
+list refreshes every two seconds to pick up native session metadata.
+A single team's watch renews after 25 seconds. During a disconnect the
+viewer keeps the last snapshot and reconnects automatically. Times are
+Unix seconds in JSON. Zero and a dash in the UI denote unknown times,
+including older records. The event history starts when the upgraded
+service observes a change.
 
 The private Unix socket serves this view to the local account. Worker
 credentials and HTTP MCP calls cannot use the dashboard operations.

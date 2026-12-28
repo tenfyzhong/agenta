@@ -157,7 +157,8 @@ the right pane to complete a 2×2 grid. The fifth starts a new tab without
 taking focus.
 
 The first worker launch also opens a read-only [dashboard](dashboard.md) in
-a separate tab by default. The dashboard uses the local service socket.
+the first tab by default, ahead of the worker tabs. The dashboard uses the
+local service socket.
 No dashboard method is exposed to MCP clients.
 
 ## Call the tool

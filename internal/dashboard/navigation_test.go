@@ -21,7 +21,7 @@ func TestDashboardBackToPickerThenQuit(t *testing.T) {
 	m := fixtureModel(t)
 	m.key('a')
 	m.key('h')
-	teams, _ := m.client.List(m.ctx)
+	teams := fixtureTeams()
 	m.send(listMsg{generation: m.generation, teams: teams})
 	m.key('j')
 	m.key('o')
