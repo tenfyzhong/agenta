@@ -7,7 +7,9 @@ Agenta launches the provider's interactive command in a Rex block. You can
 answer approvals, interrupt work, or take over in the provider's own UI. The
 initial prompt starts with the English task title when provided and includes
 the delivery ID. The worker retrieves the task body through the Agenta MCP
-server or `agenta call receive`. Rex labels use the supplied title directly.
+server or `agenta call receive`. Rex block labels use the supplied title,
+while worker tabs leave the window label unset so Rex shows the running agent's
+terminal title and session name.
 Codex workers are asked to set their own thread title with
 `codex_tui.set_thread_title` when available. Without that tool, Codex and
 Antigravity CLI can generate their own names from the initial prompt.
@@ -25,7 +27,8 @@ and enabled MCP tools independently of the provider's plan mode.
 
 ## Codex
 
-Agenta supplies command hooks and the HTTP MCP endpoint through
+Agenta supplies command hooks, session-scoped workspace trust
+(`projects.<dir>.trust_level="trusted"`), and the HTTP MCP endpoint through
 session-scoped CLI overrides. Codex reads the worker bearer token from
 `AGENTA_TOKEN`. The worker override takes precedence over the
 [global MCP entry](mcp.md#one-command-setup).
@@ -91,9 +94,11 @@ Antigravity loads hooks from its hook files and installed plugins. The
 lifecycle hooks apply to workers launched by Agenta.
 
 The CLI and App share global MCP settings. Agenta passes a temporary
-permissions file to managed CLI sessions. It preserves existing permissions
-and adds a deny rule for `mcp(agenta/*)` so the worker uses `agenta call`
-with its own identity. The worker removes the temporary file on exit.
+`--settings` overlay file to managed CLI sessions. It preserves existing
+permissions and `trustedWorkspaces`, adds a deny rule for `mcp(agenta/*)` so
+the worker uses `agenta call` with its own identity, and trusts the worker's
+workspace directory for that session without editing `settings.json`. The
+worker removes the temporary file on exit.
 In Antigravity App, check **Plugins → Installed → MCP Servers**. Use
 `agy mcp remove agenta` when you want to remove the global entry. Remove the
 `agenta` group from the hook file to turn off lifecycle capture.

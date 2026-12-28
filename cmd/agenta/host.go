@@ -200,7 +200,7 @@ func runWorker(ctx context.Context, home, key string) error {
 	if err != nil {
 		return err
 	}
-	cleanup, err := prepareWorkerSettings(cmd, home, t.Provider)
+	cleanup, err := prepareWorkerSettings(cmd, home, t.Provider, t.Dir)
 	if err != nil {
 		return err
 	}
@@ -208,11 +208,11 @@ func runWorker(ctx context.Context, home, key string) error {
 	return runInShell(cmd, t, binary, home, endpoint.Port())
 }
 
-func prepareWorkerSettings(cmd *providerCommand, home, provider string) (func(), error) {
+func prepareWorkerSettings(cmd *providerCommand, home, provider, dir string) (func(), error) {
 	if provider != "agy" && provider != "antigravity" {
 		return func() {}, nil
 	}
-	path, err := native.WorkerSettings(home)
+	path, err := native.WorkerSettings(home, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +232,17 @@ func workerCommand(t ticketData, binary string) (*providerCommand, error) {
 		args, err = extensions.Command(t.Provider, t.Provider, t.Prompt, t.Mode)
 	default:
 		args, err = native.Command(t.Provider, binary, t.Prompt, t.Mode)
+		if err == nil && t.Dir != "" {
+			var trust []string
+			trust, err = native.TrustArgs(t.Provider, t.Dir)
+			if err == nil && len(trust) > 0 {
+				if sep := slices.Index(args, "--"); sep >= 0 {
+					args = slices.Insert(args, sep, trust...)
+				} else {
+					args = slices.Insert(args, 1, trust...)
+				}
+			}
+		}
 	}
 	if err != nil {
 		return nil, err

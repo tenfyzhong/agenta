@@ -398,6 +398,44 @@ func TestCommandRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
+func TestTrustArgsScopesCodexWorkspaceTrust(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "real project")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := TrustArgs("codex", link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"-c", fmt.Sprintf(`projects.%q.trust_level="trusted"`, link),
+		"-c", fmt.Sprintf(`projects.%q.trust_level="trusted"`, resolved),
+	}
+	if !slices.Equal(args, want) {
+		t.Fatalf("TrustArgs(codex) = %q, want %q", args, want)
+	}
+	if args, err := TrustArgs("claude", target); err != nil || len(args) != 0 {
+		t.Fatalf("TrustArgs(claude) = %q, %v", args, err)
+	}
+	if args, err := TrustArgs("agy", target); err != nil || len(args) != 0 {
+		t.Fatalf("TrustArgs(agy) = %q, %v", args, err)
+	}
+	for _, bad := range []string{"relative/dir", "/bad\npath"} {
+		if _, err := TrustArgs("codex", bad); err == nil {
+			t.Errorf("accepted invalid workspace %q", bad)
+		}
+	}
+}
+
 func TestDecodePublicLifecycle(t *testing.T) {
 	for _, tc := range []struct {
 		provider string

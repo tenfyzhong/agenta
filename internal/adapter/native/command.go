@@ -143,6 +143,27 @@ func shellHook(binary, provider string) string {
 	return "exec " + quoted + " hook " + provider
 }
 
+// TrustArgs returns session-scoped CLI overrides that trust workspace for a
+// native worker launch without editing the user's global provider config.
+func TrustArgs(provider, workspace string) ([]string, error) {
+	host, err := canonical(provider)
+	if err != nil {
+		return nil, err
+	}
+	if host != codex || workspace == "" {
+		return nil, nil
+	}
+	paths, err := trustedWorkspacePaths(workspace)
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, len(paths)*2)
+	for _, p := range paths {
+		args = append(args, "-c", fmt.Sprintf(`projects.%s.trust_level="trusted"`, strconv.Quote(p)))
+	}
+	return args, nil
+}
+
 // Wake submits a prompt using a provider's native queue. A successful return
 // confirms queue acceptance. The prompt's lifecycle hook confirms delivery.
 func Wake(ctx context.Context, provider, session, prompt string) error {

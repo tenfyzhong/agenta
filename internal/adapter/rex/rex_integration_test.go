@@ -110,6 +110,16 @@ func TestRexIntegration(t *testing.T) {
 	if alive, err := Alive(ctx, placed[0].BlockID); err != nil || !alive {
 		t.Fatalf("sleep liveness = %v, %v", alive, err)
 	}
+	var proc struct {
+		Child      *struct{ Name string } `json:"child"`
+		Foreground *struct{ Name string } `json:"foreground"`
+	}
+	if err := callRex(ctx, "com.superlogical.terminal.process", map[string]any{"session_id": sessionID, "block_id": placed[0].BlockID, "args": map[string]any{}}, &proc); err != nil {
+		t.Fatal(err)
+	}
+	if proc.Child == nil || proc.Foreground == nil || proc.Child.Name == "login" || proc.Foreground.Name == "login" {
+		t.Fatalf("worker terminal wrapped by login: child=%+v foreground=%+v", proc.Child, proc.Foreground)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		alive, err := Alive(ctx, placed[2].BlockID)

@@ -171,15 +171,16 @@ func TestSharedReadCheckoutKeepsOriginalEdits(t *testing.T) {
 	}
 }
 
-func TestManagedAntigravityRestrictsDesktopTool(t *testing.T) {
+func TestManagedAntigravityRestrictsDesktopToolAndTrustsWorkspace(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
+	workspace := t.TempDir()
 	for _, provider := range []string{"agy", "antigravity"} {
-		cmd, err := workerCommand(ticketData{Provider: provider, Mode: "read", Prompt: "Agenta delivery m1."}, "/test/agenta")
+		cmd, err := workerCommand(ticketData{Provider: provider, Mode: "read", Dir: workspace, Prompt: "Agenta delivery m1."}, "/test/agenta")
 		if err != nil {
 			t.Fatal(err)
 		}
-		cleanup, err := prepareWorkerSettings(cmd, home, provider)
+		cleanup, err := prepareWorkerSettings(cmd, home, provider, workspace)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -187,12 +188,40 @@ func TestManagedAntigravityRestrictsDesktopTool(t *testing.T) {
 		if cmd.Args[1] != "--settings" || filepath.Dir(cmd.Args[2]) != home || cmd.Args[len(cmd.Args)-1] != "Agenta delivery m1." {
 			t.Fatal("missing per-worker Antigravity settings")
 		}
-		if _, err := os.Stat(cmd.Args[2]); err != nil {
+		data, err := os.ReadFile(cmd.Args[2])
+		if err != nil {
 			t.Fatal(err)
+		}
+		var settings struct {
+			Permissions       struct{ Deny []string } `json:"permissions"`
+			TrustedWorkspaces []string                `json:"trustedWorkspaces"`
+		}
+		if err := json.Unmarshal(data, &settings); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(settings.Permissions.Deny, "mcp(agenta/*)") || !slices.Contains(settings.TrustedWorkspaces, workspace) {
+			t.Fatalf("unexpected Antigravity overlay: %s", data)
 		}
 		cleanup()
 		if _, err := os.Stat(cmd.Args[2]); !os.IsNotExist(err) {
 			t.Fatal("retained temporary Antigravity permissions")
 		}
+	}
+}
+
+func TestManagedCodexTrustsWorkerWorkspace(t *testing.T) {
+	t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
+	workspace := t.TempDir()
+	cmd, err := workerCommand(ticketData{Provider: "codex", Mode: "read", Dir: workspace, Prompt: "Agenta delivery m1."}, "/test/agenta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sep := slices.Index(cmd.Args, "--")
+	if sep < 0 || cmd.Args[len(cmd.Args)-1] != "Agenta delivery m1." {
+		t.Fatalf("unexpected codex args: %q", cmd.Args)
+	}
+	want := `projects.` + `"` + workspace + `"` + `.trust_level="trusted"`
+	if !slices.Contains(cmd.Args[:sep], want) {
+		t.Fatalf("missing codex trust override %s in %q", want, cmd.Args)
 	}
 }

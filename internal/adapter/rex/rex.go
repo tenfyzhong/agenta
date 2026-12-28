@@ -93,17 +93,15 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 		return "", "", errors.New("the Rex anchor block was not found")
 	}
 
-	tabLabel := rexLabel(l.Member)
-	layout := workerLayout(l, tabLabel)
+	blockLabel := rexLabel(l.Member)
+	layout := workerLayout(l, blockLabel)
 	if sessionID == "" {
-		return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), tabLabel, layout)
+		return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), layout)
 	}
 
 	req := map[string]any{"session_id": sessionID, "layout": layout, "focus": false}
 	method := "session.new_window"
-	if anchor.WindowID == "" || (l.Index > 0 && l.Index%workersPerTab == 0) {
-		req["window_label"] = tabLabel
-	} else {
+	if anchor.WindowID != "" && (l.Index == 0 || l.Index%workersPerTab != 0) {
 		method = "session.new_split"
 		req["anchor_id"] = anchor.BlockID
 		req["direction"] = "horizontal"
@@ -164,8 +162,10 @@ func terminalLayout(argv []string, dir, label string, closeOnExit bool) map[stri
 			"label":  label,
 			"options": map[string]any{
 				// The worker starts one interactive login shell to resolve
-				// the provider. Avoid a second shell around its bootstrap.
+				// the provider. Disable Rex's shell and login wrappers so
+				// the terminal foreground process reflects the worker.
 				"shell":   "none",
+				"login":   false,
 				"command": argv,
 				"cwd":     dir,
 				"exit":    map[string]any{"on_completion": closeOnExit},
@@ -196,11 +196,11 @@ func (w windowBlocks) singleBlock() (string, error) {
 	return w.BlockIDs[0], nil
 }
 
-func (a adapter) createSession(ctx context.Context, label, tabLabel string, layout map[string]any) (blockID, sessionID string, err error) {
+func (a adapter) createSession(ctx context.Context, label string, layout map[string]any) (blockID, sessionID string, err error) {
 	req := map[string]any{
 		"label": label,
 		"initial_windows": []map[string]any{
-			{"window_label": tabLabel, "layout": layout},
+			{"layout": layout},
 		},
 	}
 	var result struct {

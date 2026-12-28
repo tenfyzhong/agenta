@@ -49,8 +49,8 @@ func TestStartUsesAnchorAndGroupsTabs(t *testing.T) {
 					want := map[string]any{"session_id": "session:owned", "focus": false}
 					if method == "session.new_split" {
 						want["anchor_id"] = launch.Anchor
-					} else {
-						want["window_label"] = launch.Member
+					} else if _, exists := requestMap(t, req)["window_label"]; exists {
+						t.Fatalf("worker tab should not pin window_label: %#v", req)
 					}
 					assertRequest(t, req, want)
 					assertWorkerOptions(t, req, launch)
@@ -80,7 +80,9 @@ func TestStartCreatesDedicatedSessionDespiteInheritedAnchor(t *testing.T) {
 		if len(windows) != 1 {
 			t.Fatalf("initial windows = %#v", windows)
 		}
-		assertRequest(t, windows[0], map[string]any{"window_label": launch.Member})
+		if _, exists := requestMap(t, windows[0])["window_label"]; exists {
+			t.Fatalf("initial worker window should not pin window_label: %#v", windows[0])
+		}
 		assertWorkerOptions(t, windows[0], launch)
 		return json.Unmarshal([]byte(`{"session_id":"session:owned","initial_windows":[{"block_ids":["block:worker"]}]}`), out)
 	}}
@@ -128,7 +130,10 @@ func TestStartReopensTabInSavedSessionAfterAnchorCloses(t *testing.T) {
 			assertRequest(t, req, map[string]any{"kinds": []any{"session"}, "queries": []any{launch.Session}})
 			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:owned"}}]}`), out)
 		case "session.new_window":
-			assertRequest(t, req, map[string]any{"session_id": launch.Session, "focus": false, "window_label": launch.Member})
+			assertRequest(t, req, map[string]any{"session_id": launch.Session, "focus": false})
+			if _, exists := requestMap(t, req)["window_label"]; exists {
+				t.Fatalf("reopened worker tab should not pin window_label: %#v", req)
+			}
 			assertWorkerOptions(t, req, launch)
 			return json.Unmarshal([]byte(`{"block_ids":["block:worker"]}`), out)
 		default:
@@ -353,11 +358,11 @@ func assertWorkerOptions(t *testing.T, raw any, l Launch) {
 	if !strings.Contains(block["label"].(string), l.Member) {
 		t.Fatalf("block label = %q, want %q", block["label"], l.Member)
 	}
-	if options["login"] == true || options["interactive"] == true {
-		t.Fatal("Rex would initialize a second shell before the Agenta worker")
+	if options["login"] != false || options["interactive"] == true {
+		t.Fatalf("Rex must disable its login wrapper for Agenta workers: options=%#v", options)
 	}
 	assertRequest(t, options, map[string]any{
-		"command": argv, "cwd": l.Dir, "shell": "none",
+		"command": argv, "cwd": l.Dir, "shell": "none", "login": false,
 		"exit": map[string]any{"on_completion": false},
 	})
 }
