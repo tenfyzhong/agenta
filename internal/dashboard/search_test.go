@@ -48,6 +48,7 @@ func TestTeamSearchKeepsHistoryAndSurvivesReturn(t *testing.T) {
 	if !m.showHistory || len(m.pickerTeams) != 2 || m.selectedTeam() != "g3" {
 		t.Fatalf("return and refresh lost the search: %q / %+v", m.selectedTeam(), m.pickerTeams)
 	}
+	m.key('/')
 	m.send(tea.KeyMsg{Type: tea.KeyEsc})
 	if len(m.pickerTeams) != 3 || m.selectedTeam() != "g3" {
 		t.Fatalf("Esc did not clear the search and preserve selection: %q / %+v", m.selectedTeam(), m.pickerTeams)
@@ -111,6 +112,7 @@ func TestNextSearchMatchWrapsTasksAndWorkers(t *testing.T) {
 	if m.worker != "w1" {
 		t.Fatalf("next worker match = %q, want w1", m.worker)
 	}
+	m.key('/')
 	m.send(tea.KeyMsg{Type: tea.KeyEsc})
 	m.key('N')
 	if m.worker != "w1" {

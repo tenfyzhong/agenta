@@ -3,10 +3,10 @@
 In Rex, **Agenta Dashboard** is the first tab by default, followed by
 the team's worker tabs. The first successful worker launch for a
 new team opens this tab in the background. It leaves the current focus and
-the [worker pane layout](mcp.md#worker-panes) intact. Press `q` to go back
-one level. From the team list, `q` closes the dashboard. Press Ctrl+D or
-Ctrl+C to exit immediately from any view. Workers continue running, and
-you can reopen the dashboard at any time.
+the [worker pane layout](mcp.md#worker-panes) intact. Press `Esc` or `q` to
+go back one level. From the team list, either key closes the dashboard.
+Press Ctrl+D or Ctrl+C to exit immediately from any view. Workers continue
+running, and you can reopen the dashboard at any time.
 
 ## Find a team
 
@@ -142,15 +142,16 @@ or the first `g` of a command.
 | `b` | Filter tasks that need attention, including failed and held tasks |
 | `/` | Filter the team list or the task and worker lists. Press Enter to keep the filter. |
 | `n` / `N` | Cycle forward / backward through matches in the filtered list |
-| `Esc` | Go back or clear search |
+| `/` then `Esc` | Clear an applied filter |
 | `a` | Choose a different team |
 | `?` | Show help |
-| `q` | Return from a detail, graph, event or help page to the team overview. From the overview, return to the team list. From the list, exit. |
+| `Esc` or `q` | Return from a detail, graph, event or help page to the team overview. From the overview, return to the team list. From the list, exit. |
 | `Ctrl+D` or `Ctrl+C` | Exit immediately, including during search |
 
 Team search matches team and conversation titles, team ID, main agent and
 main session ID. It respects the history setting. Returning from a team
 restores the filtered list and selection when the team still matches.
+While editing a search, `Esc` clears the filter and closes the search box.
 Typing in the search box inserts text, including `q` and `gg`.
 
 Rex navigation targets the worker's current pane by ID. A worker can

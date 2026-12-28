@@ -37,6 +37,29 @@ func TestDashboardBackToPickerThenQuit(t *testing.T) {
 	requireDashboardQuit(t, m, m.key('q'))
 }
 
+func TestDashboardEscapeBackAndQuit(t *testing.T) {
+	esc := tea.KeyMsg{Type: tea.KeyEsc}
+	t.Run("overview", func(t *testing.T) {
+		m := fixtureModel(t)
+		submitSearch(m, "test")
+		m.key('d')
+		watch := m.request
+		if m.send(esc) != nil || m.panel != tasksPanel || m.request != watch || m.task != "t3" {
+			t.Fatal("Esc from details should restore the filtered task list")
+		}
+		if m.send(esc) == nil || m.team != "" || watch.Err() == nil || m.request.Err() != nil {
+			t.Fatal("Esc from the filtered overview should return to the team picker")
+		}
+		requireDashboardQuit(t, m, m.send(esc))
+	})
+	t.Run("filtered picker", func(t *testing.T) {
+		m := fixtureModel(t)
+		m.key('a')
+		submitSearch(m, "team")
+		requireDashboardQuit(t, m, m.send(esc))
+	})
+}
+
 func TestDashboardBackFromSubpanels(t *testing.T) {
 	for _, list := range []panel{tasksPanel, workersPanel} {
 		m := fixtureModel(t)
