@@ -17,6 +17,12 @@ type docLine struct {
 
 func panelName(p panel) string {
 	switch p {
+	case plansPanel:
+		return "PLANS"
+	case resultsPanel:
+		return "RESULTS"
+	case previewPanel:
+		return "MARKDOWN"
 	case detailsPanel:
 		return "DETAILS"
 	case graphPanel:
@@ -28,18 +34,11 @@ func panelName(p panel) string {
 	}
 }
 
-func (m *model) document() []string {
-	lines := m.documentLines()
-	rows := make([]string, len(lines))
-	for i, line := range lines {
-		rows[i] = line.text
-	}
-	return rows
-}
-
 func (m *model) documentLines() []docLine {
 	var rows []docLine
 	switch m.panel {
+	case previewPanel:
+		return m.previewLines()
 	case detailsPanel:
 		if m.list == workersPanel {
 			rows = m.workerDetailLines(m.selectedWorker())
@@ -351,6 +350,7 @@ func helpRows() []string {
 		detail("h", "Go back inside a team. Toggle history in the team list"),
 		detail("Tab", "Switch between Tasks and Workers"),
 		detail("Enter", "Open the selected worker terminal"),
+		detail("P / R", "Browse plans and results. Search with / and preview with Enter or a click."),
 		detail("p / click Plan", "Open the attached plan read-only in your default editor"),
 		detail("d", "Show details"),
 		detail("g", "Press once to show task dependencies"),

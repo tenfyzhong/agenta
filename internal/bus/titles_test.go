@@ -183,7 +183,7 @@ func TestRefreshWorkerLabelWhenReusingTheSameTitle(t *testing.T) {
 	root.tick()
 	w := root.worker(h.launches[0])
 	w.take()
-	w.call("complete", obj{"text": "done"})
+	w.call("complete", obj{"summary": "done"})
 	root.tick()
 	if h.renamed["block"+h.launches[0].Member] != title {
 		t.Fatal("worker did not refresh the visible title")
@@ -199,7 +199,7 @@ func TestQueueTitlesFollowAssignments(t *testing.T) {
 	root.tick()
 	worker := root.worker(h.launches[0])
 	worker.take()
-	worker.call("complete", obj{"text": "done"})
+	worker.call("complete", obj{"summary": "done"})
 	root.tick()
 	if got := h.renamed["block"+h.launches[0].Member]; got != "Record Cache Misses" {
 		t.Fatalf("reused worker title %q", got)

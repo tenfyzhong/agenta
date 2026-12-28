@@ -1,0 +1,133 @@
+package bus
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/tenfyzhong/agenta/internal/markdown"
+)
+
+type report struct {
+	Summary      string
+	ResultRef    string `json:"result_ref"`
+	Verification string
+}
+
+func (tx *transaction) stageReport(j *task, text string, p report) (string, error) {
+	body := text
+	ref := p.ResultRef
+	if ref != "" {
+		draft, ok := tx.Drafts[ref]
+		if !ok || draft.Author != tx.me.ID || draft.Task != j.ID || draft.Execution != j.Execution || draft.Delivery != j.Message || draft.InputRevision != j.InputRevision {
+			return "", errors.New("result draft does not match this execution, assignment or dependency version")
+		}
+		root, err := os.OpenRoot(tx.home)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = root.Close() }()
+		dir := tx.draftDir(ref)
+		body, err = markdown.Read(root, filepath.Join(dir, "result.md"), "")
+		if err != nil {
+			return "", err
+		}
+		tx.usedDraft = dir
+		delete(tx.Drafts, ref)
+	} else {
+		ref = id("r")
+	}
+	if len(body) > markdown.MaxBytes || strings.ContainsRune(body, 0) {
+		return "", errors.New("invalid or oversized result")
+	}
+	dir := filepath.Join("results", tx.ID, j.ID, j.Execution)
+	if tx.Documents[j.Result.Ref].Execution == j.Execution {
+		dir = filepath.Join(dir, ref)
+	} else {
+		tx.resultFile = filepath.Join(dir, "result.md")
+	}
+	tx.stage(document{Ref: ref, Kind: "result", Execution: j.Execution, Task: j.ID, Title: j.Title, Path: filepath.Join(dir, "result.md"), Verification: p.Verification}, body)
+	return ref, nil
+}
+
+func (tx *transaction) collect(method string, raw json.RawMessage) (object, error) {
+	var p struct {
+		Batch, View, Ref string
+		After, Offset    int64
+	}
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	if p.Batch == "" || p.After < 0 || p.Offset < 0 {
+		return nil, errors.New("provide a batch and valid cursor")
+	}
+	if method == "ack" {
+		for _, j := range tx.Tasks {
+			if j.Batch == p.Batch && j.Owner == tx.me.ID && j.Result.Ref == p.Ref && p.Ref != "" {
+				if j.AckedRef != p.Ref {
+					// A receipt covers this publication only. Leave reviews, questions and other deliveries queued.
+					if _, err := tx.db.Exec(`UPDATE deliveries SET state='acknowledged',changed=unixepoch()
+ WHERE actor=? AND state='queued' AND seq IN
+ (SELECT seq FROM messages WHERE team=? AND task=? AND execution=? AND kind='task.result' AND body=?)`, tx.me.ID, tx.ID, j.ID, j.Execution, p.Ref); err != nil {
+						return nil, err
+					}
+					j.AckedRef = p.Ref
+					tx.dirty = true
+				}
+				return object{"ref": p.Ref, "acknowledged": true}, nil
+			}
+		}
+		return nil, errors.New("ack requires a current result in your batch")
+	}
+	if p.View != "" && p.View != "summary" && p.View != "full" && p.View != "changes" {
+		return nil, errors.New("choose summary, changes or full")
+	}
+	if p.View == "full" && p.Ref == "" {
+		return nil, errors.New("full needs result ref")
+	}
+	total, completed := 0, 0
+	tasks := []object{}
+	for _, j := range tx.Tasks {
+		if j.Batch != p.Batch || j.Owner != tx.me.ID {
+			continue
+		}
+		total++
+		if j.State == "done" && !j.Hold {
+			completed++
+		}
+		if p.View == "full" {
+			if j.Result.Ref != p.Ref {
+				continue
+			}
+			out := object{"task": j.ID, "ref": p.Ref, "result": j.Result}
+			_, err := tx.readPage(p.Ref, "full", p.After, out)
+			return out, err
+		}
+		if p.View == "changes" && j.Changed <= p.After {
+			continue
+		}
+		item := object{"task": j.ID, "title": j.Title, "key": j.Key, "state": j.State, "hold": j.Hold, "reason": j.Reason, "execution": j.Execution, "plan_ref": j.PlanRef, "changed": j.Changed}
+		j.addIntegrationInfo(item)
+		if len(j.ReadEvidence) > 0 {
+			item["reads"] = j.ReadEvidence
+		}
+		if ref := j.Result.Ref; ref != "" {
+			result := j.Result
+			result.ResultPath = tx.describe(ref).Path
+			item["result"], item["acknowledged"] = result, j.AckedRef == ref
+		}
+		tasks = append(tasks, item)
+	}
+	if total == 0 || p.View == "full" {
+		return nil, errors.New("unknown batch or result for this parent")
+	}
+	start := min(int64(len(tasks)), p.Offset)
+	end := min(start+20, int64(len(tasks)))
+	out := object{"batch": p.Batch, "total": total, "completed": completed, "tasks": tasks[start:end], "revision": tx.DashboardVersion}
+	if end < int64(len(tasks)) {
+		out["offset"] = end
+	}
+	return out, nil
+}

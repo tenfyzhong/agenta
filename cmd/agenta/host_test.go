@@ -245,3 +245,25 @@ func TestManagedCodexTrustsWorkerWorkspace(t *testing.T) {
 		t.Fatalf("missing codex trust override %s in %q", want, cmd.Args)
 	}
 }
+
+func TestRelayAntigravityContinuation(t *testing.T) {
+	var got map[string]any
+	err := relay("agy", strings.NewReader(`{"hookEventName":"Stop","conversationId":"s","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true}`), func(_ string, p json.RawMessage) error { return json.Unmarshal(p, &got) })
+	if err != nil || got["continuation_active"] != true {
+		t.Fatal(got, err)
+	}
+}
+
+func TestStopResponseRequestsExplicitReport(t *testing.T) {
+	t.Setenv("AGENTA_TOKEN", "credential")
+	for _, status := range []string{"continue", "awaiting_result", "ignored"} {
+		input := strings.NewReader(`{"hookEventName":"Stop","conversationId":"s","terminationReason":"NO_TOOL_CALL","fullyIdle":true}`)
+		var out strings.Builder
+		err := hook("agy", input, &out, func(_ string, p json.RawMessage) (json.RawMessage, error) {
+			return json.Marshal(map[string]string{"status": status})
+		})
+		if err != nil || strings.Contains(out.String(), "agenta call complete") != (status == "continue") {
+			t.Fatal(err, out.String())
+		}
+	}
+}

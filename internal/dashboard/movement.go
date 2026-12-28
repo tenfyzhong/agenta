@@ -73,6 +73,10 @@ func (m *model) moveSelection(update func(index, length int) int) {
 		if len(m.pickerTeams) > 0 {
 			m.picker = update(m.picker, len(m.pickerTeams))
 		}
+	case m.browsing():
+		if docs := m.documents(); len(docs) > 0 {
+			m.fileIndex = update(min(m.fileIndex, len(docs)-1), len(docs))
+		}
 	case m.panel == tasksPanel:
 		tasks := m.visibleTasks()
 		if len(tasks) > 0 {
@@ -84,7 +88,7 @@ func (m *model) moveSelection(update func(index, length int) int) {
 			m.worker = workers[update(indexOfWorker(workers, m.worker), len(workers))].ID
 		}
 	default:
-		last := max(0, len(m.document())-m.pageSize())
+		last := max(0, len(m.documentLines())-m.pageSize())
 		m.scroll = update(min(m.scroll, last), last+1)
 	}
 }

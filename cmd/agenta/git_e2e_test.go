@@ -35,7 +35,7 @@ func (c *e2eClient) commit(name, body string) {
 func (c *e2eClient) repository() string {
 	c.git("init", "--template=", "-b", "main")
 	c.commit("tracked", "baseline")
-	c.reject("delegate", fields{"agent": "pi", "mode": "write", "plan": "change", "task": "edit"}, "working branch")
+	c.reject("delegate", fields{"agent": "pi", "mode": "write", "plan_ref": c.approved("change"), "task": "edit"}, "working branch")
 	c.git("switch", "-c", "feature")
 	return c.git("rev-parse", "HEAD")
 }
@@ -47,7 +47,7 @@ func testE2EReadBaseline(r *e2eClient) {
 	w := r.launch("pi")
 	w.take("task.assign", job["task"])
 	w.write("tracked", "worker edit")
-	w.reject("complete", fields{"text": "changed"}, "read baseline")
+	w.reject("complete", fields{"summary": "changed"}, "read baseline")
 	w.write("tracked", "user edit")
 	w.complete("unchanged")
 	r.take("task.result", job["task"])
@@ -58,7 +58,7 @@ func testE2EReadBaseline(r *e2eClient) {
 
 func (r *e2eClient) writer(review bool) (fields, *e2eClient) {
 	r.t.Helper()
-	job := r.call("delegate", fields{"agent": "pi", "title": "Edit Fixture", "task": "edit", "mode": "write", "plan": "Edit tracked files", "review": review})
+	job := r.call("delegate", fields{"agent": "pi", "title": "Edit Fixture", "task": "edit", "mode": "write", "plan_ref": r.approved("Edit tracked files"), "review": review})
 	w := r.launch("pi")
 	if w.dir == r.dir {
 		r.t.Fatal("write task shared root checkout")
@@ -72,11 +72,11 @@ func testE2EWriteReview(r *e2eClient) {
 	base := r.repository()
 	job, w := r.writer(true)
 	task := fields{"task": job["task"]}
-	w.reject("complete", fields{"text": "empty"}, "exactly one commit")
+	w.reject("complete", fields{"summary": "empty"}, "exactly one commit")
 	w.write("tracked", "reviewed")
 	w.git("add", "tracked")
 	w.git("commit", "-m", "Missing sign-off")
-	w.reject("complete", fields{"text": "unsigned"}, "Signed-off-by")
+	w.reject("complete", fields{"summary": "unsigned"}, "Signed-off-by")
 	w.git("commit", "--amend", "-s", "--no-edit")
 	w.check(w.complete("verified"), fields{"status": "review"})
 	r.take("task.review", job["task"])
@@ -103,7 +103,7 @@ func testE2EWriteReview(r *e2eClient) {
 
 func testE2EParallelWrites(r *e2eClient) {
 	base := r.repository()
-	batch := r.call("delegate", fields{"agent": "pi", "count": 2, "mode": "write", "plan": "Add files", "tasks": []fields{
+	batch := r.call("delegate", fields{"agent": "pi", "count": 2, "mode": "write", "plan_ref": r.approved("Add files"), "tasks": []fields{
 		{"key": "left", "task": "left"}, {"key": "right", "task": "right"},
 		{"key": "join", "task": "combine", "depends_on": []string{"left", "right"}},
 	}})
@@ -208,10 +208,10 @@ func (r *e2eClient) nestedWriters() (fields, *e2eClient, fields, *e2eClient) {
 
 func testE2ENestedWrites(r *e2eClient) {
 	job, parent, child, w := r.nestedWriters()
-	parent.reject("complete", fields{"text": "early"}, "wait for child writes")
+	parent.reject("complete", fields{"summary": "early"}, "wait for child writes")
 	w.complete("child ready")
 	parent.take("task.review", child["task"])
-	parent.reject("complete", fields{"text": "unreviewed"}, "wait for child writes")
+	parent.reject("complete", fields{"summary": "unreviewed"}, "wait for child writes")
 	parent.call("accept", fields{"task": child["task"]})
 	parent.complete("parent ready")
 	r.take("task.review", job["task"])
@@ -231,7 +231,7 @@ func testE2ECancelTree(r *e2eClient) {
 	r.call("cancel", fields{"task": job["task"]})
 	parent.take("task.cancel", job["task"])
 	w.take("task.cancel", child["task"])
-	w.reject("complete", fields{"text": "late"}, "no current delivery")
+	w.reject("complete", fields{"summary": "late"}, "no current delivery")
 	r.check(r.read(child["task"]), fields{"state": "cancelled"})
 	if r.git("rev-parse", "HEAD") != r.git("rev-parse", "main") {
 		r.t.Fatal("published cancelled writes")

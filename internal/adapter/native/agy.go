@@ -14,15 +14,16 @@ import (
 )
 
 type agyHook struct {
-	Name        string `json:"hookEventName"`
-	Session     string `json:"conversationId"`
-	RootSession string `json:"rootConversationId"`
-	Transcript  string `json:"transcriptPath"`
-	Invocation  *int   `json:"invocationNum"`
-	UserInput   string `json:"lastUserInput"`
-	FullyIdle   bool   `json:"fullyIdle"`
-	Termination string `json:"terminationReason"`
-	Error       string `json:"error"`
+	ContinuationActive bool   `json:"continuationActive"`
+	Name               string `json:"hookEventName"`
+	Session            string `json:"conversationId"`
+	RootSession        string `json:"rootConversationId"`
+	Transcript         string `json:"transcriptPath"`
+	Invocation         *int   `json:"invocationNum"`
+	UserInput          string `json:"lastUserInput"`
+	FullyIdle          bool   `json:"fullyIdle"`
+	Termination        string `json:"terminationReason"`
+	Error              string `json:"error"`
 }
 
 func decodeAGY(input io.Reader) (Event, error) {
@@ -36,7 +37,7 @@ func decodeAGY(input io.Reader) (Event, error) {
 	if hook.RootSession != "" && hook.RootSession != hook.Session {
 		return ignored, nil
 	}
-	event := Event{Session: hook.Session}
+	event := Event{Session: hook.Session, ContinuationActive: hook.ContinuationActive}
 	switch hook.Name {
 	case "PreInvocation":
 		if hook.Invocation == nil || *hook.Invocation != 0 || hook.UserInput == "" {

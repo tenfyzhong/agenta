@@ -46,7 +46,7 @@ type HTTPHandler struct {
 }
 
 const (
-	serverInstructions = `Use the agenta tool whenever the user asks to delegate, run, or hand off work to another coding agent or CLI (codex, claude/Claude Code, agy/Antigravity, opencode, pi, omp) or a configured role/worker, even without mentioning Agenta. Delegate through agenta instead of running those agent CLIs directly in the shell. Map aliases to agent values (Antigravity -> "agy", Claude Code -> "claude"), or inspect roles.list and workers.list. Pass the project's absolute path in workspace, and call help {topic:"plan"} before delegating write tasks.`
+	serverInstructions = `Use the agenta tool for delegation to agents/CLIs (codex, claude/Claude Code, agy/Antigravity, opencode, pi, omp) or configured roles/workers, even without mentioning Agenta. Delegate through agenta instead of launching CLIs in the shell. Pass absolute workspace. Discover roles.list and workers.list. For long work and writes call help {topic:"plan"}, use plan.prepare, write Markdown locally, then plan.create. Approve writes only after user agreement. Delegate by plan_ref and task_key. On wake receive, collect by batch, read full evidence as needed and ack processed results.`
 	toolDescription    = `Delegate work to other coding agents/CLIs (codex, claude/Claude Code, agy/Antigravity, opencode, pi, omp) or configured roles/workers. Use whenever the user asks another agent, CLI, role, or worker to handle a task, even without naming Agenta. Pass absolute workspace. Discover templates with roles.list and workers.list. delegate uses role/worker/agent, short English title/tasks[].title, and root team_title,session_title?. Write tasks auto-rebase with an approved plan (help {topic:"plan"}).`
 )
 

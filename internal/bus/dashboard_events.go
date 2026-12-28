@@ -7,9 +7,9 @@ import (
 
 type dashboardPrevious struct {
 	Tasks []struct {
-		ID, State, Worker, Execution string
-		Hold                         bool
-		Result                       struct{ Ref string }
+		ID, State, Worker, Execution, AckedRef, PlanRef, Reason string
+		Hold                                                    bool
+		Result                                                  struct{ Ref string }
 	}
 	Members []struct {
 		ID, Title, Active, Block, Turn, Current string
@@ -53,6 +53,9 @@ func (tx *transaction) recordDashboardChanges() error {
 			previous := before.Tasks[i]
 			previousState, previousExecution, previousResult, previousWorker = previous.State, previous.Execution, previous.Result.Ref, previous.Worker
 			previousHold = previous.Hold
+		}
+		if !known || previousState != j.State || previousResult != j.Result.Ref || previousHold != j.Hold || previousExecution != j.Execution || previousWorker != j.Worker || before.Tasks[i].AckedRef != j.AckedRef || before.Tasks[i].PlanRef != j.PlanRef || before.Tasks[i].Reason != j.Reason {
+			j.Changed = tx.DashboardVersion
 		}
 		if previousExecution != j.Execution || previousWorker != "" && j.Worker == "" {
 			j.DashboardAssigned, j.DashboardStarted, j.DashboardFinished = 0, 0, 0

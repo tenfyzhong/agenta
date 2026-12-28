@@ -27,6 +27,7 @@ var version = "dev"
 
 const usage = `Usage: agenta <command>
 
+  ` + planUsage + `
   agenta call <method> [JSON]  Call a bus method. Omit JSON to read piped input.
   ` + completionUsage + `
                                Print a shell completion script.
@@ -114,7 +115,7 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 		return runDashboard(ctx, args, stdout)
 	case "wait":
 		return runWait(ctx, args[1:], stdout)
-	case "serve", "start", "stop", "worker", "call":
+	case "plan", "serve", "start", "stop", "worker", "call":
 		return runLocal(ctx, args, stdin, stdout)
 	default:
 		return fmt.Errorf("unknown command %q. Run agenta help for usage", args[0])
@@ -191,10 +192,11 @@ func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writ
 		if err != nil {
 			return err
 		}
-		return hook(ctx, args[1], func(method string, params json.RawMessage) error {
-			_, err := local.call(ctx, origin.request("", "", method, params))
-			return err
+		return hook(args[1], stdin, stdout, func(method string, params json.RawMessage) (json.RawMessage, error) {
+			return local.call(ctx, origin.request("", "", method, params))
 		})
+	case "plan":
+		return local.plan(ctx, args[1:], stdout)
 	case "call":
 		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
 			return errors.New("usage: agenta call <method> [JSON]")

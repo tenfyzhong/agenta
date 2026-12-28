@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -101,7 +102,31 @@ func TestPlanLifecycleThroughCLI(t *testing.T) {
 		State   string
 	}
 	var first, approved, second planVersion
-	call("plan.create", map[string]string{"plan": original}, &first)
+	draft := func(body string) string {
+		var d map[string]any
+		call("plan.prepare", map[string]string{}, &d)
+		if err := os.WriteFile(d["plan_file"].(string), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return d["draft_id"].(string)
+	}
+	dir := filepath.Join(root, "input")
+	if err := os.MkdirAll(filepath.Join(dir, "sections"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	section := strings.Repeat("constraints\n", 10000)
+	for name, body := range map[string]string{"plan.md": original, "sections/api.md": section} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := run(ctx, "plan", "import", dir)
+	if err != nil || json.Unmarshal(out, &first) != nil {
+		t.Fatalf("import: %v %s", err, out)
+	}
+	if out, err := run(ctx, "plan", "show", first.Ref, "sections/api.md"); err != nil || string(out) != section {
+		t.Fatalf("show: %v length=%d", err, len(out))
+	}
 	if first.ID == "" || first.Ref == "" || first.Version != 1 || first.State != "draft" {
 		t.Fatalf("invalid first plan version: %+v", first)
 	}
@@ -111,7 +136,7 @@ func TestPlanLifecycleThroughCLI(t *testing.T) {
 	if approved.ID != first.ID || approved.Ref != first.Ref || approved.Version != 1 || approved.State != "approved" {
 		t.Fatalf("approval changed or failed to approve the first version: %+v", approved)
 	}
-	call("plan.revise", map[string]string{"plan_ref": first.Ref, "plan": revision}, &second)
+	call("plan.revise", map[string]string{"plan_ref": first.Ref, "draft_id": draft(revision)}, &second)
 	if second.ID != first.ID || second.Ref == "" || second.Ref == first.Ref || second.Version != 2 || second.State != "draft" {
 		t.Fatalf("revision did not create a new draft for the same plan: %+v", second)
 	}

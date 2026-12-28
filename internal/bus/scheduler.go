@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
+	"github.com/tenfyzhong/agenta/internal/markdown"
 )
 
 type spec struct {
@@ -52,9 +53,9 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	var p struct {
 		workerRequest
 		Task, Queue, Title string
-		TeamTitle          string `json:"team_title"`
-		SessionTitle       string `json:"session_title"`
-		Plan               *string
+		TeamTitle          string  `json:"team_title"`
+		SessionTitle       string  `json:"session_title"`
+		TaskKey            string  `json:"task_key"`
 		PlanRef            *string `json:"plan_ref"`
 		Count              int
 		Review             bool
@@ -125,11 +126,17 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 			tx.Members = append(tx.Members, &a)
 		}
 	}
-	if p.Task != "" {
+	if p.Task != "" || p.TaskKey != "" {
+		if p.TaskKey != "" && p.Task != "" {
+			return nil, errors.New("choose task or task_key")
+		}
+		if p.TaskKey == "" {
+			p.TaskKey = "task"
+		}
 		if len(p.Tasks) != 0 {
 			return nil, errors.New("specify task or tasks, not both")
 		}
-		p.Tasks = []spec{{Task: p.Task, Key: "task", Title: p.Title}}
+		p.Tasks = []spec{{Task: p.Task, Key: p.TaskKey, Title: p.Title}}
 	} else if p.Title != "" {
 		return nil, errors.New("supply a title for each entry in tasks")
 	}
@@ -138,12 +145,12 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	keys := map[string]string{}
 	for _, s := range p.Tasks {
-		if s.Key == "" || keys[s.Key] != "" || strings.TrimSpace(s.Task) == "" || len(s.Task) > 65536 {
-			return nil, errors.New("each task needs a unique key and nonempty task (up to 65536 bytes)")
+		if s.Key == "" || keys[s.Key] != "" || s.Task != "" && strings.TrimSpace(s.Task) == "" || len(s.Task) > 4096 || len(s.Key) > 128 {
+			return nil, errors.New("use unique task keys and short instructions (up to 4096 bytes) or a task file")
 		}
 		keys[s.Key] = id("t")
 	}
-	ref, err := tx.preparePlan(p.Mode, p.Plan, p.PlanRef)
+	ref, err := tx.preparePlan(p.Mode, p.PlanRef)
 	if err != nil {
 		return nil, err
 	}
@@ -162,11 +169,15 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 			branch, base, parent, run = j.TargetBranch, j.TargetBase, j.ID, j.Execution
 		}
 	}
+	batch := id("b")
 	for _, s := range p.Tasks {
-		if (tx.requireTitle || s.Title != "") && !delivery.ValidTitle(s.Title) {
-			return nil, errors.New("supply title (or tasks[].title) as a short public English summary of the work, 1-72 ASCII characters starting with a letter or digit")
-		}
 		j := &task{Title: s.Title, ID: keys[s.Key], Key: s.Key, Description: s.Task, PlanRef: ref, Queue: p.Queue, Mode: p.Mode, Owner: tx.me.ID, State: "waiting", Priority: s.Priority, Review: p.Review}
+		j.Batch = batch
+		j.FileTask = s.Task == ""
+		if err := tx.bindTask(j); err != nil {
+			return nil, err
+		}
+
 		j.TargetBranch, j.TargetBase, j.ParentTask, j.ParentRun = branch, base, parent, run
 		for _, d := range s.Depends {
 			target := keys[d]
@@ -204,7 +215,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		}
 	}
 	tx.dirty = true
-	reply := object{"team": tx.ID, "queue": p.Queue, "status": "queued"}
+	reply := object{"batch": batch, "team": tx.ID, "queue": p.Queue, "status": "queued"}
 	tx.member(workers[0]).describeWorker(reply)
 	cursor := tx.latestActorSeq(tx.me.ID)
 	reply["cursor"] = cursor
@@ -531,13 +542,13 @@ func (t *team) prompt(m message) string {
 			instructions += " Wait for delegated writes and accept reviewed child results before completing. Agenta rebases verified commits onto the root working branch."
 		}
 		if j != nil && j.PlanRef != "" {
-			if a == nil || !t.hasReadPlan(a, j.PlanRef) {
-				instructions += " Before starting, use read with ref set to plan_ref and view full. Follow each cursor and apply the plan to your task."
+			if a == nil || !t.hasReadAssignment(a, j) {
+				instructions += " Before starting, read every required file (plan_ref, task and required sections) via read with view full following each cursor, or open each path locally and call plan.confirm with ref and digest after reading."
 			} else {
 				instructions += " Follow the plan_ref already read in this session."
 			}
 		}
-		instructions += " Respect read mode. For write tasks make one signed-off commit after verification. Report evidence. If hooks are unavailable use method complete with text."
+		instructions += " Follow assignment instructions and check dependency result_path files. Respect read mode. For write tasks make one signed-off commit after verification. Use complete with summary and verification. For long reports first call result.prepare, write Markdown at path, then include result_ref. Use block or fail with text if needed."
 	}
 	return instructions
 }
@@ -619,4 +630,30 @@ func (b *Broker) Run(ctx context.Context, report func(error)) {
 			}
 		}
 	}
+}
+
+func (tx *transaction) bindTask(j *task) error {
+	if j.FileTask {
+		v := tx.PlanVersions[j.PlanRef]
+		if v == nil || !markdown.ValidKey(j.Key) {
+			return errors.New("provide a valid task key and plan_ref")
+		}
+		ref := v.Files["tasks/"+j.Key+".md"]
+		if ref == "" {
+			return fmt.Errorf("missing task file for %q", j.Key)
+		}
+		d := tx.Documents[ref]
+		if j.Title == "" || j.Title == tx.Documents[j.Assignment].Title {
+			j.Title = d.Title
+		}
+		j.Assignment = ref
+		j.Description = "Read tasks/" + j.Key + ".md and follow its instructions."
+	} else {
+		j.Assignment = id("f")
+		tx.stage(document{Kind: "assignment", Key: j.Key, Title: j.Title, Ref: j.Assignment, Task: j.ID, Path: filepath.Join("assignments", tx.ID, j.ID, "task.md")}, j.Description)
+	}
+	if (tx.requireTitle || j.Title != "") && !delivery.ValidTitle(j.Title) {
+		return errors.New("supply title (or tasks[].title) as a short public English summary of the work, 1-72 ASCII characters starting with a letter or digit")
+	}
+	return nil
 }

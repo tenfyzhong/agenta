@@ -17,7 +17,8 @@ type Client interface {
 	Watch(ctx context.Context, team string, version int64) (board.Snapshot, error)
 	Focus(ctx context.Context, session, block string) error
 	Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error)
-	OpenPlan(path string) (cmd *exec.Cmd, cleanup func(), err error)
+	Preview(board.Document) (string, error)
+	OpenPlan(path, digest string) (cmd *exec.Cmd, cleanup func(), err error)
 }
 
 func Run(ctx context.Context, client Client, team string, showHistory bool) error {
@@ -36,9 +37,19 @@ const (
 	graphPanel
 	eventsPanel
 	helpPanel
+	plansPanel
+	resultsPanel
+	previewPanel
 )
 
 type model struct {
+	fileIndex    int
+	fileQuery    []rune
+	previewDoc   board.Document
+	previewBody  string
+	previewRows  []docLine
+	previewWidth int
+
 	ctx       context.Context
 	request   context.Context
 	cancel    context.CancelFunc
@@ -138,6 +149,7 @@ func (m *model) setTeam(team string) {
 	m.retries, m.loaded, m.problem, m.lastGood = 0, false, nil, time.Time{}
 	m.snapshot = board.Snapshot{}
 	m.workerNames = nil
+	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
 	m.panel, m.list, m.scroll = tasksPanel, tasksPanel, 0
 	m.task, m.worker, m.notice = "", "", ""
 	m.editing, m.attention, m.query = false, false, nil
@@ -277,6 +289,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.notice = "Opened " + msg.label
 			}
 		}
+	case previewMsg:
+		if m.panel == previewPanel && msg.team == m.team && msg.ref == m.previewDoc.Ref {
+			m.previewRows = nil
+			m.previewBody = msg.body
+			if msg.err != nil {
+				m.previewBody = msg.err.Error()
+			}
+		}
 	case planPreparedMsg:
 		if msg.generation != m.generation {
 			if msg.cleanup != nil {
@@ -353,7 +373,22 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		return m.handlePicker(k)
 	}
 	switch k {
+	case "P", "R":
+		m.fileIndex, m.fileQuery = 0, nil
+		if k == "P" {
+			m.switchView(plansPanel)
+		} else {
+			m.switchView(resultsPanel)
+		}
 	case "a", "q", "h":
+		if k != "a" && m.panel == previewPanel {
+			if m.previewDoc.Kind == "result" {
+				m.switchView(resultsPanel)
+			} else {
+				m.switchView(plansPanel)
+			}
+			return nil
+		}
 		if k != "a" && m.panel != m.list {
 			m.switchView(m.list)
 			break
@@ -378,12 +413,27 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		m.syncSelection()
 	case "/":
 		m.editing = true
-		m.switchView(m.list)
+		if !m.browsing() {
+			m.switchView(m.list)
+		}
 	case "p":
+		if m.panel == previewPanel {
+			return m.openPlan(m.previewDoc.Path)
+		}
+		if m.browsing() {
+			if docs := m.documents(); len(docs) > 0 {
+				return m.openPlan(docs[min(m.fileIndex, len(docs)-1)].Path)
+			}
+		}
 		if m.panel == tasksPanel || m.panel == workersPanel || m.panel == detailsPanel {
 			return m.openPlan(m.selectedPlanPath())
 		}
 	case "enter":
+		if m.browsing() {
+			if docs := m.documents(); len(docs) > 0 {
+				return m.preview(docs[min(m.fileIndex, len(docs)-1)])
+			}
+		}
 		if m.panel == tasksPanel || m.panel == workersPanel || m.panel == detailsPanel {
 			return m.focus()
 		}
@@ -403,6 +453,18 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 		}
 	case tea.MouseButtonLeft:
 		if msg.Action == tea.MouseActionPress && m.team != "" && m.loaded && !m.editing {
+			if m.browsing() {
+				header, footer, _ := m.frame(m.width, m.height)
+				docs := m.documents()
+				room := m.height - len(header) - len(footer)
+				row := msg.Y - len(header) - 1
+				i := max(0, min(m.fileIndex, len(docs)-1)-room+2) + row
+				if row >= 0 && row < room-1 && i < len(docs) {
+					m.fileIndex = i
+					return m.preview(docs[i])
+				}
+				return nil
+			}
 			if path := m.planAt(msg.X, msg.Y); path != "" {
 				m.notice = ""
 				return m.openPlan(path)
@@ -413,6 +475,10 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 }
 
 func (m *model) switchView(p panel) {
+	if p != previewPanel {
+		m.previewRows = nil
+		m.previewBody = ""
+	}
 	m.panel = p
 	m.scroll = 0
 	if p == tasksPanel || p == workersPanel {
@@ -598,8 +664,15 @@ func (m *model) openPlan(path string) tea.Cmd {
 	}
 	m.openingPlan = true
 	client, generation := m.client, m.generation
+	var digest string
+	for _, doc := range m.snapshot.Documents {
+		if doc.Path == path {
+			digest = doc.Digest
+			break
+		}
+	}
 	return func() tea.Msg {
-		cmd, cleanup, err := client.OpenPlan(path)
+		cmd, cleanup, err := client.OpenPlan(path, digest)
 		return planPreparedMsg{generation: generation, cmd: cmd, cleanup: cleanup, err: err}
 	}
 }

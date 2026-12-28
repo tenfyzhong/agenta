@@ -115,10 +115,15 @@ func (m *model) View() string {
 			}
 		case m.panel == tasksPanel || m.panel == workersPanel:
 			body = m.overview(width, room)
+		case m.browsing():
+			body = m.documentRows(room)
 		default:
-			doc := m.document()
+			doc := m.documentLines()
 			body = append(body, accent.Render(panelName(m.panel)))
-			body = append(body, windowRows(doc, m.scroll, max(0, room-1))...)
+			start := min(m.scroll, max(0, len(doc)-room+1))
+			for _, line := range doc[start:min(len(doc), start+room-1)] {
+				body = append(body, line.text)
+			}
 		}
 	}
 	// Reserve the last row for controls even when the terminal is too short
@@ -216,7 +221,11 @@ func (m *model) controls() string {
 		hints = []string{search, "gg/G Top/End", "Ctrl+F/B Page", "? Help"}
 	case m.panel == m.list:
 		keys = "h/Esc/q Back   j/k Move   l Details   Tab Switch"
-		hints = []string{"Enter Focus", "p Plan", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+		hints = []string{"P Plans", "R Results", "Enter Focus", "p Plan", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+	case m.browsing():
+		keys = "q Back   j/k Move   Enter Preview   p Editor   / Search   P Plans   R Results"
+	case m.panel == previewPanel:
+		keys = "q Back   j/k Scroll   p Editor   Ctrl+F/B Page"
 	case m.panel == detailsPanel:
 		keys = "h/Esc/q Back   j/k Scroll   p Plan   Enter Focus"
 		hints = []string{"gg/G Top/End", "Ctrl+F/B Page", "? Help", "a Teams", "g Graph", "e Events"}
@@ -511,11 +520,6 @@ func rowRange(length, selected, room int) (int, int) {
 	return start, min(length, start+room)
 }
 
-func windowRows(rows []string, start, room int) []string {
-	start = max(0, min(start, len(rows)-room))
-	return rows[start:min(len(rows), start+room)]
-}
-
 func tableHeadingCount(room int) int {
 	return min(2, max(0, room-1))
 }
@@ -688,6 +692,8 @@ func stateLabel(state string) string {
 		return "Preparing"
 	case "awaiting_children":
 		return "Waiting for Children"
+	case "awaiting_result":
+		return "Waiting for Result"
 	case "awaiting_plan":
 		return "Waiting for Plan"
 	case "review":

@@ -20,6 +20,7 @@ type Credential struct {
 }
 
 type Result struct {
+	HookPath      string `json:"hook_path,omitempty"`
 	Name          string `json:"agent"`
 	Path          string `json:"path"`
 	ExtensionPath string `json:"extension_path,omitempty"`
@@ -28,6 +29,7 @@ type Result struct {
 
 type target struct {
 	Result
+	hooks    fileEdit
 	config   fileEdit
 	ext      *extensionPlan
 	previous string
@@ -56,6 +58,13 @@ func Configure(names []string, dryRun bool, issue func(string) (Credential, erro
 		if err != nil {
 			return nil, fmt.Errorf("check %s: %w", f.Path, err)
 		}
+		if f.Name == "agy" {
+			f.HookPath = filepath.Join(filepath.Dir(f.Path), "hooks.json")
+			f.hooks, err = workerHooks(f.HookPath, false)
+			if err != nil {
+				return nil, err
+			}
+		}
 		f.ext, err = prepareExtension(f.Name, f.Path)
 		if err != nil {
 			return nil, err
@@ -79,7 +88,7 @@ func Configure(names []string, dryRun bool, issue func(string) (Credential, erro
 			if err != nil {
 				return nil, fmt.Errorf("configure %s: %w", f.Path, err)
 			}
-			f.Changed = f.config.changed() || f.ext.changed()
+			f.Changed = f.config.changed() || f.ext.changed() || f.HookPath != "" && f.hooks.changed()
 		}
 		results = append(results, f.Result)
 	}
@@ -87,6 +96,11 @@ func Configure(names []string, dryRun bool, issue func(string) (Credential, erro
 		if f := &files[i]; f.Changed {
 			if f.config.changed() {
 				if err := f.config.save(f.Path); err != nil {
+					return nil, err
+				}
+			}
+			if f.HookPath != "" && f.hooks.changed() {
+				if err := f.hooks.save(f.HookPath); err != nil {
 					return nil, err
 				}
 			}

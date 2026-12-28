@@ -19,6 +19,8 @@ type WaitRequest struct {
 
 // WaitEvent is a compact read-only summary of a queued event.
 type WaitEvent struct {
+	Batch string `json:"batch,omitempty"`
+	Ref   string `json:"ref,omitempty"`
 	Seq   int64  `json:"seq"`
 	ID    string `json:"id"`
 	Kind  string `json:"type"`
@@ -166,11 +168,12 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 		ev := WaitEvent{Seq: m.Seq, ID: m.ID, Kind: m.Kind, From: m.From, Task: m.Task}
 		if m.Task != "" {
 			if j := tx.task(m.Task); j != nil {
-				ev.Title = j.Title
+				ev.Title, ev.Batch = j.Title, j.Batch
 			}
 		}
 		text := m.Text
 		if m.Kind == "task.result" || m.Kind == "task.review" {
+			ev.Ref = m.Text
 			var body string
 			if db.QueryRowContext(ctx, "SELECT body FROM results WHERE team=? AND ref=?", teamID, m.Text).Scan(&body) == nil {
 				text = body

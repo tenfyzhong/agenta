@@ -71,13 +71,13 @@ func assignedWriter(root client, l Launch) client {
 
 func TestWriteReviewProtectsWorkerAndKeepsReviewSeparate(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	start := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "first", "plan": "approved", "review": true})
+	start := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "first", "plan_ref": root.approved("approved"), "review": true})
 	if start["target_branch"] != "refs/heads/feature" || start["integration"] != "automatic" || start["strategy"] != "rebase" || !strings.Contains(start["next"].(string), "task.rebase_conflict") {
 		t.Errorf("missing rebase instructions: %v", start)
 	}
 	root.tick()
 	writer := assignedWriter(root, h.launches[0])
-	writer.call("complete", obj{"text": "verified"})
+	writer.call("complete", obj{"summary": "verified"})
 	root.call("delegate", obj{"queue": start["queue"], "plan_ref": start["plan_ref"], "task": "independent"})
 	root.tick()
 	if next := writer.call("next", nil); next["prompt"] != "" {
@@ -98,13 +98,13 @@ func TestWriteReviewProtectsWorkerAndKeepsReviewSeparate(t *testing.T) {
 
 func TestWriteWaveWaitsForAllAndRebasesBeforeSuccess(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	root.call("delegate", obj{"agent": "codex", "mode": "write", "count": 2, "plan": "approved", "tasks": []obj{
+	root.call("delegate", obj{"agent": "codex", "mode": "write", "count": 2, "plan_ref": root.approved("approved"), "tasks": []obj{
 		{"key": "one", "task": "implement A"}, {"key": "two", "task": "implement B"},
 	}})
 	root.tick()
 	first, second := h.launches[0], h.launches[1]
 	a, b := assignedWriter(root, first), assignedWriter(root, second)
-	if got := a.call("complete", obj{"text": "verified A"}); got["status"] != "pending_integration" {
+	if got := a.call("complete", obj{"summary": "verified A"}); got["status"] != "pending_integration" {
 		t.Fatal("premature completion", got)
 	}
 	root.tick()
@@ -137,10 +137,10 @@ func TestWriteWaveWaitsForAllAndRebasesBeforeSuccess(t *testing.T) {
 
 func TestReviewAndBlockedTargetRespectOriginalCommitAndRecovery(t *testing.T) {
 	root, h, path := integrationSetup(t)
-	resp := root.call("delegate", obj{"agent": "codex", "mode": "write", "task": "fix", "plan": "approved", "review": true})
+	resp := root.call("delegate", obj{"agent": "codex", "mode": "write", "task": "fix", "plan_ref": root.approved("approved"), "review": true})
 	root.tick()
 	w := assignedWriter(root, h.launches[0])
-	w.call("complete", obj{"text": "verified"})
+	w.call("complete", obj{"summary": "verified"})
 	root.tick()
 	p := obj{"task": resp["task"]}
 	if len(h.batches) != 0 || root.take()["task_state"] != "review" {
@@ -184,12 +184,12 @@ func TestReviewAndBlockedTargetRespectOriginalCommitAndRecovery(t *testing.T) {
 func completePair(root client, h *integrationHost, deps ...string) (Launch, Launch) {
 	root.t.Helper()
 	start := len(h.launches)
-	root.call("delegate", obj{"agent": "pi", "mode": "write", "plan": "approved", "count": 2, "tasks": []obj{
+	root.call("delegate", obj{"agent": "pi", "mode": "write", "plan_ref": root.approved("approved"), "count": 2, "tasks": []obj{
 		{"key": "a", "task": "first", "depends_on": deps}, {"key": "b", "task": "second"},
 	}})
 	root.tick()
 	for _, l := range h.launches[start:] {
-		assignedWriter(root, l).call("complete", obj{"text": "verified"})
+		assignedWriter(root, l).call("complete", obj{"summary": "verified"})
 	}
 	return h.launches[start], h.launches[start+1]
 }
@@ -276,7 +276,7 @@ func TestBlockedBatchCannotLoseAReviewedDependency(t *testing.T) {
 	root.tick()
 	reader := root.worker(h.launches[0])
 	reader.take()
-	reader.call("complete", obj{"text": "prerequisite"})
+	reader.call("complete", obj{"summary": "prerequisite"})
 	root.take()
 	_, second := completePair(root, h, input["task"].(string))
 	h.pauseRebase(root, second)
@@ -304,13 +304,13 @@ func TestCancelBlockedTaskRetiresConflictAndRebatchesRemainingWork(t *testing.T)
 
 func TestPendingWriteCannotBeReusedAcrossTargets(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	work := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "first", "plan": "approved"})
+	work := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "first", "plan_ref": root.approved("approved")})
 	root.call("delegate", obj{"agent": "pi", "task": "independent reader"})
 	root.tick()
 	writer := assignedWriter(root, h.launches[0])
 	reader := root.worker(h.launches[1])
 	reader.take()
-	writer.call("complete", obj{"text": "verified"})
+	writer.call("complete", obj{"summary": "verified"})
 	h.branch = "refs/heads/other"
 	root.call("delegate", obj{"queue": work["queue"], "plan_ref": work["plan_ref"], "task": "on another target"})
 	root.tick()
@@ -321,10 +321,10 @@ func TestPendingWriteCannotBeReusedAcrossTargets(t *testing.T) {
 
 func TestRebaseRetryReservesWorkerWhileReaderIsActive(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	job := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "first", "plan": "approved"})
+	job := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "first", "plan_ref": root.approved("approved")})
 	root.tick()
 	writer := assignedWriter(root, h.launches[0])
-	writer.call("complete", obj{"text": "ready"})
+	writer.call("complete", obj{"summary": "ready"})
 	h.pauseRebase(root, h.launches[0])
 	root.take()
 	root.call("delegate", obj{"agent": "pi", "task": "independent reader"})
@@ -338,7 +338,7 @@ func TestRebaseRetryReservesWorkerWhileReaderIsActive(t *testing.T) {
 	if len(h.prepared) != 2 || len(h.batches) != 1 {
 		t.Fatalf("reused a worker before its paused rebase could finish: attempts=%d batches=%v", len(h.prepared), h.batches)
 	}
-	reader.call("complete", obj{"text": "read only"})
+	reader.call("complete", obj{"summary": "read only"})
 	root.tick()
 	if len(h.prepared) != 3 || h.prepared[2].SyncTo == "" || len(h.batches) != 2 {
 		t.Fatalf("worker did not resume on the rebased history: %+v", h.prepared)
@@ -347,13 +347,13 @@ func TestRebaseRetryReservesWorkerWhileReaderIsActive(t *testing.T) {
 
 func TestRebaseRetryKeepsOriginalBatchSeparate(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	root.call("delegate", obj{"agent": "codex", "mode": "write", "plan": "approved", "review": true, "count": 2, "tasks": []obj{
+	root.call("delegate", obj{"agent": "codex", "mode": "write", "plan_ref": root.approved("approved"), "review": true, "count": 2, "tasks": []obj{
 		{"key": "a", "task": "first"}, {"key": "b", "task": "second"},
 	}})
 	root.tick()
 	first, second := h.launches[0], h.launches[1]
-	assignedWriter(root, first).call("complete", obj{"text": "A"})
-	assignedWriter(root, second).call("complete", obj{"text": "B"})
+	assignedWriter(root, first).call("complete", obj{"summary": "A"})
+	assignedWriter(root, second).call("complete", obj{"summary": "B"})
 	root.call("accept", obj{"task": second.Task})
 	h.failure = errors.New("blocked")
 	root.tick()
@@ -368,10 +368,10 @@ func TestRebaseRetryKeepsOriginalBatchSeparate(t *testing.T) {
 
 func TestAppliedCommitSurvivesResultRevision(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	r := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "implement", "plan": "approved"})
+	r := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "implement", "plan_ref": root.approved("approved")})
 	root.tick()
 	first := h.launches[0]
-	assignedWriter(root, first).call("complete", obj{"text": "verified"})
+	assignedWriter(root, first).call("complete", obj{"summary": "verified"})
 	root.tick()
 	m := root.take()
 	original := "commit-" + first.Member
@@ -404,21 +404,21 @@ func TestAppliedCommitSurvivesResultRevision(t *testing.T) {
 
 func TestNestedWritesTravelWithAcceptedParent(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	p := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "implement", "plan": "approved", "review": true})
+	p := root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "implement", "plan_ref": root.approved("approved"), "review": true})
 	root.tick()
 	parent := assignedWriter(root, h.launches[0])
 	childTask := parent.call("delegate", obj{"agent": "codex", "mode": "write", "task": "nested", "review": true})
 	root.tick()
 	child := assignedWriter(root, h.launches[1])
-	parent.bad("complete", obj{"text": "child unfinished"})
-	child.call("complete", obj{"text": "child ready"})
-	parent.bad("complete", obj{"text": "child still in review"})
+	parent.bad("complete", obj{"summary": "child unfinished"})
+	child.call("complete", obj{"summary": "child ready"})
+	parent.bad("complete", obj{"summary": "child still in review"})
 	parent.call("accept", obj{"task": childTask["task"]})
 	root.tick()
 	if len(h.batches) != 0 {
 		t.Fatal("nested output applied before parent")
 	}
-	parent.call("complete", obj{"text": "parent ready"})
+	parent.call("complete", obj{"summary": "parent ready"})
 	root.tick()
 	if len(h.batches) != 0 {
 		t.Fatal("nested output bypassed parent review")
@@ -437,15 +437,15 @@ func TestNestedWritesTravelWithAcceptedParent(t *testing.T) {
 
 func TestCancelParentRetiresNestedWrites(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	job := root.call("delegate", obj{"agent": "pi", "mode": "write", "plan": "approved", "task": "parent"})
+	job := root.call("delegate", obj{"agent": "pi", "mode": "write", "plan_ref": root.approved("approved"), "task": "parent"})
 	root.tick()
 	parent := assignedWriter(root, h.launches[0])
 	parent.call("delegate", obj{"agent": "pi", "mode": "write", "count": 2, "tasks": []obj{{"key": "one", "task": "first"}, {"key": "two", "task": "second"}}})
 	root.tick()
 	first, second := assignedWriter(root, h.launches[1]), assignedWriter(root, h.launches[2])
-	first.call("complete", obj{"text": "done"})
+	first.call("complete", obj{"summary": "done"})
 	root.call("cancel", obj{"task": job["task"]})
-	second.bad("complete", obj{"text": "late answer"})
+	second.bad("complete", obj{"summary": "late answer"})
 	root.tick()
 	for _, l := range h.launches {
 		if got := root.call("read", obj{"ref": l.Task}); got["state"] != "cancelled" {
@@ -459,7 +459,7 @@ func TestCancelParentRetiresNestedWrites(t *testing.T) {
 
 func TestPrematureNativeStopPreservesParentAssignment(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	job := root.call("delegate", obj{"agent": "codex", "mode": "write", "plan": "approved", "task": "parent"})
+	job := root.call("delegate", obj{"agent": "codex", "mode": "write", "plan_ref": root.approved("approved"), "task": "parent"})
 	root.tick()
 	l := h.launches[0]
 	parent := root.worker(l)
@@ -474,14 +474,14 @@ func TestPrematureNativeStopPreservesParentAssignment(t *testing.T) {
 	child := assignedWriter(root, h.launches[1])
 	p := obj{"task": job["task"]}
 	root.bad("retry", p)
-	child.call("complete", obj{"text": "done"})
+	child.call("complete", obj{"summary": "done"})
 	parent.take()
 	root.call("retry", p)
 	root.tick()
 	if m := parent.take(); m["execution"] != first["execution"] || m["id"] == first["id"] {
 		t.Fatal(m)
 	}
-	parent.call("complete", obj{"text": "parent verified"})
+	parent.call("complete", obj{"summary": "parent verified"})
 	root.tick()
 	if len(h.batches) != 1 || len(h.batches[0]) != 2 || len(h.launches) != 2 {
 		t.Fatal(h.batches, h.launches)
@@ -490,11 +490,11 @@ func TestPrematureNativeStopPreservesParentAssignment(t *testing.T) {
 
 func TestRestartAfterGitUpdateReconcilesOriginalBatch(t *testing.T) {
 	root, h, path := integrationSetup(t)
-	root.call("delegate", obj{"agent": "codex", "mode": "write", "task": "work", "plan": "approved"})
+	root.call("delegate", obj{"agent": "codex", "mode": "write", "task": "work", "plan_ref": root.approved("approved")})
 	root.tick()
 	l := h.launches[0]
 	w := assignedWriter(root, l)
-	w.call("complete", obj{"text": "ready"})
+	w.call("complete", obj{"summary": "ready"})
 	if err := root.b.update(t.Context(), l.Team, func(tx *transaction) error {
 		if group := tx.reserveIntegration(); len(group.commits) != 1 {
 			t.Fatal(group)
@@ -522,13 +522,13 @@ func TestRestartAfterGitUpdateReconcilesOriginalBatch(t *testing.T) {
 
 func TestWriteDependencyWaitsForIntegration(t *testing.T) {
 	root, h, _ := integrationSetup(t)
-	root.call("delegate", obj{"agent": "pi", "mode": "write", "plan": "plan", "tasks": []obj{
+	root.call("delegate", obj{"agent": "pi", "mode": "write", "plan_ref": root.approved("plan"), "tasks": []obj{
 		{"key": "first", "task": "prepare"}, {"key": "next", "task": "build", "depends_on": []string{"first"}},
 	}})
 	root.tick()
 	first := h.launches[0]
 	w := assignedWriter(root, first)
-	w.call("complete", obj{"text": "ready"})
+	w.call("complete", obj{"summary": "ready"})
 	h.failure = errors.New("dirty")
 	root.tick()
 	if n := w.call("next", nil); n["prompt"] != "" {

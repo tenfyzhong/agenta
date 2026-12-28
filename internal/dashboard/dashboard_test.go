@@ -95,7 +95,7 @@ func (*fixtureClient) Terminals(context.Context, string, []string) (map[string]s
 	return map[string]string{"block:1": "working"}, nil
 }
 
-func (f *fixtureClient) OpenPlan(path string) (*exec.Cmd, func(), error) {
+func (f *fixtureClient) OpenPlan(path, digest string) (*exec.Cmd, func(), error) {
 	f.openedPlan = path
 	return nil, nil, nil
 }
@@ -624,7 +624,7 @@ func TestTerminalPollingSkipsHistoricalWorkers(t *testing.T) {
 }
 
 func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
-	const planPath = "/tmp/agenta/plans/g1/pplan1/v1.md"
+	const planPath = "/tmp/agenta/plans/g1/pplan1/v1/plan.md"
 	m := fixtureModel(t)
 	snap := fixtureSnapshot()
 	snap.Tasks[0].PlanRef = "pplan1"
@@ -640,7 +640,7 @@ func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
 	overviewLines := strings.Split(ansi.Strip(m.View()), "\n")
 	previewY := -1
 	for i, line := range overviewLines {
-		if strings.Contains(line, "v1.md") {
+		if strings.Contains(line, "plan.md") {
 			previewY = i
 			break
 		}
@@ -669,7 +669,7 @@ func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
 	detailLines := strings.Split(ansi.Strip(m.View()), "\n")
 	planY := -1
 	for i, line := range detailLines {
-		if strings.Contains(line, "v1.md") {
+		if strings.Contains(line, "plan.md") {
 			planY = i
 			break
 		}
@@ -702,7 +702,7 @@ func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
 	m.key('h')
 	m.send(tea.KeyMsg{Type: tea.KeyTab})
 	m.key('d')
-	if got := ansi.Strip(m.View()); !strings.Contains(got, "v1.md") {
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "plan.md") {
 		t.Fatalf("worker details missing active task plan:\n%s", got)
 	}
 	cmd = m.key('p')
@@ -733,7 +733,7 @@ func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
 	narrowLines := strings.Split(ansi.Strip(m.View()), "\n")
 	wrappedY := -1
 	for i, line := range narrowLines {
-		if strings.Contains(line, "v1.md") {
+		if strings.Contains(line, "/v1/plan.") {
 			wrappedY = i
 		}
 	}
@@ -747,5 +747,34 @@ func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
 	m.send(cmd())
 	if fc.openedPlan != planPath {
 		t.Fatalf("wrapped click openedPlan = %q, want %q", fc.openedPlan, planPath)
+	}
+}
+
+func (f *fixtureClient) Preview(doc board.Document) (string, error) { return "body of " + doc.Ref, nil }
+
+func TestDocumentBrowser(t *testing.T) {
+	m := fixtureModel(t)
+	m.send(tea.WindowSizeMsg{Width: 100, Height: 22})
+	m.snapshot.Documents = []board.Document{{Kind: "section", Ref: "f1", Name: "sections/api.md", State: "approved", Version: 2, Path: "api.md"}, {Kind: "result", Ref: "r1", Name: "result.md", Path: "result.md"}}
+	m.key('P')
+	if got := m.View(); !strings.Contains(got, "sections/api.md") || !strings.Contains(got, "approved") || strings.Contains(got, "body of") {
+		t.Fatal(got)
+	}
+	cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("no preview")
+	}
+	m.send(cmd())
+	if !strings.Contains(m.View(), "body of f1") {
+		t.Fatal(m.View())
+	}
+	m.key('q')
+	m.key('R')
+	if !strings.Contains(m.View(), "result.md") || strings.Contains(m.View(), "api.md") {
+		t.Fatal(m.View())
+	}
+	m.send(m.key('p')())
+	if m.client.(*fixtureClient).openedPlan != "result.md" {
+		t.Fatal("wrong document")
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -38,7 +39,7 @@ func TestCollaborationEndToEnd(t *testing.T) {
 		run("provider/"+agent, func(root *e2eClient) {
 			job := root.delegate(agent)
 			worker := root.launch(agent)
-			worker.reject("complete", fields{"text": "too early"}, "read the current delivery")
+			worker.reject("complete", fields{"summary": "too early"}, "read the current delivery")
 			msg := worker.take("task.assign", job["task"])
 			root.check(msg, fields{"mode": "read", "text": "Inspect files", "to": job["agent"]})
 			worker.complete("verified")
@@ -84,7 +85,7 @@ func testE2EValidation(r *e2eClient) {
 	}}, "cyclic dependencies")
 	r.reject("delegate", fields{"agent": "pi", "tasks": []fields{{"key": "x", "task": "x", "depends_on": []string{"missing"}}}}, "unknown dependency")
 	r.reject("delegate", fields{"worker": "missing", "task": "test"}, "worker_selection")
-	r.reject("complete", fields{"text": "spoof"}, "only a worker")
+	r.reject("complete", fields{"summary": "spoof"}, "only a worker")
 	r.reject("stop", fields{}, "reserved")
 	team := r.read("team")
 	if len(team["members"].([]any)) != 1 || team["tasks"] != nil {
@@ -162,7 +163,7 @@ func testE2EQueue(r *e2eClient) {
 	w.check(w.take("task.assign", next["task"]), fields{"text": "second"})
 	r.check(r.call("cancel", task), fields{"state": "cancelled"})
 	w.take("task.cancel", next["task"])
-	w.reject("complete", fields{"text": "late"}, "no current delivery")
+	w.reject("complete", fields{"summary": "late"}, "no current delivery")
 	r.reject("retry", task, "blocked or failed")
 	r.empty()
 }
@@ -189,7 +190,7 @@ func testE2EDependencies(r *e2eClient) {
 	r.call("publish", fields{"task": ids["low"], "text": "revised input"})
 	r.take("task.blocked", ids["join"])
 	w.check(w.take("context.updated", ids["join"]), fields{"text": "revised input"})
-	w.reject("complete", fields{"text": "stale"}, "dependency changed")
+	w.reject("complete", fields{"summary": "stale"}, "dependency changed")
 	r.call("refresh", fields{"task": ids["join"]})
 	updated := r.read(ids["join"])
 	r.check(updated, fields{"hold": false})
@@ -199,13 +200,13 @@ func testE2EDependencies(r *e2eClient) {
 }
 
 func testE2EPlans(r *e2eClient) {
-	first := r.call("plan.create", fields{"plan": "version one"})["plan_ref"]
+	first := r.call("plan.create", fields{"draft_id": r.draft("version one")})["plan_ref"]
 	r.call("plan.approve", fields{"plan_ref": first})
 	job := r.call("delegate", fields{"agent": "pi", "task": "read", "plan_ref": first})
 	w := r.launch("pi")
 	old := w.take("task.assign", job["task"])
 	body := strings.Repeat("é", 5000)
-	second := r.call("plan.revise", fields{"plan_ref": first, "plan": body})["plan_ref"]
+	second := r.call("plan.revise", fields{"plan_ref": first, "draft_id": r.draft(body)})["plan_ref"]
 	apply := fields{"task": job["task"], "plan_ref": second}
 	r.reject("plan.apply", apply, "plan_review_required")
 	w.reject("plan.approve", fields{"plan_ref": second}, "only the team root")
@@ -219,10 +220,17 @@ func testE2EPlans(r *e2eClient) {
 		r.t.Fatal("old assignment was reused")
 	}
 	w.call("read", fields{"ref": second, "view": "full", "after": 4096})
-	w.reject("complete", fields{"text": "skipped page"}, "plan_read_required")
+	w.reject("complete", fields{"summary": "skipped page"}, "plan_read_required")
 	w.full(second, body)
-	w.complete(body)
+	w.call("plan.confirm", fields{"ref": second, "digest": msg["required"].([]any)[0].(fields)["digest"]})
+	d := w.call("result.prepare", fields{})
+	if err := os.WriteFile(d["path"].(string), []byte(body), 0600); err != nil {
+		r.t.Fatal(err)
+	}
+	w.call("complete", fields{"summary": "ready", "result_ref": d["result_ref"]})
+	r.call("collect", fields{"batch": job["batch"]})
 	result := r.take("task.result", job["task"])
+	r.call("ack", fields{"batch": job["batch"], "ref": d["result_ref"]})
 	r.full(result["ref"], body)
 	r.check(r.call("plan.list", fields{})["plans"].([]any)[0].(fields), fields{"plan_ref": second})
 	versions := r.call("plan.history", fields{"plan_ref": first})["versions"].([]any)
@@ -287,7 +295,7 @@ func testE2EOffline(r *e2eClient) {
 }
 
 func testE2EHookRetry(r *e2eClient) {
-	job := r.call("delegate", fields{"agent": "pi", "task": "inspect", "plan": "check input"})
+	job := r.call("delegate", fields{"agent": "pi", "task": "inspect", "plan_ref": r.approved("check input")})
 	w := r.launch("pi")
 	msg := w.take("task.assign", job["task"])
 	hook := func(kind, turn, text string) {

@@ -1,18 +1,24 @@
 package bus
 
-import "time"
+import (
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+)
 
 type planRead struct {
-	Session string
-	Digest  string
-	Next    int64
-	ReadAt  int64
+	SelfConfirmed bool
+	Session       string
+	Digest        string
+	Next          int64
+	ReadAt        int64
 }
 
 func (t *team) hasReadPlan(a *member, ref string) bool {
 	progress, ok := a.PlanReads[ref]
-	digest, exists := t.Plans[ref]
-	return ok && exists && progress.ReadAt != 0 && progress.Digest == digest && progress.Session == a.Session
+	doc, exists := t.Documents[ref]
+	return ok && exists && progress.ReadAt != 0 && progress.Digest == doc.Digest && progress.Session == a.Session
 }
 
 // Record only contiguous full pages. An arbitrary cursor remains useful for
@@ -23,7 +29,7 @@ func (tx *transaction) recordPlanRead(ref, view string, after, cursor int64) {
 		return
 	}
 
-	digest := tx.Plans[ref]
+	digest := tx.Documents[ref].Digest
 	progress := a.PlanReads[ref]
 	if progress.Digest != digest || progress.Session != a.Session {
 		progress = planRead{Digest: digest, Session: a.Session}
@@ -44,10 +50,55 @@ func (tx *transaction) recordPlanRead(ref, view string, after, cursor int64) {
 }
 
 func (tx *transaction) requirePlanRead(j *task) error {
-	if j.PlanRef == "" || tx.hasReadPlan(tx.me, j.PlanRef) {
+	if j.PlanRef == "" || tx.hasReadAssignment(tx.me, j) {
 		return nil
 	}
 	return callError("plan_read_required", "Read the entire assigned plan before reporting results.",
-		"Call read with view full and ref set to the assignment's plan_ref. Follow each cursor from the first page.",
+		"For each required ref use read with view full from the first page through every cursor, or read its local path then plan.confirm with ref and digest.",
 		"Retry the report while the assignment is active. If the task is blocked, ask the parent to retry it.")
+}
+
+func (t *team) required(j *task) []string {
+	if j.PlanRef == "" {
+		return nil
+	}
+	refs := []string{j.PlanRef}
+	if j.FileTask {
+		refs = append(refs, j.Assignment)
+		for _, key := range t.Documents[j.Assignment].Requires {
+			refs = append(refs, t.PlanVersions[j.PlanRef].Files["sections/"+key+".md"])
+		}
+	}
+	return refs
+}
+
+func (t *team) hasReadAssignment(a *member, j *task) bool {
+	for _, ref := range t.required(j) {
+		if !t.hasReadPlan(a, ref) {
+			return false
+		}
+	}
+	return true
+}
+
+func (tx *transaction) confirm(raw json.RawMessage) (object, error) {
+	var p struct{ Ref, Digest string }
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	j := tx.task(tx.me.Active)
+	if j == nil || j.Worker != tx.me.ID || tx.me.Current != j.Message || !slices.Contains(tx.required(j), p.Ref) || p.Digest != tx.Documents[p.Ref].Digest {
+		return nil, errors.New("confirm an assigned file with its exact digest")
+	}
+	if err := tx.verifyFiles([]string{p.Ref}); err != nil {
+		return nil, err
+	}
+	if !tx.hasReadPlan(tx.me, p.Ref) {
+		if tx.me.PlanReads == nil {
+			tx.me.PlanReads = map[string]planRead{}
+		}
+		tx.me.PlanReads[p.Ref] = planRead{Digest: p.Digest, Session: tx.me.Session, ReadAt: time.Now().Unix(), SelfConfirmed: true}
+		tx.dirty = true
+	}
+	return object{"ref": p.Ref, "self_confirmed": tx.me.PlanReads[p.Ref].SelfConfirmed}, nil
 }

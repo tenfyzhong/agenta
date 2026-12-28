@@ -270,14 +270,28 @@ func workerCommand(t ticketData, binary string) (*providerCommand, error) {
 	return &providerCommand{Args: slices.Insert(args, 1, flags...)}, nil
 }
 
-func hook(ctx context.Context, provider string, send func(string, json.RawMessage) error) error {
+func hook(provider string, input io.Reader, out io.Writer, send func(string, json.RawMessage) (json.RawMessage, error)) error {
 	if os.Getenv("AGENTA_TOKEN") == "" {
 		return nil
 	}
-	err := relay(provider, os.Stdin, send)
-	if err == nil {
-		fmt.Println("{}")
+	var reply struct{ Status string }
+	err := relay(provider, input, func(method string, params json.RawMessage) error {
+		raw, err := send(method, params)
+		if err != nil {
+			return err
+		}
+		if provider == "agy" {
+			return json.Unmarshal(raw, &reply)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
+	if reply.Status == "continue" {
+		return json.NewEncoder(out).Encode(map[string]string{"decision": "continue", "reason": "Finish this Agenta delivery. Run agenta call receive if needed, then agenta call complete with a summary and verification or report a blocker. Do not repeat completed work."})
+	}
+	_, err = fmt.Fprintln(out, "{}")
 	return err
 }
 func relay(provider string, input io.Reader, send func(string, json.RawMessage) error) error {
@@ -298,7 +312,11 @@ func relay(provider string, input io.Reader, send func(string, json.RawMessage) 
 	if id, _ := delivery.Parse(ev.Text); ev.Kind == "start" && id == "" {
 		ev.Text = ""
 	}
-	raw, err := json.Marshal(map[string]string{"kind": ev.Kind, "session": ev.Session, "turn": ev.Turn, "text": ev.Text})
+	fields := map[string]any{"kind": ev.Kind, "session": ev.Session, "turn": ev.Turn, "text": ev.Text}
+	if ev.ContinuationActive {
+		fields["continuation_active"] = true
+	}
+	raw, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}

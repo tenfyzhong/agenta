@@ -543,7 +543,14 @@ func TestDetachedDaemonAndOwnerStop(t *testing.T) {
 		var draft struct {
 			Ref string `json:"plan_ref"`
 		}
-		response = call("example-a", "plan.create", map[string]string{"plan": "# Test plan"}, false)
+		var prepared map[string]any
+		if err := json.Unmarshal([]byte(call("example-a", "plan.prepare", map[string]string{}, false)), &prepared); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prepared["plan_file"].(string), []byte("# Test plan"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		response = call("example-a", "plan.create", map[string]string{"draft_id": prepared["draft_id"].(string)}, false)
 		if err := json.Unmarshal([]byte(response), &draft); err != nil || draft.Ref == "" {
 			t.Fatalf("invalid draft: %s", response)
 		}

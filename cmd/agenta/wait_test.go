@@ -86,7 +86,7 @@ func TestWaitCommandOneShotAndStream(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		comp, _ := json.Marshal(map[string]any{"text": "Done " + l.Task})
+		comp, _ := json.Marshal(map[string]any{"summary": "Done " + l.Task})
 		if _, err := engine.Handle(ctx, bus.Request{Token: l.Token, Method: "complete", Params: comp}); err != nil {
 			t.Fatal(err)
 		}

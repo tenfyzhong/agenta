@@ -168,7 +168,7 @@ func TestDashboardSnapshotUsesTeamStateAndPersistsHistory(t *testing.T) {
 	if running.Team.Running != 1 || running.Tasks[0].Started == 0 || running.Workers[0].Active != launch.Task {
 		t.Fatalf("running projection = %+v %+v %+v", running.Team, running.Tasks[0], running.Workers[0])
 	}
-	worker.call("complete", obj{"text": "first result"})
+	worker.call("complete", obj{"summary": "first result"})
 	running = dashboardSnapshot(t, root.b, launch.Team)
 	if running.Team.Done != 1 || running.Tasks[0].Finished == 0 || len(running.Tasks[30].WaitingFor) != 0 || running.Workers[0].Completed != 1 {
 		t.Fatalf("completion projection = %+v %+v %+v", running.Team, running.Tasks[0], running.Workers[0])
@@ -257,7 +257,7 @@ func TestDashboardWatchWakesWithoutNewMessageAndIgnoresOtherTeams(t *testing.T) 
 func TestDashboardWriteProgressTracksReviewAndRebase(t *testing.T) {
 	root, host, _ := integrationSetup(t)
 	root.call("delegate", obj{
-		"agent": "codex", "mode": "write", "review": true, "plan": "approved",
+		"agent": "codex", "mode": "write", "review": true, "plan_ref": root.approved("approved"),
 		"tasks": []obj{{"key": "first", "task": "ship it"}, {"key": "second", "task": "omit this"}},
 	})
 	root.tick()
@@ -265,7 +265,7 @@ func TestDashboardWriteProgressTracksReviewAndRebase(t *testing.T) {
 	before := dashboardSnapshot(t, root.b, launch.Team)
 	root.call("cancel", obj{"task": before.Tasks[1].ID})
 	worker := assignedWriter(root, launch)
-	worker.call("complete", obj{"text": "verified candidate"})
+	worker.call("complete", obj{"summary": "verified candidate"})
 	pendingReview := dashboardSnapshot(t, root.b, launch.Team)
 	if task := pendingReview.Tasks[0]; task.State != "review" || task.Finished != 0 || task.Commit == "" {
 		t.Fatalf("review = %+v", task)
@@ -317,16 +317,24 @@ func TestDashboardStaleResultNeedsRefresh(t *testing.T) {
 	launch := h.launches[0]
 	worker := root.worker(launch)
 	worker.take()
-	worker.call("complete", obj{"text": "first"})
+	worker.call("complete", obj{"summary": "first"})
 	root.tick()
 	next := worker.take()
-	worker.call("complete", obj{"text": "old result"})
+	old := worker.call("complete", obj{"summary": "old result"})
 	root.call("publish", obj{"task": launch.Task, "text": "changed"})
 	s := dashboardSnapshot(t, root.b, launch.Team)
 	if !s.Tasks[1].Hold || s.Team.Done != 1 || s.Team.Blocked != 1 || s.Team.Finished != 0 || s.Workers[0].Completed != 1 {
 		t.Errorf("stale task counted as complete: %+v", s.Team)
 	}
 	root.call("refresh", obj{"task": next["task"]})
+	q := obj{"batch": next["batch"]}
+	if got := root.call("collect", q); strings.Contains(asJSON(got), "old result") {
+		t.Fatalf("obsolete result collected: %v", got)
+	}
+	root.bad("ack", obj{"batch": next["batch"], "ref": old["ref"]})
+	if got := readFullPlan(root, old["ref"]); got != "old result" {
+		t.Fatal(got)
+	}
 	s = dashboardSnapshot(t, root.b, launch.Team)
 	if s.Tasks[1].Result != "" || s.Tasks[1].Started != 0 || s.Tasks[1].Finished != 0 {
 		t.Fatalf("obsolete result carried over: %+v", s.Tasks[1])
@@ -365,7 +373,7 @@ func TestDashboardLegacyTaskTimesRemainUnknown(t *testing.T) {
 	if j.State != "running" || j.Created != 0 || j.Assigned != 0 || j.Started != 0 || old.Team.Created != 0 || len(old.Events) != 0 {
 		t.Fatalf("invented legacy times or events: %+v, %+v", old.Team, j)
 	}
-	worker.call("complete", obj{"text": "completed after upgrade"})
+	worker.call("complete", obj{"summary": "completed after upgrade"})
 	next := dashboardSnapshot(t, restarted, launch.Team)
 	j = next.Tasks[0]
 	if j.Finished == 0 || j.Started != 0 || next.Team.Created != 0 || next.Team.Version <= old.Team.Version {
@@ -384,7 +392,7 @@ func dashboardSnapshot(t *testing.T, b *Broker, teamID string) board.Snapshot {
 
 func TestDashboardSnapshotExposesPlanRefVersionAndPath(t *testing.T) {
 	root, host, _ := setup(t)
-	v1 := root.call("plan.create", obj{"plan": "# Plan v1\n\nImplement step one.\n"})
+	v1 := root.call("plan.create", obj{"draft_id": root.draft("# Plan v1\n\nImplement step one.\n")})
 	ref1 := v1["plan_ref"].(string)
 	planID := v1["plan_id"].(string)
 	root.call("plan.approve", obj{"plan_ref": ref1})
@@ -394,7 +402,7 @@ func TestDashboardSnapshotExposesPlanRefVersionAndPath(t *testing.T) {
 	root.call("delegate", obj{
 		"title": "Inspect codebase", "agent": "codex", "mode": "read", "task": "Read without plan",
 	})
-	v2 := root.call("plan.revise", obj{"plan_ref": ref1, "plan": "# Plan v2\n\nUpdated implementation.\n"})
+	v2 := root.call("plan.revise", obj{"plan_ref": ref1, "draft_id": root.draft("# Plan v2\n\nUpdated implementation.\n")})
 	ref2 := v2["plan_ref"].(string)
 	root.call("plan.approve", obj{"plan_ref": ref2})
 	root.call("delegate", obj{
@@ -409,11 +417,11 @@ func TestDashboardSnapshotExposesPlanRefVersionAndPath(t *testing.T) {
 	for _, task := range snap.Tasks {
 		byTitle[task.Title] = task
 	}
-	wantV1 := filepath.Join(home, "plans", teamID, planID, "v1.md")
+	wantV1 := filepath.Join(home, "plans", teamID, planID, "v1", "plan.md")
 	if got := byTitle["Apply plan v1"]; got.PlanRef != ref1 || got.PlanVersion != 1 || got.PlanPath != wantV1 {
 		t.Fatalf("write-one plan = (%q, %d, %q), want (%q, 1, %q)", got.PlanRef, got.PlanVersion, got.PlanPath, ref1, wantV1)
 	}
-	wantV2 := filepath.Join(home, "plans", teamID, planID, "v2.md")
+	wantV2 := filepath.Join(home, "plans", teamID, planID, "v2", "plan.md")
 	if got := byTitle["Apply plan v2"]; got.PlanRef != ref2 || got.PlanVersion != 2 || got.PlanPath != wantV2 {
 		t.Fatalf("write-two plan = (%q, %d, %q), want (%q, 2, %q)", got.PlanRef, got.PlanVersion, got.PlanPath, ref2, wantV2)
 	}

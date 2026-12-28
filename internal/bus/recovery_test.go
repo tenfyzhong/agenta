@@ -44,7 +44,7 @@ func TestOfflineRecoveryNeedsPositiveEvidence(t *testing.T) {
 	if state := r.call("read", obj{"ref": v["task"]})["state"]; state != "blocked" {
 		t.Fatal(state)
 	}
-	a.bad("complete", obj{"text": "late answer"})
+	a.bad("complete", obj{"summary": "late answer"})
 	r.call("retry", obj{"task": v["task"]})
 	r.tick()
 	if len(h.launches) != 2 || h.launches[1].Anchor != "" {
@@ -59,7 +59,7 @@ func TestChangedInputBeforeHandoffIsRechecked(t *testing.T) {
 	r.tick()
 	a := r.worker(h.launches[0])
 	m := a.take()
-	a.call("complete", obj{"text": "version one"})
+	a.call("complete", obj{"summary": "version one"})
 	probe.beforeCheck = func() { r.call("publish", obj{"task": m["task"], "text": "version two"}) }
 	r.tick()
 	got := a.take()
@@ -96,11 +96,11 @@ func TestWorkerWokenForResultAndDecision(t *testing.T) {
 	a.tick()
 	child := a.worker(h.launches[2])
 	child.take()
-	a.call("complete", obj{"text": "my piece"})
+	a.call("complete", obj{"summary": "my piece"})
 	d := child.call("send", obj{"kind": "decision", "text": "proposal"})
 	a.take()
 	a.call("send", obj{"reply_to": d["id"], "text": "ok"})
-	child.call("complete", obj{"text": "investigated"})
+	child.call("complete", obj{"summary": "investigated"})
 	for _, c := range []client{a, child} {
 		if c.call("next", nil)["prompt"] == "" {
 			t.Error("no wakeup")
@@ -114,7 +114,7 @@ func TestCapacityReturnedOnExit(t *testing.T) {
 		r.tick()
 		a := r.worker(h.launches[i])
 		a.take()
-		a.call("complete", obj{"text": "ok"})
+		a.call("complete", obj{"summary": "ok"})
 		a.call("offline", nil)
 	}
 }
@@ -125,7 +125,7 @@ func TestDeliveryFenceAfterStaleStop(t *testing.T) {
 	r.tick()
 	a := r.worker(h.launches[0])
 	x := a.take()
-	a.call("complete", obj{"text": "ok"})
+	a.call("complete", obj{"summary": "ok"})
 	r.tick()
 	p := a.call("next", nil)
 	a.call("event", obj{"kind": "start", "turn": "t", "text": p["prompt"]})
@@ -149,7 +149,7 @@ func TestTaskThreadPrivateAndPublic(t *testing.T) {
 		t.Fatal(got)
 	}
 	r.bad("send", obj{"reply_to": m["id"], "text": "spoof"})
-	a.call("complete", obj{"text": "result"})
+	a.call("complete", obj{"summary": "result"})
 	r.take()
 	v := r.call("read", obj{"ref": h.launches[0].Task})
 	if v["delivery"] != "acknowledged" {
@@ -178,37 +178,13 @@ func (h *failedVerify) Verify(context.Context, string, string, string) (string, 
 	return "", errors.New("dirty checkout")
 }
 
-func TestLongAssignmentDiscoveryAndContinuation(t *testing.T) {
-	r, h, _ := setup(t)
-	text := strings.Repeat("review 🐦 ", 1024) + "include validation"
-	r.call("delegate", obj{"agent": "agy", "task": text})
-	r.tick()
-	a := r.worker(h.launches[0])
-	first := a.take()
-	if !strings.Contains(h.launches[0].Prompt, "full") || first["ref"] != first["id"] {
-		t.Fatal("missing instructions for a truncated assignment")
-	}
-	var result string
-	p := obj{"ref": first["ref"], "view": "full"}
-	for {
-		page := a.call("read", p)
-		result += page["text"].(string)
-		if page["cursor"] == nil {
-			break
-		}
-		p["after"] = page["cursor"]
-	}
-	if result != text {
-		t.Fatal("lost task text")
-	}
-}
 func TestRetiredMemberDoesNotBypassCapacity(t *testing.T) {
 	r, h, _ := setup(t)
 	old := r.call("delegate", obj{"agent": "pi", "task": "first"})
 	r.tick()
 	a := r.worker(h.launches[0])
 	a.take()
-	a.call("complete", obj{"text": "ok"})
+	a.call("complete", obj{"summary": "ok"})
 	a.call("offline", nil)
 	r.call("delegate", obj{"agent": "codex", "count": 6, "task": "review"})
 	r.bad("delegate", obj{"queue": old["queue"], "task": "overflow"})

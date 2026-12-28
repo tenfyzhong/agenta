@@ -1,15 +1,33 @@
 // Package board defines the local, read-only progress protocol.
 package board
 
+type Document struct {
+	Ref          string `json:"ref"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"`
+	Path         string `json:"path"`
+	Digest       string `json:"digest"`
+	Title        string `json:"title,omitempty"`
+	Version      int    `json:"version,omitempty"`
+	State        string `json:"state,omitempty"`
+	Plan         string `json:"plan,omitempty"`
+	Task         string `json:"task,omitempty"`
+	Batch        string `json:"batch,omitempty"`
+	Verification string `json:"verification,omitempty"`
+	ApprovedBy   string `json:"approved_by,omitempty"`
+	Acknowledged bool   `json:"acknowledged,omitempty"`
+}
 type Snapshot struct {
-	Team    Summary  `json:"team"`
-	Tasks   []Task   `json:"tasks"`
-	Workers []Worker `json:"workers"`
-	Events  []Event  `json:"events"`
+	Documents []Document `json:"documents,omitempty"`
+	Team      Summary    `json:"team"`
+	Tasks     []Task     `json:"tasks"`
+	Workers   []Worker   `json:"workers"`
+	Events    []Event    `json:"events"`
 }
 
 // Times in the protocol are Unix seconds. Zero means unknown.
 type Summary struct {
+	Plans       int    `json:"plans,omitempty"`
 	ID          string `json:"id"`
 	Title       string `json:"title"` // Original conversation title.
 	TeamTitle   string `json:"team_title"`
@@ -95,7 +113,7 @@ func (s Summary) Progress() (percent, eligible int) {
 
 // Active reports whether any task still needs execution or attention.
 func (s Summary) Active() bool {
-	return s.Running+s.Waiting+s.Blocked > 0
+	return s.Running+s.Waiting+s.Blocked > 0 || s.Total == 0 && s.Plans > 0
 }
 
 func (s Summary) DisplayTitle() string {
@@ -133,7 +151,7 @@ func (w Worker) Activity() string {
 
 func NeedsAttention(state string) bool {
 	switch state {
-	case "blocked", "integration_blocked", "awaiting_plan", "awaiting_children", "failed", "stale":
+	case "blocked", "integration_blocked", "awaiting_result", "awaiting_plan", "awaiting_children", "failed", "stale":
 		return true
 	}
 	return false

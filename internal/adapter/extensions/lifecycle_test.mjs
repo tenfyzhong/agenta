@@ -226,12 +226,13 @@ for (const provider of ['pi', 'omp']) {
         assert.match(host.tool.description, /help \{topic:"plan"\}/);
         assert.match(host.tool.description, /title or tasks\[\]\.title to a short English summary/);
         assert.match(host.tool.description, /team_title/);
+        assert.match(host.tool.description, /plan.prepare.*task_key.*collect.*ack/);
         assert.ok(host.tool.description.length <= 500);
     });
 
     test(provider + ' routes dotted methods and rejects malformed names', async () => {
         const host = fixture(provider);
-        const params = { plan: '# Export CSV' };
+        const params = { draft_id: 'draft' };
         await host.tool.execute('request', { method: 'plan.create', params });
         await host.tool.execute('request', { method: 'roles.list' });
         await host.tool.execute('request', { method: 'workers.list' });

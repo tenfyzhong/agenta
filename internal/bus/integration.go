@@ -83,7 +83,7 @@ func (tx *transaction) reserveIntegration() integration {
 	var reserved string
 	for _, j := range tx.Tasks {
 		switch j.State {
-		case "running", "preparing", "assigned", "awaiting_plan", "awaiting_children", "stale", "integrating":
+		case "running", "preparing", "assigned", "awaiting_result", "awaiting_plan", "awaiting_children", "stale", "integrating":
 			return integration{}
 		case "integration_blocked":
 			if j.Conflict != nil {

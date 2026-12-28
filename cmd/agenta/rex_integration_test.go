@@ -126,7 +126,7 @@ func runRexIntegrationAgy(_ string) error {
 		return err
 	}
 	return waitForWorkerExit(ctx, gate, func() error {
-		return exec.CommandContext(ctx, bin, "call", "complete", fmt.Sprintf(`{"text":%q}`, rexIntegrationResult)).Run()
+		return exec.CommandContext(ctx, bin, "call", "complete", fmt.Sprintf(`{"summary":%q}`, rexIntegrationResult)).Run()
 	})
 }
 
@@ -489,8 +489,18 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		}
 		return out
 	}
+	var draft, plan map[string]any
+	if err := json.Unmarshal(call("plan.prepare", "{}"), &draft); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(draft["plan_file"].(string), []byte(rexIntegrationPlan), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(call("plan.create", fmt.Sprintf(`{"draft_id":%q}`, draft["draft_id"])), &plan); err != nil {
+		t.Fatal(err)
+	}
 	delegate := map[string]any{
-		"agent": "codex", "title": "Review Fixture Plan", "team_title": "Fixture Design", "session_title": "Fixture Parent", "task": rexIntegrationAssignment, "mode": "read", "plan": rexIntegrationPlan,
+		"agent": "codex", "title": "Review Fixture Plan", "team_title": "Fixture Design", "session_title": "Fixture Parent", "task": rexIntegrationAssignment, "mode": "read", "plan_ref": plan["plan_ref"],
 	}
 	if scenario.review {
 		delegate["review"] = true
@@ -530,7 +540,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 	if self.Team == "" {
 		t.Fatal("Agenta did not return the team ID")
 	}
-	planFile := filepath.Join(home, "plans", self.Team, assignment.PlanRef, "v1.md")
+	planFile := filepath.Join(home, "plans", self.Team, assignment.PlanRef, "v1", "plan.md")
 	if body, err := os.ReadFile(planFile); err != nil || string(body) != rexIntegrationPlan {
 		t.Fatalf("unexpected shared plan at %s: %q, %v", planFile, body, err)
 	}

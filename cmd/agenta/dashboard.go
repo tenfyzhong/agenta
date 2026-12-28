@@ -135,8 +135,8 @@ func (dashboardClient) Terminals(ctx context.Context, session string, blocks []s
 	return rex.Terminals(ctx, session, blocks)
 }
 
-func (c dashboardClient) OpenPlan(path string) (*exec.Cmd, func(), error) {
-	return prepareReadOnlyPlanCommand(c.home, path)
+func (c dashboardClient) OpenPlan(path, digest string) (*exec.Cmd, func(), error) {
+	return prepareReadOnlyPlanCommand(c.home, path, digest)
 }
 
 // Prefer an exact parent pane, then its session, then the workspace. A tie

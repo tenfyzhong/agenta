@@ -45,7 +45,7 @@ func (b *Broker) WatchDashboardList(ctx context.Context, after int64) ([]board.S
 	return teams, version, err
 }
 
-// ListDashboard returns all existing teams with tasks, ordered by most recent
+// ListDashboard returns teams with plans or tasks, ordered by most recent
 // activity. It deliberately avoids actor resolution, which can create a team.
 func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 	rows, err := b.db.QueryContext(ctx, dashboardTeams)
@@ -62,6 +62,7 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 			return nil, err
 		}
 		var t struct {
+			PlanVersions                                                            map[string]json.RawMessage
 			ID, Root, OriginBlock, SessionTitle, RexSession                         string
 			TeamTitle, MainAgent, MainSession                                       string
 			DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
@@ -73,19 +74,22 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 		if err := json.Unmarshal(raw, &t); err != nil {
 			return nil, err
 		}
-		if len(t.Tasks) == 0 {
+		if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 {
 			continue
 		}
 		summary := board.Summary{
 			ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
-			TeamTitle: cmp.Or(t.TeamTitle, t.Tasks[0].Title), MainAgent: t.MainAgent, MainSession: t.MainSession,
+			Plans: len(t.PlanVersions), TeamTitle: t.TeamTitle, MainAgent: t.MainAgent, MainSession: t.MainSession,
 			Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 		}
 		for _, j := range t.Tasks {
 			countDashboardTask(&summary, j.State, j.Hold)
 		}
+		if len(t.Tasks) > 0 {
+			summary.TeamTitle = cmp.Or(t.TeamTitle, t.Tasks[0].Title)
+			receipts[t.ID] = originRef{t.Tasks[0].ID, t.Tasks[0].Queue, key}
+		}
 		summaries = append(summaries, summary)
-		receipts[t.ID] = originRef{t.Tasks[0].ID, t.Tasks[0].Queue, key}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -179,10 +183,10 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := json.Unmarshal(raw, &t); err != nil {
 		return board.Snapshot{}, err
 	}
-	if len(t.Tasks) == 0 {
-		return board.Snapshot{}, errors.New("dashboard team has no tasks")
+	if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 {
+		return board.Snapshot{}, errors.New("dashboard team has no tasks or plans")
 	}
-	t.loadLegacyPlans()
+
 	snapshot := t.dashboardSnapshot(b.home)
 	rows, err := db.QueryContext(ctx, `SELECT happened, task, worker, kind, detail
 		FROM dashboard_events WHERE team=? ORDER BY seq DESC LIMIT ?`, teamID, dashboardEventLimit)
@@ -203,21 +207,45 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := db.Commit(); err != nil {
 		return board.Snapshot{}, err
 	}
-	b.resolveOrigin(ctx, &snapshot.Team, originRef{t.Tasks[0].ID, t.Tasks[0].Queue, key})
+	if len(t.Tasks) > 0 {
+		b.resolveOrigin(ctx, &snapshot.Team, originRef{t.Tasks[0].ID, t.Tasks[0].Queue, key})
+	}
 	return snapshot, nil
 }
 
 func (t *team) dashboardSnapshot(home string) board.Snapshot {
 	snapshot := board.Snapshot{Team: board.Summary{
 		ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
-		TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
+		Plans: len(t.PlanVersions), TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
 		Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 	}}
 	index := make(map[string]*task, len(t.Tasks))
-	completed := make(map[string]int)
 	for _, j := range t.Tasks {
 		index[j.ID] = j
 	}
+	for _, d := range t.Documents {
+		item := board.Document{Ref: d.Ref, Name: filepath.Base(d.Path), Path: filepath.Join(home, d.Path), Kind: d.Kind, Title: d.Title, Digest: d.Digest, Task: d.Task, Verification: d.Verification}
+		if v := t.PlanVersions[d.PlanRef]; v != nil {
+			item.Plan, item.Version, item.State, item.ApprovedBy = v.ID, v.Version, v.State, v.ApprovedBy
+			if d.Kind != "plan" {
+				item.Name = filepath.Base(filepath.Dir(d.Path)) + "/" + item.Name
+			}
+			item.Title = cmp.Or(d.Title, v.Title)
+		}
+		if j := index[d.Task]; j != nil {
+			item.Title = cmp.Or(item.Title, j.dashboardTitle())
+			item.State, item.Batch = j.State, j.Batch
+			if d.Kind == "result" && j.Result.Ref != d.Ref {
+				item.State = "superseded"
+			}
+			item.Acknowledged = j.AckedRef == d.Ref
+		}
+		snapshot.Documents = append(snapshot.Documents, item)
+	}
+	slices.SortFunc(snapshot.Documents, func(a, b board.Document) int {
+		return cmp.Or(cmp.Compare(a.Plan, b.Plan), cmp.Compare(b.Version, a.Version), cmp.Compare(a.Task, b.Task), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Ref, b.Ref))
+	})
+	completed := make(map[string]int)
 	for _, j := range t.Tasks {
 		countDashboardTask(&snapshot.Team, j.State, j.Hold)
 		if j.State == "done" && !j.Hold {
@@ -238,8 +266,7 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 				}
 			}
 		}
-		// Refresh can requeue a completed task while retaining its old
-		// result in the scheduler. Only display results for accepted runs.
+		// Exclude held results from task progress. Historical files remain browsable.
 		switch j.State {
 		case "review", "pending_integration", "integrating", "integration_blocked", "done":
 			if !j.Hold {

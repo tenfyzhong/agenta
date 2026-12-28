@@ -10,7 +10,7 @@ import (
 
 func TestOpenPlanReadOnlyUsesDefaultEditorAndProtectsCanonicalFile(t *testing.T) {
 	home := t.TempDir()
-	planPath := filepath.Join(home, "plans", "gteam1", "pplan1", "v1.md")
+	planPath := filepath.Join(home, "plans", "gteam1", "pplan1", "v1", "plan.md")
 	if err := os.MkdirAll(filepath.Dir(planPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestOpenPlanReadOnlyUsesDefaultEditorAndProtectsCanonicalFile(t *testing.T)
 			t.Setenv("VISUAL", tc.visual)
 			t.Setenv("EDITOR", tc.editor)
 			t.Setenv("PATH", binDir)
-			cmd, cleanup, err := prepareReadOnlyPlanCommand(home, planPath)
+			cmd, cleanup, err := prepareReadOnlyPlanCommand(home, planPath, "")
 			if err != nil {
 				t.Fatalf("prepareReadOnlyPlanCommand: %v", err)
 			}
@@ -104,8 +104,8 @@ func TestOpenPlanReadOnlyUsesDefaultEditorAndProtectsCanonicalFile(t *testing.T)
 			if copyPath == planPath {
 				t.Fatal("editor received canonical plan path instead of read-only copy")
 			}
-			if filepath.Base(copyPath) != "pplan1-v1.md" {
-				t.Fatalf("copy filename = %q, want pplan1-v1.md", filepath.Base(copyPath))
+			if filepath.Base(copyPath) != "v1-plan.md" {
+				t.Fatalf("copy filename = %q, want v1-plan.md", filepath.Base(copyPath))
 			}
 			info, err := os.Stat(copyPath)
 			if err != nil {
@@ -139,20 +139,20 @@ func TestOpenPlanRejectsPathsOutsidePlansDirAndSymlinks(t *testing.T) {
 	if err := os.MkdirAll(plansDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	linkPath := filepath.Join(plansDir, "v1.md")
+	linkPath := filepath.Join(plansDir, "plan.md")
 	if err := os.Symlink(outside, linkPath); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("EDITOR", "/bin/cat")
 	for _, candidate := range []string{
 		"",
-		"relative/v1.md",
+		"relative/plan.md",
 		outside,
 		filepath.Join(home, "plans", "..", "bus.sqlite"),
 		linkPath,
 		filepath.Join(plansDir, "missing.md"),
 	} {
-		cmd, cleanup, err := prepareReadOnlyPlanCommand(home, candidate)
+		cmd, cleanup, err := prepareReadOnlyPlanCommand(home, candidate, "")
 		if cleanup != nil {
 			cleanup()
 		}
@@ -164,7 +164,7 @@ func TestOpenPlanRejectsPathsOutsidePlansDirAndSymlinks(t *testing.T) {
 
 func TestOpenPlanProbesLoginShellWhenEditorUnset(t *testing.T) {
 	home := t.TempDir()
-	planPath := filepath.Join(home, "plans", "gteam1", "pplan1", "v1.md")
+	planPath := filepath.Join(home, "plans", "gteam1", "pplan1", "v1", "plan.md")
 	if err := os.MkdirAll(filepath.Dir(planPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestOpenPlanProbesLoginShellWhenEditorUnset(t *testing.T) {
 	t.Setenv("PATH", "/usr/bin:/bin")
 	t.Setenv("AGENTA_LOGIN_SHELL", fakeShell)
 
-	cmd, cleanup, err := prepareReadOnlyPlanCommand(home, planPath)
+	cmd, cleanup, err := prepareReadOnlyPlanCommand(home, planPath, "")
 	if err != nil {
 		t.Fatalf("prepareReadOnlyPlanCommand with login shell fallback: %v", err)
 	}
@@ -203,4 +203,24 @@ func TestOpenPlanProbesLoginShellWhenEditorUnset(t *testing.T) {
 	if !strings.Contains(gotPath, customBin) {
 		t.Fatalf("cmd.Env PATH = %q, want %q included", gotPath, customBin)
 	}
+}
+
+func TestLargeReadOnlyResult(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "results", "g", "t", "e", "result.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 150000)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VISUAL", "cat")
+	if _, _, err := (dashboardClient{home: home}).OpenPlan(path, "wrong"); err == nil {
+		t.Fatal("opened damaged result")
+	}
+	_, clean, err := prepareReadOnlyPlanCommand(home, path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean()
 }

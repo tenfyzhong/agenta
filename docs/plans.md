@@ -1,108 +1,156 @@
 # Plan review and delivery
 
-A plan describes the shared goal, decisions, constraints, interfaces and
-acceptance criteria for a team. Tasks assign specific changes and checks to
-individual workers. The team root can save and review the plan before it knows
-the final task breakdown.
+Keep the main session and workspace fixed throughout a handoff. The root
+writes Markdown files, delegates by reference, and collects durable reports
+even after the terminal closes. All paths are on the local Agenta host.
 
-## Review a proposal
+## Prepare and review
 
-The CLI, the single MCP tool and the native extensions use the same methods.
-For an outline, call `help` with `{"topic":"plan"}`. For one argument, use
-`{"topic":"plan.revise","field":"plan_ref"}`.
+Use `agenta call plan.prepare '{"title":"Search pagination"}'`. The response
+includes `draft_id`, `directory` and `plan_file`. Edit the files inside that
+private directory with local tools. The root file is required. Add a file
+for each substantial task and put reusable details in sections.
 
-1. The root prepares a Markdown plan between 1 and 65,536 bytes and submits
-   that text to Agenta.
-2. Call `plan.create` with `plan`. It returns a draft without creating a queue,
-   Git worktree or Rex session. Save the returned `plan_ref`.
-3. Show the user the exact revision and wait for their decision. For requested
-   changes, use `plan.revise` with the latest `plan_ref` and the full replacement
-   Markdown, then show the new draft. A read-only worker can review a draft
-   via `delegate` with a short English `title` and the draft `plan_ref`.
-4. After the user explicitly agrees, call `plan.approve` with that revision's
-   `plan_ref`. The team root records the decision. Workers cannot approve.
-5. Give each task a short English title and include the approved `plan_ref`
-   in each write batch. See [parallel implementation](usage.md#parallel-implementation).
+```text
+plan.md
+tasks/api.md
+tasks/tests.md
+sections/ordering.md
+```
 
-For example, the root can send this MCP request before assigning any work.
+Keep common constraints, decisions and acceptance criteria in `plan.md`.
+Use a task file such as `tasks/api.md` for concrete work.
+
+```markdown
+---
+key: api
+title: Implement Search Pagination
+requires:
+  - ordering
+---
+Preserve the current response fields. Add a stable cursor to the search
+handler. Limit changes to the server package. Check duplicate timestamps
+and empty pages, run the server tests and report the command and outcome.
+```
+
+The key must match the filename. Keys start with an ASCII letter or digit
+and can contain letters, digits, underscores and hyphens up to 64 characters.
+Use a public English title of 1–72 characters for MCP and managed dispatch.
+Each optional `requires` entry names a shared `sections/<key>.md` file.
+Schedule task dependencies separately with `depends_on`.
+
+Submit `agenta call plan.create '{"draft_id":"<draft-id>"}'`. Alternatively,
+import a prepared directory or a single Markdown file.
+
+```sh
+agenta plan import ./search-plan
+agenta plan show <plan-ref>
+agenta plan show <plan-ref> tasks/api.md
+```
+
+Replace angle-bracket placeholders in commands with the returned IDs.
+Use `P` in the team dashboard to review the snapshot, including all task
+files and sections. The dashboard can display a plan before any worker
+starts. Show the user the exact revision and obtain explicit agreement
+before the root records approval for writes.
+
+```sh
+agenta call plan.approve '{"plan_ref":"<plan-ref>"}'
+agenta call delegate '{"agent":"codex","mode":"write","plan_ref":"<plan-ref>","task_key":"api"}'
+```
+
+To schedule a batch, use the following delegate parameters in place of the
+single task above. The service returns a `batch` ID, a queue and worker IDs.
 
 ```json
 {
-  "workspace": "/absolute/path/to/project",
-  "method": "plan.create",
-  "params": {
-    "plan": "# Search\nKeep the current response shape. Add pagination with a stable ordering. Test duplicate timestamps."
-  }
+  "agent": "codex",
+  "mode": "write",
+  "plan_ref": "<plan-ref>",
+  "tasks": [
+    {"key": "api"},
+    {"key": "tests", "depends_on": ["api"]}
+  ]
 }
 ```
 
-Agenta trusts the root to report the user's decision. It records the root
-member and approval time. It has no separate human authentication channel.
-If the user already agreed to exact Markdown in the conversation, the root
-can submit it as `delegate.plan` with `mode: "write"`. This creates and approves
-a new plan in one transaction. For a stored draft, approve its reference so
-the original review history stays attached. Inline Markdown on a read task
-creates a draft. Supply at most one of `plan` and `plan_ref`.
+A short `task` of up to 4096 bytes also creates a task snapshot. Read-only
+tasks can run without a plan or inspect a draft. A child inherits the
+active assignment's plan when omitted. Queue reuse carries worker settings
+only. The service rejects inline `plan` arguments.
 
-## Version and task behavior
+## Read and execute
 
-A stable `plan_id` groups the revisions. A `plan_ref` always selects the same
-Markdown. Version one shares its reference with the plan ID. A revision gets
-a new reference and retains the same plan ID. Do not substitute the ID for the
-current reference.
+1. Call `receive`. Inspect `assignment`, `mode`, `required` and the dependency
+   summaries in `context`. Each dependency includes a `ref` and `result_path`.
+2. Read the common plan, your task file and every required section. Use
+   the returned paths and call `plan.confirm` with the corresponding `ref`
+   and `digest` after each local read. This records a worker attestation.
+   Alternatively use `agenta plan show <ref>` or `read` with `view: "full"`
+   and follow each `cursor` using `after`, starting at zero. Only contiguous
+   full reads count. The broker distinguishes `self_confirmed` from `paged`.
+   A completed read can be reused within the same native session.
+3. Follow the scope, instructions and checks. A read worker must preserve
+   tracked Git state. A write worker must make one verified signed-off
+   commit. Resolve child writes before reporting.
+4. Call `complete` with a concise `summary` and optional `verification`.
+   For a detailed report, call `result.prepare` and write the full Markdown
+   to the returned `path` first. Include its `result_ref` in `complete`.
+   A draft is bound to its worker, execution, delivery and dependency revision. Use `block` or
+   `fail` with `text` when work cannot finish.
 
-| Method | Inputs | Effect |
-| --- | --- | --- |
-| `plan.list` | Optional `after` | Return the latest version of each plan in `plans`. |
-| `plan.history` | Any `plan_ref` in the plan, optional `after` | Return `versions` in ascending order, including earlier approvals. |
-| `read` | `ref` set to a version reference, `view: "full"` | Retrieve that Markdown in pages. |
-| `plan.revise` | Latest `plan_ref`, replacement `plan` | Save a new draft. The current approval remains usable while it is reviewed. |
-| `plan.approve` | Latest `plan_ref` | Approve the revision and supersede the previous approval for new batches. |
-| `plan.apply` | `task`, newer approved `plan_ref` | The delegating parent moves one unfinished task to the new version. |
+```sh
+agenta call result.prepare
+# Write findings, evidence and unresolved questions to the returned path.
+agenta call complete '{"summary":"Ordering is stable","verification":"Server tests passed","result_ref":"<result-ref>"}'
+```
 
-List and history return up to 20 entries per page. For paged operations, pass
-the response's `cursor` as `after` until the response omits `cursor`. All plan
-operations are scoped to the original team. Use the same workspace and session
-or MCP thread to resume work after restarting the service.
+A supported stop hook can submit a matching visible final answer. Explicit
+completion works without hooks. Both routes run the same assignment and Git
+checks. A write in review or pending integration is provisional.
 
-A queue retains its workers and their sessions. The root supplies the approved
-revision again for each write batch. A worker that delegates during a running
-task inherits that task's plan by default. This also works for an older
-approved revision still pinned to the parent task. A worker cannot approve
-new inline Markdown to authorize writes.
+## Collect and acknowledge
 
-Existing queued and running tasks keep their references across approval.
-To move work after the user approves a change, call `plan.apply` for each
-affected task. This preserves the original Git base and dependency snapshot.
-An active worker receives a new assignment at the next delivery opportunity.
-An old native reply cannot complete the replacement assignment. Paused,
-blocked and failed work still needs `resume` or `retry`. Create follow-up
-tasks for completed work. Use `refresh` separately for changed prerequisites.
+Use the wake instructions returned by `delegate`. The parent can also call
+`collect` directly, including after a service restart. `receive` consumes
+queued notifications. Collection is repeatable and leaves those messages
+alone. Check task states, holds, verification and applied commits before
+summarizing the outcome.
 
-## Reading and recovery
+```sh
+agenta call collect '{"batch":"<batch>"}'
+agenta call collect '{"batch":"<batch>","view":"changes","after":12}'
+agenta call collect '{"batch":"<batch>","view":"full","ref":"<result-ref>"}'
+agenta call ack '{"batch":"<batch>","ref":"<result-ref>"}'
+```
 
-A worker uses `receive` to get its assignment. When `plan_read_required` is
-true, it must call `read` with `view: "full"` and the assigned `plan_ref`,
-starting on the first page and following the cursors. Each page contains at
-most 4,096 Unicode characters. Previews and skipped pages do not establish
-a full read. Progress survives service restarts. A different worker, native
-session or plan revision needs its own read. The bus verifies retrieval and
-cannot assess whether the worker understood the text.
+Use the preceding `revision` for changes. Continue list pages with `offset`,
+and full reports with `after` set to the preceding `cursor`. The owning
+parent can acknowledge a specific current result after processing it.
+This clears its queued result notice and leaves review decisions separate.
+A replacement publication has a new reference. Use `read` to inspect a
+historical reference and `R` in the dashboard to browse saved reports.
+Worker exit is independent of collection and acknowledgment.
 
-| Problem | Recovery |
-| --- | --- |
-| `plan_required` | Review and approve a plan, then retry the write request with its reference. No work was queued. |
-| `plan_review_required` | Show the draft to the user and request approval through the team root. |
-| `plan_conflict` or `plan_superseded` | Check history and review the current version before retrying. |
-| `plan_read_required` | Finish reading all pages, then report the result again. A native stop puts the task in `awaiting_plan` and notifies the parent. The worker can use `complete` or the parent can use `retry` to redeliver with the same Git base. |
+## Revision and storage
 
-The data directory holds private snapshots under
-`plans/<team-id>/<plan-id>/vN.md`. Back up these files together with
-`bus.sqlite`. Agenta verifies their digests when loading, dispatching and
-completing work. Use `plan.revise` to make edits. If a crash left an
-uncommitted file at the next version, a retry preserves the stray file with
-an `.uncommitted-*` suffix.
+`plan.list` lists heads and `plan.history` takes a `plan_ref`. Use `after`
+for subsequent pages. To propose a replacement, prepare another complete
+draft, then call `plan.revise` with its `draft_id` and the latest `plan_ref`,
+or use `agenta plan import ./revised <previous-ref>`. The existing approval
+stays usable while the new draft is reviewed. A newer approval supersedes
+older versions for new writes. Existing work stays pinned until its parent
+calls `plan.apply` with `task` and the newer approved `plan_ref`. The new
+snapshot must contain the assigned task key. An active worker receives a
+new delivery and must read the replacement files.
 
-Older unversioned references remain readable as version-one drafts. Review
-and approve them before using them for writes. For a legacy write task with
-no reference, attach an approved plan with `plan.apply` and retry if blocked.
+Agenta accepts nonempty UTF-8 Markdown, up to 8 MiB per file, 256 files
+and 32 MiB per plan. It rejects symlinks and unexpected entries. Back up
+the database and private data directories together. Plans live under
+`plans/<team>/<plan-id>/vN/`, short assignments under
+`assignments/<team>/<task>/` and results under
+`results/<team>/<task>/<execution>/`. Revisions keep separate snapshots.
+Agenta checks digests and preserves interrupted, unpublished snapshots
+with an `.uncommitted-` suffix. Never edit the published files directly.
+This layout replaces the former inline protocol without migrating old
+plans or results.

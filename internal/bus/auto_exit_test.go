@@ -25,7 +25,7 @@ func TestAutoExitClosesOnlyFinishedWorkerAndReopensQueue(t *testing.T) {
 		root.b.host = h
 		first := h.launches[0]
 		queue := root.call("read", obj{"ref": first.Member})["queue"]
-		a.call("complete", obj{"text": "saved result"})
+		a.call("complete", obj{"summary": "saved result"})
 		root.tick()
 		if len(h.closed) != 0 {
 			t.Fatal("closed before the result call could return")
@@ -83,7 +83,7 @@ func TestAutoExitWaitsForReviewHoldAndQueuedWork(t *testing.T) {
 		root.call("delegate", obj{"queue": first["queue"], "task": "second"})
 		checkOpen()
 		w.take()
-		w.call("complete", obj{"text": "done"})
+		w.call("complete", obj{"summary": "done"})
 		root.tick()
 		time.Sleep(5 * time.Second)
 		root.tick()
@@ -147,8 +147,8 @@ func TestAutoExitRestartsGraceAfterFollowUpAndPreservesManualSession(t *testing.
 		root, a, b, host := pair(t)
 		h := &exitHost{fakeHost: host}
 		root.b.host = h
-		a.call("complete", obj{"text": "saved"})
-		b.call("complete", obj{"text": "saved"})
+		a.call("complete", obj{"summary": "saved"})
+		b.call("complete", obj{"summary": "saved"})
 		root.tick()
 		b.call("event", obj{"kind": "start", "turn": "manual"})
 		b.call("event", obj{"kind": "stop", "turn": "manual", "text": "manual answer"})
