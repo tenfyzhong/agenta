@@ -1,38 +1,31 @@
-// Package setup installs the Agenta endpoint in user-owned MCP client settings.
+// Package setup installs the Agenta skill and client lifecycle plugins.
 package setup
 
 import (
 	"bytes"
+	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"syscall"
+
+	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
-type Credential struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
-}
+//go:embed agenta/SKILL.md
+var skill []byte
 
 type Result struct {
-	HookPath      string `json:"hook_path,omitempty"`
 	Name          string `json:"agent"`
 	Path          string `json:"path"`
 	ExtensionPath string `json:"extension_path,omitempty"`
 	Changed       bool   `json:"changed"`
-}
-
-type target struct {
-	Result
-	hooks    fileEdit
-	config   fileEdit
-	ext      *extensionPlan
-	previous string
 }
 
 type fileEdit struct {
@@ -40,88 +33,111 @@ type fileEdit struct {
 	info          os.FileInfo
 }
 
-// Configure validates all selected clients before requesting credentials.
-// A nil issuer previews the selected files only when dryRun is set.
-func Configure(names []string, dryRun bool, issue func(string) (Credential, error)) ([]Result, error) {
-	files, err := selectClients(names)
+func Configure(ctx context.Context, names []string, dryRun bool) ([]Result, error) {
+	return configure(ctx, names, dryRun, runPluginCommand)
+}
+
+// Preflight every destination before materializing the host packages.
+func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) ([]Result, error) {
+	clients, err := selectClients(names)
 	if err != nil {
 		return nil, err
 	}
-	for i := range files {
-		f := &files[i]
-		f.config.before, f.config.info, err = readConfig(f.Path)
-		if err != nil {
-			return nil, err
-		}
-		// Validate the complete edit, including inline tables and nested objects.
-		_, f.previous, err = patch(f.Name, f.config.before, Credential{URL: "http://127.0.0.1:1/mcp", Token: "client_preview"})
-		if err != nil {
-			return nil, fmt.Errorf("check %s: %w", f.Path, err)
-		}
-		if f.Name == "agy" {
-			f.HookPath = filepath.Join(filepath.Dir(f.Path), "hooks.json")
-			f.hooks, err = workerHooks(f.HookPath, false)
-			if err != nil {
-				return nil, err
-			}
-		}
-		f.ext, err = prepareExtension(f.Name, f.Path)
-		if err != nil {
-			return nil, err
-		}
-		if f.ext != nil {
-			f.ExtensionPath = f.ext.dir
-		}
+	config, err := paths.ConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	root := filepath.Join(config, "plugins")
+	files, err := planPlugin(root)
+	if err != nil {
+		return nil, err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
 	}
 	var results []Result
-	for i := range files {
-		f := &files[i]
-		if !dryRun {
-			c, err := issue(f.previous)
+	var postInstallHooks fileEdit
+	var oldHooksPath string
+	oldRoots := make(map[string]fileEdit)
+	oldRootPaths := make(map[string]string)
+	for _, host := range clients {
+		dir := filepath.Join(root, packageDir)
+		switch host {
+		case "agy":
+			dir = filepath.Join(root, agyPackageDir)
+			oldHooksPath = filepath.Join(home, ".gemini", "config", "hooks.json")
+			postInstallHooks, err = oldAgyHooks(oldHooksPath)
 			if err != nil {
 				return nil, err
 			}
-			if !localEndpoint(c.URL) || !strings.HasPrefix(c.Token, "client_") {
-				return nil, errors.New("invalid MCP credentials from the local service")
-			}
-			f.config.after, _, err = patch(f.Name, f.config.before, c)
+		case "pi", "omp":
+			path, edit, err := oldRootEntry(home, host)
 			if err != nil {
-				return nil, fmt.Errorf("configure %s: %w", f.Path, err)
+				return nil, err
 			}
-			f.Changed = f.config.changed() || f.ext.changed() || f.HookPath != "" && f.hooks.changed()
+			oldRootPaths[host], oldRoots[host] = path, edit
+		case "opencode":
+			dir = filepath.Join(dir, "opencode")
+			base := openCodeDir(home)
+			if !filepath.IsAbs(base) {
+				return nil, errors.New("OpenCode config directory must be absolute")
+			}
+			if err := planOpenCode(files, base, dir); err != nil {
+				return nil, err
+			}
 		}
-		results = append(results, f.Result)
+		skillPath := filepath.Join(dir, skillFile)
+		if host == "opencode" {
+			skillPath = filepath.Join(openCodeDir(home), skillFile)
+		}
+		results = append(results, Result{Name: host, Path: skillPath, ExtensionPath: dir})
 	}
-	for i := range files {
-		if f := &files[i]; f.Changed {
-			if f.config.changed() {
-				if err := f.config.save(f.Path); err != nil {
-					return nil, err
-				}
-			}
-			if f.HookPath != "" && f.hooks.changed() {
-				if err := f.hooks.save(f.HookPath); err != nil {
-					return nil, err
-				}
-			}
-			if err := f.ext.save(); err != nil {
+	changed, err := saveFiles(files, dryRun)
+	if err != nil {
+		return nil, err
+	}
+	for i := range results {
+		result := &results[i]
+		result.Changed = changed
+		if dryRun {
+			continue
+		}
+		if err := installPlugin(ctx, root, result.Name, run); err != nil {
+			return nil, err
+		}
+		if edit := oldRoots[result.Name]; edit.info != nil {
+			if err := removeOldRootEntry(oldRootPaths[result.Name], edit); err != nil {
 				return nil, err
 			}
+			result.Changed = true
+		}
+		if result.Name == "agy" && !bytes.Equal(postInstallHooks.before, postInstallHooks.after) {
+			if err := postInstallHooks.save(oldHooksPath); err != nil {
+				return nil, err
+			}
+			result.Changed = true
 		}
 	}
 	return results, nil
 }
 
-func patch(name string, data []byte, c Credential) ([]byte, string, error) {
-	if name == "codex" {
-		old, err := codexToken(data)
-		if err != nil {
-			return nil, "", err
+func saveFiles(files map[string]fileEdit, dryRun bool) (bool, error) {
+	changed := false
+	for _, path := range slices.Sorted(maps.Keys(files)) {
+		edit := files[path]
+		if !edit.changed() {
+			continue
 		}
-		next, err := patchCodex(data, c.URL, c.Token)
-		return next, old, err
+		changed = true
+		if dryRun {
+			continue
+		}
+		if err := edit.save(path); err != nil {
+			return false, err
+		}
 	}
-	return patchJSON(name, data, c)
+	return changed, nil
 }
 
 // Clients returns the canonical client names in setup order.
@@ -129,116 +145,53 @@ func Clients() []string {
 	return []string{"codex", "claude", "agy", "opencode", "pi", "omp"}
 }
 
-func selectClients(names []string) ([]target, error) {
-	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(home) {
-		return nil, errors.New("HOME must be an absolute path")
-	}
+func selectClients(names []string) ([]string, error) {
 	clients := Clients()
-	selected := map[string]bool{}
-	all := len(names) == 1 && names[0] == "all"
-	if !all {
-		for _, name := range names {
-			switch name {
-			case "claude-code":
-				name = "claude"
-			case "antigravity":
-				name = "agy"
-			}
-			if !slices.Contains(clients, name) {
-				return nil, fmt.Errorf("unknown MCP client %q", name)
-			}
-			selected[name] = true
-		}
+	if len(names) == 1 && names[0] == "all" {
+		return clients, nil
 	}
-	var files []target
-	seen := map[string]string{}
-	for _, name := range clients {
-		if len(names) > 0 && !all && !selected[name] {
-			continue
+	selected := map[string]bool{}
+	for _, name := range names {
+		switch name {
+		case "claude-code":
+			name = "claude"
+		case "antigravity":
+			name = "agy"
 		}
-		path := clientPath(home, name)
+		if !slices.Contains(clients, name) {
+			return nil, fmt.Errorf("unknown client %q", name)
+		}
+		selected[name] = true
+	}
+	var result []string
+	for _, name := range clients {
 		if len(names) == 0 {
-			_, cliErr := exec.LookPath(name)
-			_, cfgErr := os.Lstat(path)
-			if cliErr != nil && os.IsNotExist(cfgErr) && !hasDesktopApp(home, name) {
+			if _, err := exec.LookPath(name); err != nil {
 				continue
 			}
+		} else if !selected[name] {
+			continue
 		}
-		if !filepath.IsAbs(path) {
-			return nil, fmt.Errorf("%s config path must be absolute", name)
-		}
-		if prior := seen[path]; prior != "" {
-			return nil, fmt.Errorf("%s and %s share %s. Select a single client or use separate configuration directories", prior, name, path)
-		}
-		seen[path] = name
-		files = append(files, target{Result: Result{Name: name, Path: path}})
+		result = append(result, name)
 	}
-	if len(files) == 0 {
-		return nil, errors.New("no supported clients detected. Specify client names or run agenta setup all")
+	if len(result) == 0 {
+		return nil, errors.New("no supported clients detected on PATH. Specify client names or run agenta setup --dry-run all")
 	}
-	return files, nil
+	return result, nil
 }
 
-func hasDesktopApp(home, name string) bool {
-	app := map[string]string{"codex": "Codex.app", "agy": "Antigravity.app"}[name]
-	if app == "" {
-		return false
+func openCodeDir(home string) string {
+	if dir := os.Getenv("OPENCODE_CONFIG_DIR"); dir != "" {
+		return dir
 	}
-	for _, path := range []string{
-		filepath.Join(home, "Applications", app),
-		filepath.Join(home, "Library", "Application Support", strings.TrimSuffix(app, ".app")),
-	} {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			return true
-		}
+	if config := os.Getenv("OPENCODE_CONFIG"); config != "" {
+		return filepath.Dir(config)
 	}
-	return false
-}
-
-func clientPath(home, name string) string {
-	dir := func(key, fallback string) string {
-		if value := os.Getenv(key); value != "" {
-			return value
-		}
-		return filepath.Join(home, fallback)
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(base) {
+		base = filepath.Join(home, ".config")
 	}
-	switch name {
-	case "codex":
-		return filepath.Join(dir("CODEX_HOME", ".codex"), "config.toml")
-	case "claude":
-		return filepath.Join(dir("CLAUDE_CONFIG_DIR", ""), ".claude.json")
-	case "agy":
-		return filepath.Join(home, ".gemini", "config", "mcp_config.json")
-	case "pi":
-		return filepath.Join(dir("PI_CODING_AGENT_DIR", ".pi/agent"), "mcp.json")
-	case "omp":
-		base := os.Getenv("PI_CONFIG_DIR")
-		if base == "" {
-			base = ".omp"
-		}
-		profile, ok := os.LookupEnv("OMP_PROFILE")
-		if !ok {
-			profile = os.Getenv("PI_PROFILE")
-		}
-		if profile != "" && profile != "default" {
-			return filepath.Join(home, base, "profiles", profile, "agent", "mcp.json")
-		}
-		return filepath.Join(dir("PI_CODING_AGENT_DIR", filepath.Join(base, "agent")), "mcp.json")
-	default:
-		if override := os.Getenv("OPENCODE_CONFIG"); override != "" {
-			return override
-		}
-		base := filepath.Join(dir("XDG_CONFIG_HOME", ".config"), "opencode")
-		if override := os.Getenv("OPENCODE_CONFIG_DIR"); override != "" {
-			base = override
-		}
-		jsonc := filepath.Join(base, "opencode.jsonc")
-		if _, err := os.Lstat(jsonc); !os.IsNotExist(err) {
-			return jsonc
-		}
-		return filepath.Join(base, "opencode.json")
-	}
+	return filepath.Join(base, "opencode")
 }
 
 func readConfig(path string) ([]byte, os.FileInfo, error) {

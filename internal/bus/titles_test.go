@@ -18,7 +18,7 @@ func TestDelegationTitlesAndOriginalSession(t *testing.T) {
 	if !strings.HasPrefix(first.Prompt, title+"\nAgenta delivery ") || strings.Contains(first.Prompt, "Sensitive") {
 		t.Fatal(first.Prompt)
 	}
-	if !strings.Contains(first.Prompt, "codex_tui") || !strings.Contains(first.Prompt, "set_thread_title") || !strings.Contains(first.Prompt, "omit threadId") {
+	if !strings.Contains(first.Prompt, "Use the first line verbatim as your English session title.") {
 		t.Fatal("Codex needs a current-thread rename instruction", first.Prompt)
 	}
 	worker := root.worker(first)

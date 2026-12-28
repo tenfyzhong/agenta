@@ -116,6 +116,9 @@ func runWait(ctx context.Context, args []string, out io.Writer) error {
 	token := os.Getenv("AGENTA_TOKEN")
 	teamID := strings.TrimSpace(opts.team)
 	if token == "" && teamID == "" {
+		if _, err := local.call(ctx, transport.Request{Method: daemonStatusMethod}); err != nil {
+			return err
+		}
 		teamID, err = inferWaitTeam(ctx, local.socket)
 		if err != nil {
 			return err
@@ -160,7 +163,7 @@ func runWait(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		raw, err := transport.Call(ctx, local.socket, transport.Request{
+		raw, err := local.call(ctx, transport.Request{
 			Token:  token,
 			Method: waitPollMethod,
 			Params: params,

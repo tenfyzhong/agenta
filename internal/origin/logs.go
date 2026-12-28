@@ -9,7 +9,29 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 )
+
+// Match direct CLI dispatches. Parsing shell programs at this layer would
+// let unrelated commands in a pipeline or command list claim a receipt.
+var delegateCommand = regexp.MustCompile(`^(?:command[ \t]+)?(?:agenta|/[A-Za-z0-9_./-]*/agenta)[ \t]+call[ \t]+delegate(?:[ \t]+(.*))?$`)
+
+func isDelegateCommand(command string) bool {
+	match := delegateCommand.FindStringSubmatch(strings.TrimSpace(command))
+	if match == nil {
+		return false
+	}
+	arg := match[1]
+	if arg == "" {
+		return true
+	}
+	if len(arg) < 3 || arg[0] != '\'' || arg[len(arg)-1] != '\'' {
+		return false
+	}
+	payload := strings.TrimSpace(arg[1 : len(arg)-1])
+	return strings.HasPrefix(payload, "{") && !strings.ContainsRune(payload, '\'') && json.Valid([]byte(payload))
+}
 
 // Only adapters that have verified the owning tool may inspect its result.
 // Never match arbitrary text containing a task ID, including quoted prompts.
@@ -38,10 +60,10 @@ func queued(data []byte, q Query, depth int) bool {
 		}
 	case '{':
 		var result struct {
-			Status, Task, Queue        string
-			Tasks                      map[string]string
-			IsError                    bool
-			StructuredContent, Content json.RawMessage
+			Status, Task, Queue string
+			Tasks               map[string]string
+			IsError             bool
+			Content             json.RawMessage
 		}
 		if json.Unmarshal(data, &result) != nil || result.IsError {
 			return false
@@ -59,9 +81,6 @@ func queued(data []byte, q Query, depth int) bool {
 				}
 			}
 			return false
-		}
-		if len(result.StructuredContent) > 0 {
-			return queued(result.StructuredContent, q, depth+1)
 		}
 		return queued(result.Content, q, depth+1)
 	}

@@ -3,14 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"github.com/tenfyzhong/agenta/internal/adapter/rex"
-	"github.com/tenfyzhong/agenta/internal/bus"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/tenfyzhong/agenta/internal/adapter/rex"
+	"github.com/tenfyzhong/agenta/internal/bus"
 )
 
 func TestPrivateOneShotTicket(t *testing.T) {
@@ -44,7 +45,6 @@ func TestPrivateOneShotTicket(t *testing.T) {
 	if data.Token != v.Token || data.Provider != v.Provider || data.Dir != home {
 		t.Fatal("wrong ticket")
 	}
-	t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
 	cmd, err := workerCommand(data, "/usr/bin/agenta")
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +87,6 @@ func TestStartPrefersTeamTitleForRexSession(t *testing.T) {
 
 func TestProviderOptionsKeepLaunchBoundaries(t *testing.T) {
 	t.Setenv("AGENTA_HOME", t.TempDir())
-	t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
 	for _, provider := range []string{"codex", "claude", "agy", "pi", "omp", "opencode"} {
 		t.Run(provider, func(t *testing.T) {
 			data := ticketData{Provider: provider, Mode: "read", Prompt: "Agenta delivery m1.", Model: "test-model", Effort: "high"}
@@ -138,7 +137,6 @@ func TestIsolatedProviderExecutableAndConfig(t *testing.T) {
 	for _, provider := range []string{"codex", "claude", "agy", "opencode", "pi", "omp"} {
 		t.Run(provider, func(t *testing.T) {
 			t.Setenv("AGENTA_HOME", t.TempDir())
-			t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
 			t.Setenv("OPENCODE_CONFIG_CONTENT", `{"env":{"secret":"private-value"}}`)
 			cmd, e := workerCommand(ticketData{Provider: provider, Mode: "read", Prompt: "Agenta delivery m1."}, "/usr/bin/agenta")
 			if e != nil {
@@ -191,7 +189,7 @@ func TestSharedReadCheckoutKeepsOriginalEdits(t *testing.T) {
 	}
 }
 
-func TestManagedAntigravityRestrictsDesktopToolAndTrustsWorkspace(t *testing.T) {
+func TestManagedAntigravityTrustsWorkspace(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
 	workspace := t.TempDir()
@@ -219,7 +217,7 @@ func TestManagedAntigravityRestrictsDesktopToolAndTrustsWorkspace(t *testing.T) 
 		if err := json.Unmarshal(data, &settings); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(settings.Permissions.Deny, "mcp(agenta/*)") || !slices.Contains(settings.TrustedWorkspaces, workspace) {
+		if len(settings.Permissions.Deny) != 0 || !slices.Contains(settings.TrustedWorkspaces, workspace) {
 			t.Fatalf("unexpected Antigravity overlay: %s", data)
 		}
 		cleanup()
@@ -230,7 +228,6 @@ func TestManagedAntigravityRestrictsDesktopToolAndTrustsWorkspace(t *testing.T) 
 }
 
 func TestManagedCodexTrustsWorkerWorkspace(t *testing.T) {
-	t.Setenv("AGENTA_MCP_URL", "http://127.0.0.1:2200/mcp")
 	workspace := t.TempDir()
 	cmd, err := workerCommand(ticketData{Provider: "codex", Mode: "read", Dir: workspace, Prompt: "Agenta delivery m1."}, "/test/agenta")
 	if err != nil {

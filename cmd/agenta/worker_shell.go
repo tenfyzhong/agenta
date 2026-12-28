@@ -66,30 +66,27 @@ cd -- "$argv[1]"; or exit 1
 set -eg AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE
 set -gx AGENTA_HOME "$argv[2]"
 set -gx AGENTA_BIN "$argv[3]"
-set -gx AGENTA_MCP_URL "$argv[4]"
-set -gx AGENTA_MCP_PORT "$argv[5]"
 @settings@
 command /bin/cat <&@fd@ | read -gx AGENTA_TOKEN; or exit 1
-set -gx AGENTA_MCP_TOKEN "$AGENTA_TOKEN"
 if not functions -q @provider@
     string match -q '/*' -- (command -s @provider@); or exit 127
 end
 if test -t 0
     status job-control full 2>/dev/null
 end
-@provider@ $argv[7..] @fd@<&-
+@provider@ $argv[5..] @fd@<&-
 `
 
 const posixLaunch = `
 set +x
 cd -- "$1" || exit 1
 unset AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE
-export AGENTA_HOME="$2" AGENTA_BIN="$3" AGENTA_MCP_URL="$4" AGENTA_MCP_PORT="$5"
+export AGENTA_HOME="$2" AGENTA_BIN="$3"
 @settings@
-shift 6
+shift 4
 IFS= read -r AGENTA_TOKEN <&@fd@ || exit 1
 exec @fd@<&-
-export AGENTA_TOKEN AGENTA_MCP_TOKEN="$AGENTA_TOKEN"
+export AGENTA_TOKEN
 case "$(command -v @provider@)" in
     /*|@provider@|alias\ *) ;;
     *) exit 127 ;;
@@ -101,14 +98,14 @@ fi
 `
 
 const fishOpenCode = `
-set -l config (command "$AGENTA_BIN" worker --opencode-config "$argv[6]"); or exit 1
+set -l config (command "$AGENTA_BIN" worker --opencode-config "$argv[4]"); or exit 1
 test (count $config) -eq 2; or exit 1
 set -gx OPENCODE_CLI_CONFIG_CONTENT "$config[1]"
 set -gx OPENCODE_CONFIG_CONTENT "$config[2]"
 `
 
 const posixOpenCode = `
-config=$("$AGENTA_BIN" worker --opencode-config "$6") || exit 1
+config=$("$AGENTA_BIN" worker --opencode-config "$4") || exit 1
 export OPENCODE_CLI_CONFIG_CONTENT="${config%%'
 '*}"
 export OPENCODE_CONFIG_CONTENT="${config#*'
@@ -116,7 +113,7 @@ export OPENCODE_CONFIG_CONTENT="${config#*'
 unset config
 `
 
-func runInShell(provider *providerCommand, t ticketData, binary, home, port string) error {
+func runInShell(provider *providerCommand, t ticketData, binary, home string) error {
 	shell, err := loginShell()
 	if err != nil {
 		return err
@@ -144,7 +141,7 @@ func runInShell(provider *providerCommand, t ticketData, binary, home, port stri
 		}
 	}
 	script = strings.NewReplacer("@provider@", name, "@fd@", strconv.Itoa(fd), "@settings@", settings).Replace(script)
-	args := []string{"-ilc", script, arg0, t.Dir, home, binary, t.MCPURL, port, t.Mode}
+	args := []string{"-ilc", script, arg0, t.Dir, home, binary, t.Mode}
 	args = append(args, provider.Args[1:]...)
 	cmd := exec.Command(shell, args...)
 	cmd.Dir = t.Dir
@@ -152,7 +149,7 @@ func runInShell(provider *providerCommand, t ticketData, binary, home, port stri
 	for _, entry := range cmd.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "SHELL", "AGENTA_TOKEN", "AGENTA_MCP_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE",
+		case "SHELL", "AGENTA_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE",
 			"AGENTA_EXPECTED_MODEL", "AGENTA_EXPECTED_EFFORT":
 			continue
 		}

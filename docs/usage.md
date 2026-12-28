@@ -1,7 +1,7 @@
 # Working with Agenta
 
-Use the [quick start](../README.md#quick-start) to delegate from your MCP
-client. This guide covers CLI calls, task dependencies, Git worktrees and
+Use the [quick start](../README.md#quick-start) to delegate from a configured
+agent. This guide covers CLI calls, task dependencies, Git worktrees and
 local settings.
 
 ## Delegate from the terminal
@@ -10,20 +10,22 @@ Install Git, Rex and at least one configured agent CLI. Run these commands
 from the workspace you want to share.
 
 ```sh
-agenta call help
+agenta help delegate
 agenta call delegate '{"agent":"codex","team_title":"Authentication review","title":"Review the Login Flow","task":"Review the login flow. Report findings with file references."}'
 agenta call read '{"ref":"team"}'
 agenta call receive '{"wait_ms":30000}'
 ```
 
-Use [Homebrew services](../README.md#install-with-homebrew) to start Agenta at
-login. To run without a registered service, use `agenta start` before opening
-a desktop client. The first CLI bus call can also start Agenta on demand.
-Use a stable absolute path to the executable for long-running workers.
-`agenta stop` requests shutdown without terminating the workers or removing
-their worktrees. Clients, including active worker extensions, may start the
-service again. When Homebrew manages Agenta, use
-`brew services stop tenfyzhong/tap/agenta` to stop it.
+The CLI starts the daemon on demand. `agenta status` reports whether it is
+running, and `agenta status --json` prints the same information for scripts.
+Both forms leave a stopped daemon stopped. Agenta exits after 30 minutes of
+inactivity by default. It keeps running while workers, pending dispatches,
+wake retries or live watchers need it.
+
+`agenta stop` requests shutdown and preserves worker worktrees and stored
+results. An active worker can start the daemon again when it reports an
+event. Run `agenta stop` after changing the daemon configuration so the next
+request picks up the new settings.
 
 Each new Rex worker runs the agent by name in a fresh interactive login
 shell. Agenta uses the account's login shell, falling back to `$SHELL`
@@ -37,18 +39,37 @@ If a [named worker](workers.md) already supplies `--profile`, forward
 the arguments unchanged to avoid passing the flag twice.
 
 Export variables and add hook tools such as `node` to `PATH` in your shell
-startup files. The worker gets that environment plus its own Agenta
-credentials and endpoint. Changes made only in another terminal stay in
+startup files. The worker gets that environment and its Agenta credentials. Changes made only in another terminal stay in
 that terminal. Start a new worker after changing your shell configuration.
 Automatic follow-ups to an existing Codex session use `codex queue` from
-the service, which needs access to the CLI and the same `CODEX_HOME`.
+the daemon, which needs access to the CLI and the same `CODEX_HOME`.
 
 Read-only is the default. Launching a real provider can use its own credentials
 and model quota. Check its native approval prompts in Rex.
 
-- [Desktop MCP setup for Codex App and Antigravity App](mcp.md)
+- [Install the Agenta plugin](plugins.md)
 - [Codex, Claude Code and Antigravity CLI hooks](native.md)
 - [Pi, OMP and OpenCode workers](extensions.md)
+
+## Workspace and conversation
+
+Run CLI commands from the project's directory, or set `AGENTA_WORKSPACE`
+to its absolute path. Keep that workspace and conversation selected when
+you read, approve, delegate and collect. Managed workers use their assigned
+identity and directory.
+
+Agenta scopes each team to the workspace and conversation. For manual CLI
+work in multiple sessions in the same checkout, set `AGENTA_SESSION` to a
+stable name per session. Codex can supply `CODEX_THREAD_ID`. A host plugin
+can supply `AGENTA_MAIN_AGENT` and `AGENTA_MAIN_SESSION`. When no session ID
+is available, Agenta uses the Rex block and falls back to the workspace.
+
+Set `team_title` on the first delegation to name the goal in a single
+public line of up to 120 characters. Otherwise the team label uses the
+first task's public title, the saved main session title or the workspace
+directory name. A new team session in Rex uses that label. Later
+assignments do not change it. Use `agenta call read '{"ref":"team"}'` to
+see both `team_title` and `session_title`.
 
 ## Watch progress
 
@@ -61,19 +82,39 @@ background watchers and root wake extensions), run
 The [dashboard guide](dashboard.md) explains task counts, worker activity and
 terminal navigation.
 
-## One MCP tool
+### Resume the main agent
 
-Configure the [HTTP endpoint](mcp.md). The shared service advertises
-only `agenta`. No Skill or global prompt is needed. The CLI accepts the same
-method and params, either as one JSON argument or via stdin.
+Follow the `next` field returned by `delegate`. Keep the returned `team`
+and `batch` IDs. When the main agent wakes, use `agenta call receive` for
+the queued events, `agenta call collect '{"batch":"<batch-id>"}'` for the
+results, and `ack` for each result it has processed.
 
-For desktop MCP calls, pass the project's absolute path in the top-level
-[`workspace` field](mcp.md#workspace-and-conversation). You can omit it for `help`.
-Give each task a [short English title](mcp.md#call-the-tool) when delegating
-through MCP or from a managed worker. Root CLI calls can omit the title for
-compatibility. The root can also set `team_title` on the first delegation
-to name the overall goal. Use `read` with `{"ref":"team"}` to see both
-`team_title` and the original `session_title`.
+- **Codex App and CLI** and **OpenCode server** can receive wake prompts
+  through their native session APIs when the conversation ID is known.
+- **Pi**, **OMP** and **OpenCode standalone** use their root plugins to
+  watch qualifying CLI delegation receipts and resume an idle session.
+- **Claude Code**, **Antigravity** and other sessions can follow the
+  returned `watch_command` to receive a background notification where the
+  host supports it. For a synchronous shell, run the same wait in the
+  foreground, then use `receive`.
+
+An active watcher suppresses duplicate daemon notifications. Results stay
+available after workers exit and after the daemon shuts down. See
+`agenta help receive` and `agenta help collect` for recovery commands.
+
+## CLI calls
+
+Run `agenta help` to find operations, then `agenta help <topic>` for
+examples and parameters. See `agenta help plan` for write tasks and
+`agenta help team` for parallel and dependent tasks. Add `--field <name>`
+to inspect one parameter. Help works while the daemon is stopped.
+
+Pass a method's parameters as a JSON argument to `agenta call <method>`
+or pipe that JSON into the command. Use a public English title of up to
+72 ASCII characters, starting with a letter or digit and containing at
+least one letter. Include a title for every managed worker delegation and
+every item in a batch. Agenta uses the title in Rex and for new write
+worktrees. Keep private information out of titles.
 
 | Method | Common params | Behavior |
 | --- | --- | --- |
@@ -86,11 +127,10 @@ to name the overall goal. Use `read` with `{"ref":"team"}` to see both
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
 | `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, plan, discussion, message or result. |
-| `help` | optional `topic` and `field` | Discover advanced operations or just one field. |
 
 ```sh
-agenta call help '{"topic":"plan"}'
-agenta call help '{"topic":"delegate","field":"tasks.depends_on"}'
+agenta help plan
+agenta help delegate --field tasks.depends_on
 agenta call send '{"to":"<member-id>","text":"What is the API contract?","task":"<task-id>"}'
 agenta call receive '{"reply_to":"<message-id>","wait_ms":20000}'
 agenta call send '{"reply_to":"<received-message-id>","text":"Use FindUserByEmail."}'
@@ -118,35 +158,34 @@ user approves the shared plan. Members share a queue and retain their own
 native sessions. In this example `developer` is a display label when no
 matching role is configured.
 
+Save the following parameters to `tasks.json`, substitute your approved plan
+reference, then run `agenta call delegate < tasks.json` from the workspace.
+
 ```json
 {
-  "workspace": "/absolute/path/to/project",
-  "method": "delegate",
-  "params": {
-    "agent": "codex",
-    "count": 2,
-    "role": "developer",
-    "mode": "write",
-    "plan_ref": "<approved-plan-ref>",
-    "tasks": [
-      {
-        "key": "model",
-        "title": "Implement the User Model",
-        "task": "Implement and test the user model."
-      },
-      {
-        "key": "password",
-        "title": "Verify Passwords",
-        "task": "Implement and test password verification."
-      },
-      {
-        "key": "login",
-        "title": "Implement the Login Handler",
-        "task": "Implement and test the login handler.",
-        "depends_on": ["model", "password"]
-      }
-    ]
-  }
+  "agent": "codex",
+  "count": 2,
+  "role": "developer",
+  "mode": "write",
+  "plan_ref": "<approved-plan-ref>",
+  "tasks": [
+    {
+      "key": "model",
+      "title": "Implement the User Model",
+      "task": "Implement and test the user model."
+    },
+    {
+      "key": "password",
+      "title": "Verify Passwords",
+      "task": "Implement and test password verification."
+    },
+    {
+      "key": "login",
+      "title": "Implement the Login Handler",
+      "task": "Implement and test the login handler.",
+      "depends_on": ["model", "password"]
+    }
+  ]
 }
 ```
 
@@ -154,7 +193,7 @@ The response maps submission keys to persistent task IDs. Use those IDs for
 later calls. `review: true` requires parent acceptance via `accept` before
 integration.
 A worker may delegate within its permission level. The root is depth zero.
-The service allows two delegation levels and six simultaneous workers per
+Agenta allows two delegation levels and six simultaneous workers per
 team. Only the delegating parent can cancel its task.
 
 ### Shared plans
@@ -299,16 +338,11 @@ task ID.
   native pane and the task's delivery state. Missing hooks may require manual
   inbox retrieval. A positive process exit blocks unfinished work. Use
   `retry` after investigating. Timeouts do not cancel messages.
-- Root scope uses the workspace plus a host thread identity when available.
-  For CLI calls set `AGENTA_SESSION` to separate multiple teams in one
-  checkout. Otherwise the CLI uses its Rex block or workspace. Set
-  `AGENTA_WORKSPACE` for a different starting directory and
-  `AGENTA_REX_BIN` to pin the Rex executable.
 - The private SQLite database includes task text, messages,
-  results and receipts. Treat it as sensitive local data. The service does
-  not forward model traffic. A private Unix control socket and authenticated
-  loopback HTTP endpoint serve a single trusted OS account. Use a sandbox
-  for untrusted executables. Never put credentials in delegation text.
+  results and receipts. Treat it as sensitive local data. The daemon serves
+  a single trusted OS account through a private Unix socket. Model traffic
+  stays with each provider. Use a sandbox for untrusted executables. Keep
+  credentials out of delegation text.
 - External task tracking remains the responsibility of the agents' own
   tools. Pass existing tracking references and verification expectations as
   task instructions. No shared tracker database or synchronization plugin
@@ -317,7 +351,7 @@ task ID.
 ## Data and configuration
 
 Run `agenta paths` to see the effective directories as JSON. This command
-does not start a service or create files. macOS and Linux use the same XDG
+does not start the daemon or create files. macOS and Linux use the same XDG
 defaults. Relative XDG values are ignored.
 
 | Location | Default | Override |
@@ -329,7 +363,7 @@ defaults. Relative XDG values are ignored.
 | Plan directory | `~/.local/share/agenta/plans` | `plans/` under the data directory |
 
 `AGENTA_HOME` sets the exact data directory and takes precedence over
-`XDG_DATA_HOME`. The database (`bus.sqlite`), extension assets and local service
+`XDG_DATA_HOME`. The database (`bus.sqlite`), extension assets and daemon
 files follow this setting. Configuration stays independent. Back up
 [shared plans](#shared-plans), assignments and results alongside the database.
 
@@ -338,22 +372,21 @@ absent, Agenta continues to use an existing `bus.sqlite` under the previous OS c
 directory (`~/Library/Application Support/agenta` on macOS, normally
 `~/.config/agenta` on Linux). Agenta never moves a running database.
 
-To configure the MCP port, Rex executable or automatic dashboard, create
-`~/.config/agenta/config.toml` or `$XDG_CONFIG_HOME/agenta/config.toml`.
-All fields are optional. Keep them above any [worker and role tables](workers.md).
-If you used the previous JSON format, copy your
-settings into this TOML file. Agenta only reads the TOML file.
+To configure the Rex executable, automatic dashboard or daemon idle timeout,
+create `~/.config/agenta/config.toml` or `$XDG_CONFIG_HOME/agenta/config.toml`.
+The fields are optional.
 
 ```toml
 rex_bin = "/absolute/path/to/rex"
-mcp_port = 2200
 dashboard = true
+
+[daemon]
+idle_timeout = "30m"
 ```
 
-Set `dashboard = false` and restart the service to disable automatic
-dashboard tabs for new teams. Manual viewing remains available.
+Set `dashboard = false` and run `agenta stop` to disable automatic dashboard
+tabs for new teams the next time the daemon starts. Manual viewing remains
+available. Set `idle_timeout` to a positive duration such as `45m`.
 
 `AGENTA_REX_BIN` takes precedence over `rex_bin`. Without either setting,
-Agenta searches the service PATH and then the native Rex installation.
-`AGENTA_MCP_PORT` takes precedence over `mcp_port`. See [service and client
-configuration](mcp.md#start-and-stop) before changing a running service.
+Agenta searches the daemon's PATH and then the native Rex installation.

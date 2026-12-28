@@ -38,12 +38,15 @@ func claudeFixtureTranscript(t *testing.T, path string, lines ...map[string]any)
 }
 
 func claudeFixtureCall(id, cwd, tool, method, workspace string) map[string]any {
+	if workspace != "" {
+		cwd = workspace
+	}
 	return map[string]any{
 		"type": "assistant", "cwd": cwd, "sessionId": id, "isSidechain": false,
 		"message": map[string]any{"role": "assistant", "content": []any{
 			map[string]any{
 				"type": "tool_use", "id": "toolu_123", "name": tool,
-				"input": map[string]any{"method": method, "workspace": workspace},
+				"input": map[string]any{"command": "agenta call " + method},
 			},
 		}},
 	}
@@ -119,19 +122,19 @@ func TestClaudeRequiresBoundDelegateReceipt(t *testing.T) {
 		edit                                 func(call, result map[string]any)
 		subagent, want                       bool
 	}{
-		{name: "matching receipt", tool: "mcp__agenta__agenta", method: "delegate", workspace: ws, useID: "toolu_123", want: true},
-		{name: "origin cwd", tool: "mcp__agenta__agenta", method: "delegate", useID: "toolu_123", want: true},
-		{name: "different tool", tool: "mcp__unrelated__agenta", method: "delegate", workspace: ws, useID: "toolu_123"},
-		{name: "different method", tool: "mcp__agenta__agenta", method: "status", workspace: ws, useID: "toolu_123"},
-		{name: "different workspace", tool: "mcp__agenta__agenta", method: "delegate", workspace: otherWS, useID: "toolu_123"},
-		{name: "different call ID", tool: "mcp__agenta__agenta", method: "delegate", workspace: ws, useID: "toolu_456"},
-		{name: "different session ID", tool: "mcp__agenta__agenta", method: "delegate", workspace: ws, useID: "toolu_123", edit: func(_, result map[string]any) { result["sessionId"] = otherID }},
-		{name: "sidechain", tool: "mcp__agenta__agenta", method: "delegate", workspace: ws, useID: "toolu_123", edit: func(call, _ map[string]any) { call["isSidechain"] = true }},
-		{name: "subagent log", tool: "mcp__agenta__agenta", method: "delegate", workspace: ws, useID: "toolu_123", subagent: true},
-		{name: "receipt copied into user text", tool: "mcp__agenta__agenta", method: "delegate", workspace: ws, useID: "toolu_123", edit: func(_, result map[string]any) {
+		{name: "matching receipt", tool: "Bash", method: "delegate", workspace: ws, useID: "toolu_123", want: true},
+		{name: "origin cwd", tool: "Bash", method: "delegate", useID: "toolu_123", want: true},
+		{name: "different tool", tool: "Read", method: "delegate", workspace: ws, useID: "toolu_123"},
+		{name: "different method", tool: "Bash", method: "status", workspace: ws, useID: "toolu_123"},
+		{name: "different workspace", tool: "Bash", method: "delegate", workspace: otherWS, useID: "toolu_123"},
+		{name: "different call ID", tool: "Bash", method: "delegate", workspace: ws, useID: "toolu_456"},
+		{name: "different session ID", tool: "Bash", method: "delegate", workspace: ws, useID: "toolu_123", edit: func(_, result map[string]any) { result["sessionId"] = otherID }},
+		{name: "sidechain", tool: "Bash", method: "delegate", workspace: ws, useID: "toolu_123", edit: func(call, _ map[string]any) { call["isSidechain"] = true }},
+		{name: "subagent log", tool: "Bash", method: "delegate", workspace: ws, useID: "toolu_123", subagent: true},
+		{name: "receipt copied into user text", tool: "Bash", method: "delegate", workspace: ws, useID: "toolu_123", edit: func(_, result map[string]any) {
 			result["message"] = map[string]any{"role": "user", "content": `{"status":"queued","task":"t123","queue":"q123","agent":"a123"}`}
 		}},
-		{name: "tool error", tool: "mcp__agenta__agenta", method: "delegate", workspace: ws, useID: "toolu_123", edit: func(_, result map[string]any) {
+		{name: "tool error", tool: "Bash", method: "delegate", workspace: ws, useID: "toolu_123", edit: func(_, result map[string]any) {
 			result["message"].(map[string]any)["content"].([]any)[0].(map[string]any)["is_error"] = true
 		}},
 	}
@@ -164,7 +167,7 @@ func TestClaudeSkipsReceiptsOlderThanTeam(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", home)
 	ws := claudeWorkspace(t)
 	path := filepath.Join(home, "projects", "a", claudeFixtureID+".jsonl")
-	claudeFixtureTranscript(t, path, claudeFixtureCall(claudeFixtureID, ws, "mcp__agenta__agenta", "delegate", ws), claudeFixtureResult(claudeFixtureID, ws, "toolu_123"))
+	claudeFixtureTranscript(t, path, claudeFixtureCall(claudeFixtureID, ws, "Bash", "delegate", ws), claudeFixtureResult(claudeFixtureID, ws, "toolu_123"))
 	fi, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)

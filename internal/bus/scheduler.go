@@ -224,6 +224,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		reply["next"] = rootDelegateNext(tx.MainAgent, p.Mode == "write")
 	} else {
 		reply["watch_command"] = fmt.Sprintf("agenta wait --after %d", cursor)
+		reply["next"] = "Run watch_command, then agenta call receive. If you use the CLI bridge, call receive with wait_ms. Collect by batch and acknowledge processed results."
 	}
 	if p.Mode == "write" {
 		reply["target_branch"] = branch
@@ -519,12 +520,15 @@ func (b *Broker) Tick(ctx context.Context) error {
 }
 
 func (t *team) prompt(m message) string {
-	receive := "Call the agenta tool with method receive (CLI: agenta call receive)."
+	receive := "Run agenta call receive."
 	a := t.member(m.To)
-	if a != nil && (a.Provider == "agy" || a.Provider == "antigravity") {
-		// Antigravity shares its MCP settings with the desktop app. Only
-		// the managed CLI environment has this worker's identity.
-		receive = "Use only agenta call for Agenta operations in this worker. Run agenta call receive first."
+	if a != nil {
+		switch a.Provider {
+		case "pi", "omp", "opencode":
+			receive += " If shell access is restricted, use the agenta tool as a CLI bridge."
+		case "codex":
+			receive += " If the Codex sandbox blocks the Agenta Unix socket, request approval for the exact agenta call command. Report a blocker if approval is unavailable."
+		}
 	}
 	instructions := "Agenta delivery " + m.ID + ". " + receive + " For truncated text use read with ref and view full, following each cursor."
 	if m.Kind == "task.assign" {
@@ -534,9 +538,6 @@ func (t *team) prompt(m message) string {
 		j := t.task(m.Task)
 		if j != nil && j.Title != "" {
 			instructions = j.Title + "\n" + instructions + " Use the first line verbatim as your English session title."
-			if a != nil && a.Provider == "codex" {
-				instructions += " If available, call mcp__codex_tui__set_thread_title with that title and omit threadId to rename only this thread. Continue if unavailable."
-			}
 		}
 		if j != nil && j.Mode == "write" {
 			instructions += " Wait for delegated writes and accept reviewed child results before completing. Agenta rebases verified commits onto the root working branch."
@@ -548,7 +549,7 @@ func (t *team) prompt(m message) string {
 				instructions += " Follow the plan_ref already read in this session."
 			}
 		}
-		instructions += " Follow assignment instructions and check dependency result_path files. Respect read mode. For write tasks make one signed-off commit after verification. Use complete with summary and verification. For long reports first call result.prepare, write Markdown at path, then include result_ref. Use block or fail with text if needed."
+		instructions += " Follow assignment instructions and check dependency result_path files. Respect read mode. For write tasks make one signed-off commit after verification. Report with agenta call complete using summary and verification. For long reports see agenta help result.prepare. Report an obstacle with block or fail."
 	}
 	return instructions
 }

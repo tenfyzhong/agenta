@@ -1,34 +1,17 @@
 package native
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
-
-	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
-)
-
-const testMCPURL = "http://127.0.0.1:47331/mcp"
-
-const (
-	parentBearer = "Bearer test-only-parent-token"
-	workerBearer = "Bearer test-only-worker-token"
 )
 
 func TestCommandStartsNativeTUI(t *testing.T) {
-	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	const binary = "/a path/agenta"
 	const prompt = "Agenta delivery abc123. Read the task."
 	for _, tc := range []struct {
@@ -67,7 +50,7 @@ func TestCommandStartsNativeTUI(t *testing.T) {
 }
 
 func TestCommandScopesNativeHooks(t *testing.T) {
-	t.Setenv("AGENTA_MCP_URL", testMCPURL)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	const binary = "/work with 'quotes'/agenta"
 	command, err := Command("claude", binary, "Agenta delivery a1.", "write")
 	if err != nil {
@@ -103,7 +86,6 @@ func TestCommandScopesNativeHooks(t *testing.T) {
 }
 
 func TestCommandPreservesTitledPrompt(t *testing.T) {
-	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	const title = "Optimize sources and governance (phase 1)"
 	const prompt = title + "\nAgenta delivery abc123. Read the task."
 	for _, provider := range []string{"codex", "claude", "claude-code", "agy"} {
@@ -128,7 +110,6 @@ func TestCommandPreservesTitledPrompt(t *testing.T) {
 }
 
 func TestCommandLeavesUntitledClaudePromptUnnamed(t *testing.T) {
-	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	for _, prompt := range []string{"Agenta delivery abc123. Read the task.", "Ordinary session 🌐\nAgenta delivery abc123. Read the task.", "Review the sources"} {
 		argv, err := Command("claude", "/bin/agenta", prompt, "read")
 		if err != nil {
@@ -138,250 +119,6 @@ func TestCommandLeavesUntitledClaudePromptUnnamed(t *testing.T) {
 			t.Fatalf("untitled prompt changed in %q", argv)
 		}
 	}
-}
-
-func TestCommandUsesHTTPMCP(t *testing.T) {
-	t.Setenv("AGENTA_MCP_URL", testMCPURL)
-	t.Setenv("AGENTA_TOKEN", "test-only-worker-token")
-
-	codexArgs, err := Command("codex", "/bin/agenta", "Agenta delivery a1.", "read")
-	if err != nil {
-		t.Fatal(err)
-	}
-	codexConfig := `mcp_servers.agenta={url="http://127.0.0.1:47331/mcp",bearer_token_env_var="AGENTA_TOKEN"}`
-	if !slices.Contains(codexArgs, codexConfig) {
-		t.Errorf("expected a process-local HTTP Codex config, got %q", codexArgs)
-	}
-
-	claudeArgs, err := Command("claude", "/bin/agenta", "Agenta delivery a1.", "read")
-	if err != nil {
-		t.Fatal(err)
-	}
-	i := slices.Index(claudeArgs, "--mcp-config")
-	if i < 0 || i+1 >= len(claudeArgs) {
-		t.Fatalf("missing inline MCP config in %q", claudeArgs)
-	}
-	var config struct {
-		Servers map[string]struct {
-			Type    string            `json:"type"`
-			URL     string            `json:"url"`
-			Headers map[string]string `json:"headers"`
-		} `json:"mcpServers"`
-	}
-	if err := json.Unmarshal([]byte(claudeArgs[i+1]), &config); err != nil {
-		t.Fatal(err)
-	}
-	server := config.Servers["agenta"]
-	if server.Type != "http" || server.URL != testMCPURL || server.Headers["Authorization"] != "Bearer ${AGENTA_TOKEN}" {
-		t.Errorf("expected an HTTP Claude config with a worker credential reference, got %#v", server)
-	}
-	for _, args := range [][]string{codexArgs, claudeArgs} {
-		if strings.Contains(strings.Join(args, " "), "test-only-worker-token") {
-			t.Fatal("worker token included in command arguments")
-		}
-	}
-}
-
-func TestInstalledCodexOverridesHTTPMCPConfig(t *testing.T) {
-	if os.Getenv("AGENTA_TEST_NATIVE") == "" {
-		t.Skip("set AGENTA_TEST_NATIVE to exercise the installed Codex CLI")
-	}
-	binary, err := exec.LookPath("codex")
-	if err != nil {
-		t.Fatal(err)
-	}
-	endpoint, authenticated, inherited, other := testMCPServer(t)
-	dir := t.TempDir()
-	t.Setenv("AGENTA_MCP_URL", endpoint+"/worker")
-	configText := fmt.Sprintf(`[mcp_servers.agenta]
-url = %q
-http_headers = { Authorization = %q }
-
-[mcp_servers.other]
-url = %q
-`, endpoint+"/parent", parentBearer, endpoint+"/other")
-	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(configText), 0600); err != nil {
-		t.Fatal(err)
-	}
-	argv, err := Command("codex", "/bin/agenta", "Agenta delivery a1.", "read")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var overrides []string
-	for _, arg := range argv {
-		if strings.HasPrefix(arg, "mcp_servers.") {
-			overrides = append(overrides, "-c", arg)
-		}
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, append(overrides, "mcp", "get", "agenta", "--json")...)
-	cmd.Dir = dir
-	cmd.Env = []string{
-		"HOME=" + dir, "CODEX_HOME=" + dir, "PATH=" + os.Getenv("PATH"),
-		"AGENTA_TOKEN=test-only-worker-token", "CODEX_DISABLE_TELEMETRY=1",
-		"XDG_CONFIG_HOME=" + filepath.Join(dir, "xdg"),
-	}
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("Codex MCP discovery: %v\n%s", err, output)
-	}
-	var config struct {
-		Transport struct {
-			Type              string `json:"type"`
-			URL               string `json:"url"`
-			BearerTokenEnvVar string `json:"bearer_token_env_var"`
-		} `json:"transport"`
-	}
-	if err := json.Unmarshal(output, &config); err != nil {
-		t.Fatal(err)
-	}
-	if got := config.Transport; got.Type != "streamable_http" || got.URL != endpoint+"/worker" || got.BearerTokenEnvVar != "AGENTA_TOKEN" {
-		t.Fatalf("Codex resolved incorrect transport config: %+v", got)
-	}
-	app := exec.CommandContext(ctx, binary, append(overrides, "app-server")...)
-	app.Dir, app.Env = dir, cmd.Env
-	runCodexMCPDiscovery(t, app)
-	if !authenticated.Load() || inherited.Load() || !other.Load() {
-		t.Fatalf("Codex transport isolation failed: authenticated=%t inherited=%t other=%t", authenticated.Load(), inherited.Load(), other.Load())
-	}
-	authenticated.Store(false)
-	withoutWorkerToken := exec.CommandContext(ctx, binary, append(overrides, "app-server")...)
-	withoutWorkerToken.Dir = dir
-	withoutWorkerToken.Env = append(cmd.Env, "AGENTA_TOKEN=")
-	runCodexMCPDiscovery(t, withoutWorkerToken)
-	if authenticated.Load() || inherited.Load() {
-		t.Fatal("Codex used a credential after the worker token was removed")
-	}
-}
-
-func TestInstalledClaudeAuthenticatesWithInlineHTTPMCPConfig(t *testing.T) {
-	if os.Getenv("AGENTA_TEST_NATIVE") == "" {
-		t.Skip("set AGENTA_TEST_NATIVE to exercise the installed Claude Code CLI")
-	}
-	binary, err := exec.LookPath("claude")
-	if err != nil {
-		t.Fatal(err)
-	}
-	endpoint, authenticated, inherited, other := testMCPServer(t)
-	t.Setenv("AGENTA_MCP_URL", endpoint+"/worker")
-	argv, err := Command("claude", "/bin/agenta", "Check the worker transport\nAgenta delivery a1.", "read")
-	if err != nil {
-		t.Fatal(err)
-	}
-	i := slices.Index(argv, "--mcp-config")
-	if i < 0 || i+1 >= len(argv) {
-		t.Fatal("missing inline MCP config")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	dir := t.TempDir()
-	config := fmt.Sprintf(`{"mcpServers":{"agenta":{"type":"http","url":%q,"headers":{"Authorization":%q}},"other":{"type":"http","url":%q}}}`, endpoint+"/parent", parentBearer, endpoint+"/other")
-	if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(config), 0600); err != nil {
-		t.Fatal(err)
-	}
-	name := slices.Index(argv, "--name")
-	if name < 0 || name+1 >= len(argv) {
-		t.Fatal("missing Claude session display name")
-	}
-	cmd := exec.CommandContext(ctx, binary, "-p", "--name", argv[name+1], "--mcp-config", argv[i+1], "--", "/mcp")
-	cmd.Dir = dir
-	cmd.Env = []string{
-		"HOME=" + dir, "PATH=" + os.Getenv("PATH"),
-		"CLAUDE_CONFIG_DIR=" + dir,
-		"DISABLE_AUTOUPDATER=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
-		"ENABLE_CLAUDEAI_MCP_SERVERS=false", "AGENTA_TOKEN=test-only-worker-token",
-		"ANTHROPIC_AUTH_TOKEN=test-only", "ANTHROPIC_BASE_URL=http://127.0.0.1:1",
-	}
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Claude Code MCP discovery: %v\n%s", err, output)
-	}
-	if !authenticated.Load() || inherited.Load() || !other.Load() {
-		t.Fatalf("Claude Code transport isolation failed: authenticated=%t inherited=%t other=%t", authenticated.Load(), inherited.Load(), other.Load())
-	}
-}
-
-func testMCPServer(t *testing.T) (string, *atomic.Bool, *atomic.Bool, *atomic.Bool) {
-	t.Helper()
-	var authenticated, inherited, other atomic.Bool
-	toolServer := protocol.NewServer(&protocol.Implementation{Name: "agenta-test", Version: "test"}, nil)
-	transport := protocol.NewStreamableHTTPHandler(func(*http.Request) *protocol.Server {
-		return toolServer
-	}, &protocol.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
-	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		headers := r.Header.Values("Authorization")
-		if r.URL.Path == "/parent" || slices.Contains(headers, parentBearer) {
-			inherited.Store(true)
-			http.Error(w, "parent server reached", http.StatusForbidden)
-			return
-		}
-		switch {
-		case r.URL.Path == "/other":
-			other.Store(true)
-		case r.URL.Path == "/worker" && slices.Equal(headers, []string{workerBearer}):
-			authenticated.Store(true)
-		default:
-			http.Error(w, "worker credential required", http.StatusUnauthorized)
-			return
-		}
-		transport.ServeHTTP(w, r)
-	}))
-	t.Cleanup(endpoint.Close)
-	return endpoint.URL, &authenticated, &inherited, &other
-}
-
-func runCodexMCPDiscovery(t *testing.T, cmd *exec.Cmd) {
-	t.Helper()
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
-	response := bufio.NewScanner(stdout)
-	response.Buffer(make([]byte, 16<<10), 1<<20)
-	call := func(id int, method string, params any) {
-		t.Helper()
-		msg := map[string]any{"id": id, "method": method, "params": params}
-		if err := json.NewEncoder(stdin).Encode(msg); err != nil {
-			t.Fatal(err)
-		}
-		for response.Scan() {
-			var reply struct {
-				ID    int
-				Error json.RawMessage
-			}
-			if err := json.Unmarshal(response.Bytes(), &reply); err != nil {
-				t.Fatal(err)
-			}
-			if reply.ID == id {
-				if len(reply.Error) > 0 {
-					t.Fatalf("Codex %s: %s", method, reply.Error)
-				}
-				return
-			}
-		}
-		_ = stdin.Close()
-		_ = cmd.Wait()
-		t.Fatalf("Codex exited during %s: %v\n%s", method, response.Err(), &stderr)
-	}
-	call(1, "initialize", map[string]any{"clientInfo": map[string]string{"name": "agenta-test", "version": "test"}})
-	if _, err := fmt.Fprintln(stdin, `{"method":"initialized"}`); err != nil {
-		t.Fatal(err)
-	}
-	call(2, "mcpServerStatus/list", map[string]string{"detail": "toolsAndAuthOnly"})
-	_ = stdin.Close()
 }
 
 func TestCommandRejectsInvalidInputs(t *testing.T) {

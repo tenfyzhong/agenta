@@ -152,7 +152,8 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	if j.State != "pending_integration" || j.ParentTask != "" {
 		err = tx.resultNotice(j)
 	}
-	return object{"task": j.ID, "ref": j.Result.Ref, "status": j.State}, err
+	return object{"task": j.ID, "ref": j.Result.Ref, "status": j.State,
+		"next": "Result recorded. End this turn so Agenta can handle delivery and worker cleanup."}, err
 }
 
 type hookEvent struct {

@@ -6,6 +6,7 @@ import test from 'node:test';
 import { attach, attachRoot } from './files/native.mjs';
 import { openCodeLifecycle } from './files/opencode/index.mjs';
 import { openCodeRootLifecycle } from './files/opencode/root.mjs';
+import { setupWorkerBridge } from './files/opencode/server.mjs';
 import { deliveryID, run } from './files/process.mjs';
 
 async function commandFixture(t, body = 'cat >/dev/null\ncat "$0.stderr" >&2\nexit 1\n') {
@@ -210,26 +211,6 @@ test('the native tool accepts omitted params and rejects internal methods', asyn
 });
 
 for (const provider of ['pi', 'omp']) {
-    test(provider + ' advertises implicit delegation, roles, workers and the plan requirement', () => {
-        const host = fixture(provider);
-        assert.match(host.tool.description, /Delegate/);
-        assert.match(host.tool.description, /codex/);
-        assert.match(host.tool.description, /claude\/Claude Code/);
-        assert.match(host.tool.description, /agy\/Antigravity/);
-        assert.match(host.tool.description, /opencode, pi, omp/);
-        assert.match(host.tool.description, /roles\/workers/);
-        assert.match(host.tool.description, /without naming Agenta/);
-        assert.match(host.tool.description, /roles\.list/);
-        assert.match(host.tool.description, /workers\.list/);
-        assert.match(host.tool.description, /delegate role\/worker\/agent/);
-        assert.match(host.tool.description, /Write tasks.*approved plan/);
-        assert.match(host.tool.description, /help \{topic:"plan"\}/);
-        assert.match(host.tool.description, /title or tasks\[\]\.title to a short English summary/);
-        assert.match(host.tool.description, /team_title/);
-        assert.match(host.tool.description, /plan.prepare.*task_key.*collect.*ack/);
-        assert.ok(host.tool.description.length <= 500);
-    });
-
     test(provider + ' routes dotted methods and rejects malformed names', async () => {
         const host = fixture(provider);
         const params = { draft_id: 'draft' };
@@ -423,7 +404,7 @@ test('Pi and OMP root extensions watch delegated teams and wake only when idle a
         assert.equal(registeredTool, false);
         await events.get('session_start')?.({}, ctx);
 
-        const toolName = provider === 'pi' ? 'mcp__agenta__agenta' : 'mcp__agenta_agenta';
+        const toolName = 'bash';
         await events.get('message_end')?.({
             message: {
                 role: 'toolResult',
@@ -484,10 +465,10 @@ test('OpenCode root plugin watches delegated teams and wakes the idle session', 
             sessionID: 'ses_root1',
             part: {
                 type: 'tool',
-                name: 'mcp__agenta__agenta',
+                name: 'shell',
                 state: {
                     status: 'completed',
-                    content: JSON.stringify({ team: 'gteam2', cursor: 1, watch_command: 'agenta wait --team gteam2 --after 1' }),
+                    content: [{ type: 'text', text: JSON.stringify({ team: 'gteam2', cursor: 1, watch_command: 'agenta wait --team gteam2 --after 1' }) }],
                 },
             },
         },
@@ -512,4 +493,28 @@ test('OpenCode root plugin no-ops inside managed workers', async () => {
     const close = openCodeRootLifecycle(context, { managed: true });
     assert.deepEqual(subscribed, []);
     await close();
+});
+
+
+test('OpenCode worker bridge sends only structured Agenta CLI calls', async () => {
+    const calls = [];
+    let tool;
+    const ctx = { tool: { transform(edit) {
+        edit({ add(value) { tool = value; } });
+    } } };
+    const invoke = async (argv, params) => {
+        calls.push([argv, params]);
+        return { events: [] };
+    };
+    await setupWorkerBridge(ctx, { managed: false, invoke });
+    assert.equal(tool, undefined);
+    await setupWorkerBridge(ctx, { managed: true, invoke });
+    assert.equal(tool.name, 'agenta');
+    assert.equal(tool.options.codemode, false);
+    assert.deepEqual(await tool.execute({ method: 'receive' }, {}), { content: '{"events":[]}' });
+    assert.deepEqual(calls, [[['call', 'receive'], {}]]);
+    for (const method of ['stop;echo injected', 'next', 'event', 'offline', 'dashboard.snapshot']) {
+        await assert.rejects(tool.execute({ method }, {}));
+    }
+    assert.equal(calls.length, 1);
 });

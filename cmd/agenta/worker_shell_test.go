@@ -50,8 +50,6 @@ func workerFixture(t *testing.T, name, startup string) (string, string) {
 	t.Setenv("XDG_CONFIG_HOME", home)
 	t.Setenv("AGENTA_HOME", home)
 	t.Setenv("AGENTA_TOKEN", "")
-	t.Setenv("AGENTA_MCP_TOKEN", "")
-	t.Setenv("AGENTA_MCP_URL", "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
 	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
 	t.Setenv("XDG_DATA_HOME", home)
@@ -87,7 +85,7 @@ func launchFixtureWorker(t *testing.T, home, dir, provider, prompt string) error
 func launchWithOptions(t *testing.T, home string, launch bus.Launch) error {
 	t.Helper()
 	var key string
-	h := host{home: home, binary: "/fixture/agenta", socket: filepath.Join(home, "missing.sock"), mcpURL: "http://127.0.0.1:2200/mcp", launch: func(_ context.Context, l rex.Launch) (string, string, error) {
+	h := host{home: home, binary: "/fixture/agenta", socket: filepath.Join(home, "missing.sock"), launch: func(_ context.Context, l rex.Launch) (string, string, error) {
 		key = l.Argv[len(l.Argv)-1]
 		return "block:1", "session:1", nil
 	}}
@@ -121,7 +119,7 @@ func TestWorkerUsesFishFunctionForEveryProvider(t *testing.T) {
 			home, dir := workerFixture(t, "fish", `
 status is-interactive; and status is-login; or exit 41
 test "$SHELL" = "$AGENTA_LOGIN_SHELL"; or exit 45
-if test -n "$AGENTA_TOKEN"; or test -n "$AGENTA_MCP_TOKEN"
+if test -n "$AGENTA_TOKEN"
     exit 42
 end
 set -gx AGENTA_SESSION parent
@@ -133,7 +131,7 @@ function `+provider+`
     if set -q AGENTA_SESSION; or set -q AGENTA_REQUEST_ID; or set -q AGENTA_WORKSPACE
         return 43
     end
-    printf '%s\0' "$PWD" "$STARTUP_READY" "$AGENTA_TOKEN" "$AGENTA_MCP_TOKEN" "$AGENTA_MCP_URL" $argv > "$HOME/result"
+    printf '%s\0' "$PWD" "$STARTUP_READY" "$AGENTA_TOKEN" "$AGENTA_BIN" $argv > "$HOME/result"
 end
 `)
 			// The daemon sees a binary too. A normal interactive command prefers the function.
@@ -148,7 +146,11 @@ end
 			if err != nil {
 				t.Fatal(err)
 			}
-			prefix := strings.Join([]string{dir, "yes", "worker-capability", "worker-capability", "http://127.0.0.1:2200/mcp", ""}, "\x00")
+			binary, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefix := strings.Join([]string{dir, "yes", "worker-capability", binary, ""}, "\x00")
 			if !strings.HasPrefix(string(data), prefix) || !strings.HasSuffix(string(data), "\x00"+prompt+"\x00") {
 				t.Fatalf("function got wrong metadata or arguments: %q", data)
 			}
@@ -207,7 +209,7 @@ end`
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, part := range []string{"from login", "private-plugin", "http://127.0.0.1:2200/mcp", `"effect":"deny"`, `"package"`} {
+			for _, part := range []string{"from login", "private-plugin", `"effect":"deny"`, `"package"`} {
 				if !strings.Contains(string(data), part) {
 					t.Errorf("missing %s after shell initialization", part)
 				}

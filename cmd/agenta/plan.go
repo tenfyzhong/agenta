@@ -27,7 +27,7 @@ func (local localPaths) plan(ctx context.Context, args []string, out io.Writer) 
 		if err != nil {
 			return err
 		}
-		data, err := local.call(ctx, origin.request("", "", method, raw))
+		data, err := local.call(ctx, origin.request("", method, raw))
 		if err != nil {
 			return err
 		}

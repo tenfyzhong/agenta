@@ -156,7 +156,7 @@ func newE2ETeam(t *testing.T, ctx context.Context, binary string) *e2eClient {
 	r := &e2eClient{t: t, ctx: ctx, binary: binary, root: root, dir: dir, env: []string{
 		"HOME=" + root, "PATH=" + bin, "AGENTA_HOME=" + filepath.Join(root, "data"),
 		"XDG_CONFIG_HOME=" + filepath.Join(root, "config"), "XDG_DATA_HOME=" + filepath.Join(root, "xdg"),
-		"AGENTA_LOGIN_SHELL=/bin/bash", "AGENTA_SESSION=e2e", "AGENTA_MCP_PORT=0", "REX_BLOCK=" + rexFixtureAnchor,
+		"AGENTA_LOGIN_SHELL=/bin/bash", "AGENTA_SESSION=e2e", "REX_BLOCK=" + rexFixtureAnchor,
 		"FIXTURE_TEAM=" + root, "GORACE=atexit_sleep_ms=0", "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=Fixture", "GIT_AUTHOR_EMAIL=fixture@example.org",
 		"GIT_COMMITTER_NAME=Fixture", "GIT_COMMITTER_EMAIL=fixture@example.org",

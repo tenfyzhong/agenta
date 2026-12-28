@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle, visibleText, watchTeam } from './process.mjs';
+import { callArgs, isShellTool, deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle, visibleText, watchTeam } from './process.mjs';
 
 const kind = Symbol.for('TypeBox.Kind');
 const optional = Symbol.for('TypeBox.Optional');
@@ -165,30 +165,19 @@ export function attach(api, provider, invoke = run, {
     api.registerTool({
         name: 'agenta',
         label: 'Agenta',
-        description: 'Delegate work to other coding agents/CLIs (codex, claude/Claude Code, agy/Antigravity, opencode, pi, omp) or configured roles/workers even without naming Agenta. Use receive for work. Discover roles.list and workers.list. For delegate role/worker/agent, set title or tasks[].title to a short English summary. Root sets team_title. Write tasks need an approved plan. See help {topic:"plan"}. Use plan.prepare and local Markdown, delegate by task_key, collect by batch and ack results.',
+        description: 'Run an Agenta CLI method for this worker. Start with receive. Use help for method options.',
         parameters: paramsSchema,
         async execute(_id, { method, params = {} }, signal) {
-            if (typeof method !== 'string' || method.length > 32 || !/^[a-z][a-z-]*(?:\.[a-z][a-z-]*)*$/.test(method)) {
-                throw new Error('Invalid Agenta method');
-            }
-            if (['event', 'offline', 'next'].includes(method)) throw new Error(`${method} is a reserved Agenta lifecycle method`);
             const origin = managed ? undefined : {
                 agent: provider,
                 session,
                 title: api.getSessionName?.() ?? context?.sessionManager?.getSessionName?.(),
             };
-            const result = await invoke(['call', method], params, signal, origin);
+            const result = await invoke(callArgs(method), params, signal, origin);
             return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
         },
     });
     return { poll };
-}
-
-function isAgentaTool(provider, name) {
-    if (name === 'agenta') return true;
-    if (provider === 'pi') return name === 'mcp__agenta__agenta';
-    if (provider === 'omp') return name === 'mcp__agenta_agenta';
-    return false;
 }
 
 export function attachRoot(api, provider, {
@@ -266,7 +255,7 @@ export function attachRoot(api, provider, {
         context = current;
     });
     api.on('message_end', ({ message }) => {
-        if (stopped || message?.role !== 'toolResult' || !isAgentaTool(provider, message.toolName)) return;
+        if (stopped || message?.role !== 'toolResult' || !isShellTool(message.toolName) || message.isError) return;
         const receipt = parseDelegateReceipt(visibleText(message.content));
         if (receipt) startWatch(receipt.team, receipt.cursor);
     });

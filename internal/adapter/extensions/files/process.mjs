@@ -129,6 +129,20 @@ export function lifecycleReport(invoke, notify) {
     };
 }
 
+export function callArgs(method) {
+    if (typeof method !== 'string' || method.length > 32 || !/^[a-z][a-z-]*(?:\.[a-z][a-z-]*)*$/.test(method)) {
+        throw new Error('Invalid Agenta method');
+    }
+    if (['event', 'offline', 'next', 'stop'].includes(method) || /^(dashboard|wait)\./.test(method)) {
+        throw new Error('Agenta lifecycle methods are reserved');
+    }
+    return ['call', method];
+}
+
+export function isShellTool(name) {
+    return name === 'bash' || name === 'shell' || name === 'powershell';
+}
+
 export function parseDelegateReceipt(raw) {
     let value = raw;
     if (typeof value === 'string') {
@@ -141,9 +155,9 @@ export function parseDelegateReceipt(raw) {
         }
     }
     if (!value || typeof value !== 'object') return;
-    if (typeof value.team !== 'string' || !value.team.startsWith('g')) return;
-    if (typeof value.watch_command !== 'string' || !value.watch_command.startsWith('agenta wait')) return;
+    if (typeof value.team !== 'string' || !/^g[A-Za-z0-9]+$/.test(value.team)) return;
     const cursor = typeof value.cursor === 'number' && Number.isInteger(value.cursor) && value.cursor >= 0 ? value.cursor : 0;
+    if (value.watch_command !== `agenta wait --team ${value.team} --after ${cursor}`) return;
     return { team: value.team, cursor };
 }
 

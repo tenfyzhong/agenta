@@ -6,6 +6,9 @@ even after the terminal closes. All paths are on the local Agenta host.
 
 ## Prepare and review
 
+Run `agenta help plan` for the workflow and `agenta help plan.prepare` for
+its parameters.
+
 Use `agenta call plan.prepare '{"title":"Search pagination"}'`. The response
 includes `draft_id`, `directory` and `plan_file`. Edit the files inside that
 private directory with local tools. The root file is required. Add a file
@@ -35,7 +38,7 @@ and empty pages, run the server tests and report the command and outcome.
 
 The key must match the filename. Keys start with an ASCII letter or digit
 and can contain letters, digits, underscores and hyphens up to 64 characters.
-Use a public English title of 1–72 characters for MCP and managed dispatch.
+Use a public English title of 1–72 characters for each task and managed worker delegation.
 Each optional `requires` entry names a shared `sections/<key>.md` file.
 Schedule task dependencies separately with `depends_on`.
 
@@ -60,7 +63,7 @@ agenta call delegate '{"agent":"codex","mode":"write","plan_ref":"<plan-ref>","t
 ```
 
 To schedule a batch, use the following delegate parameters in place of the
-single task above. The service returns a `batch` ID, a queue and worker IDs.
+single task above. The daemon returns a `batch` ID, a queue and worker IDs.
 
 ```json
 {
@@ -77,7 +80,7 @@ single task above. The service returns a `batch` ID, a queue and worker IDs.
 A short `task` of up to 4096 bytes also creates a task snapshot. Read-only
 tasks can run without a plan or inspect a draft. A child inherits the
 active assignment's plan when omitted. Queue reuse carries worker settings
-only. The service rejects inline `plan` arguments.
+only. The daemon rejects inline `plan` arguments.
 
 ## Read and execute
 
@@ -111,9 +114,9 @@ checks. A write in review or pending integration is provisional.
 
 ## Collect and acknowledge
 
-Use the wake instructions returned by `delegate`. The parent can also call
-`collect` directly, including after a service restart. `receive` consumes
-queued notifications. Collection is repeatable and leaves those messages
+Use the wake instructions returned by `delegate`. Run `agenta help collect`
+for the available views. The parent can also call `collect` directly,
+including after a daemon restart. `receive` consumes queued notifications. Collection is repeatable and leaves those messages
 alone. Check task states, holds, verification and applied commits before
 summarizing the outcome.
 
@@ -128,6 +131,8 @@ Use the preceding `revision` for changes. Continue list pages with `offset`,
 and full reports with `after` set to the preceding `cursor`. The owning
 parent can acknowledge a specific current result after processing it.
 This clears its queued result notice and leaves review decisions separate.
+Acknowledged results keep only their reference in batch lists. Use
+`collect` with `view: "full"` to retrieve the report again.
 A replacement publication has a new reference. Use `read` to inspect a
 historical reference and `R` in the dashboard to browse saved reports.
 Worker exit is independent of collection and acknowledgment.

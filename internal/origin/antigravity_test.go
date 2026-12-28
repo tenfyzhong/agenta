@@ -18,7 +18,7 @@ func TestLookupAntigravity(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentURI := (&url.URL{Scheme: "file", Path: workspace}).String()
-	workspaces, err := json.Marshal([]string{parentURI})
+	workspaces, err := json.Marshal([]string{parentURI, (&url.URL{Scheme: "file", Path: worktree}).String()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,19 +26,19 @@ func TestLookupAntigravity(t *testing.T) {
 	db := createDatabase(t, filepath.Join(root, "conversation_summaries.db"), `CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT)`)
 	insert(t, db, "INSERT INTO conversation_summaries VALUES (?, ?, ?)", antigravityID, "Native title", workspaces)
 	log := filepath.Join(root, "brain", antigravityID, ".system_generated", "logs", "transcript_full.jsonl")
-	call := map[string]any{"ServerName": "agenta", "ToolName": "agenta", "Arguments": map[string]any{"method": "delegate", "workspace": worktree}}
+	call := map[string]any{"CommandLine": "agenta call delegate"}
 	planner := map[string]any{
 		"step_index": 10, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
 		"tool_calls": []any{
 			map[string]any{"name": "run_command", "args": map[string]any{}},
-			map[string]any{"name": "call_mcp_tool", "args": call},
+			map[string]any{"name": "run_command", "args": call},
 		},
 	}
 	queued := fmt.Sprintf(`{"status":"queued","task":"%s","queue":"%s"}`, lookupTask, lookupQueue)
 	receipt := func(step int, output string) map[string]any {
 		return map[string]any{
 			"step_index": step, "source": "MODEL", "type": "GENERIC", "status": "DONE",
-			"content": "Created At: 2026-12-27T01:06:25+08:00\nCompleted At: 2026-12-27T01:06:28+08:00\n" + output,
+			"content": "Created At: 2026-12-27T01:06:25+08:00\nCompleted At: 2026-12-27T01:06:28+08:00\nCommand output:\n" + output,
 		}
 	}
 	q := Query{Agent: "Antigravity", Workspace: worktree, Task: lookupTask, Queue: lookupQueue}
@@ -53,7 +53,7 @@ func TestLookupAntigravity(t *testing.T) {
 		}
 	}
 	matched := Identity{Agent: "Antigravity", Session: antigravityID, Title: "Native title"}
-	t.Run("an exact call can identify a conversation from another worktree", func(t *testing.T) {
+	t.Run("an exact call can identify a conversation in a saved worktree", func(t *testing.T) {
 		writeOriginLog(t, log, planner, receipt(11, "Command output"), receipt(12, queued))
 		check(t, q, matched)
 		q.Session = antigravityID
@@ -107,11 +107,11 @@ func TestLookupAntigravity(t *testing.T) {
 		writeOriginLog(t, log, planner, intervening, receipt(12, queued))
 		check(t, q)
 	})
-	t.Run("a prefixed Agenta tool can be called directly", func(t *testing.T) {
+	t.Run("direct shell call without siblings", func(t *testing.T) {
 		direct := receipt(10, "")
 		direct["type"] = "PLANNER_RESPONSE"
 		direct["tool_calls"] = []any{
-			map[string]any{"name": "mcp_agenta_agenta", "args": call["Arguments"]},
+			map[string]any{"name": "run_command", "args": call},
 		}
 		writeOriginLog(t, log, direct, receipt(11, queued))
 		check(t, q, matched)
@@ -122,8 +122,8 @@ func TestLookupAntigravity(t *testing.T) {
 		wrong.Workspace = home
 		check(t, wrong)
 	})
-	t.Run("another MCP server is ignored", func(t *testing.T) {
-		call["ServerName"] = "different-server"
+	t.Run("another shell command is ignored", func(t *testing.T) {
+		call["CommandLine"] = "printf fake"
 		writeOriginLog(t, log, planner, receipt(11, "Command output"), receipt(12, queued))
 		check(t, q)
 	})

@@ -76,8 +76,7 @@ type Broker struct {
 	wakeTimers    map[string]*time.Timer
 	closed        bool
 	rootWakeDelay time.Duration
-	accessMu      sync.RWMutex
-	clients       map[string]Access
+	lastActivity  time.Time
 }
 
 type team struct {
@@ -162,7 +161,11 @@ func id(prefix string) string {
 	rand.Read(buf[:])
 	return prefix + hex.EncodeToString(buf[:])
 }
-func hash(s string) string                  { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+func hash(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+
+const workerPrefix = "credential"
+
+func workerKey(token string) string         { return "member:" + hash(token) }
 func rootKey(root, directory string) string { return "root:" + hash(root+"\x00"+directory) }
 
 func Open(path string, host Host) (*Broker, error) {
@@ -188,8 +191,6 @@ func Open(path string, host Host) (*Broker, error) {
  task TEXT NOT NULL,worker TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS dashboard_team_history ON dashboard_events(team,seq);
  CREATE TABLE IF NOT EXISTS identities(key TEXT PRIMARY KEY,team TEXT NOT NULL,actor TEXT NOT NULL UNIQUE);
- CREATE TABLE IF NOT EXISTS mcp_clients(
- digest TEXT PRIMARY KEY,directory TEXT NOT NULL,session TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS messages(
  seq INTEGER PRIMARY KEY,id TEXT UNIQUE,team TEXT,sender TEXT,recipient TEXT,
  thread TEXT,reply TEXT,task TEXT,execution TEXT,kind TEXT,body TEXT,
@@ -207,11 +208,7 @@ func Open(path string, host Host) (*Broker, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	b := &Broker{db: db, home: filepath.Dir(path), host: host, signal: make(chan struct{}), rootWakeDelay: 2 * time.Second, clients: make(map[string]Access)}
-	if err = b.loadClients(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
+	b := &Broker{db: db, home: filepath.Dir(path), host: host, signal: make(chan struct{}), rootWakeDelay: 2 * time.Second, lastActivity: time.Now()}
 	if err = b.recover(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -230,6 +227,7 @@ func (b *Broker) Close() error {
 }
 func (b *Broker) notify() {
 	b.mu.Lock()
+	b.lastActivity = time.Now()
 	defer b.mu.Unlock()
 	close(b.signal)
 	b.signal = make(chan struct{})
@@ -530,7 +528,7 @@ func decode(raw json.RawMessage, v any) error {
 
 func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 	if r.Method == "help" {
-		return help(r.Params)
+		return Help(r.Params)
 	}
 	var p receiveParams
 	if r.Method == "receive" {
@@ -699,7 +697,7 @@ type callProblem struct {
 }
 
 // The socket transports errors as text. Keep the tool error machine-readable
-// across MCP, the CLI and the native extensions without a second schema.
+// across the CLI and native extensions without a second schema.
 func (p *callProblem) Error() string {
 	data, _ := json.Marshal(p)
 	return string(data)

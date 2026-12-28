@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/bus"
 )
 
 func TestCollaborationEndToEnd(t *testing.T) {
@@ -19,7 +21,7 @@ func TestCollaborationEndToEnd(t *testing.T) {
 	// Only compare the catalog on a full run. Developers can still select
 	// an individual scenario with go test -run.
 	called := map[string]bool{}
-	var topics []any
+
 	scheduled, ran := 0, 0
 	run := func(name string, scenario func(*e2eClient)) {
 		scheduled++
@@ -29,8 +31,8 @@ func TestCollaborationEndToEnd(t *testing.T) {
 			t.Cleanup(cancel)
 			root := newE2ETeam(t, ctx, binary)
 			root.called = called
-			if topics == nil {
-				topics = root.call("help", fields{})["topics"].([]any)
+			if ran == 1 {
+				root.call("help", fields{})
 			}
 			scenario(root)
 		})
@@ -64,9 +66,8 @@ func TestCollaborationEndToEnd(t *testing.T) {
 	run("nestedWrites", testE2ENestedWrites)
 	run("cancelTree", testE2ECancelTree)
 	if ran == scheduled {
-		for _, topic := range topics {
-			method := topic.(string)
-			if method != "plan" && !called[method] {
+		for _, method := range bus.PublicMethods() {
+			if !called[method] {
 				t.Errorf("no successful E2E call for %s", method)
 			}
 		}
@@ -347,8 +348,8 @@ func testE2EDashboard(r *e2eClient) {
 	}
 	r.call("cancel", fields{"task": job["task"]})
 	checkStatus(0, 1)
-	if out, err := r.command("status", "--json"); err != nil || !strings.Contains(string(out), team) {
-		r.t.Fatalf("current team: %v %s", err, out)
+	if out, err := r.command("status", "--json"); err != nil || !strings.Contains(string(out), `"running":true`) {
+		r.t.Fatalf("daemon status: %v %s", err, out)
 	}
 	if out, err := r.command("status", "--all", "--json"); err != nil || !strings.Contains(string(out), team) {
 		r.t.Fatalf("team history: %v %s", err, out)

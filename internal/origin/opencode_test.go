@@ -85,7 +85,7 @@ func TestOpenCodeReceiptLookup(t *testing.T) {
 		part, err := json.Marshal(map[string]any{
 			"type": "tool", "name": tool,
 			"state": map[string]any{
-				"status": state, "input": map[string]any{"method": method},
+				"status": state, "input": map[string]any{"command": "agenta call " + method},
 				"content": []map[string]string{{"type": "text", "text": result}},
 			},
 		})
@@ -94,10 +94,10 @@ func TestOpenCodeReceiptLookup(t *testing.T) {
 		}
 		insert(t, db, "INSERT INTO session_message VALUES(?,?,?,?)", "message_"+id, id, kind, `{"content":[`+string(part)+`]}`)
 	}
-	const tool = "mcp__agenta__agenta"
+	const tool = "shell"
 	write("ses_correct", "", workspace, "assistant", tool, "delegate", "completed", receipt, nil)
 	write("ses_queue", "", workspace, "assistant", tool, "delegate", "completed", wrong, nil)
-	write("ses_tool", "", workspace, "assistant", "mcp__unrelated__agenta", "delegate", "completed", receipt, nil)
+	write("ses_tool", "", workspace, "assistant", "read", "delegate", "completed", receipt, nil)
 	write("ses_method", "", workspace, "assistant", tool, "status", "completed", receipt, nil)
 	write("ses_error", "", workspace, "assistant", tool, "delegate", "error", receipt, nil)
 	write("ses_other", "", other, "assistant", tool, "delegate", "completed", receipt, nil)
@@ -120,8 +120,8 @@ func TestOpenCodeSplitToolPart(t *testing.T) {
 	workspace := t.TempDir()
 	insert(t, db, "INSERT INTO session_v2 VALUES(?,?,?,NULL)", "ses_part", "Split messages", workspace)
 	insert(t, db, "INSERT INTO session_message VALUES(?,?,?,?)", "message", "ses_part", "assistant", "{}")
-	result := `{"type":"tool","name":"mcp__agenta__agenta","state":{"status":"completed",
-		"input":{"method":"delegate"},"content":[{"type":"text","text":
+	result := `{"type":"tool","name":"shell","state":{"status":"completed",
+		"input":{"command":"agenta call delegate"},"content":[{"type":"text","text":
 		"{\"status\":\"queued\",\"task\":\"` + openCodeTaskID + `\",\"queue\":\"` + openCodeQueueID + `\"}"}]}}`
 	for _, kind := range []string{"text", "tool"} {
 		insert(t, db, "INSERT INTO session_part VALUES(?,?,?,?)", "message", "ses_part", kind, result)

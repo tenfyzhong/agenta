@@ -10,11 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,9 +31,9 @@ import (
 )
 
 type host struct {
-	home, binary, socket, mcpURL string
-	launch                       func(context.Context, rex.Launch) (string, string, error)
-	dashboard                    func(ctx context.Context, session, team, dir, executable, home string) error
+	home, binary, socket string
+	launch               func(context.Context, rex.Launch) (string, string, error)
+	dashboard            func(ctx context.Context, session, team, dir, executable, home string) error
 }
 
 func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (string, string, error) {
@@ -100,8 +100,8 @@ func (h host) WakeRoot(ctx context.Context, agent, session, prompt string) error
 func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
 
 type ticketData struct {
-	Provider, Mode, Token, Prompt, Socket, Dir, MCPURL string
-	Model, Effort, Profile                             string
+	Provider, Mode, Token, Prompt, Socket, Dir string
+	Model, Effort, Profile                     string
 }
 
 func (host) CloseWorker(ctx context.Context, session, block string) error {
@@ -118,7 +118,7 @@ func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	data, err := json.Marshal(ticketData{
 		Provider: l.Provider, Mode: l.Mode, Token: l.Token,
 		Model: l.Model, Effort: l.Effort, Profile: l.Profile,
-		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir, MCPURL: h.mcpURL,
+		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir,
 	})
 	if err != nil {
 		return "", "", err
@@ -195,16 +195,8 @@ func runWorker(ctx context.Context, home, key string) error {
 		defer cancel()
 		_, _ = transport.Call(c, t.Socket, transport.Request{Token: t.Token, Method: "offline"})
 	}()
-	endpoint, err := url.Parse(t.MCPURL)
-	if err != nil || endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" || endpoint.Port() == "" || endpoint.Path != "/mcp" {
-		return errors.New("invalid worker MCP endpoint")
-	}
 	binary, err := os.Executable()
 	if err != nil {
-		return err
-	}
-	// Provider adapters need the managed endpoint to build their arguments.
-	if err := os.Setenv("AGENTA_MCP_URL", t.MCPURL); err != nil {
 		return err
 	}
 	cmd, err := workerCommand(t, binary)
@@ -221,7 +213,7 @@ func runWorker(ctx context.Context, home, key string) error {
 	hangup := make(chan os.Signal, 1)
 	signal.Notify(hangup, syscall.SIGHUP)
 	defer signal.Stop(hangup)
-	return runInShell(cmd, t, binary, home, endpoint.Port())
+	return runInShell(cmd, t, binary, home)
 }
 
 func prepareWorkerSettings(cmd *providerCommand, home, provider, dir string) (func(), error) {
@@ -362,16 +354,14 @@ func serve(ctx context.Context, home, socket string) error {
 	if err != nil {
 		return err
 	}
-	listener, err := listenMCP()
+	settings, err := config.Load()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = listener.Close() }()
-	endpoint := "http://" + listener.Addr().String() + "/mcp"
-	h := host{
-		home: home, binary: binary, socket: socket, mcpURL: endpoint, launch: rex.Start,
-	}
-	if settings, loadErr := config.Load(); loadErr == nil && !settings.DisableDashboard {
+	timeout := cmp.Or(settings.IdleTimeout, config.DefaultIdleTimeout)
+	started := time.Now()
+	h := host{home: home, binary: binary, socket: socket, launch: rex.Start}
+	if !settings.DisableDashboard {
 		h.dashboard = rex.OpenDashboard
 	}
 	engine, err := bus.Open(filepath.Join(home, "bus.sqlite"), h)
@@ -386,12 +376,6 @@ func serve(ctx context.Context, home, socket string) error {
 	defer func() { _ = os.Remove(filepath.Join(home, stopTokenName)) }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var receipts origin.Receipts
-	httpDone := make(chan error, 1)
-	go func() {
-		httpDone <- serveMCP(ctx, listener, engine, &receipts)
-		cancel()
-	}()
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -401,25 +385,48 @@ func serve(ctx context.Context, home, socket string) error {
 			}
 		})
 	}()
-	err = transport.Serve(ctx, socket, func(ctx context.Context, q transport.Request) (any, error) {
+	err = transport.ServeUntilIdle(ctx, socket, func(ctx context.Context, q transport.Request) (any, error) {
 		if q.Method == stopMethod {
 			return authorizeStop(q.Token, stopToken, cancel)
 		}
-		if q.Method == originMethod {
-			return recordOrigin(&receipts, q)
+		if q.Method == daemonStatusMethod {
+			if q.Token != "" {
+				return nil, errWorkerDashboard
+			}
+			return daemonStatus{Running: true, PID: os.Getpid(), Version: version, Started: started.UTC().Format(time.RFC3339), IdleTimeout: timeout.String()}, nil
 		}
+		defer engine.Touch()
 		if dashboardMethod(q.Method) {
 			return dashboardRequest(ctx, engine, q)
 		}
 		if waitMethod(q.Method) {
 			return waitRequest(ctx, engine, q)
 		}
-		if ownerMethod(q.Method) {
-			return handleMCPControl(ctx, engine, endpoint, q)
-		}
 		return engine.Handle(ctx, busRequest(ctx, q))
-	})
+	}, func() time.Duration { return engine.IdleDelay(ctx, timeout) })
 	cancel()
 	<-stopped
-	return errors.Join(err, <-httpDone)
+	return err
+}
+
+func dashboardMethod(method string) bool {
+	return strings.HasPrefix(method, "dashboard.")
+}
+
+func ownerMethod(method string) bool {
+	return method == stopMethod || method == daemonStatusMethod || dashboardMethod(method) || waitMethod(method)
+}
+
+func busRequest(ctx context.Context, q transport.Request) bus.Request {
+	req := bus.Request{
+		Token: q.Token, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
+		Method: q.Method, RequestID: q.RequestID, Params: q.Params,
+	}
+	if q.Token == "" {
+		req.MainAgent, req.MainSession, req.SessionTitle = q.MainAgent, q.MainSession, q.SessionTitle
+		if req.SessionTitle == "" && q.Method == "delegate" && q.MainSession != "" && (q.MainAgent != "" || strings.HasPrefix(q.Root, "thread:")) {
+			req.SessionTitle = origin.Title(ctx, q.MainAgent, q.MainSession, q.Directory)
+		}
+	}
+	return req
 }

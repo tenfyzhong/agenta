@@ -16,7 +16,6 @@ func TestOnlyStructuredQueuedReceipts(t *testing.T) {
 	for _, raw := range []string{
 		reply,
 		`{"queue":"queue-1","tasks":{"one":"task-42","two":"t2"},"status":"queued"}`,
-		`{"structuredContent":` + reply + `}`,
 		`{"content":[{"type":"text","text":"{\"status\":\"queued\",\"task\":\"task-42\",\"queue\":\"queue-1\"}"}]}`,
 	} {
 		if !isReceipt([]byte(raw), q) {
@@ -29,11 +28,37 @@ func TestOnlyStructuredQueuedReceipts(t *testing.T) {
 		`{"status":"queued","task":"task-42","queue":"other"}`,
 		`{"status":"cancelled","task":"task-42","queue":"queue-1"}`,
 		`{"status":"queued","tasks":{"task-42":"other"},"queue":"queue-1"}`,
-		`{"isError":true,"structuredContent":` + reply + `}`,
+		`{"isError":true,"content":` + reply + `}`,
 		`{"arguments":` + reply + `}`,
 	} {
 		if isReceipt([]byte(raw), q) {
 			t.Errorf("accepted %s", raw)
+		}
+	}
+}
+
+func TestDirectDelegateCommand(t *testing.T) {
+	for _, command := range []string{
+		"agenta call delegate",
+		"command agenta call delegate '{\"agent\":\"agy\"}'",
+		"/opt/bin/agenta call delegate '{\"task\":\"Check $PATH; literal text\"}'\n",
+	} {
+		if !isDelegateCommand(command) {
+			t.Errorf("did not recognize %q", command)
+		}
+	}
+	for _, command := range []string{
+		"echo 'agenta call delegate'",
+		"agenta call help",
+		"agenta call delegate-without-plan",
+		"agenta call delegate '{}' && printf receipt",
+		"agenta call delegate '{}' | cat",
+		"agenta call delegate '{}' > result.json",
+		"agenta call delegate '\"not an object\"'",
+		"agenta call delegate '{}' 'additional argument'",
+	} {
+		if isDelegateCommand(command) {
+			t.Errorf("accepted %q", command)
 		}
 	}
 }
@@ -122,7 +147,8 @@ func TestResolverRetriesMissingReceiptAndRechecksConflicts(t *testing.T) {
 		writeOriginLog(t, filepath.Join(home, ".pi", "agent", "sessions", name+".jsonl"),
 			map[string]any{"type": "session", "id": name, "cwd": ws},
 			map[string]any{"type": "session_info", "name": "Source"},
-			json.RawMessage(`{"type":"message","message":{"role":"toolResult","toolName":"mcp__agenta__agenta","content":[{"type":"text","text":"{\"task\":\"task-target\",\"queue\":\"queue-target\",\"status\":\"queued\"}"}]}}`))
+			json.RawMessage(piShellDelegate),
+			json.RawMessage(`{"type":"message","message":{"role":"toolResult","toolName":"bash","toolCallId":"call-agenta","content":[{"type":"text","text":"{\"task\":\"task-target\",\"queue\":\"queue-target\",\"status\":\"queued\"}"}]}}`))
 	}
 	write("first")
 	now = now.Add(5 * time.Second)

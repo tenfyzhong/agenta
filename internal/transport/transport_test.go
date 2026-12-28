@@ -287,7 +287,7 @@ func TestAcceptRequestsReportsUnexpectedListenerClose(t *testing.T) {
 	}
 	err = acceptRequests(t.Context(), listener, func(context.Context, Request) (any, error) {
 		return nil, errors.New("unexpected request")
-	})
+	}, nil)
 	if !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("acceptRequests with an active context returned %v, want net.ErrClosed", err)
 	}
@@ -410,5 +410,87 @@ func TestLargeSnapshotRequiresExplicitOptInOnBothSides(t *testing.T) {
 	raw, err := CallSnapshot(t.Context(), socket, Request{Method: "large"})
 	if err != nil || string(raw) != `"`+body+`"` {
 		t.Fatalf("snapshot length %d, err %v", len(raw), err)
+	}
+}
+
+func TestClientWaitsForPrivateSocketAtStartup(t *testing.T) {
+	socket := testSocket(t)
+	runServer(t, socket, func(context.Context, Request) (any, error) { return "ready", nil })
+	if err := os.Chmod(socket, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Call(t.Context(), socket, Request{Method: "check"}); err == nil || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("permission check: %v", err)
+	}
+	// Reproduce the mode before the server finishes chmod after ListenUnix.
+	done := make(chan error, 1)
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		done <- os.Chmod(socket, 0600)
+	}()
+	got, err := Call(t.Context(), socket, Request{Method: "check"})
+	if chmodErr := <-done; chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	if err != nil || string(got) != "\"ready\"" {
+		t.Fatalf("startup: %s %v", got, err)
+	}
+}
+
+func TestIdleCheckDrainsActiveRequests(t *testing.T) {
+	socket := testSocket(t)
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+	done := make(chan error, 1)
+	entered := make(chan struct{})
+	finish := make(chan struct{})
+	active := false
+	go func() {
+		done <- ServeUntilIdle(ctx, socket, func(c context.Context, q Request) (any, error) {
+			close(entered)
+			select {
+			case <-finish:
+				return "done", nil
+			case <-c.Done():
+				return nil, c.Err()
+			}
+		}, func() time.Duration {
+			if active {
+				return 0
+			}
+			active = true
+			return 100 * time.Millisecond
+		})
+	}()
+	result := make(chan error, 1)
+	go func() {
+		for {
+			_, err := Call(ctx, socket, Request{Method: "wait"})
+			if errors.Is(err, ErrUnavailable) && ctx.Err() == nil {
+				time.Sleep(time.Millisecond)
+				continue
+			}
+			result <- err
+			return
+		}
+	}()
+	select {
+	case <-entered:
+	case err := <-result:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("shutdown during request: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(finish)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || ctx.Err() != nil {
+		t.Fatal(err, ctx.Err())
 	}
 }

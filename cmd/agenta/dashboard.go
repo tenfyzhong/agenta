@@ -30,7 +30,7 @@ const (
 )
 
 var errWorkerDashboard = errors.New("managed workers cannot access the local dashboard")
-var errDashboardUnavailable = errors.New("Agenta service unavailable. Start it with agenta start")
+var errDashboardUnavailable = errors.New("Agenta daemon is not running. Open agenta dashboard to start it")
 var errUnknownDashboardOperation = errors.New("unknown dashboard operation")
 
 type dashboardListing struct {
@@ -202,12 +202,24 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	local, err := resolveLocalPathsWith(home, checkPrivateDirectory)
+	if !interactive && !opts.all && opts.team == "" {
+		return showDaemonStatus(ctx, home, opts.asJSON, out)
+	}
+	check := checkPrivateDirectory
+	if interactive {
+		check = privateDirectory
+	}
+	local, err := resolveLocalPathsWith(home, check)
 	if errors.Is(err, os.ErrNotExist) {
 		return errDashboardUnavailable
 	}
 	if err != nil {
 		return err
+	}
+	if interactive {
+		if _, err := local.call(ctx, transport.Request{Method: daemonStatusMethod}); err != nil {
+			return err
+		}
 	}
 	c := dashboardClient{socket: local.socket, home: home}
 	teams, err := c.List(ctx)

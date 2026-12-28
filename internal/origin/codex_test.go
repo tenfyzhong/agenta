@@ -47,8 +47,8 @@ func TestLookupCodex(t *testing.T) {
 	}
 	insert(t, db, "UPDATE threads SET cwd = ?", workingDir)
 	payload := map[string]any{"status": "queued", "queue": lookupQueue, "task": lookupTask}
-	call := map[string]any{"type": "function_call", "call_id": "call_1", "name": "mcp__agenta__agenta",
-		"arguments": `{"method":"delegate"}`}
+	call := map[string]any{"type": "function_call", "call_id": "call_1", "name": "exec_command",
+		"arguments": `{"cmd":"agenta call delegate"}`}
 	result := map[string]any{"type": "function_call_output", "call_id": "call_1", "output": payload}
 	record := func(payload map[string]any) map[string]any {
 		return map[string]any{"type": "response_item", "payload": payload}
@@ -78,16 +78,14 @@ func TestLookupCodex(t *testing.T) {
 		writeOriginLog(t, log, header, record(call), record(result))
 		check(q, Identity{Agent: "Codex", Session: codexID, Title: "Saved title"})
 	})
-	t.Run("namespaced Agenta calls accept standard text output", func(t *testing.T) {
-		namespaced := map[string]any{"type": "function_call", "call_id": "call_1", "namespace": "mcp__agenta", "name": "agenta",
-			"arguments": `{"method":"delegate"}`}
+	t.Run("shell execution result", func(t *testing.T) {
 		body, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		parts := []map[string]any{{"type": "text", "text": string(body)}}
-		output := map[string]any{"type": "function_call_output", "call_id": "call_1", "output": parts}
-		writeOriginLog(t, log, header, record(namespaced), record(output))
+		output := map[string]any{"type": "function_call_output", "call_id": "call_1",
+			"output": "Chunk ID: a123\nWall time: 0.1 seconds\nProcess exited with code 0\nFinal output:\n" + string(body)}
+		writeOriginLog(t, log, header, record(call), record(output))
 		check(q, Identity{Agent: "Codex", Session: codexID, Title: "Saved title"})
 	})
 	t.Run("a transcript older than task creation is ignored", func(t *testing.T) {
@@ -97,12 +95,12 @@ func TestLookupCodex(t *testing.T) {
 		check(future)
 	})
 	t.Run("another tool cannot identify the session", func(t *testing.T) {
-		call["name"] = "mcp__unrelated__agenta"
+		call["name"] = "edit_file"
 		writeOriginLog(t, log, header, record(call), record(result))
 		check(q)
 	})
 	t.Run("another queue cannot identify the session", func(t *testing.T) {
-		call["name"] = "mcp__agenta__agenta"
+		call["name"] = "exec_command"
 		payload["queue"] = "q999999999999999999999999"
 		writeOriginLog(t, log, header, record(call), record(result))
 		check(q)

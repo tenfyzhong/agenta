@@ -68,7 +68,7 @@ func TestLoadCatalogDiscoversRolesWhenInstructionsAreMissing(t *testing.T) {
 func TestLoadCatalogMergesProjectEntries(t *testing.T) {
 	global, project, root := catalogDirs(t)
 	writeCatalogFile(t, global, "config.toml", `
-mcp_port = 3200
+dashboard = false
 rex_bin = "/Applications/Rex Terminal/rex"
 
 [workers.codex-dev]
@@ -143,7 +143,7 @@ description = "Project frontend review"
 			t.Errorf("ReadInstructions() = %q, %v, want global frontend instructions", text, err)
 		}
 	}
-	wantSettings := Settings{RexBin: "/Applications/Rex Terminal/rex", MCPPort: 3200}
+	wantSettings := Settings{RexBin: "/Applications/Rex Terminal/rex", DisableDashboard: true}
 	if got, err := Load(); err != nil || got != wantSettings {
 		t.Errorf("Load() = %+v, %v, want %+v", got, err, wantSettings)
 	}
@@ -155,7 +155,7 @@ func TestLoadCatalogRequiresValidDefinitions(t *testing.T) {
 		name, global, project, want string
 	}{
 		{name: "unknown global field", global: "port = 3000", want: "port"},
-		{name: "project service settings", project: "mcp_port = 3000", want: "mcp_port"},
+		{name: "project service settings", project: "daemon = { idle_timeout = '2s' }", want: "daemon"},
 		{name: "workers must be a table", global: "workers = []", want: "workers"},
 		{name: "roles must be a table", project: "roles = ''", want: "roles"},
 		{name: "worker has unknown field", global: codex + "Model = 'value'", want: "Model"},

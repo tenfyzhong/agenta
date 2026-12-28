@@ -1,6 +1,11 @@
 package extensions
 
 import (
+	"bufio"
+	"io"
+	"net/http"
+	"net/url"
+
 	"context"
 	"encoding/json"
 	"os"
@@ -11,57 +16,9 @@ import (
 	"time"
 )
 
-const testMCPURL = "http://127.0.0.1:47331/mcp"
-
-func TestInstalledOpenCodeReadsInlineMCPConfig(t *testing.T) {
-	if os.Getenv("AGENTA_TEST_NATIVE") == "" {
-		t.Skip("set AGENTA_TEST_NATIVE to exercise the installed OpenCode CLI")
-	}
-	opencode, err := exec.LookPath("opencode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	t.Setenv("AGENTA_HOME", filepath.Join(dir, "agenta-data"))
-	t.Setenv("AGENTA_MCP_URL", testMCPURL)
-	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
-	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
-	argv, err := Command("opencode", opencode, "Agenta delivery test. Read.", "read")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
-	defer cancel()
-	cli, server, err := OpenCodeConfig("read")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.CommandContext(ctx, argv[0], "debug", "config", argv[1])
-	cmd.Dir = dir
-	cmd.Env = []string{
-		"HOME=" + dir, "PATH=" + os.Getenv("PATH"),
-		"XDG_CONFIG_HOME=" + filepath.Join(dir, "config"),
-		"XDG_DATA_HOME=" + filepath.Join(dir, "data"),
-		"XDG_CACHE_HOME=" + filepath.Join(dir, "cache"),
-		"XDG_STATE_HOME=" + filepath.Join(dir, "state"),
-		"OPENCODE_DISABLE_MODELS_FETCH=true", "OPENCODE_DISABLE_AUTOUPDATE=true",
-		"AGENTA_TOKEN=test-only-worker-token",
-		"OPENCODE_CLI_CONFIG_CONTENT=" + cli, "OPENCODE_CONFIG_CONTENT=" + server,
-	}
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("OpenCode MCP discovery: %v\n%s", err, output)
-	}
-	if !json.Valid(output) || !strings.Contains(string(output), testMCPURL) || !strings.Contains(string(output), `"agenta"`) ||
-		!strings.Contains(string(output), `"type": "remote"`) || !strings.Contains(string(output), `"Authorization":`) {
-		t.Fatalf("OpenCode did not resolve the inline Agenta MCP configuration\n%s", output)
-	}
-}
-
 func TestInteractiveCommands(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "state with spaces")
 	t.Setenv("AGENTA_HOME", home)
-	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
 	prompt := "Build source index (phase 1)\nAgenta delivery example42. Read the task."
@@ -100,48 +57,119 @@ func TestInteractiveCommands(t *testing.T) {
 	}
 }
 
-func TestOpenCodeUsesHTTPMCP(t *testing.T) {
+func TestOpenCodePreservesSettingsAndInstallsWorkerBridge(t *testing.T) {
 	t.Setenv("AGENTA_HOME", t.TempDir())
-	t.Setenv("AGENTA_MCP_URL", testMCPURL)
-	t.Setenv("AGENTA_TOKEN", "test-only-worker-token")
-	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
-	t.Setenv("OPENCODE_CONFIG_CONTENT", `{"mcp":{"servers":{"existing":{"type":"remote","url":"http://127.0.0.1:1/mcp"},"agenta":{"type":"remote","url":"http://127.0.0.1:2/mcp"}}}}`)
-	argv, err := Command("opencode", "/bin/opencode", "Agenta delivery b1.", "read")
+	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "{}")
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "{\"custom\":42}")
+	cli, server, err := OpenCodeConfig("write")
 	if err != nil {
 		t.Fatal(err)
-	}
-	if strings.Contains(strings.Join(argv, " "), "test-only-worker-token") {
-		t.Fatal("worker token included in command arguments")
-	}
-	_, raw, err := OpenCodeConfig("read")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(raw, "test-only-worker-token") {
-		t.Fatal("worker token included in config")
 	}
 	var config struct {
-		MCP struct {
-			Servers map[string]struct {
-				Type     string            `json:"type"`
-				URL      string            `json:"url"`
-				Headers  map[string]string `json:"headers"`
-				OAuth    *bool             `json:"oauth"`
-				CodeMode *bool             `json:"codemode"`
-			} `json:"servers"`
-		} `json:"mcp"`
+		Custom  int
+		Plugins []map[string]string
 	}
-	if err := json.Unmarshal([]byte(raw), &config); err != nil {
+	if err := json.Unmarshal([]byte(server), &config); err != nil || config.Custom != 42 ||
+		len(config.Plugins) != 1 {
+		t.Fatalf("unexpected worker configuration: %s (%v)", server, err)
+	}
+	plugin := config.Plugins[0]["package"]
+	if !strings.Contains(cli, plugin) {
+		t.Fatalf("managed CLI and server plugin paths differ: %s %s", cli, server)
+	}
+	if _, err := os.Stat(filepath.Join(plugin, "server.mjs")); err != nil {
 		t.Fatal(err)
 	}
-	server := config.MCP.Servers["agenta"]
-	if server.Type != "remote" || server.URL != testMCPURL || server.Headers["Authorization"] != "Bearer {env:AGENTA_TOKEN}" ||
-		server.OAuth == nil || *server.OAuth || server.CodeMode == nil || *server.CodeMode {
-		t.Errorf("expected an HTTP OpenCode config with a worker credential reference, got %#v", server)
+}
+
+func TestInstalledOpenCodeLoadsWorkerBridge(t *testing.T) {
+	if os.Getenv("AGENTA_TEST_NATIVE") != "1" {
+		t.Skip("set AGENTA_TEST_NATIVE=1 to exercise the installed CLI")
 	}
-	if got := config.MCP.Servers["existing"]; got.Type != "remote" || got.URL != "http://127.0.0.1:1/mcp" {
-		t.Errorf("OpenCode changed the existing MCP server: %+v", got)
+	path, err := exec.LookPath("opencode")
+	if err != nil {
+		t.Skip("OpenCode unavailable")
 	}
+	dir := t.TempDir()
+	t.Setenv("AGENTA_HOME", filepath.Join(dir, "agenta"))
+	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
+	_, config, err := OpenCodeConfig("read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "serve", "--hostname", "127.0.0.1", "--port", "0")
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"HOME=" + dir, "PATH=" + os.Getenv("PATH"),
+		"XDG_CONFIG_HOME=" + filepath.Join(dir, "config"),
+		"XDG_DATA_HOME=" + filepath.Join(dir, "data"),
+		"XDG_CACHE_HOME=" + filepath.Join(dir, "cache"),
+		"XDG_STATE_HOME=" + filepath.Join(dir, "state"),
+		"AGENTA_TOKEN=credential-fixture",
+		"OPENCODE_SERVER_PASSWORD=agenta-fixture",
+		"OPENCODE_CONFIG_CONTENT=" + config,
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		_ = cmd.Wait()
+	}()
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	const listenPrefix = "server listening on http://127.0.0.1:"
+	if err != nil || !strings.HasPrefix(line, listenPrefix) {
+		t.Fatalf("OpenCode did not announce its isolated listener: %q %v", line, err)
+	}
+	base := strings.TrimPrefix(strings.TrimSpace(line), "server listening on ")
+	query := "?" + url.Values{"location[directory]": []string{dir}}.Encode()
+	get := func(endpoint string) []byte {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+endpoint+query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.SetBasicAuth("opencode", "agenta-fixture")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("OpenCode %s: %s %v", endpoint, raw, err)
+		}
+		return raw
+	}
+	// Resolving skills initializes the location's plugin services.
+	get("/api/skill")
+	var state []byte
+	for range 25 {
+		state = get("/api/plugin")
+		var plugins struct {
+			Data []struct {
+				ID    string
+				State struct{ Status string }
+			}
+		}
+		if err := json.Unmarshal(state, &plugins); err != nil {
+			t.Fatal(err)
+		}
+		for _, plugin := range plugins.Data {
+			if plugin.ID == "agenta-worker-cli" && plugin.State.Status == "active" {
+				return
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("OpenCode did not activate its worker bridge: %s", state)
 }
 
 func TestExtensionAssetsUseDataDirectory(t *testing.T) {
@@ -188,7 +216,6 @@ func TestExtensionAssetsUseDataDirectory(t *testing.T) {
 
 func TestReadModeRestrictsNativeTools(t *testing.T) {
 	t.Setenv("AGENTA_HOME", t.TempDir())
-	t.Setenv("AGENTA_MCP_URL", testMCPURL)
 	t.Setenv("OPENCODE_CLI_CONFIG_CONTENT", "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
 	for _, provider := range []string{"pi", "omp", "opencode"} {
@@ -211,18 +238,6 @@ func TestReadModeRestrictsNativeTools(t *testing.T) {
 		if provider != "opencode" && !strings.Contains(args, "--tools") {
 			t.Errorf("missing %s tool allowlist in %q", provider, args)
 		}
-	}
-}
-
-func TestPiWriteWorkerExcludesParentAgentaTools(t *testing.T) {
-	t.Setenv("AGENTA_HOME", t.TempDir())
-	argv, err := Command("pi", "pi", "Agenta delivery task1. Read.", "write")
-	if err != nil {
-		t.Fatal(err)
-	}
-	joined := strings.Join(argv, " ")
-	if !strings.Contains(joined, "--exclude-tools mcp__agenta__*") || strings.Contains(joined, "--no-mcp") {
-		t.Fatal("managed Pi must keep unrelated MCP tools while using the Agenta extension")
 	}
 }
 

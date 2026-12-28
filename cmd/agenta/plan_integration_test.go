@@ -41,7 +41,6 @@ func TestPlanLifecycleThroughCLI(t *testing.T) {
 			"XDG_DATA_HOME=" + data,
 			"XDG_CONFIG_HOME=" + filepath.Join(root, "config"),
 			"AGENTA_SESSION=plan-test",
-			"AGENTA_MCP_PORT=0",
 		}
 		return cmd.CombinedOutput()
 	}

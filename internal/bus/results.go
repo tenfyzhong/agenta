@@ -102,7 +102,12 @@ func (tx *transaction) collect(method string, raw json.RawMessage) (object, erro
 				continue
 			}
 			out := object{"task": j.ID, "ref": p.Ref, "result": j.Result}
-			_, err := tx.readPage(p.Ref, "full", p.After, out)
+			cursor, err := tx.readPage(p.Ref, "full", p.After, out)
+			if cursor != 0 {
+				out["next"] = "Continue agenta call collect with view full and after set to cursor."
+			} else if j.AckedRef != p.Ref {
+				out["next"] = "After processing this report, run agenta call ack with batch and ref."
+			}
 			return out, err
 		}
 		if p.View == "changes" && j.Changed <= p.After {
@@ -114,9 +119,15 @@ func (tx *transaction) collect(method string, raw json.RawMessage) (object, erro
 			item["reads"] = j.ReadEvidence
 		}
 		if ref := j.Result.Ref; ref != "" {
-			result := j.Result
-			result.ResultPath = tx.describe(ref).Path
-			item["result"], item["acknowledged"] = result, j.AckedRef == ref
+			acknowledged := j.AckedRef == ref
+			item["acknowledged"] = acknowledged
+			if acknowledged {
+				item["result"] = object{"ref": ref}
+			} else {
+				result := j.Result
+				result.ResultPath = tx.describe(ref).Path
+				item["result"] = result
+			}
 		}
 		tasks = append(tasks, item)
 	}
@@ -126,8 +137,26 @@ func (tx *transaction) collect(method string, raw json.RawMessage) (object, erro
 	start := min(int64(len(tasks)), p.Offset)
 	end := min(start+20, int64(len(tasks)))
 	out := object{"batch": p.Batch, "total": total, "completed": completed, "tasks": tasks[start:end], "revision": tx.DashboardVersion}
+	var acknowledged, unacknowledged bool
+	for _, item := range tasks[start:end] {
+		if ack, present := item["acknowledged"].(bool); present {
+			if ack {
+				acknowledged = true
+			} else {
+				unacknowledged = true
+			}
+		}
+	}
+	next := "Check task states. Run agenta call receive for new events."
+	if unacknowledged {
+		next = "Verify unacknowledged results. Run agenta call ack with batch and each processed ref."
+	} else if acknowledged && completed == total {
+		next = "Results on this page are acknowledged."
+	}
 	if end < int64(len(tasks)) {
 		out["offset"] = end
+		next += " Continue collect with the returned offset."
 	}
+	out["next"] = next
 	return out, nil
 }

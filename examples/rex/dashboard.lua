@@ -61,7 +61,7 @@ local function open_dashboard(ctx)
     elseif needs_tab then
         local options = {
             shell = "none",
-            command = {"/usr/bin/env", "-u", "AGENTA_TOKEN", "-u", "AGENTA_MCP_TOKEN", agenta, "dashboard"},
+            command = {"/usr/bin/env", "-u", "AGENTA_TOKEN", agenta, "dashboard"},
             exit = {on_completion = true},
         }
         if ctx.block_id then

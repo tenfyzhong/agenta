@@ -8,13 +8,14 @@ BREW ?= brew
 VERSION ?=
 OUTPUT ?= bin/agenta
 TAG ?=
+HOSTS ?=
 TARGET ?=
 CHANNEL := $(or $(VERSION),local)
 
 # Quote settings in recipes without exporting defaults to nested Make calls.
 shell-quote = '$(subst ','"'"',$(1))'
 
-.PHONY: build install update switch uninstall fmt-check vet test e2e check release clean help
+.PHONY: build install update switch uninstall plugin fmt-check vet test e2e check release clean help
 
 build:
 	@mkdir -p -- "$$(dirname -- $(call shell-quote,$(OUTPUT)))"
@@ -30,6 +31,11 @@ endif
 
 uninstall:
 	$(BREW) uninstall tenfyzhong/tap/agenta
+
+plugin:
+	$(NODE) scripts/plugin-source.mjs
+	$(MAKE) build
+	$(call shell-quote,$(OUTPUT)) setup $(foreach host,$(HOSTS),$(call shell-quote,$(host)))
 
 fmt-check:
 	@set -eu; \
@@ -67,6 +73,7 @@ help:
 		'make switch       Link an installed keg without building or downloading' \
 		'                  Set VERSION=local (default), stable or head' \
 		'make uninstall    Remove the Homebrew installation' \
+		'make plugin       Install host plugins from this branch (optional HOSTS)' \
 		'make check        Check formatting, run go vet, and run tests' \
 		'make e2e          Run end-to-end tests with local Rex and Codex fixtures' \
 		'make release TAG=v1.2.3  Package archives (optional TARGET=linux-amd64)' \

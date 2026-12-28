@@ -59,7 +59,7 @@ assert(launched.focus == true, "the shortcut must activate the new dashboard tab
 assert(table.concat(commands, ",") == "size,title,session.select")
 assert(launched.layout.block.options.cwd == "/project")
 assert(table.concat(launched.layout.block.options.command, " ") ==
-    "/usr/bin/env -u AGENTA_TOKEN -u AGENTA_MCP_TOKEN agenta dashboard")
+    "/usr/bin/env -u AGENTA_TOKEN agenta dashboard")
 assert(selected == "window:new")
 
 listed = {

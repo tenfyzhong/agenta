@@ -9,7 +9,7 @@ import (
 
 func missingPlan() error {
 	return callError("plan_required", "Write tasks require a shared implementation plan.",
-		"Summarize the agreed solution, design decisions, constraints and acceptance criteria as Markdown. See help with topic plan.",
+		"Summarize the agreed solution, design decisions, constraints and acceptance criteria as Markdown. See agenta help plan.",
 		"Ask the user to review a draft from plan.create. The team root can record consent with plan.approve.",
 		"Retry delegate with the approved plan_ref.")
 }
@@ -132,7 +132,7 @@ func (tx *transaction) managePlan(method string, raw json.RawMessage) (any, erro
 		if err := decode(raw, &p); err != nil {
 			return nil, err
 		}
-		return tx.stagePlan(p.Draft, nil)
+		return planGuidance(tx.stagePlan(p.Draft, nil))
 	}
 	var p struct {
 		planReference
@@ -156,10 +156,24 @@ func (tx *transaction) managePlan(method string, raw json.RawMessage) (any, erro
 		}
 	}
 	if method == "plan.revise" {
-		return tx.stagePlan(p.Draft, v)
+		return planGuidance(tx.stagePlan(p.Draft, v))
 	}
 	tx.approvePlan(v)
-	return v, nil
+	return planGuidance(v, nil)
+}
+
+func planGuidance(v *planVersion, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	next := "Show the user this revision. After explicit approval, run agenta call plan.approve with plan_ref."
+	if v.State == "approved" {
+		next = "Run agenta call delegate with this plan_ref and a task key. See agenta help team for a batch."
+	}
+	return struct {
+		*planVersion
+		Next string `json:"next"`
+	}{v, next}, nil
 }
 
 func (t *team) planPage(planID string, after int64) (object, error) {
