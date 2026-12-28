@@ -66,6 +66,7 @@ type Broker struct {
 	tick          sync.Mutex
 	mu            sync.Mutex
 	signal        chan struct{}
+	signalVersion int64
 	waiting       map[string]string
 	watchers      map[string]int
 	watcherGrace  map[string]time.Time
@@ -216,6 +217,7 @@ func (b *Broker) notify() {
 	defer b.mu.Unlock()
 	close(b.signal)
 	b.signal = make(chan struct{})
+	b.signalVersion++
 }
 func (b *Broker) watch() <-chan struct{} { b.mu.Lock(); defer b.mu.Unlock(); return b.signal }
 

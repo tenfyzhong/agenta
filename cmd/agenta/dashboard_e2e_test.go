@@ -34,7 +34,7 @@ type dashboardRexView struct {
 	}
 }
 
-func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin, workspace string, env []string, team, member, gate string) {
+func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin, workspace string, env []string, team, member, gate string, watchPicker bool) {
 	t.Helper()
 	status := dashboardFixtureStatus(t, ctx, agentaBin, workspace, env, team)
 	session := status.Team.Session
@@ -121,10 +121,25 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 		return false, nil
 	})
 	sendKey("q")
-	waitRexDashboard(t, ctx, "q returns to the team picker", func(ctx context.Context) (bool, error) {
-		screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", boardBlock, "--trim")
-		return strings.Contains(screen, "Agenta / Active teams") && strings.Contains(screen, "PROGRESS"), err
-	})
+	waitForPicker := func(description string, active bool) {
+		t.Helper()
+		waitRexDashboard(t, ctx, description, func(ctx context.Context) (bool, error) {
+			screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", boardBlock, "--trim")
+			return strings.Contains(screen, "Agenta / Active teams") && strings.Contains(screen, "PROGRESS") &&
+				strings.Contains(screen, "LIVE") && strings.Contains(screen, team[:8]) == active, err
+		})
+	}
+	waitForPicker("q returns to the active team", true)
+	finishWorker := func() {
+		t.Helper()
+		if err := os.WriteFile(gate, []byte(rexFixtureFinishWorker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if watchPicker {
+		finishWorker()
+		waitForPicker("completed team leaves the active list without input", false)
+	}
 	sendKey("q")
 	waitRexDashboard(t, ctx, "dashboard quit closes its tab", func(ctx context.Context) (bool, error) {
 		var view dashboardRexView
@@ -138,8 +153,8 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 		}
 		return true, nil
 	})
-	if err := os.WriteFile(gate, []byte(rexFixtureFinishWorker), 0o600); err != nil {
-		t.Fatal(err)
+	if !watchPicker {
+		finishWorker()
 	}
 }
 

@@ -13,7 +13,7 @@ import (
 )
 
 type Client interface {
-	List(context.Context) ([]board.Summary, error)
+	WatchList(ctx context.Context, version int64) ([]board.Summary, int64, error)
 	Watch(ctx context.Context, team string, version int64) (board.Snapshot, error)
 	Focus(ctx context.Context, session, block string) error
 	Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error)
@@ -90,6 +90,7 @@ type snapshotMsg struct {
 
 type listMsg struct {
 	generation int
+	version    int64
 	teams      []board.Summary
 	err        error
 }
@@ -157,8 +158,8 @@ func (m *model) refresh() tea.Cmd {
 	ctx, team, generation, version, client := m.request, m.team, m.generation, m.version, m.client
 	if team == "" {
 		return func() tea.Msg {
-			teams, err := client.List(ctx)
-			return listMsg{generation: generation, teams: teams, err: err}
+			teams, next, err := client.WatchList(ctx, version)
+			return listMsg{generation: generation, teams: teams, version: next, err: err}
 		}
 	}
 	return func() tea.Msg {
@@ -248,11 +249,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.failed(msg.err)
 		}
 		selected := m.selectedTeam()
-		m.teams = msg.teams
+		m.teams, m.version = msg.teams, msg.version
 		m.pickerWidths = measureTeams(msg.teams)
 		m.updateTeamPicker(selected)
 		m.connected()
-		return m, m.scheduleRefresh(2 * time.Second)
+		if m.version < 0 {
+			return m, m.scheduleRefresh(2 * time.Second)
+		}
+		return m, m.refresh()
 	case retryMsg:
 		if msg.generation == m.generation {
 			return m, m.refresh()
