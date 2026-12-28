@@ -209,8 +209,15 @@ test('the native tool accepts omitted params and rejects internal methods', asyn
 });
 
 for (const provider of ['pi', 'omp']) {
-    test(provider + ' advertises roles, workers and the plan requirement', () => {
+    test(provider + ' advertises implicit delegation, roles, workers and the plan requirement', () => {
         const host = fixture(provider);
+        assert.match(host.tool.description, /Delegate/);
+        assert.match(host.tool.description, /codex/);
+        assert.match(host.tool.description, /claude\/Claude Code/);
+        assert.match(host.tool.description, /agy\/Antigravity/);
+        assert.match(host.tool.description, /opencode, pi, omp/);
+        assert.match(host.tool.description, /roles\/workers/);
+        assert.match(host.tool.description, /without naming Agenta/);
         assert.match(host.tool.description, /roles\.list/);
         assert.match(host.tool.description, /workers\.list/);
         assert.match(host.tool.description, /delegate role\/worker\/agent/);
@@ -218,7 +225,7 @@ for (const provider of ['pi', 'omp']) {
         assert.match(host.tool.description, /help \{topic:"plan"\}/);
         assert.match(host.tool.description, /title or tasks\[\]\.title to a short English summary/);
         assert.match(host.tool.description, /team_title/);
-        assert.ok(host.tool.description.length <= 220);
+        assert.ok(host.tool.description.length <= 500);
     });
 
     test(provider + ' routes dotted methods and rejects malformed names', async () => {

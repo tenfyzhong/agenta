@@ -71,6 +71,25 @@ func TestStreamableHTTPTool(t *testing.T) {
 		t.Fatal("missing MCP session ID")
 	}
 
+	if initResult := session.InitializeResult(); initResult == nil {
+		t.Fatal("missing MCP initialize result")
+	} else {
+		instructions := initResult.Instructions
+		t.Logf("Advertised instructions: %s", instructions)
+		if len(instructions) > 640 {
+			t.Fatalf("server instructions grew to %d bytes", len(instructions))
+		}
+		for _, part := range []string{
+			"agenta", "codex", "claude", "Claude Code", "agy", "Antigravity",
+			"opencode", "pi, omp", "without mentioning Agenta", "shell",
+			"roles.list", "workers.list", "workspace", `help {topic:"plan"}`,
+		} {
+			if !strings.Contains(instructions, part) {
+				t.Errorf("server instructions are missing %q", part)
+			}
+		}
+	}
+
 	result, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -84,10 +103,17 @@ func TestStreamableHTTPTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("Advertised definition: %s", definition)
-	if len(definition) > 440 {
+	if len(definition) > 760 {
 		t.Fatalf("tool description grew to %d bytes", len(definition))
 	}
-	for _, part := range []string{"workspace", "absolute", "roles.list", "workers.list", "delegate", "role/worker/agent", "short English title", "tasks[].title", "session_title", "team_title", "Write tasks", "auto-rebase", "approved plan", `help {topic:"plan"}`} {
+	for _, part := range []string{
+		"Delegate", "codex", "claude", "Claude Code", "agy", "Antigravity",
+		"opencode", "pi, omp", "roles/workers", "without naming Agenta",
+		"workspace", "absolute", "roles.list", "workers.list", "delegate",
+		"role/worker/agent", "short English title", "tasks[].title",
+		"session_title", "team_title", "Write tasks", "auto-rebase",
+		"approved plan", `help {topic:"plan"}`,
+	} {
 		if !strings.Contains(result.Tools[0].Description, part) {
 			t.Errorf("tool description is missing %q", part)
 		}
