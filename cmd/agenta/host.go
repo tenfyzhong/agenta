@@ -100,8 +100,8 @@ func (h host) WakeRoot(ctx context.Context, agent, session, prompt string) error
 }
 func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
 
-func (host) WorkerPaneSession(ctx context.Context, block string, pid int) (string, error) {
-	return rex.WorkerPaneSession(ctx, block, pid)
+func (host) WorkerPaneSession(ctx context.Context, block string, pid int, previousSession string) (string, error) {
+	return rex.WorkerPaneSession(ctx, block, pid, previousSession)
 }
 
 type ticketData struct {

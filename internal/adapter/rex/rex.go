@@ -76,15 +76,16 @@ func Alive(ctx context.Context, blockID string) (bool, error) {
 	return (adapter{call: callRex}).alive(ctx, blockID)
 }
 
-// WorkerPaneSession verifies that blockID owns the supplied wrapper process.
-func WorkerPaneSession(ctx context.Context, blockID string, pid int) (string, error) {
-	return (adapter{call: callRex}).workerPaneSession(ctx, blockID, pid)
+// WorkerPaneSession checks the wrapper's process and verifies that any
+// different previously recorded session has disappeared.
+func WorkerPaneSession(ctx context.Context, blockID string, pid int, previousSession string) (string, error) {
+	return (adapter{call: callRex}).workerPaneSession(ctx, blockID, pid, previousSession)
 }
 
 // ErrWorkerPaneVerificationUnavailable indicates that Rex could not check the pane.
 var ErrWorkerPaneVerificationUnavailable = errors.New("Rex worker pane verification unavailable")
 
-func (a adapter) workerPaneSession(ctx context.Context, blockID string, pid int) (string, error) {
+func (a adapter) workerPaneSession(ctx context.Context, blockID string, pid int, previousSession string) (string, error) {
 	if !hasBlockID(blockID) || pid <= 0 {
 		return "", errors.New("worker pane recovery requires a full block ID and process ID")
 	}
@@ -105,6 +106,18 @@ func (a adapter) workerPaneSession(ctx context.Context, blockID string, pid int)
 	}
 	if process.Child == nil || process.Child.PID != pid || !bytes.Equal(process.LastExit, []byte("null")) {
 		return "", errors.New("the Rex worker block does not own the live wrapper process")
+	}
+	if previousSession != "" && previousSession != block.SessionID {
+		if !hasSessionID(previousSession) {
+			return "", errors.New("worker pane recovery requires a full previous session ID")
+		}
+		previous, err := a.resolve(ctx, "session", previousSession)
+		if err != nil {
+			return "", fmt.Errorf("%w: %w", ErrWorkerPaneVerificationUnavailable, err)
+		}
+		if previous.SessionID != "" {
+			return "", errors.New("worker pane is outside the expected Rex session")
+		}
 	}
 	return block.SessionID, nil
 }

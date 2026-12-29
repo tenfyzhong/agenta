@@ -13,7 +13,12 @@ type probeHost interface {
 }
 
 type workerPaneHost interface {
-	WorkerPaneSession(context.Context, string, int) (string, error)
+	WorkerPaneSession(ctx context.Context, block string, pid int, previousSession string) (string, error)
+}
+
+type workerPaneTarget struct {
+	previousSession string
+	session         string
 }
 
 const launchUncertainReason = "Launch outcome uncertain. Check the terminal before retrying. Retry only if the worker did not start."
@@ -36,7 +41,8 @@ func (b *Broker) registerWorkerPane(ctx context.Context, r Request) (any, error)
 		return nil, errors.New("worker pane registration requires a block ID, process ID and launch proof")
 	}
 	proofHash := hash(p.Proof)
-	status, err := b.updateWorkerPane(ctx, r, p.Block, "", proofHash)
+	var target workerPaneTarget
+	status, err := b.updateWorkerPane(ctx, r, p.Block, proofHash, &target)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +53,7 @@ func (b *Broker) registerWorkerPane(ctx context.Context, r Request) (any, error)
 		}
 		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		session, err := host.WorkerPaneSession(bounded, p.Block, p.PID)
+		session, err := host.WorkerPaneSession(bounded, p.Block, p.PID, target.previousSession)
 		if err != nil {
 			if ctx.Err() == nil && (errors.Is(err, rex.ErrWorkerPaneVerificationUnavailable) || errors.Is(err, context.DeadlineExceeded)) {
 				return object{"status": "pending"}, nil
@@ -57,14 +63,15 @@ func (b *Broker) registerWorkerPane(ctx context.Context, r Request) (any, error)
 		if session == "" {
 			return nil, errors.New("worker pane is unavailable")
 		}
-		if status, err = b.updateWorkerPane(ctx, r, p.Block, session, proofHash); err != nil {
+		target.session = session
+		if status, err = b.updateWorkerPane(ctx, r, p.Block, proofHash, &target); err != nil {
 			return nil, err
 		}
 	}
 	return object{"status": status}, nil
 }
 
-func (b *Broker) updateWorkerPane(ctx context.Context, r Request, block, session, proofHash string) (string, error) {
+func (b *Broker) updateWorkerPane(ctx context.Context, r Request, block, proofHash string, target *workerPaneTarget) (string, error) {
 	db, err := b.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
@@ -93,10 +100,16 @@ func (b *Broker) updateWorkerPane(ctx context.Context, r Request, block, session
 	if !a.LaunchUncertain {
 		return "ignored", nil
 	}
-	if session == "" {
+	if target.session == "" {
+		target.previousSession = tx.RexSession
 		return "verify", nil
 	}
-	if tx.RexSession != "" && tx.RexSession != session || block == tx.OriginBlock {
+	if tx.RexSession != target.previousSession {
+		// The prior lookup cannot establish that the new recorded target
+		// has disappeared. Check again with a fresh snapshot.
+		return "pending", nil
+	}
+	if block == tx.OriginBlock {
 		return "", errors.New("worker pane is outside the expected Rex target")
 	}
 	for _, peer := range tx.Members {
@@ -105,7 +118,7 @@ func (b *Broker) updateWorkerPane(ctx context.Context, r Request, block, session
 		}
 	}
 	a.Block, a.LaunchUncertain = block, false
-	tx.RexSession, tx.Anchor, tx.SessionCleanupAt = session, block, 0
+	tx.RexSession, tx.Anchor, tx.SessionCleanupAt = target.session, block, 0
 	tx.task(a.Active).confirmLaunch()
 	tx.dirty = true
 	return "registered", tx.commit(b)
@@ -129,8 +142,7 @@ func (tx *transaction) releaseUnconfirmedLaunch(j *task, a *member) error {
 	if err := tx.setState(j.Message, "cancelled"); err != nil {
 		return err
 	}
-	a.Active, a.Current, a.Busy, a.LaunchUncertain = "", "", false, false
-	a.PaneProofHash = ""
+	a.Active, a.Current, a.Busy = "", "", false
 	return tx.markOffline(a)
 }
 

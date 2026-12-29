@@ -11,21 +11,34 @@ import (
 
 type restartWorkerHost struct {
 	*fakeHost
-	interrupt  func()
-	probed     []string
-	panePID    int
-	paneTeam   string
-	paneChecks int
-	paneErr    error
+	interrupt    func()
+	probed       []string
+	panePID      int
+	paneTeam     string
+	paneChecks   int
+	paneErr      error
+	checkSession func(context.Context, string) (bool, error)
 }
 
-func (h *restartWorkerHost) WorkerPaneSession(_ context.Context, block string, pid int) (string, error) {
+func (h *restartWorkerHost) WorkerPaneSession(ctx context.Context, block string, pid int, previousSession string) (string, error) {
 	h.paneChecks++
 	if block != "block:replacement" || pid != h.panePID {
 		return "", errors.New("pane does not own the worker process")
 	}
 	if h.paneErr != nil {
 		return "", h.paneErr
+	}
+	if previousSession != "" && previousSession != h.paneTeam {
+		if h.checkSession == nil {
+			return "", errors.New("worker pane is outside the expected Rex session")
+		}
+		exists, err := h.checkSession(ctx, previousSession)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			return "", errors.New("worker pane is outside the expected Rex session")
+		}
 	}
 	return h.paneTeam, nil
 }
@@ -232,6 +245,38 @@ func TestMissingWorkerAfterInterruptedLaunchCanBeRetriedOrCancelled(t *testing.T
 	}
 }
 
+func TestInterruptedLaunchRecoveryRequiresVerifiableTicket(t *testing.T) {
+	root, host, job := interruptedWorkerLaunch(t, nil)
+	l := host.launches[1]
+	root.take()
+	// A second daemon startup must preserve the pending registration
+	// without notifying the owner again.
+	if err := root.b.recover(); err != nil {
+		t.Fatal(err)
+	}
+	root.worker(l).call("read", obj{"ref": "self"})
+	if got := events(root.call("receive", nil)); len(got) != 0 {
+		t.Fatalf("duplicate launch notice: %v", got)
+	}
+
+	// A launch from a pre-registration daemon has no matching proof.
+	if err := root.b.update(t.Context(), l.Team, func(tx *transaction) error {
+		a := tx.member(l.Member)
+		a.Starting, a.LaunchUncertain, a.PaneProofHash = true, false, ""
+		tx.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.b.recover(); err != nil {
+		t.Fatal(err)
+	}
+	root.worker(l).bad("receive", nil)
+	if got := root.call("read", obj{"ref": job["task"]}); got["state"] != "blocked" {
+		t.Fatalf("unverifiable launch is %v", got["state"])
+	}
+}
+
 func TestLiveWorkerRecoversOwnedPaneAfterInterruptedLaunch(t *testing.T) {
 	root, host, job := interruptedWorkerLaunch(t, nil)
 	worker := root.worker(host.launches[1])
@@ -257,6 +302,62 @@ func TestLiveWorkerRecoversOwnedPaneAfterInterruptedLaunch(t *testing.T) {
 	worker.call("complete", obj{"delivery": delivery["id"], "summary": "replacement result"})
 	if got := root.take(); got["text"] != "replacement result" {
 		t.Fatal(got)
+	}
+}
+
+func TestWorkerRecoversPaneInReplacementRexSession(t *testing.T) {
+	root, host, job := interruptedWorkerLaunch(t, nil)
+	launch := host.launches[1]
+	worker := root.worker(launch)
+	oldSession := host.paneTeam
+	host.paneTeam = "session:replacement"
+	host.checkSession = func(_ context.Context, session string) (bool, error) {
+		if session != oldSession {
+			t.Fatalf("looked up session %q, want %q", session, oldSession)
+		}
+		return false, nil
+	}
+	pane := obj{"block": "block:replacement", "pid": host.panePID, "proof": launch.PaneProof}
+	if got := worker.call("worker.pane", pane); got["status"] != "registered" {
+		t.Fatal(got)
+	}
+	if err := root.b.update(t.Context(), launch.Team, func(tx *transaction) error {
+		if tx.RexSession != host.paneTeam || tx.Anchor != pane["block"] {
+			t.Fatalf("wrong recovered target: %s %s", tx.RexSession, tx.Anchor)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root.bad("retry", obj{"task": job["task"]})
+}
+
+func TestWorkerPaneDoesNotReplaceSessionChangedDuringVerification(t *testing.T) {
+	root, host, _ := interruptedWorkerLaunch(t, nil)
+	launch := host.launches[1]
+	worker := root.worker(launch)
+	host.paneTeam = "session:replacement"
+	host.checkSession = func(ctx context.Context, _ string) (bool, error) {
+		err := root.b.update(ctx, launch.Team, func(tx *transaction) error {
+			tx.RexSession, tx.dirty = "session:concurrent", true
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("could not update the team during the Rex lookup: %v", err)
+		}
+		return false, nil
+	}
+	pane := obj{"block": "block:replacement", "pid": host.panePID, "proof": launch.PaneProof}
+	if got := worker.call("worker.pane", pane); got["status"] != "pending" {
+		t.Fatal(got)
+	}
+	if err := root.b.update(t.Context(), launch.Team, func(tx *transaction) error {
+		if a := tx.member(launch.Member); tx.RexSession != "session:concurrent" || a.Block != "" {
+			t.Fatalf("stale proof changed the target: %q %q", tx.RexSession, a.Block)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
