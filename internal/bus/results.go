@@ -11,6 +11,7 @@ import (
 )
 
 type report struct {
+	Delivery     string
 	Summary      string
 	ResultRef    string `json:"result_ref"`
 	Verification string

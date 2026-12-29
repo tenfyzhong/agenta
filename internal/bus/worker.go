@@ -98,6 +98,9 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 		return nil, errors.New("read the current delivery before completing")
 	}
 	if m.Kind != "task.assign" {
+		if p.ResultRef != "" {
+			return nil, errors.New("result_ref requires a task assignment")
+		}
 		a.Current = ""
 		tx.dirty = true
 		if m.Kind == "message.question" || m.Kind == "decision.request" {
@@ -162,6 +165,23 @@ type hookEvent struct {
 	Kind, Session, Turn, Text, Delivery string
 }
 
+// Only the first delivery can safely accept a legacy report without an ID.
+// Older persisted workers have no known first delivery, so require an ID.
+func (a *member) isFollowUp(delivery string) bool {
+	return delivery != "" && delivery != a.FirstDelivery
+}
+
+func (a *member) checkReportDelivery(id, resultRef string) error {
+	if id != "" && id != a.Current {
+		return errors.New("report does not match the current delivery")
+	}
+	// stageReport verifies the draft's delivery, execution and input version.
+	if id == "" && resultRef == "" && a.isFollowUp(a.Current) {
+		return errors.New("include delivery using the message ID from the prompt or receive event for this work")
+	}
+	return nil
+}
+
 func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	a := tx.me
 	if method == "hold" || method == "release" {
@@ -194,14 +214,17 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		if len(result.Summary) > 2048 || len(result.Verification) > 1024 {
 			return nil, errors.New("use result.prepare for long reports")
 		}
+		if err := a.checkReportDelivery(result.Delivery, result.ResultRef); err != nil {
+			return nil, err
+		}
 		return tx.finish(ctx, result.Summary, result)
 	}
 	var p hookEvent
 	if e := decode(raw, &p); e != nil {
 		return nil, e
 	}
-	if p.Delivery != "" && (method != "block" || a.Current != p.Delivery) {
-		return nil, errors.New("block requires the current delivery")
+	if p.Delivery != "" && method != "block" && method != "fail" {
+		return nil, errors.New("delivery is only valid on worker reports")
 	}
 	ok := object{"status": "ok"}
 	switch method {
@@ -217,6 +240,9 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		return object{"prompt": tx.prompt(m)}, tx.setState(m.ID, "delivering")
 
 	case "block", "fail":
+		if err := a.checkReportDelivery(p.Delivery, ""); err != nil {
+			return nil, err
+		}
 		if p.Text == "" {
 			return nil, errors.New("reason text is required")
 		}
@@ -233,18 +259,18 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		p.Kind = "exit"
 	}
 	ignored := object{"status": "ignored"}
-	if p.Session != "" && a.Session != "" && p.Session != a.Session {
+	native := method == "event" && a.nativeHooks()
+	if a.Session != "" && a.Session != p.Session && (native || p.Session != "") {
 		return ignored, nil
 	}
-	// A temporary Codex thread can end before the worker thread is known.
-	// Process exits reported by the wrapper or Rex use offline directly.
-	if method == "event" && a.Provider == "codex" && (p.Kind == "exit" || p.Kind == "interrupt") &&
-		(a.Session == "" || p.Session == "") {
+	// A temporary native session can end before the worker is identified.
+	// Process exits from the wrapper or Rex use offline directly.
+	if native && a.Session == "" && (p.Kind == "exit" || p.Kind == "interrupt") {
 		return ignored, nil
 	}
 	if p.Kind == "start" {
 		id, _ := delivery.Parse(p.Text)
-		if a.Provider == "codex" && a.Session == "" && p.Session != "" && a.Current != "" && id != a.Current {
+		if native && !a.acceptsNativeStart(p, id) {
 			return ignored, nil
 		}
 		a.ExitAfter = 0
@@ -252,7 +278,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			// A manual turn takes ownership of the interactive session.
 			a.cancelExit()
 		}
-		if p.Session != "" && a.Session != p.Session {
+		if p.Session != "" && a.Session != p.Session && (!native || id != "") {
 			a.Session = p.Session
 			a.PlanReads = nil
 		}
@@ -275,6 +301,11 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 	}
 	if p.Turn != "" && a.Turn != "" && p.Turn != a.Turn {
 		return ignored, nil
+	}
+	if native && (p.Kind == "stop" || p.Kind == "interrupt") {
+		if result, err := tx.checkNativeEnd(a, p); result != nil || err != nil {
+			return result, err
+		}
 	}
 	switch p.Kind {
 	case "takeover":
@@ -300,9 +331,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 					a.RetryDelivery = a.Current
 					return object{"status": "continue"}, nil
 				}
-				j.State, j.Reason = "awaiting_result", "No visible final response. Complete the current delivery or retry it."
-				_, err := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: j.Reason})
-				return object{"status": j.State}, err
+				return tx.awaitResult(j, "No visible final response. Complete the current delivery or retry it.")
 			}
 			return object{"status": "awaiting_result"}, nil
 		}
@@ -377,6 +406,7 @@ func (tx *transaction) markOffline(a *member) error {
 		}
 	}
 	a.Session, a.Turn, a.TurnDelivery = "", "", ""
+	a.EndedTurns = nil
 	a.PlanReads = nil
 	tx.dirty = true
 	_, err := tx.db.Exec("DELETE FROM identities WHERE actor=?", a.ID)

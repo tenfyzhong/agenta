@@ -320,7 +320,7 @@ func TestDashboardStaleResultNeedsRefresh(t *testing.T) {
 	worker.call("complete", obj{"summary": "first"})
 	root.tick()
 	next := worker.take()
-	old := worker.call("complete", obj{"summary": "old result"})
+	old := worker.call("complete", obj{"delivery": next["id"], "summary": "old result"})
 	root.call("publish", obj{"task": launch.Task, "text": "changed"})
 	s := dashboardSnapshot(t, root.b, launch.Team)
 	if !s.Tasks[1].Hold || s.Team.Done != 1 || s.Team.Blocked != 1 || s.Team.Finished != 0 || s.Workers[0].Completed != 1 {

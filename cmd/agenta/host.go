@@ -285,7 +285,7 @@ func hook(provider string, input io.Reader, out io.Writer, send func(string, jso
 		return err
 	}
 	if reply.Status == "continue" {
-		return json.NewEncoder(out).Encode(map[string]string{"decision": "continue", "reason": "Finish this Agenta delivery. Run agenta call receive if needed, then agenta call complete with a summary and verification or report a blocker. Do not repeat completed work."})
+		return json.NewEncoder(out).Encode(map[string]string{"decision": "continue", "reason": "Finish this Agenta delivery. Run agenta call receive if needed. Pass the event id as delivery to agenta call complete with summary and verification, or to agenta call block with text. Reuse any verified work from this delivery."})
 	}
 	_, err = fmt.Fprintln(out, "{}")
 	return err
@@ -429,7 +429,8 @@ func ownerMethod(method string) bool {
 
 func busRequest(ctx context.Context, q transport.Request) bus.Request {
 	req := bus.Request{
-		Token: q.Token, CodexThread: q.CodexThread, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
+		Token: q.Token, CodexThread: q.CodexThread, ClaudeSession: q.ClaudeSession,
+		Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
 		Method: q.Method, RequestID: q.RequestID, Params: q.Params,
 	}
 	if q.Token == "" {

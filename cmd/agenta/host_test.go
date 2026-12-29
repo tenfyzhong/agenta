@@ -262,5 +262,8 @@ func TestStopResponseRequestsExplicitReport(t *testing.T) {
 		if err != nil || strings.Contains(out.String(), "agenta call complete") != (status == "continue") {
 			t.Fatal(err, out.String())
 		}
+		if status == "continue" && !strings.Contains(out.String(), "event id as delivery") {
+			t.Fatal("continuation must tell the worker which delivery to report", out.String())
+		}
 	}
 }

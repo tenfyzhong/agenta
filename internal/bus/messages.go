@@ -163,7 +163,7 @@ type receiveParams struct {
 
 const unreadStates = `'queued','delivering','uncertain','delivered'`
 
-func (tx *transaction) receive(p receiveParams, codexThread string) (any, bool, error) {
+func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool, error) {
 	if p.Limit == 0 {
 		p.Limit = 10
 	}
@@ -223,10 +223,15 @@ func (tx *transaction) receive(p receiveParams, codexThread string) (any, bool, 
 			if j == nil || j.Worker != tx.me.ID || j.Execution != m.Execution {
 				return nil, false, errors.New("assignment expired")
 			}
-			// The initial prompt hook may be absent during hook review. Only
-			// the worker acknowledging its assignment can fill in the thread.
-			if tx.me.Provider == "codex" && tx.me.Session == "" && origin.IsNativeID(codexThread) {
-				tx.me.Session = codexThread
+			// A missed prompt hook must not leave the native turn looking idle.
+			if a := tx.me; origin.IsNativeID(nativeSession) {
+				if a.Session != "" && a.Session != nativeSession {
+					return nil, false, errors.New("assignment belongs to a different native session")
+				}
+				if !a.Busy {
+					a.Session, a.Busy = nativeSession, true
+					a.Turn, a.TurnDelivery = "", m.ID
+				}
 			}
 			tx.me.Current = m.ID
 			j.State = "running"

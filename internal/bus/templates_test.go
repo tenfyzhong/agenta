@@ -264,7 +264,7 @@ func TestQueuePinsRoleAcrossConfigChangesAndRestart(t *testing.T) {
 		if m["text"] != task || m["role_instructions"] != "Private role checklist" {
 			t.Fatal(m)
 		}
-		a.call("complete", obj{"summary": "ok"})
+		a.call("complete", obj{"delivery": m["id"], "summary": "ok"})
 		r.tick()
 	}
 	if len(h.launches) != 1 {

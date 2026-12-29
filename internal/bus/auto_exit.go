@@ -24,6 +24,11 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	if a.ExitTask == "" {
 		return nil
 	}
+	// A turnless Stop on a reused native worker can be a delayed duplicate.
+	// Keep the pane available until a known turn or the process itself ends.
+	if a.nativeHooks() && a.Turn == "" && a.isFollowUp(a.TurnDelivery) {
+		return nil
+	}
 	j := tx.task(a.ExitTask)
 	if j == nil || j.State != "done" || j.Hold || a.Parent == "" || !a.Online ||
 		a.Busy || a.Held || a.Starting || a.Current != "" || a.Active != "" ||

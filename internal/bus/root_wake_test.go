@@ -142,8 +142,8 @@ func TestRootWakeCoalescesEventsAndAdvancesWatermark(t *testing.T) {
 	root.tick()
 	// Deliver to reused worker (simulate direct receive + complete).
 	w0 := root.worker(h.launches[0])
-	w0.call("receive", nil)
-	w0.call("complete", obj{"summary": "Finished task C"})
+	next := w0.take()
+	w0.call("complete", obj{"delivery": next["id"], "summary": "Finished task C"})
 	root.tick()
 
 	if len(h.wakes()) != 2 {

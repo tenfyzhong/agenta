@@ -57,10 +57,19 @@ Codex reports prompts, final visible assistant text, interruptions, and session
 end when the corresponding hooks fire. The native thread and turn IDs identify
 these events. Temporary Codex threads can end while the worker is still running.
 Agenta binds the worker to the thread whose prompt matches the delivery ID.
-If the initial prompt hook was missed, an authenticated `agenta call receive`
-can supply `CODEX_THREAD_ID` when acknowledging the assignment. Other threads
-cannot interrupt or retire that worker. The worker wrapper and Rex process
-checks still detect exits if no thread has been identified.
+If the prompt hook was missed, `agenta call receive` can supply
+`CODEX_THREAD_ID` when acknowledging the assignment. Once bound, only that
+thread can acknowledge assignments or report native events for this worker.
+On the first assignment, a matching Stop can still deliver the result.
+On later assignments, use an [explicit report](#explicit-completion) if
+the prompt hook or turn ID is missing. If a new Stop has a turn ID but
+Agenta missed the prompt, the parent gets an `awaiting_result` notice
+and can retry the same execution.
+
+An acknowledged turn stays active after an explicit report until the
+matching Stop or interruption arrives. If the hooks are disabled and the
+turn has finished, exit the worker CLI to free the queue. The worker wrapper
+and Rex process checks can detect an exit even without a prompt hook.
 
 Queue acceptance and prompt-hook acknowledgment are separate.
 Agenta does not request `codex queue --resume`, so a closed or unavailable Rex
@@ -75,9 +84,13 @@ title via `--name`. The worker uses its CLI identity from the environment.
 The selected permission mode leaves permission decisions to Claude Code.
 
 Claude Code reports submitted prompts, final visible assistant text, API
-failures, and session end. The standard prompt and stop payloads identify the
-session but may omit a turn ID. A terminal interrupt need not produce a Stop
-hook. The bus must treat missing completion evidence as unknown.
+failures, and session end. Agenta binds a Claude session when its initial
+prompt identifies the offered delivery or when the worker acknowledges its
+assignment with a valid `CLAUDE_CODE_SESSION_ID`. On a reused worker, a Stop or
+interruption without a matching turn ID cannot identify the current delivery.
+For these deliveries, use an [explicit completion report](#explicit-completion)
+or report the blocker with the delivery ID before ending the turn.
+A terminal interrupt may also arrive without a Stop hook.
 
 [Claude Code lifecycle hooks](https://code.claude.com/docs/en/hooks)
 
@@ -108,12 +121,17 @@ no CLI session-end hook in the documented lifecycle.
 
 ## Explicit completion
 
+When a reused Codex or Claude worker supplies no turn ID on either hook,
+Agenta cannot distinguish a late Stop from the end of the current turn.
+An explicit report lets work continue. Agenta leaves the pane open for
+reuse or manual exit.
+
 If a worker cannot capture completion via hooks, it can return its own result
-from the managed worker environment. Use [result.prepare](plans.md) first
-for a long report.
+from the managed worker environment. Pass the `id` of the event from
+`receive` as `delivery`. Use [result.prepare](plans.md) first for a long report.
 
 ```fish
-printf '%s\n' '{"summary":"Tests passed","verification":"go test ./..."}' | agenta call complete
+printf '%s\n' '{"delivery":"<event-id>","summary":"Tests passed","verification":"go test ./..."}' | agenta call complete
 ```
 
 The adapter tests use recorded-format JSON examples and a fake Codex queue

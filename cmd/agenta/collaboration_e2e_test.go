@@ -52,12 +52,18 @@ func TestCollaborationEndToEnd(t *testing.T) {
 	run("validation", testE2EValidation)
 	run("messages", testE2EMessages)
 	run("queue", testE2EQueue)
+	for _, method := range []string{"complete", "block", "fail"} {
+		run("reportDelivery/"+method, func(root *e2eClient) {
+			testE2EReportDelivery(root, method)
+		})
+	}
 	run("dependencies", testE2EDependencies)
 	run("plans", testE2EPlans)
 	run("nested", testE2ENested)
 	run("restart", testE2ERestart)
 	run("offlineRetry", testE2EOffline)
 	run("codexThread", testE2ECodexThread)
+	run("claudeSession", testE2EClaudeSession)
 	run("hookRetry", testE2EHookRetry)
 	run("dashboard", testE2EDashboard)
 	run("readBaseline", testE2EReadBaseline)
@@ -144,18 +150,18 @@ func testE2EMessages(r *e2eClient) {
 func testE2EQueue(r *e2eClient) {
 	first := r.delegate("pi")
 	w := r.launch("pi")
-	w.take("task.assign", first["task"])
+	assignment := w.take("task.assign", first["task"])
 	next := r.call("delegate", fields{"queue": first["queue"], "task": "second"})
 	task := fields{"task": next["task"]}
 	r.check(r.call("pause", task), fields{"state": "paused"})
 	for _, step := range []struct{ method, state string }{{"block", "blocked"}, {"fail", "failed"}} {
-		w.call(step.method, fields{"text": "retry me"})
+		w.call(step.method, fields{"text": "retry me", "delivery": assignment["id"]})
 		r.check(r.take("task."+step.state, first["task"]), fields{"text": "retry me"})
 		r.check(r.read(first["task"]), fields{"state": step.state})
 		r.call("retry", fields{"task": first["task"]})
-		w.take("task.assign", first["task"])
+		assignment = w.take("task.assign", first["task"])
 	}
-	w.complete("recovered")
+	w.call("complete", fields{"summary": "recovered", "delivery": assignment["id"]})
 	r.take("task.result", first["task"])
 	r.check(r.call("hold", fields{"agent": first["agent"]}), fields{"held": true})
 	r.call("resume", task)
@@ -170,6 +176,34 @@ func testE2EQueue(r *e2eClient) {
 	r.empty()
 }
 
+func testE2EReportDelivery(r *e2eClient, method string) {
+	first := r.delegate("pi")
+	worker := r.launch("pi")
+	old := worker.take("task.assign", first["task"])
+	second := r.call("delegate", fields{"queue": first["queue"], "task": "second"})
+	worker.complete("first result")
+	r.take("task.result", first["task"])
+	current := worker.take("task.assign", second["task"])
+	params := fields{"text": "test blocker"}
+	state, event := "blocked", "task.blocked"
+	switch method {
+	case "complete":
+		params = fields{"summary": "second result"}
+		state, event = "done", "task.result"
+	case "fail":
+		state, event = "failed", "task.failed"
+	}
+	worker.reject(method, params, "delivery")
+	params["delivery"] = old["id"]
+	worker.reject(method, params, "delivery")
+	r.check(r.read(second["task"]), fields{"state": "running"})
+	r.empty()
+	params["delivery"] = current["id"]
+	worker.call(method, params)
+	r.check(r.read(second["task"]), fields{"state": state})
+	r.take(event, second["task"])
+}
+
 func testE2EDependencies(r *e2eClient) {
 	batch := r.call("delegate", fields{"agent": "pi", "tasks": []fields{
 		{"key": "low", "task": "later"},
@@ -181,9 +215,9 @@ func testE2EDependencies(r *e2eClient) {
 	w.take("task.assign", ids["high"])
 	w.complete("high result")
 	r.take("task.result", ids["high"])
-	w.take("task.assign", ids["low"])
+	low := w.take("task.assign", ids["low"])
 	r.check(r.read(ids["join"]), fields{"state": "waiting"})
-	w.complete("low result")
+	w.call("complete", fields{"summary": "low result", "delivery": low["id"]})
 	r.take("task.result", ids["low"])
 	join := w.take("task.assign", ids["join"])
 	if len(join["context"].([]any)) != 2 {
@@ -192,12 +226,12 @@ func testE2EDependencies(r *e2eClient) {
 	r.call("publish", fields{"task": ids["low"], "text": "revised input"})
 	r.take("task.blocked", ids["join"])
 	w.check(w.take("context.updated", ids["join"]), fields{"text": "revised input"})
-	w.reject("complete", fields{"summary": "stale"}, "dependency changed")
+	w.reject("complete", fields{"summary": "stale", "delivery": join["id"]}, "dependency changed")
 	r.call("refresh", fields{"task": ids["join"]})
 	updated := r.read(ids["join"])
 	r.check(updated, fields{"hold": false})
 	r.check(updated["context"].([]any)[0].(fields), fields{"summary": "revised input"})
-	w.complete("merged")
+	w.call("complete", fields{"summary": "merged", "delivery": join["id"]})
 	r.take("task.result", ids["join"])
 }
 
@@ -207,6 +241,10 @@ func testE2EPlans(r *e2eClient) {
 	job := r.call("delegate", fields{"agent": "pi", "task": "read", "plan_ref": first})
 	w := r.launch("pi")
 	old := w.take("task.assign", job["task"])
+	stale := w.call("result.prepare", fields{})
+	if err := os.WriteFile(stale["path"].(string), []byte("Previous delivery report"), 0600); err != nil {
+		r.t.Fatal(err)
+	}
 	body := strings.Repeat("é", 5000)
 	second := r.call("plan.revise", fields{"plan_ref": first, "draft_id": r.draft(body)})["plan_ref"]
 	apply := fields{"task": job["task"], "plan_ref": second}
@@ -222,9 +260,10 @@ func testE2EPlans(r *e2eClient) {
 		r.t.Fatal("old assignment was reused")
 	}
 	w.call("read", fields{"ref": second, "view": "full", "after": 4096})
-	w.reject("complete", fields{"summary": "skipped page"}, "plan_read_required")
+	w.reject("complete", fields{"summary": "skipped page", "delivery": msg["id"]}, "plan_read_required")
 	w.full(second, body)
 	w.call("plan.confirm", fields{"ref": second, "digest": msg["required"].([]any)[0].(fields)["digest"]})
+	w.reject("complete", fields{"summary": "stale draft", "result_ref": stale["result_ref"]}, "does not match")
 	d := w.call("result.prepare", fields{})
 	if err := os.WriteFile(d["path"].(string), []byte(body), 0600); err != nil {
 		r.t.Fatal(err)
@@ -308,6 +347,21 @@ func testE2ECodexThread(r *e2eClient) {
 	r.empty()
 	w.runHook("codex", fields{"hook_event_name": "Interrupt", "session_id": main})
 	r.check(r.take("task.blocked", job["task"]), fields{"text": "worker interrupt"})
+}
+
+func testE2EClaudeSession(r *e2eClient) {
+	const main = "11111111-2222-3333-4444-555555555555"
+	const temporary = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	job := r.delegate("claude")
+	w := r.launch("claude")
+	w.env = append(w.env, "CLAUDE_CODE_SESSION_ID="+main)
+	w.take("task.assign", job["task"])
+	w.runHook("claude", fields{"hook_event_name": "SessionEnd", "session_id": temporary})
+	w.runHook("claude", fields{"hook_event_name": "Stop", "session_id": temporary, "last_assistant_message": "unrelated result"})
+	r.empty()
+	w.runHook("claude", fields{"hook_event_name": "Stop", "session_id": main, "last_assistant_message": "verified result"})
+	r.check(r.read(job["task"]), fields{"state": "done"})
+	r.check(r.take("task.result", job["task"]), fields{"text": "verified result"})
 }
 
 func (w *e2eClient) runHook(provider string, payload fields) {

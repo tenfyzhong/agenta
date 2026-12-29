@@ -135,7 +135,8 @@ worktrees. Keep private information out of titles.
 | `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` for writes, optional `task_key` | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
 | `plan.prepare`, `plan.create`, `plan.approve`, `plan.revise` | `draft_id` for local Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `plan.confirm` | `ref`, `digest` | Confirm a full local read of one required file. |
-| `result.prepare`, `complete` | `summary`, optional `verification` and `result_ref` on completion | Publish a worker report. |
+| `result.prepare`, `complete` | `delivery`, `summary`, optional `verification` and `result_ref` on completion | Publish a worker report. |
+| `block`, `fail` | `delivery`, `text` | Report an obstacle or failure for this assignment. |
 | `collect`, `ack` | `batch` and a result `ref` for acknowledgment | Inspect batch progress, then mark processed results. |
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
@@ -331,7 +332,9 @@ task ID.
   team's automatic dashboard and removes the Rex session if empty.
   Other tabs, panes and manually opened dashboards stay open. Workers
   stay available during review, integration, active turns and pending
-  deliveries. Blocked or failed tasks remain available for inspection.
+  deliveries. Reused Codex and Claude workers with no turn ID on either
+  hook stay open for manual exit or reuse. Blocked or failed tasks remain
+  available for inspection.
 - To keep a worker open, call `hold` before it finishes. A manual turn
   reported by the CLI in the idle pane also cancels automatic exit for
   that assignment. Some CLIs cannot report an unsent draft.
@@ -346,9 +349,14 @@ task ID.
   immediate interruption is needed.
 - Worker delivery starts with an opaque message ID. A matching lifecycle event
   confirms the turn. Workers use `receive` to load the task and context.
-  If a native hook cannot capture the final answer, use `complete` with
-  `{"summary":"Result","verification":"Checks performed"}`. Report blockers with
-  `block` or `fail` and a reason in `text`.
+  Save the event's `id` and pass it as `delivery` to `complete`, `block`, or
+  `fail`. This prevents a late report from affecting the next assignment.
+  Use `summary` and optional `verification` for a completion and `text` for
+  the reason when blocking or failing. Reports without a delivery ID are
+  accepted for the first delivery in a worker process launched by a daemon
+  that records delivery IDs. Workers carried over from older daemons must
+  include the ID. A completion can also include a valid `result_ref` bound to
+  the current assignment instead of a delivery ID.
 - An ambiguous launch or submission is never blindly repeated. Inspect the
   native pane and the task's delivery state. Missing hooks may require manual
   inbox retrieval. A positive process exit blocks unfinished work. Use

@@ -156,7 +156,7 @@ func testE2EParallelWrites(r *e2eClient) {
 		}
 	}
 	joiner.commit("combined", "verified both inputs")
-	joiner.complete("joined")
+	joiner.call("complete", fields{"summary": "joined", "delivery": assignment["id"]})
 	r.take("task.result", ids["join"])
 	if r.git("show", "HEAD:combined") != "verified both inputs" || r.git("rev-parse", "HEAD~3") != base {
 		r.t.Fatal("downstream commit not integrated")

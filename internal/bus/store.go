@@ -28,7 +28,7 @@ import (
 type object = map[string]any
 
 type Request struct {
-	CodexThread                                       string
+	CodexThread, ClaudeSession                        string
 	Token, Root, Directory, Anchor, Method, RequestID string
 	MainAgent, MainSession                            string
 	SessionTitle                                      string
@@ -101,6 +101,8 @@ type team struct {
 	DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 }
 type member struct {
+	FirstDelivery                                            string          `json:",omitempty"`
+	EndedTurns                                               map[string]bool `json:",omitempty"`
 	RetryDelivery                                            string
 	Worker, Model, Effort, Profile                           string `json:",omitempty"`
 	RoleInstructions                                         string `json:",omitempty"`
@@ -626,7 +628,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 	case "send":
 		v, err = tx.send(r.Params)
 	case "receive":
-		v, empty, err = tx.receive(p, r.CodexThread)
+		v, empty, err = tx.receive(p, r.workerSession(tx.me.Provider))
 	case "read":
 		v, err = tx.read(r.Params)
 	case "publish", "pause", "resume", "retry", "cancel", "accept", "refresh", "integrate":
@@ -680,6 +682,9 @@ func (b *Broker) recover() error {
 				}
 				if a.Starting {
 					a.Starting = false
+					// Older daemons could persist the previous pane with a
+					// replacement credential before Start returned.
+					a.Block = ""
 					if _, e := tx.emit(message{From: a.ID, To: a.Parent, Task: a.Active, Kind: "task.blocked", Text: "Launch outcome uncertain. Check the terminal before retrying."}); e != nil {
 						return e
 					}

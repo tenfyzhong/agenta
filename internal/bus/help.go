@@ -89,6 +89,7 @@ var helpTopics = map[string]helpTopic{
 		guidance: []string{
 			"Follow task.assign and role_instructions within the assigned mode. Follow each cursor for mandatory files under required. Alternatively read each local file in full and submit its ref and digest with plan.confirm.",
 			"Verify the work. For substantial reports reserve a file with result.prepare and pass its result_ref to complete. Report blockers with block or fail.",
+			"Pass the received event id as delivery with complete, block, or fail. Keep that ID with the work it identifies.",
 		},
 		example: json.RawMessage(`{"method":"receive","params":{}}`),
 	},
@@ -190,13 +191,18 @@ var helpTopics = map[string]helpTopic{
 	"plan.prepare":   {summary: "Create a private draft directory with plan.md, tasks/ and sections/. Write files locally and pass draft_id to plan.create or plan.revise.", fields: map[string]string{"title": "Optional short plan title."}},
 	"plan.confirm":   {summary: "Attest to a local full read of an assigned file. Broker-paged reads are tracked independently.", fields: map[string]string{"ref": "Required document reference.", "digest": "Exact digest from required."}},
 	"result.prepare": {summary: "Reserve a private result.md for the active execution. Write the report to path before complete."},
-	"complete":       {summary: "Report after reading all required files, verifying work and resolving child writes. For long reports use result.prepare first.", fields: map[string]string{"summary": "Required short conclusion up to 2048 bytes.", "result_ref": "Optional result.prepare reference.", "verification": "Checks performed and outcomes, up to 1024 bytes."}},
-	"collect":        {example: json.RawMessage(`{"batch":"b..."}`), summary: "Read a repeatable batch snapshot. Only the delegating parent may collect. Use ack after processing each result.", fields: map[string]string{"batch": "From delegate or receive.", "view": "summary (default), changes since a revision, or full for a result ref.", "after": "Previous revision for changes or cursor for full.", "offset": "Next offset for list pages.", "ref": "Current result reference for full."}},
-	"ack":            {summary: "Record processing independently from receive and review.", fields: map[string]string{"batch": "Owned batch.", "ref": "Current result ref."}},
-	"block": {
-		summary: "Report an obstacle to the active task.",
-		fields:  map[string]string{"text": "Reason for blocking the task.", "delivery": "Optional assignment message ID. Only block this delivery."},
+	"complete": {
+		summary: "Report after reading all required files, verifying work and resolving child writes. For long reports use result.prepare first.",
+		fields: map[string]string{
+			"summary":      "Required short conclusion up to 2048 bytes.",
+			"result_ref":   "Optional result.prepare reference bound to the current delivery.",
+			"verification": "Checks performed and outcomes, up to 1024 bytes.",
+			"delivery":     reportDeliveryHelp + " A valid result_ref can supply this binding.",
+		},
 	},
+	"collect": {example: json.RawMessage(`{"batch":"b..."}`), summary: "Read a repeatable batch snapshot. Only the delegating parent may collect. Use ack after processing each result.", fields: map[string]string{"batch": "From delegate or receive.", "view": "summary (default), changes since a revision, or full for a result ref.", "after": "Previous revision for changes or cursor for full.", "offset": "Next offset for list pages.", "ref": "Current result reference for full."}},
+	"ack":     {summary: "Record processing independently from receive and review.", fields: map[string]string{"batch": "Owned batch.", "ref": "Current result ref."}},
+	"block":   workerReportHelp("Report an obstacle to the active task."),
 	"fail":    workerReportHelp("Report the active task as failed."),
 	"hold":    {summary: "Suspend automatic deliveries and keep the worker open after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
 	"release": {summary: "Resume automatic deliveries and automatic exit when idle after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
@@ -204,6 +210,7 @@ var helpTopics = map[string]helpTopic{
 
 const planMarkdownHelp = "Private Markdown draft ID from plan.prepare. Limit 8 MiB per file, 32 MiB total."
 const examplePlanParams = `{"draft_id":"d..."}`
+const reportDeliveryHelp = "Current delivery message ID from receive or the delivery prompt. This field is required after the first delivery and for workers carried over from older daemons."
 
 func taskHelp(summary string) helpTopic {
 	return helpTopic{summary: summary, fields: map[string]string{"task": "Task ID."}}
@@ -212,7 +219,7 @@ func taskHelp(summary string) helpTopic {
 func workerReportHelp(summary string) helpTopic {
 	return helpTopic{
 		summary: summary,
-		fields:  map[string]string{"text": "Report text for the active task."},
+		fields:  map[string]string{"text": "Report text for the active task.", "delivery": reportDeliveryHelp},
 	}
 }
 

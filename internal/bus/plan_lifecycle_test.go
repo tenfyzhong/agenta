@@ -2,6 +2,7 @@ package bus
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -146,16 +147,18 @@ func TestPlanVersionPinningAndExplicitReassignment(t *testing.T) {
 	if got := w.call("event", obj{"kind": "stop", "turn": "original", "text": "old output"}); got["status"] != "ok" {
 		t.Fatalf("old turn published: %v", got)
 	}
-	w.bad("complete", obj{"summary": "old output"})
+	w.bad("complete", obj{"summary": "old output", "delivery": old["id"]})
 	msg := w.take()
 	if msg["id"] == old["id"] || msg["plan_ref"] != second || msg["plan_read_required"] != true {
 		t.Fatal(msg)
 	}
-	w.bad("complete", obj{"summary": "unread"})
+	requireUnreadPlan(t, w, msg["id"])
 	w.call("read", obj{"ref": second, "view": "full"})
-	w.bad("complete", obj{"summary": "still waiting on the delegated write"})
+	if _, err := w.run("complete", obj{"summary": "still waiting on the delegated write", "delivery": msg["id"]}); !errors.Is(err, errChildrenPending) {
+		t.Fatalf("expected the child write to prevent completion, got %v", err)
+	}
 	w.call("cancel", obj{"task": child["task"]})
-	w.call("complete", obj{"summary": "followed v2"})
+	w.call("complete", obj{"summary": "followed v2", "delivery": msg["id"]})
 	root.bad("plan.apply", obj{"task": task, "plan_ref": first})
 }
 
@@ -292,6 +295,7 @@ func TestUnreadNativeResultKeepsExecutionForRetry(t *testing.T) {
 			w := root.worker(host.launches[0])
 			w.call("event", obj{"kind": "start", "turn": "old", "text": host.launches[0].Prompt})
 			first := w.take()
+			current := first
 			w.call("event", obj{"kind": "stop", "turn": "old", "text": "already committed"})
 			if event := root.take(); event["type"] != "task.blocked" {
 				t.Fatal(event)
@@ -299,12 +303,13 @@ func TestUnreadNativeResultKeepsExecutionForRetry(t *testing.T) {
 			if retry {
 				root.call("retry", obj{"task": batch["task"]})
 				root.tick()
-				if m := w.take(); m["execution"] != first["execution"] {
+				current = w.take()
+				if current["execution"] != first["execution"] {
 					t.Fatal("retry reset the Git verification base")
 				}
 			}
 			readFullPlan(w, batch["plan_ref"])
-			if got := w.call("complete", obj{"summary": "reviewed earlier commit"}); got["status"] != "pending_integration" {
+			if got := w.call("complete", obj{"summary": "reviewed earlier commit", "delivery": current["id"]}); got["status"] != "pending_integration" {
 				t.Fatal(got)
 			}
 		})

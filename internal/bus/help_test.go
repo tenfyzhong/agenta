@@ -99,6 +99,9 @@ func TestHelpFieldReturnsOnlyRequestedDetails(t *testing.T) {
 		{"plan.apply", "plan_ref", []string{"approved", "newer", "same plan"}},
 		{"plan.apply", "task", []string{"unfinished", "parent"}},
 		{"send", "reply_to", []string{"message ID"}},
+		{"complete", "delivery", []string{"message ID", "result_ref"}},
+		{"block", "delivery", []string{"message ID", "required"}},
+		{"fail", "delivery", []string{"message ID", "required"}},
 		{"read", "ref", []string{"plan_ref"}},
 		{"read", "view", []string{"threads", "full", "plan", "cursor"}},
 	} {

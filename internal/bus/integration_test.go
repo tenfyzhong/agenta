@@ -478,10 +478,11 @@ func TestPrematureNativeStopPreservesParentAssignment(t *testing.T) {
 	parent.take()
 	root.call("retry", p)
 	root.tick()
-	if m := parent.take(); m["execution"] != first["execution"] || m["id"] == first["id"] {
+	m := parent.take()
+	if m["execution"] != first["execution"] || m["id"] == first["id"] {
 		t.Fatal(m)
 	}
-	parent.call("complete", obj{"summary": "parent verified"})
+	parent.call("complete", obj{"delivery": m["id"], "summary": "parent verified"})
 	root.tick()
 	if len(h.batches) != 1 || len(h.batches[0]) != 2 || len(h.launches) != 2 {
 		t.Fatal(h.batches, h.launches)
