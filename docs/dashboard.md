@@ -8,9 +8,11 @@ go back one level. From the team list, either key closes the dashboard.
 Press Ctrl+D or Ctrl+C to exit immediately from any view. Workers continue
 running, and you can reopen the dashboard at any time.
 
-When the last worker exits, Agenta closes the automatic dashboard for
-that team. It closes the Rex session only if no tabs or detached blocks
-remain. Your other terminals and dashboards opened by hand stay open.
+When the last worker exits, Agenta waits for any pending dashboard creation
+in that session and briefly allows Rex to remove exited panes. It then closes
+the team's automatic dashboard. It removes the Rex session only if no tabs
+or detached blocks remain. Your other terminals and dashboards opened by
+hand stay open.
 The next worker opens the team dashboard again. Use `agenta dashboard --all`
 to browse saved results after the session closes.
 
@@ -29,7 +31,8 @@ agenta status --team <team-id> --json
 ```
 
 The default dashboard looks for one active team matching the originating Rex
-pane, then the Rex session, then the workspace. It opens the team picker when
+pane, then the Rex session, then the workspace. It skips pane matching when
+the inherited block no longer resolves to a session. It opens the team picker when
 it cannot find a unique match. Teams with running, waiting, or blocked tasks
 are active. In the picker, press `h` to show current and past teams, including
 completed, cancelled, and failed teams. Press `h` again to show active teams.
@@ -100,6 +103,19 @@ Rex tiles up to four panes per tab, counting the parent pane if it shares the
 tab. The second pane opens to the right. The third opens below the left pane
 and the fourth below the right pane. A fifth pane opens a new tab in the
 background. For a follow-up after a worker exits, delegate to the same queue.
+
+If panes close during a split, Agenta checks the layout after each rejected
+target. It tries up to three distinct targets in that tab and can open a
+background tab in the same session. If Rex confirms the team session has
+closed, Agenta creates a replacement.
+It never repeats a launch after a timeout.
+
+Opening a worker in the same tab only changes pane focus. To switch tabs,
+Agenta first uses the originating Rex client. If a window disappears while
+that client is still connected, the dashboard reports the error. If Rex
+confirms that the client has gone away, Agenta checks which client owns
+the dashboard pane. Without an owner it can select a window automatically
+only when a single connected app is attached to the team session.
 
 ## Native conversations
 

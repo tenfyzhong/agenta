@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -110,10 +111,27 @@ type ticketData struct {
 }
 
 func (host) CloseWorker(ctx context.Context, session, block string) error {
-	return rex.CloseWorker(ctx, session, block)
+	err := rex.CloseWorker(ctx, session, block)
+	if errors.Is(err, rex.ErrWorkerMoved) {
+		// The pane no longer belongs to this session. Never chase it.
+		return nil
+	}
+	return err
 }
 
+// The scheduler serializes Start and CleanupSession, but dashboard opens
+// run asynchronously. Register each open before returning from Start so a
+// fast worker exit cannot let cleanup overtake it.
+var dashboardOpens sync.Map // Rex session ID -> chan struct{}
+
 func (host) CleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
+	if done, ok := dashboardOpens.Load(session); ok {
+		select {
+		case <-done.(chan struct{}):
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
 	return rex.CleanupSession(ctx, session, team, workers)
 }
 
@@ -158,17 +176,26 @@ func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	} else if (l.Index == 0 || l.RexSession != session) && h.dashboard != nil {
 		// A new round can reuse a session that still has user tabs. Never delay
 		// recording the worker's block or retry its launch on a viewer error.
-		go h.openDashboard(ctx, session, l.Team, l.Root)
+		h.queueDashboard(ctx, session, l.Team, l.Root)
 	}
 	return block, session, err
 }
 
-func (h host) openDashboard(ctx context.Context, session, team, dir string) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := h.dashboard(ctx, session, team, dir, h.binary, h.home); err != nil && ctx.Err() != context.Canceled {
-		log.Printf("open dashboard: %v", err)
-	}
+func (h host) queueDashboard(ctx context.Context, session, team, dir string) {
+	done := make(chan struct{})
+	previous, queued := dashboardOpens.Swap(session, done)
+	go func() {
+		defer dashboardOpens.CompareAndDelete(session, done)
+		defer close(done)
+		if queued {
+			<-previous.(chan struct{})
+		}
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := h.dashboard(ctx, session, team, dir, h.binary, h.home); err != nil && ctx.Err() != context.Canceled {
+			log.Printf("open dashboard: %v", err)
+		}
+	}()
 }
 
 func claim(home, key string) (ticketData, error) {

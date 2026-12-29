@@ -114,6 +114,60 @@ func TestStartCreatesDedicatedSessionDespiteInheritedAnchor(t *testing.T) {
 	}
 }
 
+func TestStartCreatesSessionForMissingCallerBlock(t *testing.T) {
+	launch := validLaunch(t)
+	launch.Anchor = "block:closed"
+	var methods []string
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		methods = append(methods, method)
+		switch method {
+		case "target.resolve":
+			assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{launch.Anchor}})
+			return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+		case "session.create":
+			assertWorkerOptions(t, requestMap(t, req)["initial_windows"].([]any)[0], launch)
+			return json.Unmarshal([]byte(`{"session_id":"session:new","initial_windows":[{"block_ids":["block:worker"]}]}`), out)
+		default:
+			t.Fatalf("unexpected method %q", method)
+			return nil
+		}
+	}}
+	block, session, err := a.start(t.Context(), launch)
+	if err != nil || block != "block:worker" || session != "session:new" || !reflect.DeepEqual(methods, []string{"target.resolve", "session.create"}) {
+		t.Fatalf("Start returned %q, %q, %v after %v", block, session, err, methods)
+	}
+}
+
+func TestStartRequiresConfirmedMissingCallerBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name, response string
+		index          int
+	}{
+		{"unavailable", "", 0},
+		{"ambiguous", `{"results":[{"status":"ambiguous"}]}`, 0},
+		{"incomplete", `{"results":[{"status":"resolved","target":{}}]}`, 0},
+		{"different block", `{"results":[{"status":"resolved","target":{"session_id":"session:other","block_id":"block:other"}}]}`, 0},
+		{"additional worker without session", `{"results":[{"status":"not_found"}]}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			launch := validLaunch(t)
+			launch.Anchor, launch.Index = "block:caller", tc.index
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				if method != "target.resolve" {
+					t.Fatalf("unexpected method %q", method)
+				}
+				if tc.response == "" {
+					return errors.New("server unavailable")
+				}
+				return json.Unmarshal([]byte(tc.response), out)
+			}}
+			if block, session, err := a.start(t.Context(), launch); err == nil || block != "" || session != "" {
+				t.Fatalf("Start returned %q, %q, %v", block, session, err)
+			}
+		})
+	}
+}
+
 func TestStartWithExplicitSessionIgnoresInheritedAnchor(t *testing.T) {
 	t.Setenv("REX_BLOCK", "block:another-project")
 	launch := validLaunch(t)
@@ -185,6 +239,134 @@ func TestStartRecreatesConfirmedMissingSavedSession(t *testing.T) {
 	}}
 	if block, session, err := a.start(t.Context(), launch); block != "block:worker" || session != "session:replacement" || err != nil {
 		t.Fatalf("Start returned %q, %q, %v", block, session, err)
+	}
+}
+
+func TestStartRecoversWhenSessionClosesDuringLaunch(t *testing.T) {
+	for _, step := range []string{"target.resolve", "session.view", "session.new_split", "session.new_window"} {
+		t.Run(step, func(t *testing.T) {
+			launch := validLaunch(t)
+			launch.Anchor, launch.Session = "block:worker", "session:team"
+			missing := false
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				if method == "session.create" && missing {
+					assertWorkerOptions(t, requestMap(t, req)["initial_windows"].([]any)[0], launch)
+					return json.Unmarshal([]byte(`{"session_id":"session:new","initial_windows":[{"block_ids":["block:new"]}]}`), out)
+				}
+				if method == "target.resolve" {
+					if reflect.DeepEqual(requestMap(t, req)["queries"], []any{launch.Anchor}) {
+						return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:worker","session_id":"session:team","window_id":"window:w"}}]}`), out)
+					}
+					if method == step {
+						missing = true
+						return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+					}
+					return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:team"}}]}`), out)
+				}
+				if method == step {
+					missing = true
+					return &rexAPIError{method: method, code: "session_not_found"}
+				}
+				if method == "session.view" {
+					if step == "session.new_window" {
+						return json.Unmarshal([]byte(`{"windows":[]}`), out)
+					}
+					return json.Unmarshal([]byte(`{"windows":[{"window_id":"window:w","layers":[{"layout":{"block_id":"block:worker"}}]}]}`), out)
+				}
+				t.Fatalf("unexpected %s", method)
+				return nil
+			}}
+			if block, session, err := a.start(t.Context(), launch); err != nil || block != "block:new" || session != "session:new" {
+				t.Fatalf("Start returned %q, %q, %v", block, session, err)
+			}
+		})
+	}
+}
+
+func TestStartRechecksSplitOnlyAfterDefiniteRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		closed     bool
+		views      int
+	}{
+		{"pane closed", "not_found", true, 2},
+		{"unknown terminal flavor", "not_found", false, 2},
+		{"uncertain delivery", "timeout", false, 1},
+		{"permission denied", "refused", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			launch := validLaunch(t)
+			launch.Anchor = "block:caller"
+			rejected := &rexAPIError{method: "session.new_split", code: tc.code}
+			views, splits := 0, 0
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				switch method {
+				case "target.resolve":
+					return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:caller","session_id":"session:team","window_id":"window:w"}}]}`), out)
+				case "session.view":
+					views++
+					if tc.closed && views == 2 {
+						return json.Unmarshal([]byte(`{"windows":[]}`), out)
+					}
+					return json.Unmarshal([]byte(`{"windows":[{"window_id":"window:w","layers":[{"layout":{"block_id":"block:caller"}}]}]}`), out)
+				case "session.new_split":
+					splits++
+					if splits > 1 {
+						t.Fatal("repeated the same launch")
+					}
+					return rejected
+				case "session.new_window":
+					assertRequest(t, req, map[string]any{"session_id": "session:team", "focus": false})
+					assertWorkerOptions(t, req, launch)
+					return json.Unmarshal([]byte(`{"block_ids":["block:new"]}`), out)
+				default:
+					t.Fatalf("unexpected method %q", method)
+					return nil
+				}
+			}}
+			block, session, err := a.start(t.Context(), launch)
+			if views != tc.views || splits != 1 {
+				t.Fatalf("views=%d splits=%d err=%v", views, splits, err)
+			}
+			if tc.closed {
+				if err != nil || session != "session:team" || block != "block:new" {
+					t.Fatalf("Start returned %q, %q, %v", block, session, err)
+				}
+			} else if !errors.Is(err, rejected) || block != "" || session != "" {
+				t.Fatalf("lost placement error: %q, %q, %v", block, session, err)
+			}
+		})
+	}
+}
+
+func TestStartSurvivesConsecutiveSplitClosures(t *testing.T) {
+	l := validLaunch(t)
+	l.Anchor = "block:right"
+	layouts := []string{
+		`{"split":{"direction":"horizontal","before":{"block_id":"block:left"},"after":{"block_id":"block:right"}}}`,
+		`{"block_id":"block:right"}`,
+		`{}`,
+	}
+	var attempts []string
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		switch method {
+		case "target.resolve":
+			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:right","session_id":"session:team","window_id":"window:w"}}]}`), out)
+		case "session.view":
+			return json.Unmarshal([]byte(`{"windows":[{"window_id":"window:w","layers":[{"layout":`+layouts[len(attempts)]+`}]}]}`), out)
+		case "session.new_split":
+			attempts = append(attempts, requestMap(t, req)["anchor_id"].(string))
+			return &rexAPIError{method: method, code: "not_found"}
+		case "session.new_window":
+			return json.Unmarshal([]byte(`{"block_ids":["block:new"]}`), out)
+		default:
+			t.Fatalf("unexpected %s", method)
+			return nil
+		}
+	}}
+	block, session, err := a.start(t.Context(), l)
+	if err != nil || block != "block:new" || session != "session:team" || !reflect.DeepEqual(attempts, []string{"block:left", "block:right"}) {
+		t.Fatalf("attempts=%v block=%q session=%q err=%v", attempts, block, session, err)
 	}
 }
 
@@ -415,6 +597,33 @@ func TestCallRexSurfacesCleanedStderrAndWrapsExitError(t *testing.T) {
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) {
 				t.Fatalf("expected *exec.ExitError in error chain, got %T: %v", err, err)
+			}
+		})
+	}
+}
+
+func TestCloseWorkerConcurrentRemoval(t *testing.T) {
+	for _, code := range []string{"not_found", "session_not_found", "refused", "timeout"} {
+		t.Run(code, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "rex")
+			script := fmt.Sprintf(`#!/bin/sh
+case "$4" in
+    target.resolve) echo '{"results":[{"status":"resolved","target":{"session_id":"session:s","block_id":"block:w"}}]}' ;;
+    block.close) echo 'Error: close failed (status=404 code=%s)' >&2; exit 1 ;;
+    *) exit 2 ;;
+esac
+`, code)
+			if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AGENTA_REX_BIN", bin)
+			err := CloseWorker(t.Context(), "session:s", "block:w")
+			if code == "refused" || code == "timeout" {
+				if !hasRexCode(err, code) {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

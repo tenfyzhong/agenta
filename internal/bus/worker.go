@@ -273,6 +273,12 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		if native && !a.acceptsNativeStart(p, id) {
 			return ignored, nil
 		}
+		if id != "" && a.Current == "" && a.ExitTask != "" {
+			if j := tx.task(a.ExitTask); j != nil && j.State == "cancelled" && j.Message == id {
+				// A late launch hook is not a manual takeover.
+				return ignored, nil
+			}
+		}
 		a.ExitAfter = 0
 		if a.Current == "" {
 			// A manual turn takes ownership of the interactive session.
@@ -395,11 +401,25 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 	return ignored, nil
 }
 
+// A failed or interrupted Start may have delivered the ticket to a process.
+// Revoke it before exposing a retry, even if the task already ended.
+func (tx *transaction) failLaunch(a *member, reason string) error {
+	a.Starting, a.Busy = false, false
+	a.Current, a.TurnDelivery, a.Block = "", "", ""
+	if err := tx.markOffline(a); err != nil {
+		return err
+	}
+	if j := tx.task(a.Active); j != nil {
+		return tx.failTask(j, a, "blocked", reason)
+	}
+	return nil
+}
+
 func (tx *transaction) markOffline(a *member) error {
 	a.cancelExit()
 	a.Online = false
 	tx.SessionCleanupAt = time.Now().UnixMilli()
-	if tx.Anchor == a.Block {
+	if a.Block != "" && tx.Anchor == a.Block {
 		tx.Anchor = ""
 		for _, peer := range tx.Members {
 			if peer.Online && peer.Block != "" {
@@ -408,10 +428,15 @@ func (tx *transaction) markOffline(a *member) error {
 		}
 	}
 	a.Session, a.Turn, a.TurnDelivery = "", "", ""
+	a.LaunchUncertain, a.PaneProofHash = false, ""
 	a.TurnEndAfter = 0
 	a.EndedTurns = nil
 	a.PlanReads = nil
 	tx.dirty = true
+	return tx.revokeWorker(a)
+}
+
+func (tx *transaction) revokeWorker(a *member) error {
 	_, err := tx.db.Exec("DELETE FROM identities WHERE actor=?", a.ID)
 	return err
 }
@@ -470,10 +495,12 @@ func (tx *transaction) cancelTask(j *task) error {
 		j.State = "cancelled"
 		return tx.releaseUnconfirmedLaunch(j, a)
 	}
+	assigned := j.State == "assigned"
 	j.State = "cancelled"
 	if a == nil || a.Active != j.ID {
 		return nil
 	}
+	unclaimed := assigned && a.Starting && !a.Busy && !a.Held && a.Current == j.Message
 	a.Active = ""
 	if a.Current == j.Message {
 		a.Current = ""
@@ -482,6 +509,12 @@ func (tx *transaction) cancelTask(j *task) error {
 		if err := tx.setState(j.Message, "cancelled"); err != nil {
 			return err
 		}
+	}
+	if unclaimed {
+		// No turn has received the assignment. Retire the pane when Start
+		// supplies its ID without queuing a cancellation for a later turn.
+		a.ExitTask = j.ID
+		return nil
 	}
 	_, err := tx.emit(message{From: j.Owner, To: a.ID, Task: j.ID, Kind: "task.cancel", Text: "Stop at the next safe boundary."})
 	return err

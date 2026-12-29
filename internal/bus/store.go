@@ -69,7 +69,7 @@ type Broker struct {
 	home          string
 	host          Host
 	tick          sync.Mutex
-	cleanupRetry  map[string]time.Time // Protected by tick.
+	cleanupRetry  map[string]cleanupDelay // Protected by tick.
 	mu            sync.Mutex
 	signal        chan struct{}
 	signalVersion int64
@@ -445,6 +445,16 @@ func (tx *transaction) identify(r Request) error {
 	}
 	if r.Token == "" {
 		tx.rememberMainIdentity(r)
+		// A CLI thread may have resumed in a different pane after planning.
+		if !tx.mainConflict && tx.RexSession == "" && r.Anchor != "" && r.Anchor != tx.Anchor {
+			for _, a := range tx.Members {
+				if a.Parent != "" && (a.Starting || a.Online) {
+					return nil
+				}
+			}
+			tx.Anchor, tx.OriginBlock = r.Anchor, r.Anchor
+			tx.dirty = true
+		}
 	}
 	return nil
 }
@@ -664,7 +674,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 }
 
 // Preparation does not start a process. A committed launch may already have
-// reached Rex, so keep its credential and never start a second copy on replay.
+// reached Rex. Never replay it or probe a pane from a previous launch.
 func (b *Broker) recover() error {
 	ids, err := b.keys(context.Background())
 	if err != nil {
@@ -688,21 +698,32 @@ func (b *Broker) recover() error {
 					a.Active = ""
 					tx.dirty = true
 				}
-				if a.Starting {
+				if a.Parent == "" {
+					continue
+				}
+				_, canRecover := b.host.(workerPaneHost)
+				if a.Starting && a.Online && canRecover && a.PaneProofHash != "" {
 					a.Starting = false
 					tx.dirty = true
 					// Older daemons could persist the previous pane with a
 					// replacement credential before Start returned.
 					a.Block = ""
-					if !a.Online {
-						continue
-					}
 					a.LaunchUncertain = true
 					if j := tx.task(a.Active); j != nil && a.hasUnconfirmedLaunch(j) {
 						j.Reason = launchUncertainReason
 						if _, e := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: launchUncertainReason}); e != nil {
 							return e
 						}
+					}
+				} else if a.Starting || (a.Online && a.Block == "" && !a.LaunchUncertain) {
+					// A legacy or unsupported launch cannot register a verified pane.
+					if e := tx.failLaunch(a, launchUncertainReason); e != nil {
+						return e
+					}
+				} else if !a.Online {
+					// Older versions left credentials behind after Start failed.
+					if e := tx.revokeWorker(a); e != nil {
+						return e
 					}
 				}
 			}

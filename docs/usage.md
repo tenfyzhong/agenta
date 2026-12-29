@@ -77,6 +77,13 @@ stable name per session. Codex can supply `CODEX_THREAD_ID`. A host plugin
 can supply `AGENTA_MAIN_AGENT` and `AGENTA_MAIN_SESSION`. When no session ID
 is available, Agenta uses the Rex block and falls back to the workspace.
 
+When the first worker starts, Agenta tries to place it in the caller's Rex
+tab. If you resume the same conversation in another pane before delegating,
+Agenta uses the current pane. If Rex reports that the inherited `REX_BLOCK`
+no longer exists, Agenta creates a dedicated Rex session for the team.
+The workspace and conversation
+stay the same. A failed or ambiguous lookup still blocks the launch.
+
 Set `team_title` on the first delegation to name the goal in a single
 public line of up to 120 characters. Otherwise the team label uses the
 first task's public title, the saved main session title or the workspace
@@ -330,8 +337,9 @@ task ID.
   pick up more work before closing its Rex pane. Rex removes the tab when
   its last pane closes. After the last worker exits, Agenta closes the
   team's automatic dashboard and removes the Rex session if empty.
-  Other tabs, panes and manually opened dashboards stay open. A retained
-  pane does not prevent daemon idle exit. Cleanup can resume on restart.
+  Other tabs, panes, workers moved to another session and manually opened
+  dashboards stay open. Pending cleanup keeps the daemon awake unless
+  it is waiting for a retained worker pane. Cleanup can resume on restart.
   Workers stay available during review, integration, active turns and pending
   deliveries. If Agenta cannot confirm a native turn has ended, the pane
   stays open. See [native completion](native.md#explicit-completion) for
@@ -346,9 +354,10 @@ task ID.
 - Use the original terminal for manual input. Pass an owned `agent` ID to
   `hold` or `release` to suspend or resume automatic deliveries and automatic
   exit. Workers can call these methods for themselves.
-  `cancel` invalidates an execution and
-  queues a cancellation notice. Stop a running native command in Rex when
-  immediate interruption is needed.
+  `cancel` invalidates an execution. If you cancel during launch before
+  the worker takes the assignment, Agenta retires the idle pane as soon
+  as Rex reports its ID. A running worker receives a cancellation notice.
+  Stop a running native command in Rex for immediate interruption.
 - Worker delivery starts with an opaque message ID. A matching lifecycle event
   confirms the turn. Workers use `receive` to load the task and context.
   Save the event's `id` and pass it as `delivery` to `complete`, `block`, or
@@ -359,6 +368,9 @@ task ID.
   that records delivery IDs. Workers carried over from older daemons must
   include the ID. A completion can also include a valid `result_ref` bound to
   the current assignment instead of a delivery ID.
+- If launch fails or the interrupted launch lacks a verifiable ticket,
+  Agenta revokes the worker credential and marks unfinished work as
+  `blocked`. Inspect the terminal before retrying.
 - If the daemon restarts during launch, the wrapper can register its pane
   for up to 45 seconds after starting. Agenta checks the launch proof and
   the live Rex process before tracking the pane. An unconfirmed launch

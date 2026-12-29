@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync"
 	"time"
 )
 
@@ -15,15 +14,18 @@ const dashboardLabel = "Agenta Dashboard"
 // ErrWorkerRunning defers cleanup until a later scheduler pass.
 var ErrWorkerRunning = errors.New("Rex worker is still running")
 
-// Serialize dashboard creation and removal across callers in the service.
-var dashboardWindows sync.Mutex
-
 // CleanupSession closes only the team's automatic dashboard. The return
 // value reports whether subsequent launches need a new Rex session.
 func CleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
-	dashboardWindows.Lock()
-	defer dashboardWindows.Unlock()
 	return (adapter{call: callRex}).cleanupSession(ctx, session, team, workers)
+}
+
+// The user or Rex may have closed the session at any point during cleanup.
+func cleanupFailure(err error) (bool, error) {
+	if hasRexCode(err, "session_not_found") {
+		return true, nil
+	}
+	return false, err
 }
 
 func (a adapter) cleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
@@ -32,16 +34,12 @@ func (a adapter) cleanupSession(ctx context.Context, session, team string, worke
 	}
 	blocks, err := a.listBlocks(ctx, session)
 	if err != nil {
-		var apiErr *rexAPIError
-		if errors.As(err, &apiErr) && apiErr.code == "session_not_found" {
-			return true, nil
-		}
-		return false, err
+		return cleanupFailure(err)
 	}
 	var dashboard string
 	for _, block := range blocks {
 		if slices.Contains(workers, block.BlockID) {
-			if err := a.waitForExit(ctx, block.BlockID); err != nil {
+			if err := a.waitForExit(ctx, session, block.BlockID); err != nil {
 				return false, err
 			}
 		} else if block.teamDashboard(team) {
@@ -49,9 +47,8 @@ func (a adapter) cleanupSession(ctx context.Context, session, team string, worke
 		}
 	}
 	if dashboard != "" {
-		req := map[string]string{"session_id": session, "block_id": dashboard}
-		if err := a.call(ctx, "block.close", req, &struct{}{}); err != nil {
-			return false, err
+		if err := a.closeBlock(ctx, session, dashboard); err != nil {
+			return cleanupFailure(err)
 		}
 	}
 	req := map[string]string{"session_id": session}
@@ -61,7 +58,7 @@ func (a adapter) cleanupSession(ctx context.Context, session, team string, worke
 		Windows      []struct{}
 	}
 	if err := a.call(ctx, "session.view", req, &view); err != nil {
-		return false, err
+		return cleanupFailure(err)
 	}
 	if view.ID != session {
 		return false, errors.New("cannot verify the Rex session is empty")
@@ -72,25 +69,38 @@ func (a adapter) cleanupSession(ctx context.Context, session, team string, worke
 	}
 	// session.destroy would also terminate detached blocks, which don't
 	// appear in session.view. Recheck after the dashboard has closed.
-	if remaining, err := a.listBlocks(ctx, session); err != nil || len(remaining) != 0 {
-		return false, err
+	if remaining, err := a.listBlocks(ctx, session); err != nil {
+		return cleanupFailure(err)
+	} else if len(remaining) != 0 {
+		return false, nil
 	}
 	if err := a.call(ctx, "session.destroy", req, &struct{}{}); err != nil {
-		return false, err
+		return cleanupFailure(err)
 	}
 	return true, nil
 }
 
-// Allow a short grace period for Rex to reap the worker after an exit hook.
-// A retained terminal must not hold the scheduler lock until the RPC deadline.
-func (a adapter) waitForExit(ctx context.Context, block string) error {
+// Wait briefly for the worker to exit before deferring cleanup. Once it has
+// exited, give Rex time to remove its pane from the layout.
+func (a adapter) waitForExit(ctx context.Context, session, block string) error {
+	var exited time.Time
 	for attempt := 0; ; attempt++ {
-		alive, err := a.alive(ctx, block)
-		if err != nil || !alive {
+		target, err := a.resolve(ctx, "block", block)
+		if err != nil || target.SessionID != session {
 			return err
 		}
-		if attempt > 0 {
-			return ErrWorkerRunning
+		if exited.IsZero() {
+			alive, err := a.processAlive(ctx, target)
+			if err != nil {
+				return err
+			}
+			if !alive {
+				exited = time.Now()
+			} else if attempt > 0 {
+				return ErrWorkerRunning
+			}
+		} else if time.Since(exited) >= 500*time.Millisecond {
+			return nil
 		}
 		select {
 		case <-ctx.Done():
@@ -103,8 +113,6 @@ func (a adapter) waitForExit(ctx context.Context, block string) error {
 // OpenDashboard places the team's dedicated dashboard tab first, creating it if needed.
 // It preserves the selected tab and has no effect on the worker layout.
 func OpenDashboard(ctx context.Context, session, team, dir, executable, home string) error {
-	dashboardWindows.Lock()
-	defer dashboardWindows.Unlock()
 	return (adapter{call: callRex}).openDashboard(ctx, session, team, dir, executable, home)
 }
 
@@ -184,9 +192,6 @@ func SessionForBlock(ctx context.Context, block string) (string, error) {
 		return "", errors.New("a full Rex block ID is required")
 	}
 	resolved, err := (adapter{call: callRex}).resolve(ctx, "block", block)
-	if err == nil && resolved.BlockID != "" && resolved.BlockID != block {
-		return "", errors.New("the Rex server returned a different block")
-	}
 	return resolved.SessionID, err
 }
 
@@ -215,6 +220,18 @@ func (a adapter) focus(ctx context.Context, session, block string, selectWindow 
 }
 
 func (a adapter) selectWindow(ctx context.Context, session, window string) error {
+	caller := os.Getenv("REX_BLOCK")
+	var pane target
+	if hasBlockID(caller) {
+		var err error
+		pane, err = a.resolve(ctx, "block", caller)
+		if err != nil {
+			return err
+		}
+		if pane.SessionID == session && pane.WindowID == window {
+			return nil
+		}
+	}
 	client := os.Getenv("REX_CLIENT")
 	if client != "" && !hasRexID(client, "client:") {
 		resolved, err := a.resolve(ctx, "client", client)
@@ -223,52 +240,82 @@ func (a adapter) selectWindow(ctx context.Context, session, window string) error
 		}
 		client = resolved.ClientID
 	}
-	if client == "" {
-		caller := os.Getenv("REX_BLOCK")
-		if hasBlockID(caller) {
-			resolved, err := a.resolve(ctx, "block", caller)
-			if err == nil && resolved.BlockID == caller {
-				if resolved.SessionID == session && resolved.WindowID == window {
-					return nil
-				}
-				blocks, err := a.listBlocks(ctx, resolved.SessionID)
-				if err == nil {
-					for _, block := range blocks {
-						if block.BlockID == caller && hasRexID(block.Owner, "client:") {
-							client = block.Owner
-							break
-						}
-					}
-				}
-			}
-		}
-	}
-	if client == "" {
-		// Headless terminals can still update server focus. Only choose a GUI
-		// automatically when a single connected app is attached to the team.
-		var result struct {
-			Clients []struct {
-				ID    string `json:"client_id"`
-				State string `json:"connection_state"`
-			} `json:"clients"`
-		}
-		query := map[string]any{"session_id": session, "kinds": []string{"app"}}
-		if err := a.call(ctx, "client.list", query, &result); err != nil {
+	if client != "" {
+		if missing, err := a.tryClient(ctx, client, session, window); !missing {
 			return err
 		}
-		for _, candidate := range result.Clients {
-			if candidate.State == "lost" || !hasRexID(candidate.ID, "client:") {
-				continue
-			}
-			if client != "" {
-				return errors.New("several Rex clients are attached and no originating client is available")
-			}
-			client = candidate.ID
-		}
-		if client == "" {
-			return nil
+	}
+	owner, err := a.callerClient(ctx, pane)
+	if err != nil {
+		return err
+	}
+	if owner != "" && owner != client {
+		if missing, err := a.tryClient(ctx, owner, session, window); !missing {
+			return err
 		}
 	}
+	// Headless terminals can still update server focus. Only choose a GUI
+	// automatically when a single connected app is attached to the team.
+	var result struct {
+		Clients []struct {
+			ID    string `json:"client_id"`
+			State string `json:"connection_state"`
+		} `json:"clients"`
+	}
+	query := map[string]any{"session_id": session, "kinds": []string{"app"}}
+	if err := a.call(ctx, "client.list", query, &result); err != nil {
+		return err
+	}
+	var app string
+	for _, candidate := range result.Clients {
+		if candidate.State == "lost" || !hasRexID(candidate.ID, "client:") || candidate.ID == client || candidate.ID == owner {
+			continue
+		}
+		if app != "" {
+			return errors.New("several Rex clients are attached and no originating client is available")
+		}
+		app = candidate.ID
+	}
+	if app == "" {
+		return nil
+	}
+	return a.selectOnClient(ctx, app, session, window)
+}
+
+// A rejected selection must not be redirected unless the original client
+// itself is gone. Preserve a missing window error from a connected client.
+func (a adapter) tryClient(ctx context.Context, client, session, window string) (missing bool, err error) {
+	err = a.selectOnClient(ctx, client, session, window)
+	if !hasRexCode(err, "not_found") {
+		return false, err
+	}
+	target, checkErr := a.resolve(ctx, "client", client)
+	if checkErr != nil || target.ClientID != "" {
+		return false, err
+	}
+	return true, nil
+}
+
+func (a adapter) callerClient(ctx context.Context, pane target) (string, error) {
+	if pane.BlockID == "" {
+		return "", nil
+	}
+	blocks, err := a.listBlocks(ctx, pane.SessionID)
+	if err != nil {
+		if hasRexCode(err, "session_not_found") {
+			return "", nil
+		}
+		return "", err
+	}
+	for _, block := range blocks {
+		if block.BlockID == pane.BlockID && hasRexID(block.Owner, "client:") {
+			return block.Owner, nil
+		}
+	}
+	return "", nil
+}
+
+func (a adapter) selectOnClient(ctx context.Context, client, session, window string) error {
 	req := map[string]any{
 		"client_id": client, "action": "session.select",
 		"args": map[string]string{"session_id": session, "window_id": window},

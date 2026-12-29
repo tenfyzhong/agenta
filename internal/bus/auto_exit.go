@@ -14,6 +14,11 @@ type workerClose struct {
 	RetryAfter     int64
 }
 
+type cleanupDelay struct {
+	until    time.Time
+	retained bool
+}
+
 func (a *member) cancelExit() {
 	a.ExitTask, a.ExitAfter = "", 0
 }
@@ -24,15 +29,15 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	if a.ExitTask == "" {
 		return nil
 	}
-	// Neither a missing first prompt nor a turnless follow-up proves the
-	// native client is done using this pane.
-	if a.nativeHooks() && a.Turn == "" && (a.TurnDelivery == "" || a.isFollowUp(a.TurnDelivery)) {
-		return nil
-	}
 	j := tx.task(a.ExitTask)
-	if j == nil || j.State != "done" || j.Hold || a.Parent == "" || !a.Online ||
+	if j == nil || (j.State != "done" && j.State != "cancelled") || j.Hold || a.Parent == "" || !a.Online ||
 		a.Busy || a.Held || a.Starting || a.Current != "" || a.Active != "" ||
 		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
+		return nil
+	}
+	// A completed native turn needs a confirmed end. A launch cancelled
+	// before its first receipt has no active turn to wait for.
+	if j.State == "done" && a.nativeHooks() && a.Turn == "" && (a.TurnDelivery == "" || a.isFollowUp(a.TurnDelivery)) {
 		return nil
 	}
 	for _, child := range tx.Tasks {
@@ -45,7 +50,7 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		WHERE actor=? AND state IN (`+unreadStates+`))`, a.ID).Scan(&unread); err != nil || unread {
 		return err
 	}
-	if a.ExitAfter == 0 {
+	if j.State == "done" && a.ExitAfter == 0 {
 		a.ExitAfter = time.Now().Add(3 * time.Second).UnixMilli()
 		tx.dirty = true
 	}
@@ -72,7 +77,7 @@ func (b *Broker) sessionToClean(t *team) (string, []string) {
 		delete(b.cleanupRetry, t.ID)
 		return "", nil
 	}
-	if time.Now().Before(b.cleanupRetry[t.ID]) {
+	if time.Now().Before(b.cleanupRetry[t.ID].until) {
 		return "", nil
 	}
 	var workers []string
@@ -96,15 +101,16 @@ func (b *Broker) cleanupSession(ctx context.Context, team, session string, worke
 	gone, err := b.host.CleanupSession(bounded, session, team, workers)
 	cancel()
 	if err != nil {
-		if !errors.Is(err, rex.ErrWorkerRunning) {
+		retained := errors.Is(err, rex.ErrWorkerRunning)
+		if !retained {
 			log.Printf("clean up team session %s: %v", session, err)
 		}
 		if b.cleanupRetry == nil {
-			b.cleanupRetry = make(map[string]time.Time)
+			b.cleanupRetry = make(map[string]cleanupDelay)
 		}
 		// Leave the persisted cleanup marker for a later daemon. Retry on
 		// the regular liveness tick without extending the idle deadline.
-		b.cleanupRetry[team] = time.Now().Add(15 * time.Second)
+		b.cleanupRetry[team] = cleanupDelay{until: time.Now().Add(15 * time.Second), retained: retained}
 		return nil
 	}
 	delete(b.cleanupRetry, team)
