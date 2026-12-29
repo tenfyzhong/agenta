@@ -420,7 +420,8 @@ directory (`~/Library/Application Support/agenta` on macOS, normally
 
 To configure the Rex executable, automatic dashboard or daemon idle timeout,
 create `~/.config/agenta/config.toml` or `$XDG_CONFIG_HOME/agenta/config.toml`.
-The fields are optional.
+The fields are optional. The [annotated user configuration](../examples/config.toml)
+also covers worker and role settings.
 
 ```toml
 rex_bin = "/absolute/path/to/rex"

@@ -110,7 +110,8 @@ continues. See [automatic integration](docs/usage.md#automatic-integration).
 ## Reuse a worker configuration
 
 Add a named worker and a role to `~/.config/agenta/config.toml`. Leave
-`model` unset to keep your CLI's default model.
+`model` unset to keep your CLI's default model. See the
+[annotated user configuration](examples/config.toml) for all available settings.
 
 ```toml
 [workers.codex-dev]
