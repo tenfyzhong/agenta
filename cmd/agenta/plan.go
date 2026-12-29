@@ -12,7 +12,7 @@ import (
 	"github.com/tenfyzhong/agenta/internal/markdown"
 )
 
-const planUsage = "agenta plan import <directory|plan.md> [previous_ref] | agenta plan show <ref> [tasks/key.md|sections/key.md|sources/key.md]"
+const planUsage = "agenta plan import <directory|plan.md> [previous_ref] | agenta plan show <ref> [tasks/key.md|sections/key.md|sources/key.md|sources/scoped/key.md|sources/reference/key.md]"
 
 func (local localPaths) plan(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) < 2 || len(args) > 3 {

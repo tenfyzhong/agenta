@@ -88,7 +88,7 @@ func (tx *transaction) validateCoverage(ctx context.Context, j *task, p report) 
 		}
 	} else {
 		if j.Assessment == "" {
-			return coverageError("Read the sources and call plan.check with delivery and assessment first.")
+			return coverageError("Read the required sources and call plan.check with delivery and assessment first.")
 		}
 		if p.Verdict != "" {
 			return errors.New("only an independent reviewer can give a verdict")

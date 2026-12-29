@@ -150,7 +150,7 @@ func TestCoverageReview(t *testing.T) {
 
 func TestCoverageGuidance(t *testing.T) {
 	for topic, parts := range map[string][]string{
-		"plan":       {"sources/", "checks", "acceptance", "independent"},
+		"plan":       {"sources/scoped/", "sources/reference/", "uses", "checks", "acceptance", "independent"},
 		"plan.check": {"assessment", "delivery"},
 		"complete":   {"evidence", "verdict"},
 	} {

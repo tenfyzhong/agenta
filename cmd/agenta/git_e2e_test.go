@@ -244,9 +244,10 @@ func testE2ECoverageReview(r *e2eClient) {
 	draft := r.call("plan.prepare", fields{})
 	dir := draft["directory"].(string)
 	for path, body := range map[string]string{
-		"plan.md":            "Update tracked file",
-		"sources/request.md": "Keep the tracked file",
-		"tasks/api.md":       "---\nkey: api\ntitle: Edit Fixture\nchecks:\n  - {id: R1, source: request, requirement: Update file, acceptance: Inspect tracked content}\n---\nEdit tracked",
+		"plan.md":                    "Update tracked file",
+		"sources/request.md":         "Keep the tracked file",
+		"sources/reference/audit.md": "Full audit",
+		"tasks/api.md":               "---\nkey: api\ntitle: Edit Fixture\nchecks:\n  - {id: R1, source: request, requirement: Update file, acceptance: Inspect tracked content}\n---\nEdit tracked",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, path), []byte(body), 0600); err != nil {
 			r.t.Fatal(err)
@@ -264,6 +265,9 @@ func testE2ECoverageReview(r *e2eClient) {
 	}
 	w := r.launch("pi")
 	m := w.take("task.assign", job["task"])
+	if len(m["references"].(fields)) != 1 || len(m["required"].([]any)) != 3 {
+		r.t.Fatal(m)
+	}
 	confirm(w, m)
 	w.call("plan.check", fields{"delivery": m["id"], "assessment": "Inspected tracked path and original request"})
 	w.commit("tracked", "covered")
@@ -273,6 +277,9 @@ func testE2ECoverageReview(r *e2eClient) {
 	reviewer.check(audit, fields{"mode": "read", "review_of": job["task"]})
 	if r.git("rev-parse", "HEAD") != base {
 		r.t.Fatal("unreviewed commit integrated")
+	}
+	if audit["references"] != nil || len(audit["required"].([]any)) != 5 {
+		r.t.Fatal(audit)
 	}
 	confirm(reviewer, audit)
 	reviewer.call("complete", fields{"summary": "reviewed", "verdict": "pass", "evidence": fields{"R1": "tracked content matches"}})

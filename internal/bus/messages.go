@@ -18,6 +18,7 @@ type message struct {
 	Verdict          string              `json:"verdict,omitempty"`
 	Batch            string              `json:"batch,omitempty"`
 	Assignment       *document           `json:"assignment,omitempty"`
+	References       map[string]string   `json:"references,omitempty"`
 	Required         []document          `json:"required,omitempty"`
 	ResultPath       string              `json:"result_path,omitempty"`
 	Role             string              `json:"role,omitempty"`
@@ -266,6 +267,7 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			m.PlanRef = j.PlanRef
 			if version := tx.PlanVersions[j.PlanRef]; version != nil {
 				m.PlanVersion = version.Version
+				m.References = tx.references(j)
 				m.PlanReadRequired = !tx.hasReadAssignment(tx.me, j)
 			}
 		}
@@ -374,6 +376,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			out["plan_ref"] = t.PlanRef
 			if v := tx.PlanVersions[t.PlanRef]; v != nil {
 				out["plan_id"], out["plan_version"] = v.ID, v.Version
+				if index := tx.references(t); len(index) > 0 {
+					out["references"] = index
+				}
 			}
 			if a := tx.member(t.Worker); a != nil {
 				out["plan_read_required"] = !tx.hasReadAssignment(a, t)

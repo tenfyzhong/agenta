@@ -5,6 +5,8 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/markdown"
 )
 
 type planRead struct {
@@ -58,6 +60,24 @@ func (tx *transaction) requirePlanRead(j *task) error {
 		"Retry the report while the assignment is active. If the task is blocked, ask the parent to retry it.")
 }
 
+// Root sources remain mandatory for all assignments, including saved plans
+// created before task-level selection. Independent reviewers see every source.
+func (t *team) needsSource(j *task, ref string) bool {
+	key := t.Documents[ref].Key
+	return j.ReviewOf != "" || t.PlanVersions[j.PlanRef].Files[markdown.GlobalSources+"/"+key+".md"] == ref ||
+		slices.Contains(t.Documents[j.Assignment].SourceKeys, key)
+}
+
+func (t *team) references(j *task) map[string]string {
+	index := make(map[string]string)
+	for _, ref := range t.PlanVersions[j.PlanRef].Sources {
+		if !t.needsSource(j, ref) {
+			index[t.Documents[ref].Key] = ref
+		}
+	}
+	return index
+}
+
 func (t *team) required(j *task) []string {
 	if j.PlanRef == "" {
 		return nil
@@ -69,7 +89,11 @@ func (t *team) required(j *task) []string {
 			refs = append(refs, t.PlanVersions[j.PlanRef].Files["sections/"+key+".md"])
 		}
 	}
-	refs = append(refs, t.PlanVersions[j.PlanRef].Sources...)
+	for _, ref := range t.PlanVersions[j.PlanRef].Sources {
+		if t.needsSource(j, ref) {
+			refs = append(refs, ref)
+		}
+	}
 	if j.ReviewRef != "" {
 		refs = append(refs, j.ReviewRef)
 	}

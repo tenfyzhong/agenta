@@ -572,6 +572,9 @@ func (t *team) prompt(m message) string {
 			} else {
 				instructions += " Follow the plan_ref already read in this session."
 			}
+			if len(t.references(j)) > 0 {
+				instructions += " Use references (key to ref) with read on demand for supporting details or unclear excerpts."
+			}
 		}
 		if j != nil && j.ReviewerQueue != "" {
 			if j.Feedback != "" {
@@ -579,7 +582,7 @@ func (t *team) prompt(m message) string {
 			}
 			instructions += " Before coding, compare original sources, checks, callers and edge cases. If anything is missing or conflicting, block with details for the parent. Otherwise run agenta call plan.check with delivery and assessment. Include evidence keyed by every check ID in complete."
 		} else if j != nil && j.ReviewOf != "" {
-			instructions += " Independent read-only review. The task file is a specification only. Inspect the exact commit in receive. Include evidence keyed by every check ID and verdict pass or gaps in complete."
+			instructions += " Independent read-only review. Check all sources including full audits for omissions across tasks. The task file is a specification only. Inspect the exact commit in receive. Include evidence keyed by every check ID and verdict pass or gaps in complete."
 		}
 		instructions += " Follow assignment instructions and check dependency result_path files. Respect read mode. For write tasks make one signed-off commit after verification. Report with agenta call complete using summary and verification before ending the turn. For long reports see agenta help result.prepare. Report an obstacle with block or fail."
 	}

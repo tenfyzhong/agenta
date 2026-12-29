@@ -91,7 +91,7 @@ func (tx *transaction) commitFiles() error {
 		}
 	}
 	if dir := tx.stageDraft; dir != "" {
-		for _, sub := range []string{"sections", "tasks", "sources"} {
+		for _, sub := range markdown.PlanDirectories() {
 			if err := markdown.Dir(root, filepath.Join(dir, sub), true); err != nil {
 				return err
 			}

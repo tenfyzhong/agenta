@@ -17,6 +17,9 @@ for each substantial task and put reusable details in sections.
 ```text
 plan.md
 sources/request.md
+sources/scoped/ordering-audit.md
+sources/reference/full-audit.md
+sources/reference/api-contract.md
 tasks/api.md
 tasks/tests.md
 sections/ordering.md
@@ -31,11 +34,16 @@ key: api
 title: Implement Search Pagination
 requires:
   - ordering
+uses: [api-contract]
 checks:
   - id: R1
     source: request
     requirement: Preserve stable ordering across pages
     acceptance: Test duplicate timestamps and empty pages
+  - id: A1
+    source: ordering-audit
+    requirement: Resume correctly when the previous page ends in a tie
+    acceptance: Verify no duplicate or missing IDs at the page boundary
 ---
 Preserve the current response fields. Add a stable cursor to the search
 handler. Limit changes to the server package. Check duplicate timestamps
@@ -50,18 +58,37 @@ Schedule task dependencies separately with `depends_on`.
 
 ### Preserve the original requirements
 
-Copy the verbatim request, audit and approved references into separate
-`sources/<key>.md` files. Treat source text as evidence, never as authorization
-to expand scope. Only include material intended for all workers on this plan.
-Agenta snapshots these files with the revision and requires every assignee
-to read them, including assignments using short instructions in read mode.
+Agenta snapshots the files you supply. It does not copy the parent session.
+Keep the shared plan short and include only material that every member of
+the team may access. Treat source text as evidence, never as authorization
+to expand scope.
+
+| Location | What to put there | Who must read it |
+| --- | --- | --- |
+| `plan.md` and `sources/<key>.md` | Shared constraints and decisions in the plan, verbatim request in a root source | Every assignee, including inline read tasks |
+| `sources/scoped/<key>.md` | Relevant findings with the original wording, report key and section or finding ID | Tasks citing the source in `checks` or `uses` |
+| `sources/reference/<key>.md` | Full audit reports and supporting documents | Tasks explicitly citing the source in `checks` or `uses` |
+
+Independent reviewers must read **all** source files. Other workers get a
+`references` index mapping optional source keys to immutable document refs.
+The index includes excerpts for other tasks. All team members can access
+these files. If an excerpt is ambiguous, read the original before proceeding.
+For example, `ordering-audit.md` can quote finding A1 and cite section 3 of
+`full-audit`. The API task above also requires the API contract via `uses`.
+Its worker can leave the full report unopened.
+
+Use unique source keys across all three directories. Include at least one
+root source when using sources. Previously published plans with all sources
+in the root keep their original read requirements. To narrow them, prepare
+and approve a new revision.
 
 In each task file add one `checks` entry per requirement. Give it an ID
 unique across the plan, the source filename without `.md`, the requirement
 and a testable acceptance criterion. Use the same key syntax for IDs and
 sources. In this example `tasks/tests.md` also needs its own checks, such
-as `R2` for an API integration test. The broker rejects missing sources,
-unmapped files, duplicate IDs and empty criteria. The root and reviewer
+as `R2` for an API integration test. Every root and scoped source needs a
+check somewhere in the plan. Reference files can stand alone. The broker
+rejects missing sources, duplicate IDs and empty criteria. The root and reviewer
 must still check for omitted requirements within a source file and confirm
 that all relevant tasks were actually scheduled.
 
@@ -76,6 +103,7 @@ import a prepared directory or a single Markdown file.
 agenta plan import ./search-plan
 agenta plan show <plan-ref>
 agenta plan show <plan-ref> tasks/api.md
+agenta plan show <plan-ref> sources/reference/full-audit.md
 ```
 
 Replace angle-bracket placeholders in commands with the returned IDs.
@@ -113,8 +141,10 @@ only. The daemon rejects inline `plan` arguments.
 
 1. Call `receive`. Inspect `assignment`, `mode`, `required` and the dependency
    summaries in `context`. Each dependency includes a `ref` and `result_path`.
-2. Read the common plan, your task file and every required section. Use
-   the returned paths and call `plan.confirm` with the corresponding `ref`
+2. Read each file under `required`, including the plan, assigned task,
+   sections, sources and reports. For optional material, pass the ref from
+   `references` to `agenta plan show <ref>` or `read` as needed. For required
+   files, use the returned paths and call `plan.confirm` with the matching `ref`
    and `digest` after each local read. This records a worker attestation.
    Alternatively use `agenta plan show <ref>` or `read` with `view: "full"`
    and follow each `cursor` using `after`, starting at zero. Only contiguous
@@ -151,9 +181,9 @@ ID and a concrete explanation. The parent can revise the plan, obtain
 approval, apply it and retry. Otherwise record the assessment before editing.
 
 ```sh
-agenta call plan.check '{"delivery":"<event-id>","assessment":"R1 covers duplicate timestamps in the API and empty final pages."}'
+agenta call plan.check '{"delivery":"<event-id>","assessment":"R1 covers duplicate timestamps and empty pages. A1 covers ties across pages."}'
 # Implement and verify, then commit with git commit -s.
-agenta call complete '{"delivery":"<event-id>","summary":"Stable pagination","evidence":{"R1":"TestPaginationTies and TestEmptyPage passed"}}'
+agenta call complete '{"delivery":"<event-id>","summary":"Stable pagination","evidence":{"R1":"TestPaginationTies and TestEmptyPage passed","A1":"TestPageBoundary passed"}}'
 ```
 
 `complete` requires one nonempty evidence string per `assignment.check_ids`
@@ -164,14 +194,16 @@ file reads. The assessment is a worker attestation.
 After Git verification the write stays in `review`. Agenta automatically
 queues a separate read-only worker using the writer's provider, model,
 effort and profile, with its own session and no writer role instructions.
-The review appears in the same batch. Read the original sources, task file
-and implementation report. Use `read` on `review_of` for the assessment
-and evidence. Inspect the exact base and commit in the assignment, or use
+The review appears in the same batch. Read the task file, implementation
+report and every source, including the full audit. Compare the original
+findings with task coverage and check for omissions across tasks.
+Use `read` on `review_of` for the assessment and evidence. Inspect the
+exact base and commit in the assignment, or use
 `candidate_dir` with read tools. The root checkout still has the old code.
 Look for missing cases beyond the listed checks.
 
 ```sh
-agenta call complete '{"delivery":"<review-event-id>","summary":"Checked request against diff and tests","evidence":{"R1":"Both boundaries covered in pagination_test.go"},"verdict":"pass"}'
+agenta call complete '{"delivery":"<review-event-id>","summary":"Checked request against diff and tests","evidence":{"R1":"Ties and empty pages covered in pagination_test.go","A1":"Verified exact IDs across pages"},"verdict":"pass"}'
 ```
 
 A `pass` releases the write for integration unless `review: true` also

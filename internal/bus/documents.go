@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -22,6 +23,7 @@ type document struct {
 	Kind         string            `json:"kind"`
 	Key          string            `json:"key,omitempty"`
 	Title        string            `json:"title,omitempty"`
+	SourceKeys   []string          `json:"source_keys,omitempty"`
 	CheckIDs     []string          `json:"check_ids,omitempty"`
 	Requires     []string          `json:"requires,omitempty"`
 	PlanRef      string            `json:"plan_ref,omitempty"`
@@ -36,7 +38,8 @@ type draft struct {
 
 func (tx *transaction) describe(ref string) document {
 	d := tx.Documents[ref]
-	d.Evidence = nil // Report evidence is served by reference, never copied into assignment metadata.
+	d.SourceKeys = nil // The delivery already separates required files and optional references.
+	d.Evidence = nil   // Report evidence is served by reference, never copied into assignment metadata.
 	if d.Path != "" {
 		d.Path = filepath.Join(tx.home, d.Path)
 	}
@@ -97,7 +100,7 @@ func (tx *transaction) prepareDraft(result bool, raw json.RawMessage) (object, e
 			"next": "Write the report at path. Run agenta call complete with summary, verification and result_ref. A valid result_ref binds the report to this delivery."}, nil
 	}
 	return object{"draft_id": ref, "directory": filepath.Dir(path), "plan_file": path,
-		"next": "Write plan_file. For implementation, copy the original request, audits and references into sources/*.md and map their requirements to checks in tasks/*.md. See agenta help plan. Run agenta call plan.create with draft_id, or plan.revise with draft_id and plan_ref."}, nil
+		"next": "Write shared constraints and decisions in plan_file. Put the verbatim request in sources/, task excerpts in sources/scoped/ and full audits in sources/reference/. Map requirements to tasks/*.md checks. See agenta help plan. Run agenta call plan.create with draft_id, or plan.revise with draft_id and plan_ref."}, nil
 }
 
 func parseAssignment(d *document, body string, mapped map[string]string) error {
@@ -107,9 +110,9 @@ func parseAssignment(d *document, body string, mapped map[string]string) error {
 		return errors.New("task needs YAML front matter and instructions")
 	}
 	var header struct {
-		Key, Title string
-		Requires   []string
-		Checks     []struct{ ID, Source, Requirement, Acceptance string }
+		Key, Title     string
+		Requires, Uses []string
+		Checks         []struct{ ID, Source, Requirement, Acceptance string }
 	}
 	dec := yaml.NewDecoder(strings.NewReader(meta))
 	dec.KnownFields(true)
@@ -126,12 +129,21 @@ func parseAssignment(d *document, body string, mapped map[string]string) error {
 		}
 		seen[key] = true
 	}
+	for _, key := range header.Uses {
+		if !markdown.ValidKey(key) || slices.Contains(d.SourceKeys, key) {
+			return errors.New("invalid or duplicate source in uses")
+		}
+		d.SourceKeys = append(d.SourceKeys, key)
+	}
 	for _, c := range header.Checks {
 		if !markdown.ValidKey(c.ID) || mapped[c.ID] != "" || !markdown.ValidKey(c.Source) ||
 			strings.TrimSpace(c.Requirement) == "" || strings.TrimSpace(c.Acceptance) == "" {
 			return errors.New("checks need unique IDs, a source key, requirement and acceptance")
 		}
 		mapped[c.ID] = c.Source
+		if !slices.Contains(d.SourceKeys, c.Source) {
+			d.SourceKeys = append(d.SourceKeys, c.Source)
+		}
 		d.CheckIDs = append(d.CheckIDs, c.ID)
 	}
 	d.Title, d.Requires = header.Title, header.Requires
@@ -152,17 +164,25 @@ func (tx *transaction) importPlan(v *planVersion, ref string) error {
 	defer func() { _ = root.Close() }()
 	dir := tx.draftDir(ref)
 	mapped := map[string]string{}
+	sources := map[string]string{}
+	hasGlobal := false
 	err = markdown.WalkPlan(root, dir, func(name, body string) error {
 		key := strings.TrimSuffix(filepath.Base(name), ".md")
 		doc := document{Ref: id("f"), Key: key, Path: filepath.Join(tx.planDir, name), PlanRef: v.Ref}
+		parent := filepath.Dir(name)
 		switch {
 		case name == "plan.md":
 			doc.Ref, doc.Kind, doc.Title = v.Ref, "plan", v.Title
-		case filepath.Dir(name) == "tasks":
+		case parent == "tasks":
 			doc.Kind = "task"
-		case filepath.Dir(name) == "sections":
+		case parent == "sections":
 			doc.Kind = "section"
-		case filepath.Dir(name) == "sources":
+		case parent == markdown.GlobalSources, parent == markdown.ScopedSources, parent == markdown.ReferenceSources:
+			if sources[key] != "" {
+				return fmt.Errorf("duplicate source key %q", key)
+			}
+			sources[key] = parent
+			hasGlobal = hasGlobal || parent == markdown.GlobalSources
 			doc.Kind = "source"
 			v.Sources = append(v.Sources, doc.Ref)
 		default:
@@ -180,22 +200,30 @@ func (tx *transaction) importPlan(v *planVersion, ref string) error {
 	if err != nil {
 		return err
 	}
+	if len(sources) > 0 && !hasGlobal {
+		return errors.New("include the original request in sources/<key>.md for all workers")
+	}
 	covered := map[string]bool{}
 	for check, key := range mapped {
-		if v.Files["sources/"+key+".md"] == "" {
+		if sources[key] == "" {
 			return fmt.Errorf("check %s references missing source %q", check, key)
 		}
 		covered[key] = true
 	}
 	for _, id := range v.Files {
 		doc := tx.Documents[id]
-		if doc.Kind == "source" && !covered[doc.Key] {
+		if doc.Kind == "source" && sources[doc.Key] != markdown.ReferenceSources && !covered[doc.Key] {
 			return fmt.Errorf("unmapped source %q: add a task check", doc.Key)
 		}
 		if len(v.Sources) > 0 && doc.Kind == "task" && len(doc.CheckIDs) == 0 {
 			return fmt.Errorf("task %q needs checks for the original sources", doc.Key)
 		}
-		for _, key := range tx.Documents[id].Requires {
+		for _, key := range doc.SourceKeys {
+			if sources[key] == "" {
+				return fmt.Errorf("task %q references missing source %q", doc.Key, key)
+			}
+		}
+		for _, key := range doc.Requires {
 			if v.Files["sections/"+key+".md"] == "" {
 				return fmt.Errorf("missing section %q", key)
 			}

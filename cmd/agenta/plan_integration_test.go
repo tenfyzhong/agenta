@@ -110,11 +110,17 @@ func TestPlanLifecycleThroughCLI(t *testing.T) {
 		return d["draft_id"].(string)
 	}
 	dir := filepath.Join(root, "input")
-	if err := os.MkdirAll(filepath.Join(dir, "sections"), 0700); err != nil {
-		t.Fatal(err)
-	}
 	section := strings.Repeat("constraints\n", 10000)
-	for name, body := range map[string]string{"plan.md": original, "sections/api.md": section} {
+	const auditPath = "sources/reference/audit.md"
+	for name, body := range map[string]string{
+		"plan.md": original, "sections/api.md": section, auditPath: "Full audit",
+		"sources/request.md":       "Keep the output format",
+		"sources/scoped/format.md": "Check shared output",
+		"tasks/api.md":             "---\nkey: api\nchecks:\n  - {id: R1, source: request, requirement: Keep output, acceptance: Test CLI}\n  - {id: A1, source: format, requirement: Shared output, acceptance: Compare commands}\n---\nImplement",
+	} {
+		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -125,6 +131,9 @@ func TestPlanLifecycleThroughCLI(t *testing.T) {
 	}
 	if out, err := run(ctx, "plan", "show", first.Ref, "sections/api.md"); err != nil || string(out) != section {
 		t.Fatalf("show: %v length=%d", err, len(out))
+	}
+	if out, err := run(ctx, "plan", "show", first.Ref, auditPath); err != nil || string(out) != "Full audit" {
+		t.Fatalf("show audit: %v %s", err, out)
 	}
 	if first.ID == "" || first.Ref == "" || first.Version != 1 || first.State != "draft" {
 		t.Fatalf("invalid first plan version: %+v", first)

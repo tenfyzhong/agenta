@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -103,8 +104,15 @@ var fileKey = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
 func ValidKey(key string) bool { return fileKey.MatchString(key) }
 
-func planSubdir(name string) bool {
-	return name == "tasks" || name == "sections" || name == "sources"
+const (
+	GlobalSources    = "sources"
+	ScopedSources    = "sources/scoped"
+	ReferenceSources = "sources/reference"
+)
+
+// PlanDirectories is shared by draft creation and directory imports.
+func PlanDirectories() []string {
+	return []string{"tasks", "sections", GlobalSources, ScopedSources, ReferenceSources}
 }
 
 // WalkPlan applies the same layout and size limits during CLI import and
@@ -113,6 +121,7 @@ func WalkPlan(root *os.Root, dir string, visit func(name, body string) error) er
 	if err := Dir(root, dir, false); err != nil {
 		return err
 	}
+	dirs := PlanDirectories()
 	total, count := 0, 0
 	found := false
 	err := fs.WalkDir(root.FS(), dir, func(path string, entry fs.DirEntry, err error) error {
@@ -123,13 +132,13 @@ func WalkPlan(root *os.Root, dir string, visit func(name, body string) error) er
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() && (name == "." || planSubdir(name)) {
+		if entry.IsDir() && (name == "." || slices.Contains(dirs, name)) {
 			return nil
 		}
 		parent := filepath.Dir(name)
 		key := strings.TrimSuffix(filepath.Base(name), ".md")
 		if !entry.Type().IsRegular() || filepath.Ext(name) != ".md" || !ValidKey(key) ||
-			name != "plan.md" && !planSubdir(parent) {
+			name != "plan.md" && !slices.Contains(dirs, parent) {
 			return fmt.Errorf("unexpected plan entry %q", name)
 		}
 		count++

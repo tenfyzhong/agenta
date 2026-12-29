@@ -229,8 +229,7 @@ agenta plan import ./login-plan
 agenta call read '{"ref":"<plan-ref>","view":"full"}'
 ```
 
-For new implementation plans, [include sources and task checks](plans.md)
-and use `task_key` to delegate. For a plan without sources, the parent can
+For new implementation plans, [separate global, task-specific and on-demand sources](plans.md#preserve-the-original-requirements), map requirements to task checks and delegate with `task_key`. For a plan without sources, the parent can
 use inline assignments after approval.
 
 ```sh

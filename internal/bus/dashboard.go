@@ -227,8 +227,8 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 		item := board.Document{Ref: d.Ref, Name: filepath.Base(d.Path), Path: filepath.Join(home, d.Path), Kind: d.Kind, Title: d.Title, Digest: d.Digest, Task: d.Task, Verification: d.Verification}
 		if v := t.PlanVersions[d.PlanRef]; v != nil {
 			item.Plan, item.Version, item.State, item.ApprovedBy = v.ID, v.Version, v.State, v.ApprovedBy
-			if d.Kind != "plan" {
-				item.Name = filepath.Base(filepath.Dir(d.Path)) + "/" + item.Name
+			if name, err := filepath.Rel(filepath.Dir(t.planPath(v.Ref)), d.Path); err == nil && filepath.IsLocal(name) {
+				item.Name = name
 			}
 			item.Title = cmp.Or(d.Title, v.Title)
 		}

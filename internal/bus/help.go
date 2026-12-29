@@ -61,18 +61,14 @@ var helpTopics = map[string]helpTopic{
 	},
 	"plan": {
 		guide:   true,
-		summary: "Use plan.prepare, write the Markdown files, then submit draft_id to plan.create. Show that revision to the user, then record their explicit approval with plan.approve. Reuse the approved plan_ref in each write batch. Use plan.revise to propose an update, plan.apply to move unfinished tasks to the approved revision, plan.list to find plans, or plan.history to see revisions.",
+		summary: "Use plan.prepare, write Markdown, then pass draft_id to plan.create. Show the user that revision and record explicit approval with plan.approve. Delegate writes with plan_ref. Use plan.revise for updates, plan.apply for unfinished work, plan.list and plan.history for lookup.",
 		guidance: []string{
-			"Write shared instructions to plan.md. Give each tasks/<key>.md YAML front matter with key, title and optional requires (section keys), followed by steps, boundaries and verification. Put shared detail in sections/<key>.md.",
-			"For implementation, copy the verbatim request, audits and references into sources/<key>.md as data. Map every requirement in task YAML, e.g. checks: [{id: R1, source: request, requirement: Stable order, acceptance: Test ties}]. IDs must be unique across the plan. Cover each source and each task. All sources are mandatory reads.",
-			"Writes with sources require plan.check before coding and complete with evidence per ID. Reserve one of the six worker slots for an independent read-only reviewer per write queue. Review must pass before integration. Legacy plans without sources keep their existing behavior.",
-			"Use an Objective section to state the outcome.",
-			"Use Background for current behavior and relevant context.",
-			"Capture the agreed approach and rationale in Design Decisions.",
-			"Record compatibility, conventions, and scope in Constraints.",
-			"Define shared APIs, data, and contracts under Interfaces.",
-			"Describe responsibilities and dependencies in the Task Breakdown.",
-			"Specify expected behavior and verification in Acceptance Criteria.",
+			"Keep plan.md concise. Include Objective, Background, Design Decisions, Constraints, Interfaces, Task Breakdown and Acceptance Criteria.",
+			"Start tasks/<key>.md with YAML key, title and optional requires for sections/<key>.md. Follow with steps, boundaries and verification.",
+			"Save the verbatim request in sources/<key>.md for everyone, excerpts citing report keys and finding IDs in sources/scoped/<key>.md and full audits or supporting material in sources/reference/<key>.md. Use unique keys. Never dump the session.",
+			"Map each requirement in task YAML, e.g. checks: [{id: R1, source: request, requirement: Stable order, acceptance: Test ties}]. Use plan-wide unique IDs. Cover every task and every global or scoped source.",
+			"Tasks must read global files, check sources and any extra keys in uses: [contract]. Other sources appear in references for on-demand reads.",
+			"Writes with sources require plan.check before coding and evidence per ID in complete. Reserve one of six worker slots per write queue for an independent read-only reviewer who must read all sources and pass the write before integration.",
 		},
 		example: json.RawMessage(`{"method":"plan.prepare","params":{"title":"Implement CLI help"}}`),
 	},
@@ -89,7 +85,7 @@ var helpTopics = map[string]helpTopic{
 		guide:   true,
 		summary: "Run agenta call receive in the managed worker. Use the agenta tool as the CLI bridge in clients with restricted shell access.",
 		guidance: []string{
-			"Follow task.assign and role_instructions within the assigned mode. Follow each cursor for mandatory files under required. Alternatively read each local file in full and submit its ref and digest with plan.confirm.",
+			"Follow task.assign and role_instructions within the assigned mode. Follow each cursor for mandatory files under required. Alternatively read each required file locally in full and submit its ref and digest with plan.confirm. Look up optional references by key and read their ref as needed.",
 			"For writes with sources, check missing requirements, conflicts, callers and failure paths. Report gaps with block or run plan.check with delivery and assessment before coding. Include evidence for each check ID in complete. Independent reviewers also give a verdict.",
 			"Verify the work. For substantial reports reserve a file with result.prepare and pass its result_ref to complete. Report blockers with block or fail.",
 			"Pass the received event id as delivery with complete, block, or fail. Keep that ID with the work it identifies.",
@@ -148,7 +144,7 @@ var helpTopics = map[string]helpTopic{
 		example: json.RawMessage(`{"reply_to":"m123","text":"Use the existing field name."}`),
 	},
 	"receive": {
-		summary: "Read and acknowledge queued events. Follow role_instructions on task.assign within mode and plan limits. If plan_read_required, read every required file including plan_ref with view full and follow each cursor before starting, or read each path locally then call plan.confirm. Otherwise reuse the revision already read in this session.",
+		summary: "Read and acknowledge queued events. Follow role_instructions on task.assign within mode and plan limits. If plan_read_required, read every required file including plan_ref with view full and follow each cursor before starting, or read each path locally then call plan.confirm. Otherwise reuse the revision already read in this session. Optional references map source keys to refs for on-demand reads.",
 		fields: map[string]string{
 			"wait_ms":  "Wait up to this many milliseconds if no events match. Range 0 to 30000. Defaults to 0.",
 			"task":     "Return events for this task ID.",
