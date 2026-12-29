@@ -238,3 +238,47 @@ func testE2ECancelTree(r *e2eClient) {
 	}
 	r.empty()
 }
+
+func testE2ECoverageReview(r *e2eClient) {
+	base := r.repository()
+	draft := r.call("plan.prepare", fields{})
+	dir := draft["directory"].(string)
+	for path, body := range map[string]string{
+		"plan.md":            "Update tracked file",
+		"sources/request.md": "Keep the tracked file",
+		"tasks/api.md":       "---\nkey: api\ntitle: Edit Fixture\nchecks:\n  - {id: R1, source: request, requirement: Update file, acceptance: Inspect tracked content}\n---\nEdit tracked",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(body), 0600); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	ref := r.call("plan.create", fields{"draft_id": draft["draft_id"]})["plan_ref"]
+	r.call("plan.approve", fields{"plan_ref": ref})
+	job := r.call("delegate", fields{"agent": "pi", "mode": "write", "task_key": "api", "plan_ref": ref})
+	r.check(job, fields{"independent_review": true})
+	confirm := func(c *e2eClient, m fields) {
+		for _, d := range m["required"].([]any) {
+			doc := d.(fields)
+			c.call("read", fields{"view": "full", "ref": doc["ref"]})
+		}
+	}
+	w := r.launch("pi")
+	m := w.take("task.assign", job["task"])
+	confirm(w, m)
+	w.call("plan.check", fields{"delivery": m["id"], "assessment": "Inspected tracked path and original request"})
+	w.commit("tracked", "covered")
+	w.call("complete", fields{"summary": "implemented", "evidence": fields{"R1": "tracked updated"}})
+	reviewer := r.launch("pi")
+	audit := reviewer.take("task.assign", nil)
+	reviewer.check(audit, fields{"mode": "read", "review_of": job["task"]})
+	if r.git("rev-parse", "HEAD") != base {
+		r.t.Fatal("unreviewed commit integrated")
+	}
+	confirm(reviewer, audit)
+	reviewer.call("complete", fields{"summary": "reviewed", "verdict": "pass", "evidence": fields{"R1": "tracked content matches"}})
+	r.take("task.result", audit["task"])
+	r.take("task.result", job["task"])
+	if r.git("show", "HEAD:tracked") != "covered" {
+		r.t.Fatal("reviewed result missing")
+	}
+}

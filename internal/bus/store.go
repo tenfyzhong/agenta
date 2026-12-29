@@ -104,6 +104,7 @@ type team struct {
 	DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 }
 type member struct {
+	ReviewsQueue                                             string          `json:",omitempty"`
 	LaunchUncertain                                          bool            `json:",omitempty"`
 	PaneProofHash                                            string          `json:",omitempty"`
 	FirstDelivery                                            string          `json:",omitempty"`
@@ -124,6 +125,9 @@ type member struct {
 	PlanReads                                                map[string]planRead `json:",omitempty"`
 }
 type task struct {
+	Feedback                                                        string `json:",omitempty"`
+	ReviewerQueue, ReviewOf, ReviewTask, ReviewRef                  string `json:",omitempty"`
+	Assessment, Verdict                                             string `json:",omitempty"`
 	InputRevision                                                   int
 	ReadEvidence                                                    map[string]string `json:",omitempty"`
 	Batch, Assignment, AckedRef                                     string
@@ -636,6 +640,8 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 		v, err = tx.listTemplates(r.Method, r.Params)
 	case "delegate":
 		v, err = tx.delegate(ctx, r.Params)
+	case "plan.check":
+		v, err = tx.checkCoverage(r.Params)
 	case "plan.confirm":
 		v, err = tx.confirm(r.Params)
 	case "result.prepare":

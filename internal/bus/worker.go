@@ -121,6 +121,9 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	if err := tx.requirePlanRead(j); err != nil {
 		return nil, err
 	}
+	if err := tx.validateCoverage(ctx, j, p); err != nil {
+		return nil, err
+	}
 	if !tx.childrenReady(j) {
 		return nil, errChildrenPending
 	}
@@ -143,6 +146,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 		j.ReadEvidence[ref] = method
 	}
 	j.State = j.acceptedState()
+	j.Verdict = p.Verdict
 	// A worker can produce several pending results in one batch. Only its
 	// latest verified tip may be moved when the checkout is reused.
 	a.SyncFrom = commit
@@ -153,8 +157,13 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	a.Active = ""
 	a.releaseDelivery()
 	a.ExitTask = j.ID
-	if j.State != "pending_integration" || j.ParentTask != "" {
+	if j.ReviewerQueue != "" {
+		tx.queueReview(j)
+	} else if j.State != "pending_integration" || j.ParentTask != "" {
 		err = tx.resultNotice(j)
+		if err == nil && j.ReviewOf != "" {
+			err = tx.finishReview(j)
+		}
 	}
 	return object{"task": j.ID, "ref": j.Result.Ref, "status": j.State,
 		"next": "Result recorded. End this turn so Agenta can handle delivery and worker cleanup."}, err
@@ -357,7 +366,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 					return object{"status": "blocked", "reason": j.Reason}, err
 				}
 				var problem *callProblem
-				if errors.As(e, &problem) && problem.Code == "plan_read_required" {
+				if errors.As(e, &problem) && (problem.Code == "plan_read_required" || problem.Code == "coverage_required") {
 					// Preserve the acknowledged assignment and its Git base. The
 					// worker may already have committed before this stop hook.
 					j.State, j.Reason = "awaiting_plan", problem.Error()
@@ -465,11 +474,17 @@ func (tx *transaction) redeliver(j *task) error {
 	if !j.Hold {
 		j.Reason = ""
 	}
+	j.Assessment = ""
 	j.Message, j.State = m.ID, "assigned"
 	return nil
 }
 
 func (tx *transaction) cancelChildren(parent *task) error {
+	if review := tx.task(parent.ReviewTask); review != nil && review.State != "done" && review.State != "cancelled" {
+		if err := tx.cancelTask(review); err != nil {
+			return err
+		}
+	}
 	for _, child := range tx.Tasks {
 		if child.ParentTask == parent.ID && child.ParentRun == parent.Execution && child.State != "done" && child.State != "cancelled" {
 			if err := tx.cancelTask(child); err != nil {
@@ -532,6 +547,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 	a := tx.member(j.Worker)
 	switch method {
 	case "cancel":
+		if j.ReviewOf != "" {
+			return nil, errors.New("cancel the implementation task to cancel its review")
+		}
 		if j.inFrozenBatch() && tx.me.Parent != "" {
 			return nil, errors.New("only the root can cancel a blocked integration")
 		}
@@ -544,6 +562,12 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			}
 		}
 	case "retry":
+		if j.State == "review" && j.ReviewTask != "" {
+			if err := tx.retryGaps(j, a); err != nil {
+				return nil, err
+			}
+			break
+		}
 		if j.State == "awaiting_children" && !tx.childrenReady(j) {
 			return nil, errChildrenPending
 		}
@@ -561,6 +585,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, errors.New("only blocked or failed tasks can be retried")
 		}
 		j.State = "waiting"
+		j.Assessment = ""
 		j.Reason = ""
 		j.Worker = ""
 		j.Message = ""
@@ -577,6 +602,12 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		}
 		j.State = "waiting"
 	case "accept":
+		if j.ReviewerQueue != "" {
+			rev := tx.task(j.ReviewTask)
+			if rev == nil || rev.State != "done" || rev.Verdict != "pass" || rev.ReviewRef != j.Result.Ref {
+				return nil, errors.New("independent review must pass before acceptance")
+			}
+		}
 		if j.State != "review" || j.Hold {
 			return nil, errors.New("task is not ready for acceptance")
 		}
@@ -591,6 +622,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			}
 			j.IntegrationHead, j.IntegrationBatch, j.AppliedCommit = "", "", ""
 			j.Result, j.AckedRef, j.ReadEvidence = version{}, "", nil
+			j.Assessment, j.ReviewTask, j.Feedback = "", "", ""
 			j.Conflict = nil
 			j.State = "waiting"
 			j.Hold = false
@@ -621,6 +653,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		}
 		j.Snapshot = updated
 		j.InputRevision++
+		j.Assessment = ""
 		j.Hold = false
 		j.Reason = ""
 		if j.State == "stale" {
@@ -640,6 +673,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, err
 		}
 	case "publish":
+		if j.ReviewOf != "" || j.ReviewerQueue != "" {
+			return nil, errors.New("coverage evidence is pinned to its reviewed result")
+		}
 		if j.State != "done" && j.State != "review" {
 			return nil, errors.New("only completed work can be revised")
 		}

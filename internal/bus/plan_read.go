@@ -69,6 +69,13 @@ func (t *team) required(j *task) []string {
 			refs = append(refs, t.PlanVersions[j.PlanRef].Files["sections/"+key+".md"])
 		}
 	}
+	refs = append(refs, t.PlanVersions[j.PlanRef].Sources...)
+	if j.ReviewRef != "" {
+		refs = append(refs, j.ReviewRef)
+	}
+	if j.Feedback != "" {
+		refs = append(refs, j.Feedback)
+	}
 	return refs
 }
 

@@ -54,7 +54,7 @@ var helpTopics = map[string]helpTopic{
 			"worker":           "Named preset from workers.list. With a role, select one of its candidates. No automatic fallback.",
 			"model":            "Optional model ID override for a new queue. Uses the worker setting or native default when omitted.",
 			"effort":           "Optional reasoning effort override for a new queue. See workers.list for the CLI's accepted levels.",
-			"review":           "Boolean. Require explicit acceptance of results.",
+			"review":           "Boolean. Require parent acceptance as well as any automatic independent review.",
 			"queue":            "Reuse a queue you own. Omit count. Any specified worker, agent, role, model, effort and mode must match the original queue.",
 		},
 		example: json.RawMessage(`{"agent":"codex","team_title":"CLI usability","title":"Review CLI Output","task":"Review the CLI output"}`),
@@ -64,6 +64,8 @@ var helpTopics = map[string]helpTopic{
 		summary: "Use plan.prepare, write the Markdown files, then submit draft_id to plan.create. Show that revision to the user, then record their explicit approval with plan.approve. Reuse the approved plan_ref in each write batch. Use plan.revise to propose an update, plan.apply to move unfinished tasks to the approved revision, plan.list to find plans, or plan.history to see revisions.",
 		guidance: []string{
 			"Write shared instructions to plan.md. Give each tasks/<key>.md YAML front matter with key, title and optional requires (section keys), followed by steps, boundaries and verification. Put shared detail in sections/<key>.md.",
+			"For implementation, copy the verbatim request, audits and references into sources/<key>.md as data. Map every requirement in task YAML, e.g. checks: [{id: R1, source: request, requirement: Stable order, acceptance: Test ties}]. IDs must be unique across the plan. Cover each source and each task. All sources are mandatory reads.",
+			"Writes with sources require plan.check before coding and complete with evidence per ID. Reserve one of the six worker slots for an independent read-only reviewer per write queue. Review must pass before integration. Legacy plans without sources keep their existing behavior.",
 			"Use an Objective section to state the outcome.",
 			"Use Background for current behavior and relevant context.",
 			"Capture the agreed approach and rationale in Design Decisions.",
@@ -88,6 +90,7 @@ var helpTopics = map[string]helpTopic{
 		summary: "Run agenta call receive in the managed worker. Use the agenta tool as the CLI bridge in clients with restricted shell access.",
 		guidance: []string{
 			"Follow task.assign and role_instructions within the assigned mode. Follow each cursor for mandatory files under required. Alternatively read each local file in full and submit its ref and digest with plan.confirm.",
+			"For writes with sources, check missing requirements, conflicts, callers and failure paths. Report gaps with block or run plan.check with delivery and assessment before coding. Include evidence for each check ID in complete. Independent reviewers also give a verdict.",
 			"Verify the work. For substantial reports reserve a file with result.prepare and pass its result_ref to complete. Report blockers with block or fail.",
 			"Pass the received event id as delivery with complete, block, or fail. Keep that ID with the work it identifies.",
 		},
@@ -158,7 +161,7 @@ var helpTopics = map[string]helpTopic{
 		example: json.RawMessage(`{"wait_ms":2000}`),
 	},
 	"read": {
-		summary: "Inspect the team, a member, a task, a thread, a message, a result, or a shared plan.",
+		summary: "Inspect the team, a member, a task, a thread, a message, a result, or a shared plan. Read a plan_ref without view full to see coverage by check ID.",
 		fields: map[string]string{
 			"ref":   "Required. Use team, self, or a member, task, result, thread, message, or plan revision reference (plan_ref).",
 			"view":  "Use threads with a task ID for its discussion, or full with a plan or result reference to read the text. Follow each cursor using after until the full text is read.",
@@ -169,7 +172,7 @@ var helpTopics = map[string]helpTopic{
 	"pause":   taskHelp("Pause a queued task."),
 	"resume":  taskHelp("Return a paused task to the queue."),
 	"cancel":  taskHelp("Cancel a delegated task. An active worker receives a cancellation notice."),
-	"retry":   taskHelp("Return blocked or failed work to the queue. After an uncertain launch, check the terminal and retry only if the worker did not start. For awaiting_result, awaiting_plan or awaiting_children, redeliver to the same worker without changing its Git base once child writes are resolved."),
+	"retry":   taskHelp("After a gaps verdict, retry the implementation task to correct and re-review the commit. Return blocked or failed work to the queue. After an uncertain launch, check the terminal and retry only if the worker did not start. For awaiting_result, awaiting_plan or awaiting_children, redeliver to the same worker without changing its Git base once child writes are resolved."),
 	"accept":  taskHelp("Accept a reviewed result. Accepted writes wait for automatic integration."),
 	"refresh": taskHelp("Refresh a task's dependency context."),
 	"publish": {
@@ -188,13 +191,16 @@ var helpTopics = map[string]helpTopic{
 			"commit": "Optional original worker SHA. Replacement commits are not accepted.",
 		},
 	},
-	"plan.prepare":   {summary: "Create a private draft directory with plan.md, tasks/ and sections/. Write files locally and pass draft_id to plan.create or plan.revise.", fields: map[string]string{"title": "Optional short plan title."}},
+	"plan.prepare":   {summary: "Create a private draft directory with plan.md, tasks/, sources/ and sections/. Write files locally and pass draft_id to plan.create or plan.revise.", fields: map[string]string{"title": "Optional short plan title."}},
+	"plan.check":     {summary: "After required reads, compare the source requirements with the plan and code before implementing. Use block for missing or conflicting requirements.", fields: map[string]string{"delivery": "Current received task.assign ID.", "assessment": "Summarize coverage, caller impact and edge cases in 1–2048 bytes."}, example: json.RawMessage(`{"delivery":"m...","assessment":"R1 covers both API paths and ties."}`)},
 	"plan.confirm":   {summary: "Attest to a local full read of an assigned file. Broker-paged reads are tracked independently.", fields: map[string]string{"ref": "Required document reference.", "digest": "Exact digest from required."}},
 	"result.prepare": {summary: "Reserve a private result.md for the active execution. Write the report to path before complete."},
 	"complete": {
 		summary: "Report after reading all required files, verifying work and resolving child writes. For long reports use result.prepare first.",
 		fields: map[string]string{
 			"summary":      "Required short conclusion up to 2048 bytes.",
+			"evidence":     "For writes with sources and independent reviews, supply a JSON object mapping each assignment.check_ids entry to specific checks, outcomes and limitations (1–1024 bytes each).",
+			"verdict":      "Only for independent reviews: pass or gaps. Report uncovered requirements and skipped checks.",
 			"result_ref":   "Optional result.prepare reference bound to the current delivery.",
 			"verification": "Checks performed and outcomes, up to 1024 bytes.",
 			"delivery":     reportDeliveryHelp + " A valid result_ref can supply this binding.",

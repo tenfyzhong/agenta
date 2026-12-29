@@ -14,17 +14,19 @@ import (
 )
 
 type document struct {
-	Execution    string   `json:"execution,omitempty"`
-	Ref          string   `json:"ref"`
-	Path         string   `json:"path"`
-	Digest       string   `json:"digest"`
-	Kind         string   `json:"kind"`
-	Key          string   `json:"key,omitempty"`
-	Title        string   `json:"title,omitempty"`
-	Requires     []string `json:"requires,omitempty"`
-	PlanRef      string   `json:"plan_ref,omitempty"`
-	Task         string   `json:"task,omitempty"`
-	Verification string   `json:"verification,omitempty"`
+	Evidence     map[string]string `json:"evidence,omitempty"`
+	Execution    string            `json:"execution,omitempty"`
+	Ref          string            `json:"ref"`
+	Path         string            `json:"path"`
+	Digest       string            `json:"digest"`
+	Kind         string            `json:"kind"`
+	Key          string            `json:"key,omitempty"`
+	Title        string            `json:"title,omitempty"`
+	CheckIDs     []string          `json:"check_ids,omitempty"`
+	Requires     []string          `json:"requires,omitempty"`
+	PlanRef      string            `json:"plan_ref,omitempty"`
+	Task         string            `json:"task,omitempty"`
+	Verification string            `json:"verification,omitempty"`
 }
 
 type draft struct {
@@ -34,6 +36,7 @@ type draft struct {
 
 func (tx *transaction) describe(ref string) document {
 	d := tx.Documents[ref]
+	d.Evidence = nil // Report evidence is served by reference, never copied into assignment metadata.
 	if d.Path != "" {
 		d.Path = filepath.Join(tx.home, d.Path)
 	}
@@ -94,10 +97,10 @@ func (tx *transaction) prepareDraft(result bool, raw json.RawMessage) (object, e
 			"next": "Write the report at path. Run agenta call complete with summary, verification and result_ref. A valid result_ref binds the report to this delivery."}, nil
 	}
 	return object{"draft_id": ref, "directory": filepath.Dir(path), "plan_file": path,
-		"next": "Write plan_file and any task or section files. See agenta help plan. Run agenta call plan.create with draft_id, or plan.revise with draft_id and plan_ref."}, nil
+		"next": "Write plan_file. For implementation, copy the original request, audits and references into sources/*.md and map their requirements to checks in tasks/*.md. See agenta help plan. Run agenta call plan.create with draft_id, or plan.revise with draft_id and plan_ref."}, nil
 }
 
-func parseAssignment(d *document, body string) error {
+func parseAssignment(d *document, body string, mapped map[string]string) error {
 	normalized := strings.ReplaceAll(body, "\r\n", "\n")
 	meta, rest, ok := strings.Cut(strings.TrimPrefix(normalized, "---\n"), "\n---\n")
 	if !strings.HasPrefix(normalized, "---\n") || !ok || len(meta) > 8192 || strings.TrimSpace(rest) == "" {
@@ -106,6 +109,7 @@ func parseAssignment(d *document, body string) error {
 	var header struct {
 		Key, Title string
 		Requires   []string
+		Checks     []struct{ ID, Source, Requirement, Acceptance string }
 	}
 	dec := yaml.NewDecoder(strings.NewReader(meta))
 	dec.KnownFields(true)
@@ -121,6 +125,14 @@ func parseAssignment(d *document, body string) error {
 			return errors.New("invalid or duplicate required section")
 		}
 		seen[key] = true
+	}
+	for _, c := range header.Checks {
+		if !markdown.ValidKey(c.ID) || mapped[c.ID] != "" || !markdown.ValidKey(c.Source) ||
+			strings.TrimSpace(c.Requirement) == "" || strings.TrimSpace(c.Acceptance) == "" {
+			return errors.New("checks need unique IDs, a source key, requirement and acceptance")
+		}
+		mapped[c.ID] = c.Source
+		d.CheckIDs = append(d.CheckIDs, c.ID)
 	}
 	d.Title, d.Requires = header.Title, header.Requires
 	return nil
@@ -139,6 +151,7 @@ func (tx *transaction) importPlan(v *planVersion, ref string) error {
 	}
 	defer func() { _ = root.Close() }()
 	dir := tx.draftDir(ref)
+	mapped := map[string]string{}
 	err = markdown.WalkPlan(root, dir, func(name, body string) error {
 		key := strings.TrimSuffix(filepath.Base(name), ".md")
 		doc := document{Ref: id("f"), Key: key, Path: filepath.Join(tx.planDir, name), PlanRef: v.Ref}
@@ -149,11 +162,14 @@ func (tx *transaction) importPlan(v *planVersion, ref string) error {
 			doc.Kind = "task"
 		case filepath.Dir(name) == "sections":
 			doc.Kind = "section"
+		case filepath.Dir(name) == "sources":
+			doc.Kind = "source"
+			v.Sources = append(v.Sources, doc.Ref)
 		default:
 			return fmt.Errorf("unexpected plan file %q", name)
 		}
 		if doc.Kind == "task" {
-			if err := parseAssignment(&doc, body); err != nil {
+			if err := parseAssignment(&doc, body, mapped); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
 		}
@@ -164,7 +180,21 @@ func (tx *transaction) importPlan(v *planVersion, ref string) error {
 	if err != nil {
 		return err
 	}
+	covered := map[string]bool{}
+	for check, key := range mapped {
+		if v.Files["sources/"+key+".md"] == "" {
+			return fmt.Errorf("check %s references missing source %q", check, key)
+		}
+		covered[key] = true
+	}
 	for _, id := range v.Files {
+		doc := tx.Documents[id]
+		if doc.Kind == "source" && !covered[doc.Key] {
+			return fmt.Errorf("unmapped source %q: add a task check", doc.Key)
+		}
+		if len(v.Sources) > 0 && doc.Kind == "task" && len(doc.CheckIDs) == 0 {
+			return fmt.Errorf("task %q needs checks for the original sources", doc.Key)
+		}
 		for _, key := range tx.Documents[id].Requires {
 			if v.Files["sections/"+key+".md"] == "" {
 				return fmt.Errorf("missing section %q", key)

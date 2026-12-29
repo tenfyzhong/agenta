@@ -95,7 +95,9 @@ For a follow-up, ask your main agent to reuse the queue.
 > Reuse the Codex queue to check which configuration errors lack test coverage.
 
 For code changes, start on a clean working branch and review the plan first.
-Use [Markdown task files](docs/plans.md) for long plans. A parent can
+Keep original requests and audits in `sources/` and map them to acceptance
+checks in [Markdown task files](docs/plans.md). Agenta automatically queues
+an independent read-only review for each such write before integration. A parent can
 `collect` by batch, inspect full reports and `ack` each processed result
 after the workers exit.
 

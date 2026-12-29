@@ -13,6 +13,7 @@ import (
 // A plan ID is stable. Only its first version shares that ID as its ref.
 // Later refs always name a single immutable version, never a moving head.
 type planVersion struct {
+	Sources    []string          `json:"sources,omitempty"`
 	Title      string            `json:"title,omitempty"`
 	Files      map[string]string `json:"files"`
 	ID         string            `json:"plan_id"`
@@ -90,7 +91,7 @@ func (tx *transaction) commitFiles() error {
 		}
 	}
 	if dir := tx.stageDraft; dir != "" {
-		for _, sub := range []string{"sections", "tasks"} {
+		for _, sub := range []string{"sections", "tasks", "sources"} {
 			if err := markdown.Dir(root, filepath.Join(dir, sub), true); err != nil {
 				return err
 			}

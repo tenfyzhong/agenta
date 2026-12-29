@@ -103,6 +103,10 @@ var fileKey = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
 func ValidKey(key string) bool { return fileKey.MatchString(key) }
 
+func planSubdir(name string) bool {
+	return name == "tasks" || name == "sections" || name == "sources"
+}
+
 // WalkPlan applies the same layout and size limits during CLI import and
 // publication. The visitor receives only relative, validated document names.
 func WalkPlan(root *os.Root, dir string, visit func(name, body string) error) error {
@@ -119,13 +123,13 @@ func WalkPlan(root *os.Root, dir string, visit func(name, body string) error) er
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() && (name == "." || name == "tasks" || name == "sections") {
+		if entry.IsDir() && (name == "." || planSubdir(name)) {
 			return nil
 		}
 		parent := filepath.Dir(name)
 		key := strings.TrimSuffix(filepath.Base(name), ".md")
 		if !entry.Type().IsRegular() || filepath.Ext(name) != ".md" || !ValidKey(key) ||
-			name != "plan.md" && parent != "tasks" && parent != "sections" {
+			name != "plan.md" && !planSubdir(parent) {
 			return fmt.Errorf("unexpected plan entry %q", name)
 		}
 		count++

@@ -141,6 +141,7 @@ worktrees. Keep private information out of titles.
 | `roles.list`, `workers.list` | Optional `after` | Discover [templates and CLI options](workers.md) for this workspace. |
 | `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` for writes, optional `task_key` | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
 | `plan.prepare`, `plan.create`, `plan.approve`, `plan.revise` | `draft_id` for local Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
+| `plan.check` | `delivery`, `assessment` | Record coverage after reading a write plan with sources. Report gaps with `block`. |
 | `plan.confirm` | `ref`, `digest` | Confirm a full local read of one required file. |
 | `result.prepare`, `complete` | `delivery`, `summary`, optional `verification` and `result_ref` on completion | Publish a worker report. |
 | `block`, `fail` | `delivery`, `text` | Report an obstacle or failure for this assignment. |
@@ -228,7 +229,9 @@ agenta plan import ./login-plan
 agenta call read '{"ref":"<plan-ref>","view":"full"}'
 ```
 
-After the user agrees, record approval and reuse the returned reference.
+For new implementation plans, [include sources and task checks](plans.md)
+and use `task_key` to delegate. For a plan without sources, the parent can
+use inline assignments after approval.
 
 ```sh
 agenta call plan.approve '{"plan_ref":"<plan-ref>"}'
@@ -265,7 +268,7 @@ boundary, version history and recovery.
 ### Automatic integration
 
 Write tasks require an approved plan. When a worker reports completion,
-Agenta verifies its commit. The task becomes `pending_integration`, or
+Agenta verifies its commit. With [source-backed checks](plans.md#check-coverage-and-review-changes), a separate read-only worker must pass the write before it can advance. Otherwise the task becomes `pending_integration`, or
 `review` if the parent requested `review: true`. The `task.review` event carries
 the preliminary result. After reviewing it, use `accept` with the task ID to
 release it for integration. A worker must wait until its child write tasks

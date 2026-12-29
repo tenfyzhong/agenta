@@ -68,6 +68,7 @@ func TestCollaborationEndToEnd(t *testing.T) {
 	run("dashboard", testE2EDashboard)
 	run("readBaseline", testE2EReadBaseline)
 	run("writeReview", testE2EWriteReview)
+	run("coverageReview", testE2ECoverageReview)
 	run("parallelWrites", testE2EParallelWrites)
 	run("conflict", testE2EConflict)
 	run("nestedWrites", testE2ENestedWrites)
