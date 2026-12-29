@@ -26,6 +26,8 @@ func TestDaemonUpgradeVersions(t *testing.T) {
 		{"unknown", "1.0.0", false},
 		{"dev", "1.0.0", false},
 		{"1.0.0", "dev", false},
+		{"1.0.0", "1.1.0+dev.0123456789ab", false},
+		{"1.0.0+dev.0123456789ab", "1.1.0", false},
 	} {
 		if got := needsUpgrade(daemonStatus{Running: true, Version: tc.running}, tc.client); got != tc.upgrade {
 			t.Errorf("upgrade %q to %q = %t", tc.running, tc.client, got)
@@ -162,6 +164,20 @@ func TestDaemonAutoUpgrade(t *testing.T) {
 	}
 	if state := root.daemonStatus(); state.PID != after.PID {
 		t.Fatal("stale upgrade decision stopped the replacement daemon")
+	}
+}
+
+func TestDaemonLocalVersions(t *testing.T) {
+	const local = "1.0.0+dev.0123456789ab"
+	for _, running := range []string{"dev", local, "1.0.0+dev.abcdef123456"} {
+		state := daemonStatus{Version: running, Started: time.Unix(1, 0).UTC().Format(time.RFC3339Nano)}
+		if !needsUpgrade(state, local) {
+			t.Errorf("rebuilt %s did not replace %s", local, running)
+		}
+		state.Started = time.Now().Add(time.Hour).Format(time.RFC3339Nano)
+		if needsUpgrade(state, local) {
+			t.Errorf("older executable replaced %s", running)
+		}
 	}
 }
 

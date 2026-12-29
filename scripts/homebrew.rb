@@ -81,6 +81,16 @@ module AgentaHomebrew
     end
   end
 
+  def self.verify_local(keg, digest)
+    manifest = keg/"share/agenta/agenta-local.json"
+    abort "Homebrew did not stage the selected build" unless manifest.file? && JSON.parse(manifest.read)["sha256"] == digest
+
+    # The reproducible archive uses epoch timestamps. The daemon checks the
+    # executable's mtime to detect a newer installation of a local build.
+    binary = keg/"bin/agenta"
+    FileUtils.touch(binary, mtime: manifest.mtime) if binary.mtime.to_i.zero?
+  end
+
   def self.run(action, mode, binary)
     require "keg"
     require "unlink"
@@ -108,8 +118,7 @@ module AgentaHomebrew
     candidates = installed
     if version
       candidates = candidates.select { |keg| keg.version.to_s == version }
-      manifest = HOMEBREW_CELLAR/"agenta"/version/"share/agenta/agenta-local.json"
-      abort "Homebrew did not stage the selected build" unless manifest.file? && JSON.parse(manifest.read)["sha256"] == digest
+      verify_local(HOMEBREW_CELLAR/"agenta"/version, digest)
     end
     link(select_keg(candidates, mode))
   end

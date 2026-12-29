@@ -14,6 +14,11 @@ make build
 ```
 
 `make build` writes `bin/agenta` and leaves your installed version alone.
+Local builds report `<tag>+dev.<commit>`, for example `0.1.1+dev.04d54834bb62`.
+The base is the highest stable version reachable from `HEAD`, without a
+leading `v`. The suffix identifies the current commit with 12 hex digits.
+Without a reachable release tag the base is `0.0.0`. A source archive
+without Git metadata reports `dev`.
 Use `OUTPUT` to change the destination or `VERSION` to set the version string.
 Run `make help` to see the available targets.
 
@@ -29,13 +34,14 @@ agenta version
 agenta paths
 ```
 
-After switching builds, run `agenta stop` if an older daemon is running.
+When switching between a local build and a release, run `agenta stop`.
 The next delegation starts the daemon from the new executable.
 Run `agenta install --dry-run` to preview plugin installation.
 
 Both `make install` and `make update` default to `VERSION=local`. Homebrew
 installs the built executable into the Cellar and links it under its own
-prefix. Local versions have a `0.0.0-local.<digest>` keg and report `dev`.
+prefix. The keg name uses `0.0.0-local.<digest>`. Run `agenta --version`
+to see the release tag and commit used for the build.
 Identical builds reuse the same keg. If another copy shadows the Homebrew
 link, check `type -a agenta` before moving the older executable.
 

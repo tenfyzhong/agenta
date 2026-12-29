@@ -11,6 +11,11 @@ TAG ?=
 HOSTS ?=
 TARGET ?=
 CHANNEL := $(or $(VERSION),local)
+ifeq ($(CHANNEL),local)
+BUILD_VERSION = $(or $(shell sh scripts/local-version.sh),$(error Cannot determine local version))
+else
+BUILD_VERSION = $(VERSION)
+endif
 
 # Quote settings in recipes without exporting defaults to nested Make calls.
 shell-quote = '$(subst ','"'"',$(1))'
@@ -19,12 +24,12 @@ shell-quote = '$(subst ','"'"',$(1))'
 
 build:
 	@mkdir -p -- "$$(dirname -- $(call shell-quote,$(OUTPUT)))"
-	$(GO) build -trimpath -ldflags $(call shell-quote,-X=main.version=$(or $(VERSION),dev)) -o $(call shell-quote,$(OUTPUT)) ./cmd/agenta
+	$(GO) build -trimpath -ldflags $(call shell-quote,-X=main.version=$(BUILD_VERSION)) -o $(call shell-quote,$(OUTPUT)) ./cmd/agenta
 
 install update switch:
 	@case $(call shell-quote,$(CHANNEL)) in local|stable|head) ;; *) echo 'VERSION must be local, stable or head' >&2; exit 2 ;; esac
 ifeq ($(CHANNEL),local)
-	@if test "$@" != switch; then $(MAKE) build VERSION=dev; fi
+	@if test "$@" != switch; then $(MAKE) build; fi
 endif
 	@HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
 		$(BREW) ruby scripts/homebrew.rb $@ $(call shell-quote,$(CHANNEL)) $(call shell-quote,$(OUTPUT))

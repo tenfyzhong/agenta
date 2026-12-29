@@ -84,10 +84,19 @@ func (p localPaths) ensureDaemon(ctx context.Context, owner bool, start startDae
 	}
 }
 
+func classifyVersion(version string) (canonical string, dev bool) {
+	v := "v" + strings.TrimPrefix(version, "v")
+	return v, version == "dev" || strings.HasPrefix(semver.Build(v), "+dev.")
+}
+
 func needsUpgrade(state daemonStatus, client string) bool {
-	if client == "dev" && state.Version == "dev" {
-		// Local builds keep the same label. An older executable left in a
-		// worker's PATH must never replace a daemon started more recently.
+	current, currentDev := classifyVersion(state.Version)
+	target, targetDev := classifyVersion(client)
+	if currentDev != targetDev {
+		return false
+	}
+	if targetDev {
+		// Commit IDs do not indicate build order, and the same commit can be rebuilt.
 		started, err := time.Parse(time.RFC3339Nano, state.Started)
 		if err != nil {
 			return false
@@ -99,8 +108,6 @@ func needsUpgrade(state daemonStatus, client string) bool {
 		info, err := os.Stat(binary)
 		return err == nil && info.ModTime().After(started) && !info.ModTime().After(time.Now())
 	}
-	current := "v" + strings.TrimPrefix(state.Version, "v")
-	target := "v" + strings.TrimPrefix(client, "v")
 	return semver.IsValid(current) && semver.IsValid(target) && semver.Compare(target, current) > 0
 }
 
