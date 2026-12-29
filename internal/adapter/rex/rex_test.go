@@ -114,6 +114,60 @@ func TestStartCreatesDedicatedSessionDespiteInheritedAnchor(t *testing.T) {
 	}
 }
 
+func TestStartCreatesSessionForMissingCallerBlock(t *testing.T) {
+	launch := validLaunch(t)
+	launch.Anchor = "block:closed"
+	var methods []string
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		methods = append(methods, method)
+		switch method {
+		case "target.resolve":
+			assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{launch.Anchor}})
+			return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+		case "session.create":
+			assertWorkerOptions(t, requestMap(t, req)["initial_windows"].([]any)[0], launch)
+			return json.Unmarshal([]byte(`{"session_id":"session:new","initial_windows":[{"block_ids":["block:worker"]}]}`), out)
+		default:
+			t.Fatalf("unexpected method %q", method)
+			return nil
+		}
+	}}
+	block, session, err := a.start(t.Context(), launch)
+	if err != nil || block != "block:worker" || session != "session:new" || !reflect.DeepEqual(methods, []string{"target.resolve", "session.create"}) {
+		t.Fatalf("Start returned %q, %q, %v after %v", block, session, err, methods)
+	}
+}
+
+func TestStartRequiresConfirmedMissingCallerBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name, response string
+		index          int
+	}{
+		{"unavailable", "", 0},
+		{"ambiguous", `{"results":[{"status":"ambiguous"}]}`, 0},
+		{"incomplete", `{"results":[{"status":"resolved","target":{}}]}`, 0},
+		{"different block", `{"results":[{"status":"resolved","target":{"session_id":"session:other","block_id":"block:other"}}]}`, 0},
+		{"additional worker without session", `{"results":[{"status":"not_found"}]}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			launch := validLaunch(t)
+			launch.Anchor, launch.Index = "block:caller", tc.index
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				if method != "target.resolve" {
+					t.Fatalf("unexpected method %q", method)
+				}
+				if tc.response == "" {
+					return errors.New("server unavailable")
+				}
+				return json.Unmarshal([]byte(tc.response), out)
+			}}
+			if block, session, err := a.start(t.Context(), launch); err == nil || block != "" || session != "" {
+				t.Fatalf("Start returned %q, %q, %v", block, session, err)
+			}
+		})
+	}
+}
+
 func TestStartWithExplicitSessionIgnoresInheritedAnchor(t *testing.T) {
 	t.Setenv("REX_BLOCK", "block:another-project")
 	launch := validLaunch(t)

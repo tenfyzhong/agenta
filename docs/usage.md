@@ -77,6 +77,11 @@ stable name per session. Codex can supply `CODEX_THREAD_ID`. A host plugin
 can supply `AGENTA_MAIN_AGENT` and `AGENTA_MAIN_SESSION`. When no session ID
 is available, Agenta uses the Rex block and falls back to the workspace.
 
+When the first worker starts, Agenta tries to place it in the caller's Rex
+tab. If Rex reports that the inherited `REX_BLOCK` no longer exists, Agenta
+creates a dedicated Rex session for the team. The workspace and conversation
+stay the same. A failed or ambiguous lookup still blocks the launch.
+
 Set `team_title` on the first delegation to name the goal in a single
 public line of up to 120 characters. Otherwise the team label uses the
 first task's public title, the saved main session title or the workspace

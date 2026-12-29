@@ -28,7 +28,8 @@ type Launch struct {
 var ErrNotificationUnsupported = errors.New("the Rex adapter does not support out-of-band terminal notifications")
 
 // Start launches a worker in Anchor's tab or a new tab and returns its
-// block and session IDs. A first worker with no target gets a new session.
+// block and session IDs. Without a saved session, the first worker gets a
+// new session if the caller supplied no block or Rex confirms it is gone.
 func Start(ctx context.Context, l Launch) (blockID, sessionID string, err error) {
 	return (adapter{call: callRex}).start(ctx, l)
 }
@@ -102,7 +103,7 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 			return "", "", errors.New("the Rex session disappeared while locating its anchor")
 		}
 		sessionID = session.SessionID
-	} else if l.Anchor != "" && anchor.BlockID == "" {
+	} else if l.Index > 0 && anchor.BlockID == "" {
 		return "", "", errors.New("the Rex anchor block was not found")
 	}
 
