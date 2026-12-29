@@ -17,6 +17,7 @@ type workerClose struct {
 type cleanupDelay struct {
 	until    time.Time
 	retained bool
+	recheck  string
 }
 
 func (a *member) cancelExit() {
@@ -98,15 +99,29 @@ func (b *Broker) sessionToClean(t *team) (string, []string) {
 
 func (b *Broker) cleanupSession(ctx context.Context, team, session string, workers []string) error {
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
-	gone, err := b.host.CleanupSession(bounded, session, team, workers)
+	recheck := b.cleanupRetry[team].recheck == session
+	var gone bool
+	var err error
+	if recheck {
+		gone, err = b.host.DestroyEmptySession(bounded, session)
+	} else {
+		gone, err = b.host.CleanupSession(bounded, session, team, workers)
+	}
 	cancel()
+	if b.cleanupRetry == nil {
+		b.cleanupRetry = make(map[string]cleanupDelay)
+	}
+	// The desktop client closes the selected session when its last tab
+	// exits. Give it the first chance without blocking other teams.
+	if err == nil && !recheck && !gone {
+		b.cleanupRetry[team] = cleanupDelay{until: time.Now().Add(time.Second), recheck: session}
+		b.scheduleWake("cleanup:"+team, time.Second)
+		return nil
+	}
 	if err != nil {
 		retained := errors.Is(err, rex.ErrWorkerRunning)
 		if !retained {
 			log.Printf("clean up team session %s: %v", session, err)
-		}
-		if b.cleanupRetry == nil {
-			b.cleanupRetry = make(map[string]cleanupDelay)
 		}
 		// Leave the persisted cleanup marker for a later daemon. Retry on
 		// the regular liveness tick without extending the idle deadline.

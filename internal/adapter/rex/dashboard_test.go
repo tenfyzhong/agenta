@@ -67,6 +67,41 @@ func TestOpenDashboardKeepsFocusAndReusesTeamTab(t *testing.T) {
 	}
 }
 
+func TestCleanupLeavesLastTabClosureToRex(t *testing.T) {
+	for _, board := range []bool{true, false} {
+		closed := false
+		a := adapter{call: func(_ context.Context, method string, req, out any) error {
+			switch method {
+			case "session.list_blocks":
+				if board && !closed {
+					return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:board","label":"Agenta Dashboard: gteam","placement":"placed","window_id":"window:board"}]}`), out)
+				}
+				return json.Unmarshal([]byte(`{"blocks":[]}`), out)
+			case "block.close":
+				assertRequest(t, req, map[string]any{"block_id": "block:board"})
+				closed = true
+			case "session.view":
+				return json.Unmarshal([]byte(`{"session_id":"session:team","revision":3}`), out)
+			default:
+				t.Fatalf("unexpected %s while Rex handles the last tab closing", method)
+			}
+			return nil
+		}}
+		gone, err := a.cleanupSession(t.Context(), "session:team", "gteam", nil)
+		if err != nil || gone || closed != board {
+			t.Fatalf("dashboard present=%v closed=%v gone=%v err=%v", board, closed, gone, err)
+		}
+	}
+}
+
+// Run both scheduler passes for tests that exercise the full cleanup.
+func cleanupAndRecheck(ctx context.Context, a adapter, session, team string, workers []string) (bool, error) {
+	if gone, err := a.cleanupSession(ctx, session, team, workers); err != nil || gone {
+		return gone, err
+	}
+	return a.destroyEmptySession(ctx, session)
+}
+
 func TestCleanupSessionOnlyRemovesTeamDashboardAndEmptySession(t *testing.T) {
 	const board = `{"block_id":"block:board","label":"Agenta Dashboard: gteam","placement":"placed","window_id":"window:board"}`
 	const other = `{"block_id":"block:other","label":"Agenta Dashboard: gother","placement":"placed","window_id":"window:other"}`
@@ -114,7 +149,7 @@ func TestCleanupSessionOnlyRemovesTeamDashboardAndEmptySession(t *testing.T) {
 				}
 				return nil
 			}}
-			gone, err := a.cleanupSession(t.Context(), "session:team", "gteam", nil)
+			gone, err := cleanupAndRecheck(t.Context(), a, "session:team", "gteam", nil)
 			if err != nil || closed != tc.closeBoard || destroyed != tc.destroy || gone != tc.destroy {
 				t.Fatalf("dashboard closed=%v session destroyed=%v gone=%v err=%v", closed, destroyed, gone, err)
 			}
@@ -140,7 +175,7 @@ func TestCleanupYieldsForLiveWorker(t *testing.T) {
 			}
 		}}
 		start := time.Now()
-		gone, err := a.cleanupSession(ctx, "session:team", "gteam", []string{"block:worker"})
+		gone, err := cleanupAndRecheck(ctx, a, "session:team", "gteam", []string{"block:worker"})
 		if gone || err != ErrWorkerRunning || time.Since(start) >= time.Second {
 			t.Fatalf("expected prompt deferral, got gone=%v after %v: %v", gone, time.Since(start), err)
 		}
@@ -183,7 +218,7 @@ func TestCleanupHandlesTargetsClosingDuringInspection(t *testing.T) {
 				}
 				return nil
 			}}
-			gone, err := a.cleanupSession(t.Context(), "session:team", "gteam", nil)
+			gone, err := cleanupAndRecheck(t.Context(), a, "session:team", "gteam", nil)
 			if !failed || (err != nil) != tc.wantErr || gone == tc.wantErr {
 				t.Fatalf("failed=%v gone=%v err=%v", failed, gone, err)
 			}
@@ -210,7 +245,7 @@ func TestCleanupKeepsRetainedFailurePane(t *testing.T) {
 		}}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		if gone, err := a.cleanupSession(ctx, "session:s", "gteam", []string{"block:w"}); err != nil || gone {
+		if gone, err := cleanupAndRecheck(ctx, a, "session:s", "gteam", []string{"block:w"}); err != nil || gone {
 			t.Fatal(gone, err)
 		}
 	})
@@ -247,7 +282,7 @@ func TestCleanupWaitsForLayoutAfterProcessExit(t *testing.T) {
 		}
 		return nil
 	}}
-	if gone, err := a.cleanupSession(t.Context(), "session:s", "gteam", []string{"block:w"}); err != nil || !gone {
+	if gone, err := cleanupAndRecheck(t.Context(), a, "session:s", "gteam", []string{"block:w"}); err != nil || !gone {
 		t.Fatal("left empty session", gone, err)
 	}
 }
@@ -281,7 +316,7 @@ func TestCleanupSessionWaitsForExitingWorker(t *testing.T) {
 		}
 		return nil
 	}}
-	if gone, err := a.cleanupSession(t.Context(), "session:team", "gteam", []string{"block:worker"}); err != nil || !gone {
+	if gone, err := cleanupAndRecheck(t.Context(), a, "session:team", "gteam", []string{"block:worker"}); err != nil || !gone {
 		t.Fatalf("session left behind after worker exited: %v", err)
 	}
 }

@@ -499,6 +499,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 			if l.Token == "" {
 				continue
 			}
+			// A launch starts a new dashboard lifecycle, even if the worker
+			// exits before Start returns. Discard any previous empty-session check.
+			delete(b.cleanupRetry, k)
 			block, session, startErr := b.host.Start(ctx, l)
 			if e = b.update(ctx, k, func(tx *transaction) error {
 				a := tx.member(l.Member)

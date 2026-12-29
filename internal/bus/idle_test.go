@@ -3,10 +3,15 @@ package bus
 import (
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestIdleOnlyAfterWorkAndWake(t *testing.T) {
+	synctest.Test(t, checkIdleAfterWorkAndWake)
+}
+
+func checkIdleAfterWorkAndWake(t *testing.T) {
 	root, h := setupRootWake(t, "Codex", "019a5555-5555-7555-8555-555555555555")
 	check := func(want bool) {
 		t.Helper()
@@ -25,6 +30,10 @@ func TestIdleOnlyAfterWorkAndWake(t *testing.T) {
 	h.rootWakeErr = errors.New("unavailable")
 	w.call("complete", obj{"summary": "Done"})
 	w.call("offline", nil)
+	root.tick()
+	check(false)
+	// Finish the deferred Rex check before isolating the pending root wake.
+	time.Sleep(2 * time.Second)
 	root.tick()
 	check(false)
 	root.call("receive", nil)

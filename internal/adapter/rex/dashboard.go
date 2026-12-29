@@ -14,8 +14,8 @@ const dashboardLabel = "Agenta Dashboard"
 // ErrWorkerRunning defers cleanup until a later scheduler pass.
 var ErrWorkerRunning = errors.New("Rex worker is still running")
 
-// CleanupSession closes only the team's automatic dashboard. The return
-// value reports whether subsequent launches need a new Rex session.
+// CleanupSession closes only the team's automatic dashboard. A true result
+// means Rex already removed the session.
 func CleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
 	return (adapter{call: callRex}).cleanupSession(ctx, session, team, workers)
 }
@@ -50,6 +50,19 @@ func (a adapter) cleanupSession(ctx context.Context, session, team string, worke
 		if err := a.closeBlock(ctx, session, dashboard); err != nil {
 			return cleanupFailure(err)
 		}
+	}
+	return false, nil
+}
+
+// DestroyEmptySession is the fallback for sessions Rex did not close itself.
+// Inspect the current layout, never the one observed before the last tab closed.
+func DestroyEmptySession(ctx context.Context, session string) (bool, error) {
+	return (adapter{call: callRex}).destroyEmptySession(ctx, session)
+}
+
+func (a adapter) destroyEmptySession(ctx context.Context, session string) (bool, error) {
+	if !hasSessionID(session) {
+		return false, errors.New("cleanup requires a full Rex session ID")
 	}
 	req := map[string]string{"session_id": session}
 	var view struct {
