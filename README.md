@@ -86,7 +86,9 @@ results. Press Enter to preview a document or `p` for a read-only editor.
 See the [dashboard guide](docs/dashboard.md) for shortcuts and JSON output.
 
 After a task reaches `done`, an idle worker exits automatically. Rex closes
-its pane and removes an empty worker tab. The dashboard keeps the results.
+its pane and removes an empty worker tab. When the last worker exits,
+Agenta closes the team's automatic dashboard and removes the Rex session
+if it's empty. Run `agenta dashboard --all` to see saved results.
 For a follow-up, ask your main agent to reuse the queue.
 
 > Reuse the Codex queue to check which configuration errors lack test coverage.

@@ -326,7 +326,9 @@ task ID.
 
 - Once a task reaches `done`, Agenta gives an idle worker three seconds to
   pick up more work before closing its Rex pane. Rex removes the tab when
-  its last pane closes. Other panes and the dashboard stay open. Workers
+  its last pane closes. After the last worker exits, Agenta closes the
+  team's automatic dashboard and removes the Rex session if empty.
+  Other tabs, panes and manually opened dashboards stay open. Workers
   stay available during review, integration, active turns and pending
   deliveries. Blocked or failed tasks remain available for inspection.
 - To keep a worker open, call `hold` before it finishes. A manual turn

@@ -228,7 +228,7 @@ func TestManagedAntigravityTrustsWorkspace(t *testing.T) {
 }
 
 func TestManagedCodexTrustsWorkerWorkspace(t *testing.T) {
-	workspace := t.TempDir()
+	workspace := filepath.Join(t.TempDir(), "git.pingcap.cn", "meshx", ".git", "wtm", "phase-1")
 	cmd, err := workerCommand(ticketData{Provider: "codex", Mode: "read", Dir: workspace, Prompt: "Agenta delivery m1."}, "/test/agenta")
 	if err != nil {
 		t.Fatal(err)
@@ -237,8 +237,8 @@ func TestManagedCodexTrustsWorkerWorkspace(t *testing.T) {
 	if sep < 0 || cmd.Args[len(cmd.Args)-1] != "Agenta delivery m1." {
 		t.Fatalf("unexpected codex args: %q", cmd.Args)
 	}
-	want := `projects.` + `"` + workspace + `"` + `.trust_level="trusted"`
-	if !slices.Contains(cmd.Args[:sep], want) {
+	want := `projects={"` + workspace + `"={trust_level="trusted"}}`
+	if i := slices.Index(cmd.Args[:sep], want); i < 1 || cmd.Args[i-1] != "-c" {
 		t.Fatalf("missing codex trust override %s in %q", want, cmd.Args)
 	}
 }

@@ -300,6 +300,10 @@ func TestRexDelegationEndToEnd(t *testing.T) {
 	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{})
 }
 
+func TestRexEmptySessionEndToEnd(t *testing.T) {
+	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{standalone: true})
+}
+
 func TestRexAgyAutoExitEndToEnd(t *testing.T) {
 	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{agy: true})
 }
@@ -351,6 +355,7 @@ func TestRexFixtureReviewEndToEnd(t *testing.T) {
 }
 
 type delegationScenario struct {
+	standalone   bool
 	agy          bool
 	role, review bool
 	watchPicker  bool
@@ -441,8 +446,11 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		rexBin = filepath.Join(fakeBin, rexIsolatedClient)
 		copyRexIntegrationExecutable(t, rexBin)
 		errorLogs = append(errorLogs, rexLog)
-		sessionLabel := "Agenta e2e " + filepath.Base(root)
-		anchor = createRexIntegrationAnchor(t, ctx, rexBin, env, sessionLabel, workspace)
+		anchor = ""
+		if !scenario.standalone {
+			sessionLabel := "Agenta e2e " + filepath.Base(root)
+			anchor = createRexIntegrationAnchor(t, ctx, rexBin, env, sessionLabel, workspace)
+		}
 	}
 	cfg, err := toml.Marshal(map[string]string{"rex_bin": rexBin})
 	if err != nil {
@@ -454,6 +462,11 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 	serve := exec.CommandContext(ctx, binary, "__daemon")
 	serve.Dir, serve.Env = workspace, env
 	startRexIntegrationProcess(t, ctx, serve, "Agenta", logpath, filepath.Join(home, "bus.sock"))
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(rexIntegrationLogs(errorLogs...))
+		}
+	})
 
 	call := func(method, params string) []byte {
 		t.Helper()
@@ -523,7 +536,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 	}
 	if !simulated {
 		checkLiveRexDashboard(t, ctx, rexBin, binary, workspace, env, self.Team, assignment.Agent,
-			filepath.Join(root, rexFixtureDashboardGate), scenario.watchPicker)
+			filepath.Join(root, rexFixtureDashboardGate), scenario)
 	}
 	var results rexIntegrationMessage
 	if err := json.Unmarshal(call("receive", `{"wait_ms":20000}`), &results); err != nil {
@@ -589,7 +602,23 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		if err != nil || pid <= 0 {
 			t.Fatalf("invalid fixture pid %q", data)
 		}
-		waitRexDashboard(t, ctx, "automatic worker exit with parent pane intact", func(ctx context.Context) (bool, error) {
+		waitRexDashboard(t, ctx, "worker exit and team dashboard cleanup", func(ctx context.Context) (bool, error) {
+			if scenario.standalone {
+				var sessions struct {
+					Sessions []struct {
+						ID string `json:"session_id"`
+					}
+				}
+				if err := rexIntegrationAPI(ctx, rexBin, env, "session.list", fields{}, &sessions); err != nil {
+					return false, err
+				}
+				for _, s := range sessions.Sessions {
+					if s.ID == status.Team.Session {
+						return false, fmt.Errorf("team session still open")
+					}
+				}
+				return syscall.Kill(pid, 0) == syscall.ESRCH, nil
+			}
 			var view dashboardRexView
 			if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", map[string]string{"session_id": status.Team.Session}, &view); err != nil {
 				return false, err
@@ -598,6 +627,9 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 			for _, window := range view.Windows {
 				for _, layer := range window.Layers {
 					for _, block := range layer.Blocks {
+						if block.Label == rexDashboardBlockPrefix+self.Team {
+							return false, fmt.Errorf("team dashboard still open")
+						}
 						if block.ID == status.Workers[0].Block {
 							return false, fmt.Errorf("worker pane still open")
 						}

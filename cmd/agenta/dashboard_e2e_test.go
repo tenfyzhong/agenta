@@ -34,8 +34,9 @@ type dashboardRexView struct {
 	}
 }
 
-func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin, workspace string, env []string, team, member, gate string, watchPicker bool) {
+func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin, workspace string, env []string, team, member, gate string, scenario delegationScenario) {
 	t.Helper()
+	watchPicker := scenario.watchPicker
 	status := dashboardFixtureStatus(t, ctx, agentaBin, workspace, env, team)
 	session := status.Team.Session
 	if session == "" {
@@ -148,6 +149,10 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	if watchPicker {
 		finishWorker()
 		waitForPicker("completed team leaves the active list without input", false)
+	} else if scenario.standalone || scenario.agy {
+		// Leave the tab open for the scheduler to close after the last worker.
+		finishWorker()
+		return
 	}
 	sendKey(backKey)
 	waitRexDashboard(t, ctx, "dashboard quit closes its tab", func(ctx context.Context) (bool, error) {
@@ -204,14 +209,18 @@ func waitRexDashboard(t *testing.T, ctx context.Context, description string, rea
 	defer cancel()
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
+	var lastErr error
 	for {
 		ok, err := ready(ctx)
 		if ok && err == nil {
 			return
 		}
+		if err != nil && ctx.Err() == nil {
+			lastErr = err
+		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("waiting for %s: %v (last error: %v)", description, ctx.Err(), err)
+			t.Fatalf("waiting for %s: %v (last error: %v)", description, ctx.Err(), lastErr)
 		case <-ticker.C:
 		}
 	}

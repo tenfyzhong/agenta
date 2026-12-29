@@ -36,11 +36,13 @@ Agenta passes `--sandbox read-only` for read tasks. For write tasks it omits
 determine access. A write assignment can still run with read-only permissions.
 Review your Codex settings before delegating writes.
 
-Agenta supplies command hooks and session-scoped workspace trust
-(`projects.<dir>.trust_level="trusted"`) through CLI overrides. The CLI
-gets its assigned worker identity from `AGENTA_TOKEN`. Some Codex sandboxes
-restrict Unix socket access. Review any request to run the specific Agenta
-command outside the sandbox. Keep the worker's filesystem restrictions in place.
+Agenta supplies command hooks and session-scoped workspace trust through CLI
+overrides. It passes the workspace and its resolved path in a single TOML table
+(`-c 'projects={"/path/to/repo"={trust_level="trusted"}}'`) so Codex preserves
+dots in directory names. The CLI gets its assigned worker identity from
+`AGENTA_TOKEN`. Some Codex sandboxes restrict Unix socket access.
+Review any request to run the specific Agenta command outside the sandbox.
+Keep the worker's filesystem restrictions in place.
 
 The worker launcher sets `AGENTA_BIN` to its absolute executable path after
 shell startup. The four Codex hooks use this variable so that moving to a

@@ -30,6 +30,9 @@ func (f *fakeHost) Start(_ context.Context, l Launch) (string, string, error) {
 	return "block" + l.Member, "session:" + l.Team, nil
 }
 func (*fakeHost) CloseWorker(context.Context, string, string) error { return nil }
+func (*fakeHost) CleanupSession(context.Context, string, string, []string) (bool, error) {
+	return false, nil
+}
 func (f *fakeHost) Rename(_ context.Context, block, title string) error {
 	if f.renamed == nil {
 		f.renamed = make(map[string]string)

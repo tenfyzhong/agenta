@@ -57,6 +57,50 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	return nil
 }
 
+// Called under the scheduler's tick lock, so a new worker cannot start
+// between the last-worker check and the Rex session inspection.
+func (b *Broker) sessionToClean(t *team) (string, []string) {
+	if t.SessionCleanupAt == 0 || t.RexSession == "" || len(t.PendingCloses) != 0 {
+		return "", nil
+	}
+	var workers []string
+	for _, m := range t.Members {
+		if m.Parent == "" {
+			continue
+		}
+		if m.Online || m.Starting {
+			return "", nil
+		}
+		if m.Block != "" {
+			workers = append(workers, m.Block)
+		}
+	}
+	if delay := time.Until(time.UnixMilli(t.SessionCleanupAt)); delay > 0 {
+		b.scheduleWake("cleanup:"+t.ID, delay)
+		return "", nil
+	}
+	return t.RexSession, workers
+}
+
+func (b *Broker) cleanupSession(ctx context.Context, team, session string, workers []string) error {
+	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+	gone, err := b.host.CleanupSession(bounded, session, team, workers)
+	cancel()
+	return b.update(ctx, team, func(tx *transaction) error {
+		if err != nil {
+			log.Printf("clean up team session %s: %v", session, err)
+			tx.SessionCleanupAt = time.Now().Add(15 * time.Second).UnixMilli()
+		} else {
+			tx.SessionCleanupAt = 0
+			if gone {
+				tx.RexSession, tx.Anchor = "", ""
+			}
+		}
+		tx.dirty = true
+		return nil
+	})
+}
+
 func (b *Broker) closeRetired(ctx context.Context, team string, pane workerClose) error {
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 	err := b.host.CloseWorker(bounded, pane.Session, pane.Block)
