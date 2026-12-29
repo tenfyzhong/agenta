@@ -82,7 +82,8 @@ func codexCommand(prompt, mode string) []string {
 	}
 	// Codex hashes the command for hook review. Keep versioned installation
 	// paths out of it and never fall back to a PATH lookup.
-	command := strconv.Quote(`case "$AGENTA_BIN" in /*) exec "$AGENTA_BIN" hook codex ;; *) exit 1 ;; esac`)
+	// Codex may launch the hook with fish, which cannot parse POSIX case.
+	command := strconv.Quote(`exec /bin/sh -c 'case "$AGENTA_BIN" in /*) exec "$AGENTA_BIN" hook codex ;; *) exit 1 ;; esac'`)
 	for _, event := range []string{"UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"} {
 		args = append(args, "-c", fmt.Sprintf(`hooks.%s=[{hooks=[{type="command",command=%s}]}]`, event, command))
 	}

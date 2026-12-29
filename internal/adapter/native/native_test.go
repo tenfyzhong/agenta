@@ -118,19 +118,33 @@ func TestCodexHooksSurviveBinaryPathChanges(t *testing.T) {
 		if len(groups) != 1 || len(groups[0].Hooks) != 1 || groups[0].Hooks[0].Type != "command" {
 			t.Fatalf("invalid %s hook: %v", event, groups)
 		}
-		for _, path := range []string{binary, filepath.Base(binary), ""} {
-			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", groups[0].Hooks[0].Command)
-			cmd.Dir = dir
-			cmd.Env = []string{"AGENTA_BIN=" + path, "PATH=" + dir + ":/usr/bin:/bin"}
-			cmd.Stdin = strings.NewReader(event)
-			out, err := cmd.Output()
-			if path == binary {
-				if err != nil || string(out) != "hook\ncodex\n"+event {
-					t.Errorf("%s: %v %q", event, err, out)
-				}
-			} else if err == nil || len(out) != 0 {
-				t.Errorf("%s accepted invalid executable %q", event, path)
+		for _, shell := range []string{"sh", "fish"} {
+			t.Run(event+"/"+shell, func(t *testing.T) {
+				checkCodexHook(t, shell, binary, event, groups[0].Hooks[0].Command)
+			})
+		}
+	}
+}
+
+func checkCodexHook(t *testing.T, shell, binary, event, command string) {
+	t.Helper()
+	program, err := exec.LookPath(shell)
+	if err != nil {
+		t.Skip(shell + " is unavailable")
+	}
+	dir := filepath.Dir(binary)
+	for _, path := range []string{binary, filepath.Base(binary), ""} {
+		cmd := exec.CommandContext(t.Context(), program, "-lc", command)
+		cmd.Dir = dir
+		cmd.Env = []string{"HOME=" + dir, "AGENTA_BIN=" + path, "PATH=" + dir + ":/usr/bin:/bin"}
+		cmd.Stdin = strings.NewReader(event)
+		out, err := cmd.Output()
+		if path == binary {
+			if err != nil || string(out) != "hook\ncodex\n"+event {
+				t.Errorf("%s: %v %q", event, err, out)
 			}
+		} else if err == nil || len(out) != 0 {
+			t.Errorf("%s accepted invalid executable %q", event, path)
 		}
 	}
 }
