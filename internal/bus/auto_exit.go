@@ -22,7 +22,7 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		return nil
 	}
 	j := tx.task(a.ExitTask)
-	if j == nil || j.State != "done" || j.Hold || a.Parent == "" || !a.Online ||
+	if j == nil || (j.State != "done" && j.State != "cancelled") || j.Hold || a.Parent == "" || !a.Online ||
 		a.Busy || a.Held || a.Starting || a.Current != "" || a.Active != "" ||
 		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
 		return nil
@@ -37,7 +37,7 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		WHERE actor=? AND state IN (`+unreadStates+`))`, a.ID).Scan(&unread); err != nil || unread {
 		return err
 	}
-	if a.ExitAfter == 0 {
+	if j.State == "done" && a.ExitAfter == 0 {
 		a.ExitAfter = time.Now().Add(3 * time.Second).UnixMilli()
 		tx.dirty = true
 	}

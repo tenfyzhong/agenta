@@ -78,8 +78,10 @@ can supply `AGENTA_MAIN_AGENT` and `AGENTA_MAIN_SESSION`. When no session ID
 is available, Agenta uses the Rex block and falls back to the workspace.
 
 When the first worker starts, Agenta tries to place it in the caller's Rex
-tab. If Rex reports that the inherited `REX_BLOCK` no longer exists, Agenta
-creates a dedicated Rex session for the team. The workspace and conversation
+tab. If you resume the same conversation in another pane before delegating,
+Agenta uses the current pane. If Rex reports that the inherited `REX_BLOCK`
+no longer exists, Agenta creates a dedicated Rex session for the team.
+The workspace and conversation
 stay the same. A failed or ambiguous lookup still blocks the launch.
 
 Set `team_title` on the first delegation to name the goal in a single
@@ -334,7 +336,8 @@ task ID.
   pick up more work before closing its Rex pane. Rex removes the tab when
   its last pane closes. After the last worker exits, Agenta closes the
   team's automatic dashboard and removes the Rex session if empty.
-  Other tabs, panes and manually opened dashboards stay open. Workers
+  Pending cleanup retries keep the daemon awake. Other tabs, panes, workers
+  moved to another session and manually opened dashboards stay open. Workers
   stay available during review, integration, active turns and pending
   deliveries. Blocked or failed tasks remain available for inspection.
 - To keep a worker open, call `hold` before it finishes. A manual turn
@@ -346,18 +349,21 @@ task ID.
 - Use the original terminal for manual input. Pass an owned `agent` ID to
   `hold` or `release` to suspend or resume automatic deliveries and automatic
   exit. Workers can call these methods for themselves.
-  `cancel` invalidates an execution and
-  queues a cancellation notice. Stop a running native command in Rex when
-  immediate interruption is needed.
+  `cancel` invalidates an execution. If you cancel during launch before
+  the worker takes the assignment, Agenta retires the idle pane as soon
+  as Rex reports its ID. A running worker receives a cancellation notice.
+  Stop a running native command in Rex for immediate interruption.
 - Worker delivery starts with an opaque message ID. A matching lifecycle event
   confirms the turn. Workers use `receive` to load the task and context.
   If a native hook cannot capture the final answer, use `complete` with
   `{"summary":"Result","verification":"Checks performed"}`. Report blockers with
   `block` or `fail` and a reason in `text`.
-- An ambiguous launch or submission is never blindly repeated. Inspect the
-  native pane and the task's delivery state. Missing hooks may require manual
-  inbox retrieval. A positive process exit blocks unfinished work. Use
-  `retry` after investigating. Timeouts do not cancel messages.
+- If launch fails or the daemon restarts before it records the worker pane,
+  Agenta revokes the launch credential and marks unfinished work as `blocked`.
+  The native process may still be running. Inspect the terminal and task
+  state before using `retry`. Agenta never automatically repeats an uncertain
+  launch or submission. Missing hooks may require manual inbox retrieval.
+  A confirmed process exit blocks unfinished work.
 - The private SQLite database includes task text, messages,
   results and receipts. Treat it as sensitive local data. The daemon serves
   a single trusted OS account through a private Unix socket. Model traffic

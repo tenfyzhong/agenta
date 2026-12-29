@@ -339,6 +339,37 @@ func TestStartRechecksSplitOnlyAfterDefiniteRejection(t *testing.T) {
 	}
 }
 
+func TestStartSurvivesConsecutiveSplitClosures(t *testing.T) {
+	l := validLaunch(t)
+	l.Anchor = "block:right"
+	layouts := []string{
+		`{"split":{"direction":"horizontal","before":{"block_id":"block:left"},"after":{"block_id":"block:right"}}}`,
+		`{"block_id":"block:right"}`,
+		`{}`,
+	}
+	var attempts []string
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		switch method {
+		case "target.resolve":
+			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:right","session_id":"session:team","window_id":"window:w"}}]}`), out)
+		case "session.view":
+			return json.Unmarshal([]byte(`{"windows":[{"window_id":"window:w","layers":[{"layout":`+layouts[len(attempts)]+`}]}]}`), out)
+		case "session.new_split":
+			attempts = append(attempts, requestMap(t, req)["anchor_id"].(string))
+			return &rexAPIError{method: method, code: "not_found"}
+		case "session.new_window":
+			return json.Unmarshal([]byte(`{"block_ids":["block:new"]}`), out)
+		default:
+			t.Fatalf("unexpected %s", method)
+			return nil
+		}
+	}}
+	block, session, err := a.start(t.Context(), l)
+	if err != nil || block != "block:new" || session != "session:team" || !reflect.DeepEqual(attempts, []string{"block:left", "block:right"}) {
+		t.Fatalf("attempts=%v block=%q session=%q err=%v", attempts, block, session, err)
+	}
+}
+
 func TestStartNeverUsesAnchorFromAnotherSession(t *testing.T) {
 	launch := validLaunch(t)
 	launch.Session = "session:owned"
@@ -566,6 +597,33 @@ func TestCallRexSurfacesCleanedStderrAndWrapsExitError(t *testing.T) {
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) {
 				t.Fatalf("expected *exec.ExitError in error chain, got %T: %v", err, err)
+			}
+		})
+	}
+}
+
+func TestCloseWorkerConcurrentRemoval(t *testing.T) {
+	for _, code := range []string{"not_found", "session_not_found", "refused", "timeout"} {
+		t.Run(code, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "rex")
+			script := fmt.Sprintf(`#!/bin/sh
+case "$4" in
+    target.resolve) echo '{"results":[{"status":"resolved","target":{"session_id":"session:s","block_id":"block:w"}}]}' ;;
+    block.close) echo 'Error: close failed (status=404 code=%s)' >&2; exit 1 ;;
+    *) exit 2 ;;
+esac
+`, code)
+			if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AGENTA_REX_BIN", bin)
+			err := CloseWorker(t.Context(), "session:s", "block:w")
+			if code == "refused" || code == "timeout" {
+				if !hasRexCode(err, code) {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

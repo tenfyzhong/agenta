@@ -50,7 +50,7 @@ func (b *Broker) hasWork(ctx context.Context, key string) (bool, error) {
 	if err := tx.loadTeam(key); err != nil {
 		return false, err
 	}
-	if len(tx.PendingCloses) > 0 {
+	if len(tx.PendingCloses) > 0 || (tx.SessionCleanupAt != 0 && tx.RexSession != "") {
 		return true, nil
 	}
 	for _, m := range tx.Members {

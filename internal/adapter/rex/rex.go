@@ -27,6 +27,9 @@ type Launch struct {
 // terminal notification method for this adapter.
 var ErrNotificationUnsupported = errors.New("the Rex adapter does not support out-of-band terminal notifications")
 
+// ErrWorkerMoved means the exact pane now belongs to another session.
+var ErrWorkerMoved = errors.New("the Rex worker moved to another session")
+
 // Start launches a worker in Anchor's tab or a new tab and returns its
 // block and session IDs. Without a saved session, the first worker gets a
 // new session if the caller supplied no block or Rex confirms it is gone.
@@ -49,8 +52,8 @@ func CloseWorker(ctx context.Context, session, block string) error {
 	if err != nil || target.BlockID == "" {
 		return err
 	}
-	if target.SessionID != session || target.BlockID != block {
-		return errors.New("the Rex worker target changed")
+	if target.SessionID != session {
+		return ErrWorkerMoved
 	}
 	err = a.closeBlock(ctx, session, block)
 	if hasRexCode(err, "session_not_found") {
@@ -130,15 +133,19 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 }
 
 func (a adapter) placeWorker(ctx context.Context, session string, anchor target, tabLabel string, layout map[string]any) (string, error) {
-	var rejected string
-	var splitErr error
+	rejected := make(map[string]error)
 	for {
 		id, direction, err := a.workerSplit(ctx, anchor)
 		if err != nil {
 			return "", err
 		}
-		if splitErr != nil && id == rejected {
-			return "", splitErr
+		if previous := rejected[id]; previous != nil {
+			return "", previous
+		}
+		// A split can start with at most three existing panes. Bound layout
+		// churn even if other clients keep replacing panes under us.
+		if len(rejected) >= 3 {
+			id = ""
 		}
 		req := map[string]any{"session_id": session, "layout": layout, "focus": false}
 		method := "session.new_window"
@@ -153,10 +160,10 @@ func (a adapter) placeWorker(ctx context.Context, session string, anchor target,
 		var result windowBlocks
 		err = a.call(ctx, method, req, &result)
 		// Rex rejects a missing split target before placing any blocks. It
-		// also uses not_found for unknown flavors. Only try a changed layout
-		// once, and never repeat a launch with an uncertain outcome.
-		if id != "" && splitErr == nil && hasRexCode(err, "not_found") {
-			rejected, splitErr = id, err
+		// also uses not_found for unknown flavors. Never try the same target
+		// twice or repeat a launch with an uncertain outcome.
+		if id != "" && hasRexCode(err, "not_found") {
+			rejected[id] = err
 			continue
 		}
 		if err != nil {
@@ -430,6 +437,10 @@ func (a adapter) alive(ctx context.Context, blockID string) (bool, error) {
 	if err != nil || block.BlockID == "" {
 		return false, err
 	}
+	return a.processAlive(ctx, block)
+}
+
+func (a adapter) processAlive(ctx context.Context, block target) (bool, error) {
 	req := map[string]string{"session_id": block.SessionID, "block_id": block.BlockID}
 	var result struct {
 		LastExit json.RawMessage `json:"last_exit"`
@@ -437,7 +448,7 @@ func (a adapter) alive(ctx context.Context, blockID string) (bool, error) {
 	if err := a.call(ctx, "com.superlogical.terminal.process", req, &result); err != nil {
 		// A block can close after target resolution. Recheck before treating
 		// the process lookup failure as an unavailable Rex server.
-		if after, checkErr := a.resolve(ctx, "block", blockID); checkErr == nil && after.BlockID == "" {
+		if after, checkErr := a.resolve(ctx, "block", block.BlockID); checkErr == nil && after.BlockID == "" {
 			return false, nil
 		}
 		return false, err

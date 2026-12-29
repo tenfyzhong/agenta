@@ -228,6 +228,8 @@ func TestDashboardSelection(t *testing.T) {
 		{"block:other", "session:t", "/b", "c"},
 		{"", "", "/a", ""},
 		{"", "", "/b", "b"},
+		{"block:parent", "", "/b", "b"},
+		{"block:parent", "", "/other", ""},
 		{"", "", "/other", ""},
 	} {
 		if got := currentDashboard(teams, tt.block, tt.session, tt.dir, false); got != tt.want {
@@ -277,6 +279,56 @@ func TestDefaultDashboardSelectionSkipsFinishedTeams(t *testing.T) {
 	}
 	if got := currentDashboard(teams, "block:parent", "session:s", "", false); got != "done" {
 		t.Fatalf("status no longer matches the finished team: %q", got)
+	}
+}
+
+func TestCleanupWaitsOnlyForItsOwnPendingDashboard(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, "rex")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 'Error: gone (status=404 code=session_not_found)' >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTA_REX_BIN", bin)
+	gate := make(chan struct{})
+	defer close(gate)
+	h := host{home: home, launch: func(context.Context, rex.Launch) (string, string, error) {
+		return "block:w", "session:pending", nil
+	}, dashboard: func(ctx context.Context, session, team, dir, exe, data string) error {
+		<-gate
+		return nil
+	}}
+	if _, _, err := h.Start(t.Context(), bus.Launch{Team: "g"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if gone, err := h.CleanupSession(ctx, "session:other", "gother", nil); err != nil || !gone {
+		t.Fatal("unrelated session", gone, err)
+	}
+	wait, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer stop()
+	if gone, err := h.CleanupSession(wait, "session:pending", "g", nil); !errors.Is(err, context.DeadlineExceeded) || gone {
+		t.Fatal("cleanup overtook dashboard creation", gone, err)
+	}
+}
+
+func TestHostReleasesMovedWorkerWithoutClosingIt(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "rex")
+	const script = `#!/bin/sh
+case "$4" in
+    target.resolve) echo '{"results":[{"status":"resolved","target":{"session_id":"session:other","block_id":"block:w"}}]}' ;;
+    *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTA_REX_BIN", bin)
+	if err := rex.CloseWorker(t.Context(), "session:team", "block:w"); err == nil {
+		t.Fatal("accepted wrong session")
+	}
+	if err := (host{}).CloseWorker(t.Context(), "session:team", "block:w"); err != nil {
+		t.Fatal("would retry moved pane", err)
 	}
 }
 

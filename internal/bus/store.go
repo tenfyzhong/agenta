@@ -437,6 +437,16 @@ func (tx *transaction) identify(r Request) error {
 	}
 	if r.Token == "" {
 		tx.rememberMainIdentity(r)
+		// A CLI thread may have resumed in a different pane after planning.
+		if !tx.mainConflict && tx.RexSession == "" && r.Anchor != "" && r.Anchor != tx.Anchor {
+			for _, a := range tx.Members {
+				if a.Parent != "" && (a.Starting || a.Online) {
+					return nil
+				}
+			}
+			tx.Anchor, tx.OriginBlock = r.Anchor, r.Anchor
+			tx.dirty = true
+		}
 	}
 	return nil
 }
@@ -653,7 +663,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 }
 
 // Preparation does not start a process. A committed launch may already have
-// reached Rex, so keep its credential and never start a second copy on replay.
+// reached Rex. Block incomplete launches for inspection rather than replaying.
 func (b *Broker) recover() error {
 	ids, err := b.keys(context.Background())
 	if err != nil {
@@ -677,9 +687,16 @@ func (b *Broker) recover() error {
 					a.Active = ""
 					tx.dirty = true
 				}
-				if a.Starting {
-					a.Starting = false
-					if _, e := tx.emit(message{From: a.ID, To: a.Parent, Task: a.Active, Kind: "task.blocked", Text: "Launch outcome uncertain. Check the terminal before retrying."}); e != nil {
+				if a.Parent == "" {
+					continue
+				}
+				if a.Starting || (a.Online && a.Block == "") {
+					if e := tx.failLaunch(a, "Launch outcome uncertain. Check the terminal before retrying."); e != nil {
+						return e
+					}
+				} else if !a.Online {
+					// Older versions left credentials behind after Start failed.
+					if e := tx.revokeWorker(a); e != nil {
 						return e
 					}
 				}
