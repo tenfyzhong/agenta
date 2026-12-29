@@ -290,6 +290,7 @@ func TestOpenDashboardOnceDoesNotFailWorker(t *testing.T) {
 		}}
 	l := bus.Launch{Root: "/project", Team: "g"}
 	for i := 0; i < 2; i++ {
+		l.Index = i
 		block, session, err := h.Start(t.Context(), l)
 		if err != nil || block != "block:w" {
 			t.Fatalf("worker failed: %s %v", block, err)
@@ -308,6 +309,15 @@ func TestOpenDashboardOnceDoesNotFailWorker(t *testing.T) {
 	case <-attempts:
 		t.Fatal("opened two dashboards")
 	case <-time.After(25 * time.Millisecond):
+	}
+	l.Index = 0 // First worker after the prior workers exited, same parent tab.
+	if _, _, err := h.Start(t.Context(), l); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-attempts:
+	case <-time.After(time.Second):
+		t.Fatal("did not reopen the dashboard in the retained session")
 	}
 }
 

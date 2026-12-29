@@ -8,6 +8,12 @@ go back one level. From the team list, either key closes the dashboard.
 Press Ctrl+D or Ctrl+C to exit immediately from any view. Workers continue
 running, and you can reopen the dashboard at any time.
 
+When the last worker exits, Agenta closes the automatic dashboard for
+that team. It closes the Rex session only if no tabs or detached blocks
+remain. Your other terminals and dashboards opened by hand stay open.
+The next worker opens the team dashboard again. Use `agenta dashboard --all`
+to browse saved results after the session closes.
+
 ## Find a team
 
 Run these commands as the local user in a regular shell. The interactive

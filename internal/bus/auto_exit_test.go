@@ -9,8 +9,45 @@ import (
 
 type exitHost struct {
 	*fakeHost
-	closed []string
-	err    error
+	closed     []string
+	err        error
+	cleaned    []string
+	cleanupErr error
+}
+
+func (h *exitHost) CleanupSession(_ context.Context, session, team string, _ []string) (bool, error) {
+	h.cleaned = append(h.cleaned, session+"/"+team)
+	return h.cleanupErr == nil, h.cleanupErr
+}
+
+func TestCleanupSessionAfterLastWorkerExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, a, b, host := pair(t)
+		h := &exitHost{fakeHost: host}
+		root.b.host = h
+		team := h.launches[0].Team
+		queue := root.call("read", obj{"ref": h.launches[0].Member})["queue"]
+		a.call("complete", obj{"summary": "first"})
+		root.tick()
+		time.Sleep(5 * time.Second)
+		root.tick()
+		root.tick()
+		if len(h.closed) != 1 || len(h.cleaned) != 0 {
+			t.Fatalf("cleaned up with a live peer: %+v", h)
+		}
+		b.call("offline", nil)
+		time.Sleep(2 * time.Second)
+		root.tick()
+		root.tick()
+		if len(h.cleaned) != 1 || h.cleaned[0] != "session:"+team+"/"+team {
+			t.Fatalf("expected one cleanup for the exited team, got %v", h.cleaned)
+		}
+		root.call("delegate", obj{"queue": queue, "task": "follow up"})
+		root.tick()
+		if len(h.launches) != 3 || h.launches[2].RexSession != "" || h.launches[2].Anchor != "" {
+			t.Fatal("follow-up targeted a destroyed session", h.launches)
+		}
+	})
 }
 
 func (h *exitHost) CloseWorker(_ context.Context, session, block string) error {
@@ -128,16 +165,27 @@ func TestAutoExitRetriesOnlyTheRetiredBlock(t *testing.T) {
 		root.tick()
 		time.Sleep(5 * time.Second)
 		root.tick()
-		if len(h.closed) != 1 {
+		if len(h.closed) != 1 || len(h.cleaned) != 0 {
 			t.Fatal("no attempt to close the worker")
 		}
 		w.bad("receive", nil)
 		h.err = nil
+		h.cleanupErr = errTest("Rex unavailable")
 		time.Sleep(20 * time.Second)
 		root.tick()
 		root.tick()
 		if len(h.closed) != 2 || h.closed[0] != h.closed[1] {
 			t.Fatalf("unexpected close attempts: %v", h.closed)
+		}
+		if len(h.cleaned) != 1 {
+			t.Fatalf("expected one cleanup attempt after pane closure: %v", h.cleaned)
+		}
+		h.cleanupErr = nil
+		time.Sleep(20 * time.Second)
+		root.tick()
+		root.tick()
+		if len(h.cleaned) != 2 || len(h.closed) != 2 {
+			t.Fatalf("expected only session cleanup to retry: %+v", h)
 		}
 	})
 }

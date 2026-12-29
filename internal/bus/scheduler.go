@@ -505,6 +505,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 				// returned (e.g. a quick failure), but never use it as an anchor.
 				a.Block = block
 				if a.Online {
+					tx.SessionCleanupAt = 0
 					tx.Anchor = block
 				}
 				return nil
@@ -558,6 +559,8 @@ func (b *Broker) wake(ctx context.Context, k string) error {
 	type delivery struct{ provider, session, id, prompt string }
 	var pending []delivery
 	var closing []workerClose
+	var cleanup string
+	var workers []string
 	err := b.update(ctx, k, func(tx *transaction) error {
 		for _, a := range tx.Members {
 			if err := tx.retireIfIdle(b, a); err != nil {
@@ -584,6 +587,7 @@ func (b *Broker) wake(ctx context.Context, k string) error {
 				closing = append(closing, pane)
 			}
 		}
+		cleanup, workers = b.sessionToClean(tx.team)
 		return nil
 	})
 	if err != nil {
@@ -591,6 +595,11 @@ func (b *Broker) wake(ctx context.Context, k string) error {
 	}
 	for _, pane := range closing {
 		if err := b.closeRetired(ctx, k, pane); err != nil {
+			return err
+		}
+	}
+	if cleanup != "" {
+		if err := b.cleanupSession(ctx, k, cleanup, workers); err != nil {
 			return err
 		}
 	}

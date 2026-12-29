@@ -215,7 +215,7 @@ func runRexIsolatedClient() error {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	args := os.Args[1:]
 	if len(args) == 5 && slices.Equal(args[:3], []string{"--autostart=false", "api", "call"}) && args[4] == "-" &&
-		(args[3] == "session.new_split" || args[3] == "session.new_window") {
+		(args[3] == "session.new_split" || args[3] == "session.new_window" || args[3] == "session.create") {
 		input, err := isolatedRexTerminalInput()
 		if err != nil {
 			return err
@@ -230,7 +230,11 @@ func isolatedRexTerminalInput() ([]byte, error) {
 	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
 		return nil, err
 	}
-	layout, _ := req["layout"].(map[string]any)
+	window := req
+	if initial, ok := req["initial_windows"].([]any); ok && len(initial) == 1 {
+		window, _ = initial[0].(map[string]any)
+	}
+	layout, _ := window["layout"].(map[string]any)
 	block, _ := layout["block"].(map[string]any)
 	options, _ := block["options"].(map[string]any)
 	args, _ := options["command"].([]any)
