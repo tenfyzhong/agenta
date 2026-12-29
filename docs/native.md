@@ -31,9 +31,11 @@ The main session's prompt path stays unchanged.
 
 ## Codex
 
-Agenta supplies command hooks and session-scoped workspace trust
-(`projects.<dir>.trust_level="trusted"`) through CLI overrides. The CLI
-gets its assigned worker identity from `AGENTA_TOKEN`. Some Codex sandboxes
+Agenta supplies command hooks and session-scoped workspace trust through CLI
+overrides. It passes the workspace and its resolved path in a single TOML table
+(`-c 'projects={"/path/to/repo"={trust_level="trusted"}}'`) so Codex preserves
+dots in directory names. The CLI gets its assigned worker identity from
+`AGENTA_TOKEN`. Some Codex sandboxes
 restrict Unix socket access. Review any request to run the specific Agenta
 command outside the sandbox. Keep the worker's filesystem restrictions in place.
 

@@ -134,11 +134,13 @@ func TrustArgs(provider, workspace string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	args := make([]string, 0, len(paths)*2)
-	for _, p := range paths {
-		args = append(args, "-c", fmt.Sprintf(`projects.%s.trust_level="trusted"`, strconv.Quote(p)))
+	// Codex splits -c keys on every dot, even inside quoted paths. Keep
+	// both the workspace and its resolved path in one TOML value.
+	entries := make([]string, len(paths))
+	for i, p := range paths {
+		entries[i] = fmt.Sprintf(`%q={trust_level="trusted"}`, p)
 	}
-	return args, nil
+	return []string{"-c", "projects={" + strings.Join(entries, ",") + "}"}, nil
 }
 
 // Wake submits a prompt using a provider's native queue. A successful return

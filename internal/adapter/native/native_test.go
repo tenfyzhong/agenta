@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 func TestCommandStartsNativeTUI(t *testing.T) {
@@ -138,11 +140,11 @@ func TestCommandRejectsInvalidInputs(t *testing.T) {
 
 func TestTrustArgsScopesCodexWorkspaceTrust(t *testing.T) {
 	root := t.TempDir()
-	target := filepath.Join(root, "real project")
+	target := filepath.Join(root, "git.pingcap.cn", "meshx", ".git", "wtm", "real project")
 	if err := os.MkdirAll(target, 0700); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(root, "link")
+	link := filepath.Join(root, `link."quoted"\path=1`)
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
@@ -154,12 +156,17 @@ func TestTrustArgsScopesCodexWorkspaceTrust(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{
-		"-c", fmt.Sprintf(`projects.%q.trust_level="trusted"`, link),
-		"-c", fmt.Sprintf(`projects.%q.trust_level="trusted"`, resolved),
+	if len(args) != 2 || args[0] != "-c" || !strings.HasPrefix(args[1], "projects=") {
+		t.Fatalf("expected a single projects override, got %q", args)
 	}
-	if !slices.Equal(args, want) {
-		t.Fatalf("TrustArgs(codex) = %q, want %q", args, want)
+	var config struct {
+		Projects map[string]map[string]string `toml:"projects"`
+	}
+	if err := toml.Unmarshal([]byte(args[1]), &config); err != nil {
+		t.Fatal(err)
+	}
+	if len(config.Projects) != 2 || config.Projects[link]["trust_level"] != "trusted" || config.Projects[resolved]["trust_level"] != "trusted" {
+		t.Fatalf("unexpected workspace trust: %v", config.Projects)
 	}
 	if args, err := TrustArgs("claude", target); err != nil || len(args) != 0 {
 		t.Fatalf("TrustArgs(claude) = %q, %v", args, err)
