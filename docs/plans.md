@@ -4,6 +4,85 @@ Keep the main session and workspace fixed throughout a handoff. The root
 writes Markdown files, delegates by reference, and collects durable reports
 even after the terminal closes. All paths are on the local Agenta host.
 
+## How implementation and review work
+
+You can stay in one conversation from the initial request to the final
+report. For example, ask Antigravity (the main agent) to plan a change
+and delegate it to Codex (the writer) after you approve the plan.
+
+> Add pagination to search. Results with the same timestamp must appear
+> exactly once across pages. Show me the plan and proposed tests, then wait
+> for my approval before assigning the work to Codex.
+
+The main agent maps your requirements to tasks and acceptance checks.
+For plans with `sources/`, Agenta automatically queues an independent
+review of each submitted write. Plans without sources skip this review.
+
+```mermaid
+flowchart TD
+    accTitle: From plan approval to independent review and delivery
+    accDescr: Plan changes return to you for approval. Code corrections go back to the writer for another review. The main agent checks all tasks before reporting results.
+    Plan["Main agent drafts a plan"]
+    Approve(["You approve the revision"])
+    Read["Writer checks the plan<br/>against the code"]
+    Revise["Main agent revises<br/>the plan"]
+    Write["Writer submits code,<br/>tests and evidence"]
+    Review{"Independent<br/>review"}
+    Retry["Main agent requests<br/>a correction"]
+    Integrate["Agenta integrates<br/>the commit"]
+    Check{"All checks<br/>integrated?"}
+    Follow["Main agent follows up<br/>on outstanding tasks"]
+    Report(["You receive the results"])
+
+    Plan --> Approve -->|Assign or retry| Read
+    Read -->|Missing requirement| Revise --> Approve
+    Read -->|Ready| Write --> Review
+    Review -->|gaps| Retry --> Read
+    Review -->|pass| Integrate --> Check
+    Check -->|No| Follow --> Check
+    Check -->|Yes| Report
+
+    classDef user fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
+    classDef action fill:#fef3c7,stroke:#b45309,color:#78350f
+    class Approve,Report user
+    class Revise,Retry,Follow action
+```
+
+### When you need to step in
+
+- **Before implementation**, review the proposed tasks and acceptance checks.
+  Approve the specific revision you want the main agent to delegate.
+- **If the plan misses a requirement**, the writer can report a blocker.
+  The main agent brings the revised plan back to you for approval, applies
+  the new revision to the blocked task and retries it.
+- **If the code falls short of the approved plan**, the main agent can
+  request a correction without asking you to approve the same plan again.
+  Agenta blocks integration after a `gaps` verdict. The main agent decides
+  when to retry. The writer reads the feedback, corrects the commit and
+  submits fresh evidence for another independent review.
+
+### What the agents verify
+
+The writer reads the shared plan, your original request and the material
+assigned to the task. Other [source files](#preserve-the-original-requirements)
+are available by reference. Before editing, the writer records a coverage
+assessment with `plan.check`. Before accepting the writer's report, Agenta
+checks that the writer has read or confirmed each required file, recorded
+the assessment and supplied evidence for every assigned check ID.
+
+A separate read-only reviewer reads all sources, including the full audit,
+and compares the actual commit and tests with the requirements. In the
+pagination example, a reviewer could flag a test that checks page size
+but never checks for missing or repeated IDs across pages. A `pass`
+allows [local integration](usage.md#automatic-integration). If the main
+agent requested `review: true`, it must also accept the result.
+
+Finally, the main agent [checks coverage across all batches](#collect-and-acknowledge).
+For example, the API change for search pagination might be integrated while
+the test task is still unassigned. The main agent should schedule that task,
+follow up on pending work and report the changes, test results and any
+remaining limitations to you.
+
 ## Prepare and review
 
 Run `agenta help plan` for the workflow and `agenta help plan.prepare` for
