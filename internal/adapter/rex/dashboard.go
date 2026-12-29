@@ -12,6 +12,9 @@ import (
 
 const dashboardLabel = "Agenta Dashboard"
 
+// ErrWorkerRunning defers cleanup until a later scheduler pass.
+var ErrWorkerRunning = errors.New("Rex worker is still running")
+
 // Serialize dashboard creation and removal across callers in the service.
 var dashboardWindows sync.Mutex
 
@@ -78,13 +81,16 @@ func (a adapter) cleanupSession(ctx context.Context, session, team string, worke
 	return true, nil
 }
 
-// A native exit hook can arrive before Rex reaps the worker. Wait only
-// for live worker terminals, leaving quick startup failures inspectable.
+// Allow a short grace period for Rex to reap the worker after an exit hook.
+// A retained terminal must not hold the scheduler lock until the RPC deadline.
 func (a adapter) waitForExit(ctx context.Context, block string) error {
-	for {
+	for attempt := 0; ; attempt++ {
 		alive, err := a.alive(ctx, block)
 		if err != nil || !alive {
 			return err
+		}
+		if attempt > 0 {
+			return ErrWorkerRunning
 		}
 		select {
 		case <-ctx.Done():

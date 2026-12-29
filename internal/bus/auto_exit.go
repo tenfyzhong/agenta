@@ -2,8 +2,11 @@ package bus
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 )
 
 type workerClose struct {
@@ -88,7 +91,9 @@ func (b *Broker) cleanupSession(ctx context.Context, team, session string, worke
 	cancel()
 	return b.update(ctx, team, func(tx *transaction) error {
 		if err != nil {
-			log.Printf("clean up team session %s: %v", session, err)
+			if !errors.Is(err, rex.ErrWorkerRunning) {
+				log.Printf("clean up team session %s: %v", session, err)
+			}
 			tx.SessionCleanupAt = time.Now().Add(15 * time.Second).UnixMilli()
 		} else {
 			tx.SessionCleanupAt = 0
