@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-func requireUnreadPlan(t *testing.T, worker client) {
+func requireUnreadPlan(t *testing.T, worker client, delivery any) {
 	t.Helper()
-	got, err := worker.run("complete", obj{"summary": "Implemented and verified"})
+	got, err := worker.run("complete", obj{"summary": "Implemented and verified", "delivery": delivery})
 	if err == nil || !strings.Contains(err.Error(), "Read the entire assigned plan") {
 		t.Fatalf("unread plan allowed completion: response %v, error %v", got, err)
 	}
@@ -34,9 +34,9 @@ func TestPlanReadRequiresConsecutiveFullPages(t *testing.T) {
 	ref := initial["plan_ref"]
 	root.tick()
 	worker := root.worker(host.launches[0])
-	worker.take()
+	assignment := worker.take()
 
-	requireUnreadPlan(t, worker)
+	requireUnreadPlan(t, worker, assignment["id"])
 	if readFullPlan(root, ref) != body {
 		t.Fatal("root did not see the original plan")
 	}
@@ -47,7 +47,7 @@ func TestPlanReadRequiresConsecutiveFullPages(t *testing.T) {
 	} {
 		worker.call("read", read)
 	}
-	requireUnreadPlan(t, worker)
+	requireUnreadPlan(t, worker, assignment["id"])
 
 	params := obj{"ref": ref, "view": "full"}
 	firstRequest := worker
@@ -61,7 +61,7 @@ func TestPlanReadRequiresConsecutiveFullPages(t *testing.T) {
 		t.Fatal("plan page was duplicated into the receipt table")
 	}
 	worker.call("read", obj{"ref": ref, "view": "full", "after": 8192})
-	requireUnreadPlan(t, worker)
+	requireUnreadPlan(t, worker, assignment["id"])
 
 	if err := root.b.Close(); err != nil {
 		t.Fatal(err)
@@ -74,7 +74,7 @@ func TestPlanReadRequiresConsecutiveFullPages(t *testing.T) {
 	worker.b = broker
 	params["after"] = first["cursor"]
 	second := worker.call("read", params)
-	requireUnreadPlan(t, worker)
+	requireUnreadPlan(t, worker, assignment["id"])
 	params["after"] = second["cursor"]
 	last := worker.call("read", params)
 	if first["text"].(string)+second["text"].(string)+last["text"].(string) != body {
@@ -95,23 +95,23 @@ func TestPlanReadIsScopedToSnapshotAndWorkerSession(t *testing.T) {
 	root.tick()
 	first, second := root.worker(host.launches[0]), root.worker(host.launches[1])
 	first.take()
-	second.take()
+	secondAssignment := second.take()
 	readFullPlan(first, ref)
 	second.call("read", obj{"ref": ref})
-	requireUnreadPlan(t, second)
+	requireUnreadPlan(t, second, secondAssignment["id"])
 	first.call("complete", obj{"summary": "Done with the first task"})
 
 	root.call("delegate", obj{"queue": initial["queue"], "plan_ref": ref, "task": "Same plan"})
 	root.tick()
-	first.take()
-	first.call("complete", obj{"summary": "Reused the plan"})
+	assignment := first.take()
+	first.call("complete", obj{"summary": "Reused the plan", "delivery": assignment["id"]})
 
 	revised := root.call("delegate", obj{"queue": initial["queue"], "plan_ref": root.approved("# New plan"), "task": "New plan"})
 	root.tick()
-	first.take()
-	requireUnreadPlan(t, first)
+	assignment = first.take()
+	requireUnreadPlan(t, first, assignment["id"])
 	readFullPlan(first, revised["plan_ref"])
-	first.call("complete", obj{"summary": "Read the new plan"})
+	first.call("complete", obj{"summary": "Read the new plan", "delivery": assignment["id"]})
 
 	first.call("event", obj{"kind": "exit"})
 	root.call("delegate", obj{"queue": initial["queue"], "plan_ref": ref, "task": "Read in a new session"})
@@ -120,8 +120,8 @@ func TestPlanReadIsScopedToSnapshotAndWorkerSession(t *testing.T) {
 		t.Fatalf("expected to replace the session of the original member: %v", host.launches)
 	}
 	replacement := root.worker(host.launches[2])
-	replacement.take()
-	requireUnreadPlan(t, replacement)
+	assignment = replacement.take()
+	requireUnreadPlan(t, replacement, assignment["id"])
 	readFullPlan(replacement, ref)
 	replacement.call("complete", obj{"summary": "Read in the new session"})
 }

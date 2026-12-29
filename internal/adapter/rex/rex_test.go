@@ -683,3 +683,83 @@ func assertWorkerOptions(t *testing.T, raw any, l Launch) {
 		"exit": map[string]any{"on_completion": true},
 	})
 }
+func TestWorkerPaneRequiresExactTerminalChild(t *testing.T) {
+	for _, tc := range []struct {
+		name, process string
+		wantSession   string
+	}{
+		{"worker", `{"child":{"pid":42},"last_exit":null}`, "session:team"},
+		{"different_worker", `{"child":{"pid":43},"foreground":{"pid":42},"last_exit":null}`, ""},
+		{"finished_worker", `{"child":{"pid":42},"last_exit":{"exit_code":0}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				switch method {
+				case "target.resolve":
+					assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{"block:worker"}})
+					return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:team","block_id":"block:worker"}}]}`), out)
+				case "com.superlogical.terminal.process":
+					assertRequest(t, req, map[string]any{"session_id": "session:team", "block_id": "block:worker"})
+					return json.Unmarshal([]byte(tc.process), out)
+				default:
+					t.Fatalf("unexpected method %s", method)
+					return nil
+				}
+			}}
+			previous := "session:team"
+			if tc.wantSession == "" {
+				// A foreign or exited wrapper must be rejected before checking
+				// whether the previous session has disappeared.
+				previous = "session:previous"
+			}
+			got, err := a.workerPaneSession(t.Context(), "block:worker", 42, previous)
+			if got != tc.wantSession || (err != nil) != (tc.wantSession == "") {
+				t.Fatalf("worker pane session = %q, %v, want %q", got, err, tc.wantSession)
+			}
+		})
+	}
+}
+
+func TestWorkerPaneRequiresConfirmedMissingPreviousSessionForReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name, resolution string
+		want             string
+		unavailable      bool
+	}{
+		{"missing", `{"results":[{"status":"not_found"}]}`, "session:replacement", false},
+		{"live", `{"results":[{"status":"resolved","target":{"session_id":"session:previous"}}]}`, "", false},
+		{"unavailable", "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resolvedPrevious bool
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				switch method {
+				case "target.resolve":
+					if reflect.DeepEqual(requestMap(t, req)["kinds"], []any{"block"}) {
+						assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{"block:worker"}})
+						return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:replacement","block_id":"block:worker"}}]}`), out)
+					}
+					assertRequest(t, req, map[string]any{"kinds": []any{"session"}, "queries": []any{"session:previous"}})
+					resolvedPrevious = true
+					if tc.unavailable {
+						return context.DeadlineExceeded
+					}
+					return json.Unmarshal([]byte(tc.resolution), out)
+				case "com.superlogical.terminal.process":
+					if resolvedPrevious {
+						t.Fatal("checked the previous session before verifying the wrapper PID")
+					}
+					return json.Unmarshal([]byte(`{"child":{"pid":42},"last_exit":null}`), out)
+				default:
+					t.Fatalf("unexpected method %s", method)
+					return nil
+				}
+			}}
+			session, err := a.workerPaneSession(t.Context(), "block:worker", 42, "session:previous")
+			if !resolvedPrevious || session != tc.want || (err != nil) != (tc.want == "") ||
+				errors.Is(err, ErrWorkerPaneVerificationUnavailable) != tc.unavailable {
+				t.Fatalf("worker pane session = %q, %v, want %q (unavailable %v)", session, err, tc.want, tc.unavailable)
+			}
+		})
+	}
+}

@@ -244,10 +244,10 @@ func TestDAGContextAndHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.call("publish", obj{"task": x.Task, "text": "changed contract"})
-	a.bad("complete", obj{"summary": "old"})
+	a.bad("complete", obj{"delivery": v["id"], "summary": "old"})
 	r.call("refresh", obj{"task": v["task"]})
 	a.bad("complete", obj{"summary": "stale", "result_ref": draft["result_ref"]})
-	a.call("complete", obj{"summary": "new"})
+	a.call("complete", obj{"delivery": v["id"], "summary": "new"})
 	if len(h.launches) != 2 {
 		t.Fatal("worker not reused")
 	}

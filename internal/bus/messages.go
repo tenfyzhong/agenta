@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
@@ -124,7 +125,7 @@ func (tx *transaction) send(raw json.RawMessage) (any, error) {
 		m.Reply = src.ID
 		m.Depth = src.Depth + 1
 		if tx.me.Current == p.Reply {
-			tx.me.Current = ""
+			tx.me.releaseDelivery()
 		}
 		if err := tx.setState(src.ID, "acknowledged"); err != nil {
 			return nil, err
@@ -162,7 +163,7 @@ type receiveParams struct {
 
 const unreadStates = `'queued','delivering','uncertain','delivered'`
 
-func (tx *transaction) receive(p receiveParams) (any, bool, error) {
+func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool, error) {
 	if p.Limit == 0 {
 		p.Limit = 10
 	}
@@ -217,6 +218,22 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 		if j := tx.task(m.Task); j != nil {
 			m.Batch = j.Batch
 		}
+		// A receipt for an assignment or the offered inbox message can
+		// recover a missed prompt hook without starting a turn for other mail.
+		if a := tx.me; a.nativeHooks() && (m.Kind == "task.assign" || m.ID == a.Current) {
+			if origin.IsNativeID(nativeSession) {
+				if a.Session != "" && a.Session != nativeSession {
+					return nil, false, errors.New("delivery belongs to a different native session")
+				}
+				if !a.Busy {
+					a.Session = nativeSession
+				}
+			}
+			if !a.Busy && a.Session != "" {
+				a.Busy = true
+				a.Turn, a.TurnDelivery = "", m.ID
+			}
+		}
 		if m.Kind == "task.assign" {
 			j := tx.task(m.Task)
 			if j == nil || j.Worker != tx.me.ID || j.Execution != m.Execution {
@@ -224,6 +241,7 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 			}
 			tx.me.Current = m.ID
 			j.State = "running"
+			j.confirmLaunch()
 			m.Context = slices.Clone(j.Snapshot)
 			for i, v := range m.Context {
 				m.Context[i].ResultPath = tx.describe(v.Ref).Path

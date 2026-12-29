@@ -164,7 +164,7 @@ func newGitDAG(t *testing.T) gitDAGFixture {
 		sha := gitDAGCommit(t, launch.Dir, name, "assigned change\n")
 		fixture.workers[launch.Member] = launch
 		fixture.dependencies[launch.Task] = sha
-		fixture.complete(worker, launch.Task, "Tested "+name)
+		fixture.complete(worker, launch.Task, assignment["id"], "Tested "+name)
 		if i == 0 {
 			owner.tick()
 			if j := fixture.joinState(); j["state"] != "waiting" || len(host.attempts) != 2 {
@@ -183,9 +183,9 @@ func (f gitDAGFixture) joinState() obj {
 	return f.owner.call("read", obj{"ref": f.join})
 }
 
-func (f gitDAGFixture) complete(worker client, task, text string) {
+func (f gitDAGFixture) complete(worker client, task string, delivery any, text string) {
 	f.owner.t.Helper()
-	result := worker.call("complete", obj{"summary": text})
+	result := worker.call("complete", obj{"summary": text, "delivery": delivery})
 	if result["status"] != "pending_integration" || result["task"] != task {
 		f.owner.t.Fatalf("task %s did not wait for integration: %v", task, result)
 	}
@@ -272,7 +272,7 @@ func (f gitDAGFixture) retry() {
 	f.owner.tick()
 }
 
-func (f gitDAGFixture) assertAssigned(target Launch) client {
+func (f gitDAGFixture) assertAssigned(target Launch) (client, obj) {
 	t := f.owner.t
 	t.Helper()
 	expectedBase := gitDAGCommand(t, f.root, "rev-parse", "HEAD")
@@ -296,7 +296,7 @@ func (f gitDAGFixture) assertAssigned(target Launch) client {
 			t.Fatalf("join omitted applied prerequisite %s at %s: %v", task, applied, assignment)
 		}
 	}
-	return worker
+	return worker, assignment
 }
 
 func TestWriteDAGRebasesAndReanchorsReusedWorker(t *testing.T) {
@@ -314,9 +314,9 @@ func TestWriteDAGRebasesAndReanchorsReusedWorker(t *testing.T) {
 	if got := gitDAGCommand(t, other.Dir, "rev-parse", "HEAD"); got != f.dependencies[other.Task] {
 		t.Fatalf("idle worker HEAD = %s, want preserved original %s", got, f.dependencies[other.Task])
 	}
-	worker := f.assertAssigned(target)
+	worker, assignment := f.assertAssigned(target)
 	sha := gitDAGCommit(t, target.Dir, "joined.txt", "verified result\n")
-	f.complete(worker, f.join, "Combined and tested both changes")
+	f.complete(worker, f.join, assignment["id"], "Combined and tested both changes")
 	f.owner.tick()
 	f.assertIntegrated(map[string]string{f.join: sha})
 }
@@ -338,9 +338,9 @@ func TestWriteDAGRequiresCleanIntegratedPrerequisites(t *testing.T) {
 
 	gitDAGFile(t, target.Dir, "base.txt", "original content\n")
 	f.retry()
-	worker := f.assertAssigned(target)
+	worker, assignment := f.assertAssigned(target)
 	sha := gitDAGCommit(t, target.Dir, "joined.txt", "verified result\n")
-	f.complete(worker, f.join, "Combined and tested both changes")
+	f.complete(worker, f.join, assignment["id"], "Combined and tested both changes")
 	f.owner.tick()
 	f.assertIntegrated(map[string]string{f.join: sha})
 }
@@ -349,7 +349,7 @@ func TestWriteDAGRefreshRetainsEditsAndUsesNewIntegratedBase(t *testing.T) {
 	f := newGitDAG(t)
 	target := f.host.launches[0]
 	f.integratePrerequisites()
-	worker := f.assertAssigned(target)
+	worker, assignment := f.assertAssigned(target)
 	before := f.joinState()
 
 	var revised Launch
@@ -370,7 +370,7 @@ func TestWriteDAGRefreshRetainsEditsAndUsesNewIntegratedBase(t *testing.T) {
 		t.Fatalf("upstream revision changed the active snapshot without refresh: before=%v, after=%v", before, held)
 	}
 	gitDAGFile(t, target.Dir, "base.txt", "preserve this stale draft\n")
-	if _, err := worker.run("complete", obj{"summary": "An outdated result"}); err == nil || !strings.Contains(err.Error(), "dependency changed") {
+	if _, err := worker.run("complete", obj{"summary": "An outdated result", "delivery": assignment["id"]}); err == nil || !strings.Contains(err.Error(), "dependency changed") {
 		t.Fatalf("stale completion should fail before examining the checkout: %v", err)
 	}
 	f.owner.bad("refresh", obj{"task": f.join})
@@ -392,7 +392,7 @@ func TestWriteDAGRefreshRetainsEditsAndUsesNewIntegratedBase(t *testing.T) {
 		t.Fatalf("refresh did not adopt the verified integrated base %s and revised prerequisite %s: %v", integrated, sha, j)
 	}
 	final := gitDAGCommit(t, target.Dir, "joined.txt", "verified revised result\n")
-	f.complete(worker, f.join, "Combined and tested revised changes")
+	f.complete(worker, f.join, assignment["id"], "Combined and tested revised changes")
 	f.owner.tick()
 	f.assertIntegrated(map[string]string{f.join: final})
 }
@@ -416,7 +416,7 @@ func TestWriteIntegrationRetriesAfterRootIsClean(t *testing.T) {
 	}
 	readFullPlan(worker, assignment["plan_ref"])
 	sha := gitDAGCommit(t, launch.Dir, "worker.txt", "verified worker output\n")
-	f.complete(worker, task, "Verified worker.txt")
+	f.complete(worker, task, assignment["id"], "Verified worker.txt")
 
 	gitDAGFile(t, f.root, "base.txt", "unsaved parent edits\n")
 	f.owner.tick()
@@ -465,7 +465,7 @@ func TestWriteRebaseConflictResolvesInIsolatedWorktree(t *testing.T) {
 	assignment := worker.take()
 	readFullPlan(worker, assignment["plan_ref"])
 	original := gitDAGCommit(t, launch.Dir, "base.txt", "worker content\n")
-	f.complete(worker, task, "Verified the worker revision")
+	f.complete(worker, task, assignment["id"], "Verified the worker revision")
 
 	rootHead := gitDAGCommit(t, f.root, "base.txt", "parent content\n")
 	f.owner.tick()
@@ -556,7 +556,7 @@ func TestWriteIntegrationKeepsRootStableDuringRead(t *testing.T) {
 		case write:
 			readFullPlan(worker, delivery["plan_ref"])
 			sha = gitDAGCommit(t, launch.Dir, "worker.txt", "worker result\n")
-			f.complete(worker, write, "Verified worker output")
+			f.complete(worker, write, delivery["id"], "Verified worker output")
 		case read:
 			reader = worker
 			if launch.Dir != f.root {

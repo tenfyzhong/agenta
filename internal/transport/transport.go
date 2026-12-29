@@ -33,16 +33,18 @@ const (
 var ErrUnavailable = errors.New("agenta transport unavailable")
 
 type Request struct {
-	Token        string          `json:"token,omitempty"`
-	Root         string          `json:"root,omitempty"`
-	Directory    string          `json:"directory,omitempty"`
-	Anchor       string          `json:"anchor,omitempty"`
-	MainAgent    string          `json:"main_agent,omitempty"`
-	MainSession  string          `json:"main_session,omitempty"`
-	SessionTitle string          `json:"session_title,omitempty"`
-	Method       string          `json:"method"`
-	RequestID    string          `json:"request_id,omitempty"`
-	Params       json.RawMessage `json:"params,omitempty"`
+	Token         string          `json:"token,omitempty"`
+	CodexThread   string          `json:"codex_thread,omitempty"`
+	ClaudeSession string          `json:"claude_session,omitempty"`
+	Root          string          `json:"root,omitempty"`
+	Directory     string          `json:"directory,omitempty"`
+	Anchor        string          `json:"anchor,omitempty"`
+	MainAgent     string          `json:"main_agent,omitempty"`
+	MainSession   string          `json:"main_session,omitempty"`
+	SessionTitle  string          `json:"session_title,omitempty"`
+	Method        string          `json:"method"`
+	RequestID     string          `json:"request_id,omitempty"`
+	Params        json.RawMessage `json:"params,omitempty"`
 }
 
 type Handler func(context.Context, Request) (any, error)

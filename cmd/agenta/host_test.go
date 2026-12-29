@@ -8,11 +8,91 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/transport"
 )
+
+func TestWorkerRegistersOwnRexPaneFromTicket(t *testing.T) {
+	home, dir := workerFixture(t, "bash", `codex() {
+    for ((i=0; i<300; i++)); do [ -f "$HOME/finish" ] && return; /bin/sleep 0.02; done
+    return 1
+}`+"\n")
+	t.Setenv("REX_BLOCK", "block:worker")
+	socketDir, err := os.MkdirTemp("/tmp", "agenta-pane-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(socketDir)
+	socket := filepath.Join(socketDir, "bus.sock")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	serverDone, requests := make(chan error, 1), make(chan transport.Request, 3)
+	var attempts atomic.Int32
+	go func() {
+		serverDone <- transport.Serve(ctx, socket, func(_ context.Context, req transport.Request) (any, error) {
+			if req.Method != "worker.pane" {
+				return map[string]string{}, nil
+			}
+			select {
+			case requests <- req:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if attempts.Add(1) == 1 {
+				return map[string]string{"status": "pending"}, nil
+			}
+			return map[string]string{"status": "registered"}, nil
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-serverDone; err != nil {
+			t.Error(err)
+		}
+	}()
+	var key string
+	h := host{home: home, socket: socket, binary: "/fixture/agenta", launch: func(_ context.Context, l rex.Launch) (string, string, error) {
+		key = l.Argv[len(l.Argv)-1]
+		return "block:worker", "session:team", nil
+	}}
+	l := bus.Launch{Dir: dir, Provider: "codex", Mode: "read", Prompt: "Agenta delivery test.", Token: "worker-token", PaneProof: "wrapper-proof"}
+	if _, _, err := h.Start(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- runWorker(ctx, home, key) }()
+	defer func() {
+		if err := os.WriteFile(filepath.Join(home, "finish"), nil, 0600); err != nil {
+			t.Error(err)
+		}
+		if err := <-workerDone; err != nil {
+			t.Error(err)
+		}
+	}()
+	for range 2 {
+		select {
+		case req := <-requests:
+			var p struct {
+				Block, Proof string
+				PID          int
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil || req.Token != l.Token || p.Block != "block:worker" || p.PID != os.Getpid() || p.Proof != l.PaneProof {
+				t.Fatal("incorrect wrapper pane registration", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("wrapper did not register its Rex pane")
+		}
+	}
+	select {
+	case <-requests:
+		t.Fatal("wrapper continued to register an acknowledged pane")
+	case <-time.After(350 * time.Millisecond):
+	}
+}
 
 func TestPrivateOneShotTicket(t *testing.T) {
 	home := t.TempDir()
@@ -261,6 +341,9 @@ func TestStopResponseRequestsExplicitReport(t *testing.T) {
 		})
 		if err != nil || strings.Contains(out.String(), "agenta call complete") != (status == "continue") {
 			t.Fatal(err, out.String())
+		}
+		if status == "continue" && !strings.Contains(out.String(), "event id as delivery") {
+			t.Fatal("continuation must tell the worker which delivery to report", out.String())
 		}
 	}
 }

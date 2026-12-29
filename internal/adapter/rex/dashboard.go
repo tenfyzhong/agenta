@@ -11,6 +11,9 @@ import (
 
 const dashboardLabel = "Agenta Dashboard"
 
+// ErrWorkerRunning defers cleanup until a later scheduler pass.
+var ErrWorkerRunning = errors.New("Rex worker is still running")
+
 // CleanupSession closes only the team's automatic dashboard. The return
 // value reports whether subsequent launches need a new Rex session.
 func CleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
@@ -77,11 +80,11 @@ func (a adapter) cleanupSession(ctx context.Context, session, team string, worke
 	return true, nil
 }
 
-// Process exit and layout removal are separate Rex events. Allow a short
-// grace period for the latter without closing panes retained for inspection.
+// Wait briefly for the worker to exit before deferring cleanup. Once it has
+// exited, give Rex time to remove its pane from the layout.
 func (a adapter) waitForExit(ctx context.Context, session, block string) error {
 	var exited time.Time
-	for {
+	for attempt := 0; ; attempt++ {
 		target, err := a.resolve(ctx, "block", block)
 		if err != nil || target.SessionID != session {
 			return err
@@ -93,6 +96,8 @@ func (a adapter) waitForExit(ctx context.Context, session, block string) error {
 			}
 			if !alive {
 				exited = time.Now()
+			} else if attempt > 0 {
+				return ErrWorkerRunning
 			}
 		} else if time.Since(exited) >= 500*time.Millisecond {
 			return nil

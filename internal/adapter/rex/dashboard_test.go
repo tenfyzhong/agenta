@@ -122,6 +122,31 @@ func TestCleanupSessionOnlyRemovesTeamDashboardAndEmptySession(t *testing.T) {
 	}
 }
 
+func TestCleanupYieldsForLiveWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		a := adapter{call: func(_ context.Context, method string, req, out any) error {
+			switch method {
+			case "session.list_blocks":
+				return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:worker","placement":"placed","window_id":"window:w"}]}`), out)
+			case "target.resolve":
+				return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:team","block_id":"block:worker"}}]}`), out)
+			case "com.superlogical.terminal.process":
+				return json.Unmarshal([]byte(`{"last_exit":null}`), out)
+			default:
+				t.Fatalf("unexpected operation on a live worker: %s", method)
+				return nil
+			}
+		}}
+		start := time.Now()
+		gone, err := a.cleanupSession(ctx, "session:team", "gteam", []string{"block:worker"})
+		if gone || err != ErrWorkerRunning || time.Since(start) >= time.Second {
+			t.Fatalf("expected prompt deferral, got gone=%v after %v: %v", gone, time.Since(start), err)
+		}
+	})
+}
+
 func TestCleanupHandlesTargetsClosingDuringInspection(t *testing.T) {
 	for _, tc := range []struct {
 		step, code string

@@ -126,6 +126,28 @@ func TestCancelDuringLaunchRetiresOnlyUnclaimedPane(t *testing.T) {
 	}
 }
 
+func TestCancelUnclaimedNativeLaunchRetiresPane(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		t.Run(provider, func(t *testing.T) {
+			root, host, _ := setup(t)
+			h := &duringLaunchHost{exitHost: &exitHost{fakeHost: host}}
+			root.b.host = h
+			h.during = func(l Launch) error {
+				root.call("cancel", obj{"task": l.Task})
+				root.worker(l).call("event", obj{"kind": "start", "session": "late", "text": l.Prompt})
+				return nil
+			}
+			root.call("delegate", obj{"agent": provider, "task": "first"})
+			root.tick()
+			l := host.launches[0]
+			if len(h.closed) != 1 || h.closed[0] != "session:"+l.Team+"/block"+l.Member {
+				t.Fatalf("unclaimed launch retained its pane: %v", h.closed)
+			}
+			root.worker(l).bad("read", obj{"ref": "self"})
+		})
+	}
+}
+
 func TestRefreshCallerAnchorBeforeFirstLaunch(t *testing.T) {
 	root, host, _ := setup(t)
 	root.r.Anchor = "block:old"

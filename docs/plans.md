@@ -96,11 +96,14 @@ only. The daemon rejects inline `plan` arguments.
 3. Follow the scope, instructions and checks. A read worker must preserve
    tracked Git state. A write worker must make one verified signed-off
    commit. Resolve child writes before reporting.
-4. Call `complete` with a concise `summary` and optional `verification`.
+4. Call `complete` with the received event's `id` as `delivery`, a concise
+   `summary` and optional `verification`.
    For a detailed report, call `result.prepare` and write the full Markdown
    to the returned `path` first. Include its `result_ref` in `complete`.
-   A draft is bound to its worker, execution, delivery and dependency revision. Use `block` or
-   `fail` with `text` when work cannot finish.
+   A valid draft supplies the delivery binding and can replace `delivery`.
+   The draft belongs to one worker, execution, delivery and dependency
+   revision. Use `block` or `fail` with `delivery` and `text` when work cannot
+   finish.
 
 ```sh
 agenta call result.prepare

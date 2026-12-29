@@ -372,6 +372,11 @@ func (b *Broker) Tick(ctx context.Context) error {
 			var run, renameBlock string
 			var deps []string
 			e = b.update(ctx, k, func(tx *transaction) error {
+				if i == 0 {
+					if err := tx.settleNativeEnds(b); err != nil {
+						return err
+					}
+				}
 				j, a := tx.nextTask()
 				if j == nil {
 					return nil
@@ -463,12 +468,18 @@ func (b *Broker) Tick(ctx context.Context) error {
 					renameBlock = a.Block
 					return nil
 				}
-				a.Starting = true
+				// This credential belongs to a new process. A restart before
+				// Start returns must never probe its predecessor's pane.
 				a.Block = ""
+				a.LaunchUncertain = false
+				a.Starting = true
 				a.Online = true
 				a.PlanReads = nil
 				a.Current = msg.ID
+				a.FirstDelivery = msg.ID
 				l.Token = id(workerPrefix) + id("")
+				l.PaneProof = id("") + id("")
+				a.PaneProofHash = hash(l.PaneProof)
 				l.Prompt = tx.prompt(msg)
 				if _, err = tx.db.Exec("INSERT OR REPLACE INTO identities VALUES(?,?,?)", workerKey(l.Token), k, a.ID); err != nil {
 					return err
@@ -532,7 +543,9 @@ func (t *team) prompt(m message) string {
 		}
 	}
 	instructions := "Agenta delivery " + m.ID + ". " + receive + " For truncated text use read with ref and view full, following each cursor."
+	reports := "complete"
 	if m.Kind == "task.assign" {
+		reports = "complete, block, or fail"
 		if a != nil && a.RoleInstructions != "" {
 			instructions += " Follow role_instructions from receive within the assigned mode and plan."
 		}
@@ -550,8 +563,9 @@ func (t *team) prompt(m message) string {
 				instructions += " Follow the plan_ref already read in this session."
 			}
 		}
-		instructions += " Follow assignment instructions and check dependency result_path files. Respect read mode. For write tasks make one signed-off commit after verification. Report with agenta call complete using summary and verification. For long reports see agenta help result.prepare. Report an obstacle with block or fail."
+		instructions += " Follow assignment instructions and check dependency result_path files. Respect read mode. For write tasks make one signed-off commit after verification. Report with agenta call complete using summary and verification before ending the turn. For long reports see agenta help result.prepare. Report an obstacle with block or fail."
 	}
+	instructions += ` Include "delivery":"` + m.ID + `" in the JSON for ` + reports + "."
 	return instructions
 }
 

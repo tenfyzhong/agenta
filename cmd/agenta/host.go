@@ -100,8 +100,13 @@ func (h host) WakeRoot(ctx context.Context, agent, session, prompt string) error
 }
 func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
 
+func (host) WorkerPaneSession(ctx context.Context, block string, pid int, previousSession string) (string, error) {
+	return rex.WorkerPaneSession(ctx, block, pid, previousSession)
+}
+
 type ticketData struct {
 	Provider, Mode, Token, Prompt, Socket, Dir string
+	PaneProof                                  string
 	Model, Effort, Profile                     string
 }
 
@@ -139,7 +144,8 @@ func (h host) Rename(ctx context.Context, block, title string) error {
 func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	data, err := json.Marshal(ticketData{
 		Provider: l.Provider, Mode: l.Mode, Token: l.Token,
-		Model: l.Model, Effort: l.Effort, Profile: l.Profile,
+		PaneProof: l.PaneProof,
+		Model:     l.Model, Effort: l.Effort, Profile: l.Profile,
 		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir,
 	})
 	if err != nil {
@@ -244,7 +250,52 @@ func runWorker(ctx context.Context, home, key string) error {
 	hangup := make(chan os.Signal, 1)
 	signal.Notify(hangup, syscall.SIGHUP)
 	defer signal.Stop(hangup)
+	if block := os.Getenv("REX_BLOCK"); block != "" && t.PaneProof != "" {
+		registration, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go registerRexWorkerPane(registration, t, block)
+	}
 	return runInShell(cmd, t, binary, home)
+}
+
+// Start can finish while the wrapper comes up. Wait asynchronously for the
+// recorded pane, asking Rex to verify it only if the daemon lost the reply.
+func registerRexWorkerPane(ctx context.Context, t ticketData, block string) {
+	ctx, stop := context.WithTimeout(ctx, 45*time.Second)
+	defer stop()
+	raw, err := json.Marshal(struct {
+		Block string `json:"block"`
+		PID   int    `json:"pid"`
+		Proof string `json:"proof"`
+	}{Block: block, PID: os.Getpid(), Proof: t.PaneProof})
+	if err != nil {
+		return
+	}
+	req := transport.Request{Token: t.Token, Method: "worker.pane", Params: raw}
+	for delay := 100 * time.Millisecond; ; delay = min(delay*2, 5*time.Second) {
+		bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
+		data, err := transport.Call(bounded, t.Socket, req)
+		cancel()
+		if err != nil {
+			if !errors.Is(err, transport.ErrUnavailable) && !errors.Is(err, context.DeadlineExceeded) &&
+				!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) &&
+				!errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, syscall.EPIPE) {
+				return
+			}
+		} else {
+			var reply struct{ Status string }
+			if err := json.Unmarshal(data, &reply); err != nil || reply.Status != "pending" {
+				return
+			}
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func prepareWorkerSettings(cmd *providerCommand, home, provider, dir string) (func(), error) {
@@ -312,7 +363,7 @@ func hook(provider string, input io.Reader, out io.Writer, send func(string, jso
 		return err
 	}
 	if reply.Status == "continue" {
-		return json.NewEncoder(out).Encode(map[string]string{"decision": "continue", "reason": "Finish this Agenta delivery. Run agenta call receive if needed, then agenta call complete with a summary and verification or report a blocker. Do not repeat completed work."})
+		return json.NewEncoder(out).Encode(map[string]string{"decision": "continue", "reason": "Finish this Agenta delivery. Run agenta call receive if needed. Pass the event id as delivery to agenta call complete with summary and verification, or to agenta call block with text. Reuse any verified work from this delivery."})
 	}
 	_, err = fmt.Fprintln(out, "{}")
 	return err
@@ -456,7 +507,8 @@ func ownerMethod(method string) bool {
 
 func busRequest(ctx context.Context, q transport.Request) bus.Request {
 	req := bus.Request{
-		Token: q.Token, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
+		Token: q.Token, CodexThread: q.CodexThread, ClaudeSession: q.ClaudeSession,
+		Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
 		Method: q.Method, RequestID: q.RequestID, Params: q.Params,
 	}
 	if q.Token == "" {

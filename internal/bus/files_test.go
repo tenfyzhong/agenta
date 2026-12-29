@@ -240,7 +240,7 @@ verify`} {
 		readFullPlan(w, raw.(obj)["ref"])
 	}
 	w.bad("complete", obj{"summary": "wrong plan", "result_ref": d["result_ref"]})
-	w.call("complete", obj{"summary": "updated"})
+	w.call("complete", obj{"delivery": m["id"], "summary": "updated"})
 }
 
 func TestResultSnapshotRecoveryAndRevision(t *testing.T) {

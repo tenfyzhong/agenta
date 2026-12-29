@@ -63,7 +63,7 @@ func accountLoginShell() string {
 const fishLaunch = `
 set -g fish_trace ''
 cd -- "$argv[1]"; or exit 1
-set -eg AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE
+set -eg AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID
 set -gx AGENTA_HOME "$argv[2]"
 set -gx AGENTA_BIN "$argv[3]"
 @settings@
@@ -80,7 +80,7 @@ end
 const posixLaunch = `
 set +x
 cd -- "$1" || exit 1
-unset AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE
+unset AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID
 export AGENTA_HOME="$2" AGENTA_BIN="$3"
 @settings@
 shift 4

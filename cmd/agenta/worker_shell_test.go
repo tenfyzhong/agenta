@@ -125,10 +125,12 @@ end
 set -gx AGENTA_SESSION parent
 set -gx AGENTA_WORKSPACE parent
 set -gx AGENTA_REQUEST_ID parent
+set -gx CODEX_THREAD_ID parent
+set -gx CLAUDE_CODE_SESSION_ID parent
 set -gx STARTUP_READY yes
 cd "$HOME"
 function `+provider+`
-    if set -q AGENTA_SESSION; or set -q AGENTA_REQUEST_ID; or set -q AGENTA_WORKSPACE
+    if set -q AGENTA_SESSION; or set -q AGENTA_REQUEST_ID; or set -q AGENTA_WORKSPACE; or set -q CODEX_THREAD_ID; or set -q CLAUDE_CODE_SESSION_ID
         return 43
     end
     printf '%s\0' "$PWD" "$STARTUP_READY" "$AGENTA_TOKEN" "$AGENTA_BIN" $argv > "$HOME/result"
@@ -251,7 +253,9 @@ func TestWorkerKeepsCredentialsOutOfShellTrace(t *testing.T) {
 }
 
 func TestSystemShellCanReadPrivateWorkerToken(t *testing.T) {
-	home, dir := workerFixture(t, "sh", `codex() { printf '%s' "$AGENTA_TOKEN" > "$HOME/result"; }`+"\n")
+	home, dir := workerFixture(t, "sh", `export CODEX_THREAD_ID=parent
+export CLAUDE_CODE_SESSION_ID=parent
+codex() { test -z "$CODEX_THREAD_ID$CLAUDE_CODE_SESSION_ID" || return 43; printf '%s' "$AGENTA_TOKEN" > "$HOME/result"; }`+"\n")
 	t.Setenv("AGENTA_LOGIN_SHELL", "/bin/sh")
 	if err := launchFixtureWorker(t, home, dir, "codex", "Agenta delivery m1."); err != nil {
 		t.Fatal(err)

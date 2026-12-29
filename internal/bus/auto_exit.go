@@ -2,13 +2,21 @@ package bus
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 )
 
 type workerClose struct {
 	Session, Block string
 	RetryAfter     int64
+}
+
+type cleanupDelay struct {
+	until    time.Time
+	retained bool
 }
 
 func (a *member) cancelExit() {
@@ -25,6 +33,11 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	if j == nil || (j.State != "done" && j.State != "cancelled") || j.Hold || a.Parent == "" || !a.Online ||
 		a.Busy || a.Held || a.Starting || a.Current != "" || a.Active != "" ||
 		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
+		return nil
+	}
+	// A completed native turn needs a confirmed end. A launch cancelled
+	// before its first receipt has no active turn to wait for.
+	if j.State == "done" && a.nativeHooks() && a.Turn == "" && (a.TurnDelivery == "" || a.isFollowUp(a.TurnDelivery)) {
 		return nil
 	}
 	for _, child := range tx.Tasks {
@@ -61,6 +74,10 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 // between the last-worker check and the Rex session inspection.
 func (b *Broker) sessionToClean(t *team) (string, []string) {
 	if t.SessionCleanupAt == 0 || t.RexSession == "" || len(t.PendingCloses) != 0 {
+		delete(b.cleanupRetry, t.ID)
+		return "", nil
+	}
+	if time.Now().Before(b.cleanupRetry[t.ID].until) {
 		return "", nil
 	}
 	var workers []string
@@ -69,15 +86,12 @@ func (b *Broker) sessionToClean(t *team) (string, []string) {
 			continue
 		}
 		if m.Online || m.Starting {
+			delete(b.cleanupRetry, t.ID)
 			return "", nil
 		}
 		if m.Block != "" {
 			workers = append(workers, m.Block)
 		}
-	}
-	if delay := time.Until(time.UnixMilli(t.SessionCleanupAt)); delay > 0 {
-		b.scheduleWake("cleanup:"+t.ID, delay)
-		return "", nil
 	}
 	return t.RexSession, workers
 }
@@ -86,15 +100,24 @@ func (b *Broker) cleanupSession(ctx context.Context, team, session string, worke
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
 	gone, err := b.host.CleanupSession(bounded, session, team, workers)
 	cancel()
-	return b.update(ctx, team, func(tx *transaction) error {
-		if err != nil {
+	if err != nil {
+		retained := errors.Is(err, rex.ErrWorkerRunning)
+		if !retained {
 			log.Printf("clean up team session %s: %v", session, err)
-			tx.SessionCleanupAt = time.Now().Add(15 * time.Second).UnixMilli()
-		} else {
-			tx.SessionCleanupAt = 0
-			if gone {
-				tx.RexSession, tx.Anchor = "", ""
-			}
+		}
+		if b.cleanupRetry == nil {
+			b.cleanupRetry = make(map[string]cleanupDelay)
+		}
+		// Leave the persisted cleanup marker for a later daemon. Retry on
+		// the regular liveness tick without extending the idle deadline.
+		b.cleanupRetry[team] = cleanupDelay{until: time.Now().Add(15 * time.Second), retained: retained}
+		return nil
+	}
+	delete(b.cleanupRetry, team)
+	return b.update(ctx, team, func(tx *transaction) error {
+		tx.SessionCleanupAt = 0
+		if gone {
+			tx.RexSession, tx.Anchor = "", ""
 		}
 		tx.dirty = true
 		return nil

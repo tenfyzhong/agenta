@@ -147,7 +147,12 @@ func runCall(ctx context.Context, args []string, stdin *os.File, out io.Writer) 
 	if err != nil {
 		return err
 	}
-	return local.callAndPrint(ctx, source.request(os.Getenv("AGENTA_REQUEST_ID"), method, params), out)
+	req := source.request(os.Getenv("AGENTA_REQUEST_ID"), method, params)
+	if req.Token != "" && method == "receive" {
+		req.CodexThread = os.Getenv("CODEX_THREAD_ID")
+		req.ClaudeSession = os.Getenv("CLAUDE_CODE_SESSION_ID")
+	}
+	return local.callAndPrint(ctx, req, out)
 }
 
 func runLocal(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) error {

@@ -232,7 +232,7 @@ func TestDashboardWatchWakesWithoutNewMessageAndIgnoresOtherTeams(t *testing.T) 
 	case <-time.After(25 * time.Millisecond):
 	}
 	worker := root.worker(launch)
-	worker.call("event", obj{"kind": "start", "turn": "provider-turn"})
+	worker.call("event", obj{"kind": "start", "session": "main", "turn": "provider-turn", "text": launch.Prompt})
 	select {
 	case v := <-done:
 		if v.err != nil || v.data.Team.Version <= before.Team.Version || !v.data.Workers[0].Busy {
@@ -320,7 +320,7 @@ func TestDashboardStaleResultNeedsRefresh(t *testing.T) {
 	worker.call("complete", obj{"summary": "first"})
 	root.tick()
 	next := worker.take()
-	old := worker.call("complete", obj{"summary": "old result"})
+	old := worker.call("complete", obj{"delivery": next["id"], "summary": "old result"})
 	root.call("publish", obj{"task": launch.Task, "text": "changed"})
 	s := dashboardSnapshot(t, root.b, launch.Team)
 	if !s.Tasks[1].Hold || s.Team.Done != 1 || s.Team.Blocked != 1 || s.Team.Finished != 0 || s.Workers[0].Completed != 1 {

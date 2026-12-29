@@ -28,6 +28,7 @@ import (
 type object = map[string]any
 
 type Request struct {
+	CodexThread, ClaudeSession                        string
 	Token, Root, Directory, Anchor, Method, RequestID string
 	MainAgent, MainSession                            string
 	SessionTitle                                      string
@@ -37,6 +38,7 @@ type Request struct {
 
 type Launch struct {
 	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
+	PaneProof                                                            string
 	Model, Effort, Profile                                               string
 	SyncBranch, SyncFrom, SyncTo                                         string
 	TeamTitle, SessionTitle, Title, RexSession                           string
@@ -67,6 +69,7 @@ type Broker struct {
 	home          string
 	host          Host
 	tick          sync.Mutex
+	cleanupRetry  map[string]cleanupDelay // Protected by tick.
 	mu            sync.Mutex
 	signal        chan struct{}
 	signalVersion int64
@@ -100,6 +103,11 @@ type team struct {
 	DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 }
 type member struct {
+	LaunchUncertain                                          bool            `json:",omitempty"`
+	PaneProofHash                                            string          `json:",omitempty"`
+	FirstDelivery                                            string          `json:",omitempty"`
+	TurnEndAfter                                             int64           `json:",omitempty"`
+	EndedTurns                                               map[string]bool `json:",omitempty"`
 	RetryDelivery                                            string
 	Worker, Model, Effort, Profile                           string `json:",omitempty"`
 	RoleInstructions                                         string `json:",omitempty"`
@@ -542,6 +550,9 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 	if r.Method == "help" {
 		return Help(r.Params)
 	}
+	if r.Method == "worker.pane" {
+		return b.registerWorkerPane(ctx, r)
+	}
 	var p receiveParams
 	if r.Method == "receive" {
 		if err := decode(r.Params, &p); err != nil {
@@ -635,7 +646,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 	case "send":
 		v, err = tx.send(r.Params)
 	case "receive":
-		v, empty, err = tx.receive(p)
+		v, empty, err = tx.receive(p, r.workerSession(tx.me.Provider))
 	case "read":
 		v, err = tx.read(r.Params)
 	case "publish", "pause", "resume", "retry", "cancel", "accept", "refresh", "integrate":
@@ -663,7 +674,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 }
 
 // Preparation does not start a process. A committed launch may already have
-// reached Rex. Block incomplete launches for inspection rather than replaying.
+// reached Rex. Never replay it or probe a pane from a previous launch.
 func (b *Broker) recover() error {
 	ids, err := b.keys(context.Background())
 	if err != nil {
@@ -690,8 +701,23 @@ func (b *Broker) recover() error {
 				if a.Parent == "" {
 					continue
 				}
-				if a.Starting || (a.Online && a.Block == "") {
-					if e := tx.failLaunch(a, "Launch outcome uncertain. Check the terminal before retrying."); e != nil {
+				_, canRecover := b.host.(workerPaneHost)
+				if a.Starting && a.Online && canRecover && a.PaneProofHash != "" {
+					a.Starting = false
+					tx.dirty = true
+					// Older daemons could persist the previous pane with a
+					// replacement credential before Start returned.
+					a.Block = ""
+					a.LaunchUncertain = true
+					if j := tx.task(a.Active); j != nil && a.hasUnconfirmedLaunch(j) {
+						j.Reason = launchUncertainReason
+						if _, e := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: launchUncertainReason}); e != nil {
+							return e
+						}
+					}
+				} else if a.Starting || (a.Online && a.Block == "" && !a.LaunchUncertain) {
+					// A legacy or unsupported launch cannot register a verified pane.
+					if e := tx.failLaunch(a, launchUncertainReason); e != nil {
 						return e
 					}
 				} else if !a.Online {
