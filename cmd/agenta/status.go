@@ -21,19 +21,24 @@ type daemonStatus struct {
 	IdleTimeout string `json:"idle_timeout,omitempty"`
 }
 
+func (p localPaths) status(ctx context.Context) (daemonStatus, error) {
+	var state daemonStatus
+	raw, err := transport.Call(ctx, p.socket, transport.Request{Method: daemonStatusMethod})
+	if err == nil {
+		err = json.Unmarshal(raw, &state)
+	}
+	return state, err
+}
+
 // The status command must work even without installed plugins. Never
 // create directories or connect through the auto-start path.
 func showDaemonStatus(ctx context.Context, home string, asJSON bool, out io.Writer) error {
 	var state daemonStatus
 	local, err := resolveLocalPathsWith(home, checkPrivateDirectory)
 	if err == nil {
-		raw, callErr := transport.Call(ctx, local.socket, transport.Request{Method: daemonStatusMethod})
-		if callErr == nil {
-			if err := json.Unmarshal(raw, &state); err != nil {
-				return err
-			}
-		} else if !errors.Is(callErr, transport.ErrUnavailable) {
-			return callErr
+		state, err = local.status(ctx)
+		if err != nil && !errors.Is(err, transport.ErrUnavailable) {
+			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err

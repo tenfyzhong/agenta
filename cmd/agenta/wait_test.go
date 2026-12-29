@@ -33,6 +33,9 @@ func TestWaitCommandOneShotAndStream(t *testing.T) {
 	served := make(chan error, 1)
 	go func() {
 		served <- transport.Serve(ctx, local.socket, func(ctx context.Context, q transport.Request) (any, error) {
+			if q.Method == daemonStatusMethod {
+				return daemonStatus{Running: true, Version: version}, nil
+			}
 			if waitMethod(q.Method) {
 				return waitRequest(ctx, engine, q)
 			}

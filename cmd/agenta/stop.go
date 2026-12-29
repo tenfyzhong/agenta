@@ -55,7 +55,7 @@ func (p localPaths) stop(ctx context.Context, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, err = transport.Call(ctx, p.socket, transport.Request{Method: stopMethod, Token: token})
+	err = p.requestStop(ctx, token)
 	if errors.Is(err, transport.ErrUnavailable) {
 		_, err := fmt.Fprintln(output, "Agenta daemon is not running.")
 		return err
@@ -64,6 +64,11 @@ func (p localPaths) stop(ctx context.Context, output io.Writer) error {
 		return err
 	}
 	_, err = fmt.Fprintln(output, "Agenta daemon stop acknowledged.")
+	return err
+}
+
+func (p localPaths) requestStop(ctx context.Context, token string) error {
+	_, err := transport.Call(ctx, p.socket, transport.Request{Method: stopMethod, Token: token})
 	return err
 }
 

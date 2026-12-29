@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/tenfyzhong/agenta/internal/adapter/extensions"
 	"github.com/tenfyzhong/agenta/internal/bus"
@@ -408,10 +407,6 @@ func privateOwner(info os.FileInfo) bool {
 	return ok && int(stat.Uid) == os.Geteuid() && info.Mode().Perm()&0o077 == 0
 }
 
-func (p localPaths) call(ctx context.Context, request transport.Request) (json.RawMessage, error) {
-	return callWithAutostart(ctx, p.socket, request, p.start)
-}
-
 func (p localPaths) callAndPrint(ctx context.Context, request transport.Request, output io.Writer) error {
 	raw, err := p.call(ctx, request)
 	if err != nil {
@@ -421,37 +416,7 @@ func (p localPaths) callAndPrint(ctx context.Context, request transport.Request,
 	return err
 }
 
-func callWithAutostart(ctx context.Context, socket string, request transport.Request, start func() error) (json.RawMessage, error) {
-	result, err := transport.Call(ctx, socket, request)
-	if !errors.Is(err, transport.ErrUnavailable) {
-		return result, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := start(); err != nil {
-		return nil, err
-	}
-	timeout := time.NewTimer(5 * time.Second)
-	defer timeout.Stop()
-	retry := time.NewTicker(30 * time.Millisecond)
-	defer retry.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-timeout.C:
-			return nil, fmt.Errorf("wait for Agenta daemon. See daemon.log in the Agenta home directory: %w", err)
-		case <-retry.C:
-			result, err = transport.Call(ctx, socket, request)
-			if !errors.Is(err, transport.ErrUnavailable) {
-				return result, err
-			}
-		}
-	}
-}
-
-func (p localPaths) start() error {
+func (p localPaths) start(ctx context.Context, replace bool) error {
 	if _, err := config.Load(); err != nil {
 		return err
 	}
@@ -477,6 +442,19 @@ func (p localPaths) start() error {
 	command.Stdout = log
 	command.Stderr = log
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	// Finish local preflight before taking a working daemon offline.
+	if replace {
+		launch, err := p.stopForUpgrade(ctx)
+		if err != nil {
+			return fmt.Errorf("stop outdated Agenta daemon: %w", err)
+		}
+		if !launch {
+			return nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := command.Start(); err != nil {
 		return fmt.Errorf("start Agenta daemon: %w", err)
 	}

@@ -283,10 +283,13 @@ func TestCallStartsOnlyUnavailableDaemon(t *testing.T) {
 			}
 		}
 	}()
-	start := func() error {
+	start := func(context.Context, bool) error {
 		starts++
 		go func() {
 			done <- transport.Serve(ctx, settings.socket, func(_ context.Context, req transport.Request) (any, error) {
+				if req.Method == daemonStatusMethod {
+					return daemonStatus{Running: true, Version: version}, nil
+				}
 				if req.Method == "error" {
 					return nil, errors.New("handler refused")
 				}
@@ -295,11 +298,11 @@ func TestCallStartsOnlyUnavailableDaemon(t *testing.T) {
 		}()
 		return nil
 	}
-	v, err := callWithAutostart(ctx, settings.socket, transport.Request{Method: "test", RequestID: "request"}, start)
+	v, err := settings.callWithAutostart(ctx, transport.Request{Method: "test", RequestID: "request"}, start)
 	if err != nil || string(v) != `"request"` || starts != 1 {
 		t.Fatalf("initial call = %s, %v; starts = %d", v, err, starts)
 	}
-	_, err = callWithAutostart(ctx, settings.socket, transport.Request{Method: "error"}, start)
+	_, err = settings.callWithAutostart(ctx, transport.Request{Method: "error"}, start)
 	if err == nil || err.Error() != "handler refused" || starts != 1 {
 		t.Fatalf("failed call = %v; starts = %d", err, starts)
 	}
@@ -511,7 +514,8 @@ func TestRestartWaitsForServiceLockAfterSocketRemoval(t *testing.T) {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
-	result, err := callWithAutostart(ctx, socket, transport.Request{Method: "help"}, func() error { return nil })
+	local := localPaths{home: home, socket: socket}
+	result, err := local.callWithAutostart(ctx, transport.Request{Method: "help"}, func(context.Context, bool) error { return nil })
 	if err != nil || !json.Valid(result) {
 		t.Fatalf("restart did not become ready after the lock was released: %s, %v", result, err)
 	}
