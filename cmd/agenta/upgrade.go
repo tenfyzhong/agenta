@@ -22,6 +22,14 @@ func (p localPaths) call(ctx context.Context, request transport.Request) (json.R
 type startDaemon func(ctx context.Context, replace bool) error
 
 func (p localPaths) callWithAutostart(ctx context.Context, request transport.Request, start startDaemon) (json.RawMessage, error) {
+	// Workers never upgrade the daemon. Avoid writing the owner's startup
+	// lock unless no server accepted the connection and startup is needed.
+	if request.Token != "" {
+		result, err := transport.Call(ctx, p.socket, request)
+		if !errors.Is(err, transport.ErrUnavailable) {
+			return result, err
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		if err := p.ensureDaemon(ctx, request.Token == "", start); err != nil {
 			return nil, err

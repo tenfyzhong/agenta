@@ -3,8 +3,8 @@ package native
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,7 +22,7 @@ func TestCommandStartsNativeTUI(t *testing.T) {
 		want     []string
 	}{
 		{"codex", "read", []string{"codex", "--sandbox", "read-only", prompt}},
-		{"codex", "write", []string{"codex", "--sandbox", "workspace-write", prompt}},
+		{"codex", "write", []string{"codex", prompt}},
 		{"claude", "read", []string{"claude", "--permission-mode", "plan", prompt}},
 		{"claude", "write", []string{"claude", "--permission-mode", "manual", prompt}},
 		{"agy", "read", []string{"agy", "--mode", "plan", "--sandbox", "--prompt-interactive", prompt}},
@@ -41,6 +41,16 @@ func TestCommandStartsNativeTUI(t *testing.T) {
 			}
 			if !slices.Equal(present, tc.want) || argv[0] != tc.want[0] {
 				t.Fatalf("unexpected argv: %q", argv)
+			}
+			if tc.provider == "codex" && tc.mode == "write" {
+				for _, arg := range argv {
+					if arg == "-s" || strings.HasPrefix(arg, "--sandbox") || strings.HasPrefix(arg, "sandbox_mode=") || strings.HasPrefix(arg, "default_permissions=") {
+						t.Errorf("write worker overrides Codex configuration with %q", arg)
+					}
+				}
+			}
+			if tc.provider == "codex" && strings.Contains(strings.Join(argv, " "), "mcp_servers.") {
+				t.Fatalf("Codex must use the worker CLI without injecting MCP: %q", argv)
 			}
 			for _, flag := range []string{"--print", "--dangerously-bypass-hook-trust", "--dangerously-skip-permissions"} {
 				if slices.Contains(argv, flag) {
@@ -76,14 +86,64 @@ func TestCommandScopesNativeHooks(t *testing.T) {
 			t.Errorf("invalid %s hook: %#v", name, got)
 		}
 	}
-	command, err = Command("codex", binary, "Agenta delivery a1.", "read")
+}
+
+func TestCodexHooksSurviveBinaryPathChanges(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "agenta 'v2' $HOME")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\ncat\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	command, err := Command("codex", binary, "Agenta delivery a1.", "read")
 	if err != nil {
 		t.Fatal(err)
 	}
+	previous, err := Command("codex", "/opt/agenta/v1/bin/agenta", "Agenta delivery a1.", "read")
+	if err != nil || !slices.Equal(command, previous) {
+		t.Fatalf("Codex hook definitions changed with binary path: %v", err)
+	}
+	var settings struct {
+		Hooks map[string][]hookGroup `toml:"hooks"`
+	}
+	for _, arg := range command {
+		if strings.HasPrefix(arg, "hooks.") {
+			if err := toml.Unmarshal([]byte(arg), &settings); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	for _, event := range []string{"UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"} {
-		want := fmt.Sprintf(`hooks.%s=[{hooks=[{type="command",command=%q}]}]`, event, direct+"codex")
-		if !slices.Contains(command, want) {
-			t.Errorf("missing direct %s hook in %q", event, command)
+		groups := settings.Hooks[event]
+		if len(groups) != 1 || len(groups[0].Hooks) != 1 || groups[0].Hooks[0].Type != "command" {
+			t.Fatalf("invalid %s hook: %v", event, groups)
+		}
+		for _, shell := range []string{"sh", "fish"} {
+			t.Run(event+"/"+shell, func(t *testing.T) {
+				checkCodexHook(t, shell, binary, event, groups[0].Hooks[0].Command)
+			})
+		}
+	}
+}
+
+func checkCodexHook(t *testing.T, shell, binary, event, command string) {
+	t.Helper()
+	program, err := exec.LookPath(shell)
+	if err != nil {
+		t.Skip(shell + " is unavailable")
+	}
+	dir := filepath.Dir(binary)
+	for _, path := range []string{binary, filepath.Base(binary), ""} {
+		cmd := exec.CommandContext(t.Context(), program, "-lc", command)
+		cmd.Dir = dir
+		cmd.Env = []string{"HOME=" + dir, "AGENTA_BIN=" + path, "PATH=" + dir + ":/usr/bin:/bin"}
+		cmd.Stdin = strings.NewReader(event)
+		out, err := cmd.Output()
+		if path == binary {
+			if err != nil || string(out) != "hook\ncodex\n"+event {
+				t.Errorf("%s: %v %q", event, err, out)
+			}
+		} else if err == nil || len(out) != 0 {
+			t.Errorf("%s accepted invalid executable %q", event, path)
 		}
 	}
 }
