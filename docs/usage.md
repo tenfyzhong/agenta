@@ -30,8 +30,9 @@ to the same team. An in-flight request can lose its connection during the
 restart. Status checks and managed worker calls never trigger an upgrade.
 
 Agenta compares release versions and never downgrades a newer daemon.
-For two `dev` builds, it restarts when the CLI file was modified after the
-daemon started. When switching between development and release builds or
+For development builds (`<tag>+dev.<commit>` or `dev`), it restarts when the
+CLI file was modified after the daemon started, even for a rebuild of the
+same commit. When switching between development and release builds or
 using an unrecognized version, run `agenta stop` to switch explicitly.
 
 `agenta stop` requests shutdown and preserves worker worktrees and stored

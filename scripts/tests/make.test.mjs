@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -45,13 +45,44 @@ test('make e2e runs uncached fixture and plan tests without installed agents', t
     ]);
 });
 
+test('local builds follow the highest reachable stable tag and current commit', t => {
+    const root = fixture(t);
+    for (const name of ['Makefile', 'scripts']) symlinkSync(join(project, name), join(root, name));
+    const run = (cmd, ...args) => execFileSync(cmd, args, {
+        cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1' },
+    }).trim();
+    const git = (...args) => run('git', '-c', 'user.name=Agenta Test', '-c', 'user.email=test@example.org', ...args);
+    const version = (...args) => run('make', '-s', 'build', 'GO=echo', ...args).match(/main.version=(\S+)/)[1];
+    const commit = () => git('rev-parse', '--short=12', 'HEAD');
+    assert.equal(version(), 'dev');
+    git('init', '-q', '-b', 'fixture');
+    git('commit', '-s', '--allow-empty', '-m', 'Initial');
+    assert.equal(version(), '0.0.0+dev.' + commit());
+    for (const tag of ['v1.9.0', '1.10.0', 'v2.0.0-rc.1', 'latest']) git('tag', tag);
+    assert.equal(version('VERSION=local'), '1.10.0+dev.' + commit());
+    git('commit', '-s', '--allow-empty', '-m', 'Next');
+    git('tag', 'v1.11.0');
+    assert.equal(version(), '1.11.0+dev.' + commit());
+    assert.equal(version('VERSION=1.2.3'), '1.2.3');
+    git('switch', '-q', '--detach', 'HEAD~1');
+    assert.equal(version(), '1.10.0+dev.' + commit());
+});
+
 test('make installs and updates the local executable through Homebrew', t => {
     const root = fixture(t);
+    const commit = existsSync(join(project, '.git')) &&
+        execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { cwd: project, encoding: 'utf8' }).trim();
     for (const target of ['install', 'update']) {
         const output = make(root, target, ...(target === 'update' ? ['VERSION=local'] : []));
         assert.ok(output.includes('ruby scripts/homebrew.rb ' + target + ' local ' + join(root, 'build', 'agenta')), output);
         const binary = join(root, 'build', 'agenta');
-        assert.equal(execFileSync(binary, ['version'], { encoding: 'utf8' }).trim(), 'dev');
+        const version = execFileSync(binary, ['--version'], { encoding: 'utf8' }).trim();
+        if (commit) {
+            assert.match(version, /^\d+\.\d+\.\d+\+dev\.[a-f0-9]+$/);
+            assert.ok(version.endsWith('.' + commit), version);
+        } else {
+            assert.equal(version, 'dev');
+        }
         assert.ok(!existsSync(join(root, 'bin', 'agenta')));
     }
 });
@@ -83,6 +114,26 @@ test('local snapshots keep a stable identity for unchanged binaries and include 
     assert.equal(execFileSync('tar', ['-xOzf', first, 'agenta'], {encoding: 'utf8'}), 'first');
     assert.equal(execFileSync('tar', ['-xOzf', second, 'agenta'], {encoding: 'utf8'}), 'second');
     assert.ok(readFileSync(second).length > 0);
+});
+
+test('local kegs restore the installation time once for daemon rebuild detection', t => {
+    const root = fixture(t);
+    const code = `
+        keg = Pathname(ARGV[0])
+        binary = keg/"bin/agenta"
+        manifest = keg/"share/agenta/agenta-local.json"
+        [binary, manifest].each { |file| file.dirname.mkpath }
+        binary.write("agenta")
+        File.utime(0, 0, binary)
+        manifest.write(JSON.generate(sha256: "digest"))
+        File.utime(123, 123, manifest)
+        AgentaHomebrew.verify_local(keg, "digest")
+        abort unless binary.mtime.to_i == 123
+        File.utime(456, 456, binary)
+        AgentaHomebrew.verify_local(keg, "digest")
+        abort unless binary.mtime.to_i == 456
+    `;
+    execFileSync('ruby', ['-r', './scripts/homebrew.rb', '-e', code, root], { cwd: project });
 });
 
 test('an unavailable local binary leaves the build timestamp unchanged', t => {
