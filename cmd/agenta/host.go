@@ -315,40 +315,46 @@ func relay(provider string, input io.Reader, send func(string, json.RawMessage) 
 	return send("event", raw)
 }
 
-// Shutdown unlinks the socket before SQLite finishes closing. An auto-starter
-// gets one launch attempt, so let it wait briefly for that final lock release.
-func lockService(ctx context.Context, file *os.File, socket string) error {
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	retry := time.NewTicker(25 * time.Millisecond)
-	defer retry.Stop()
+// CLI callers wait for the entire startup. A competing daemon can give up
+// early if a listener exists, but must allow for SQLite closing after unlink.
+func lockDaemonFile(ctx context.Context, file *os.File, socket string) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !privateOwner(info) {
+		return errors.New("the Agenta lock must be a private regular file owned by the current user")
+	}
 	for {
 		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return err
 		}
-		if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("service already running: %w", err)
+		if socket != "" {
+			if _, statErr := os.Lstat(socket); !errors.Is(statErr, os.ErrNotExist) {
+				return fmt.Errorf("service already running: %w", err)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-deadline.C:
-			return fmt.Errorf("timed out waiting for the service lock: %w", err)
-		case <-retry.C:
+		case <-time.After(5 * time.Millisecond):
 		}
 	}
 }
 
 func serve(ctx context.Context, home, socket string) error {
 	// Lock before opening SQLite so concurrent auto-starters never run recovery.
-	f, err := os.OpenFile(filepath.Join(home, "service.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	f, err := os.OpenFile(filepath.Join(home, "service.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	if err = lockService(ctx, f, socket); err != nil {
-		return err
+	lockCtx, cancelLock := context.WithTimeout(ctx, 3*time.Second)
+	err = lockDaemonFile(lockCtx, f, socket)
+	cancelLock()
+	if err != nil {
+		return fmt.Errorf("acquire service lock: %w", err)
 	}
 	binary, err := os.Executable()
 	if err != nil {
@@ -393,7 +399,7 @@ func serve(ctx context.Context, home, socket string) error {
 			if q.Token != "" {
 				return nil, errWorkerDashboard
 			}
-			return daemonStatus{Running: true, PID: os.Getpid(), Version: version, Started: started.UTC().Format(time.RFC3339), IdleTimeout: timeout.String()}, nil
+			return daemonStatus{Running: true, PID: os.Getpid(), Version: version, Started: started.UTC().Format(time.RFC3339Nano), IdleTimeout: timeout.String()}, nil
 		}
 		defer engine.Touch()
 		if dashboardMethod(q.Method) {

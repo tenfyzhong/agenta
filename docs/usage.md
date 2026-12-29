@@ -22,6 +22,18 @@ Both forms leave a stopped daemon stopped. Agenta exits after 30 minutes of
 inactivity by default. It keeps running while workers, pending dispatches,
 wake retries or live watchers need it.
 
+After upgrading Agenta, run your next command as usual. The first request
+from the main session that needs the daemon (for example, `agenta call read`,
+`agenta dashboard` or `agenta wait`) restarts an older daemon with the new
+CLI before sending the request. Existing workers can still report results
+to the same team. An in-flight request can lose its connection during the
+restart. Status checks and managed worker calls never trigger an upgrade.
+
+Agenta compares release versions and never downgrades a newer daemon.
+For two `dev` builds, it restarts when the CLI file was modified after the
+daemon started. When switching between development and release builds or
+using an unrecognized version, run `agenta stop` to switch explicitly.
+
 `agenta stop` requests shutdown and preserves worker worktrees and stored
 results. An active worker can start the daemon again when it reports an
 event. Run `agenta stop` after changing the daemon configuration so the next

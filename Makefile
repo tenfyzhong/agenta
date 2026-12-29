@@ -54,7 +54,7 @@ test:
 
 e2e:
 	$(GO) build -o /dev/null ./cmd/agenta
-	$(GO) test -count=1 -v -run '^Test(CollaborationEndToEnd|DetachedDaemonAndOwnerStop|PlanLifecycleThroughCLI|RexFixture.*EndToEnd|InstallDesktopClients)$$' ./cmd/agenta
+	$(GO) test -count=1 -v -run '^Test(CollaborationEndToEnd|DaemonAutoUpgrade|DaemonDevRebuild|DetachedDaemonAndOwnerStop|PlanLifecycleThroughCLI|RexFixture.*EndToEnd|InstallDesktopClients)$$' ./cmd/agenta
 
 check: fmt-check vet test
 

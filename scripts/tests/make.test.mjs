@@ -34,6 +34,8 @@ test('make e2e runs uncached fixture and plan tests without installed agents', t
         { cwd: project, encoding: 'utf8' });
     assert.deepEqual(listed.split('\n').filter(line => line.startsWith('Test')).sort(), [
         'TestCollaborationEndToEnd',
+        'TestDaemonAutoUpgrade',
+        'TestDaemonDevRebuild',
         'TestDetachedDaemonAndOwnerStop',
         'TestInstallDesktopClients',
         'TestPlanLifecycleThroughCLI',

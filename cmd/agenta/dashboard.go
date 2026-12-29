@@ -217,7 +217,7 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	if interactive {
-		if _, err := local.call(ctx, transport.Request{Method: daemonStatusMethod}); err != nil {
+		if err := local.ensureDaemon(ctx, true, local.start); err != nil {
 			return err
 		}
 	}

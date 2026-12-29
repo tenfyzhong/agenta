@@ -19,7 +19,9 @@ agenta install
 ```
 
 Agenta starts its local daemon on demand and stops it after 30 minutes of
-inactivity. Run `agenta status` to check whether it is running.
+inactivity. After a CLI upgrade, the next command that needs the daemon
+automatically replaces an older release. Run `agenta status` to check the
+running version without restarting it.
 
 ### Shell completions
 
