@@ -1,0 +1,74 @@
+# Agenta user configuration
+# Copy this file to ~/.config/agenta/config.toml, or merge it into an existing file.
+# If XDG_CONFIG_HOME is an absolute path, use $XDG_CONFIG_HOME/agenta/config.toml.
+# Keep top-level settings above the first table.
+#
+# For a project, see examples/team/. A workspace's .agenta/config.toml accepts
+# only workers and roles, without profile. Each project entry replaces the
+# entire user entry of the same kind and name.
+
+# Optional absolute path to the Rex executable. AGENTA_REX_BIN takes precedence.
+# If neither is set, Agenta searches PATH and then the macOS Rex installation.
+# rex_bin = "/opt/homebrew/bin/rex"
+
+# Open a dashboard tab for each new team by default. Set this to false to open
+# the dashboard manually with "agenta dashboard".
+dashboard = true
+
+[daemon]
+# Exit after this much idle time (default 30 minutes). Active work keeps the
+# daemon running. Use a positive duration with units, such as "90s" or "1h30m".
+idle_timeout = "30m"
+
+# The daemon reads dashboard and idle_timeout at startup. After changing them,
+# run "agenta stop" so the next call starts a daemon with the new settings.
+# New queues read the latest workers and roles. Existing queues keep their settings.
+
+# Workers select a CLI and its launch options. Worker and role names are
+# case-sensitive. Use 1-64 ASCII letters, digits, underscores or hyphens,
+# starting with a letter or digit.
+[workers.dev]
+# Required CLI name. Choose codex, claude, agy, pi, omp or opencode.
+agent = "codex"
+
+# Optional summary shown by "agenta call workers.list" (up to 2048 bytes).
+description = "Implement changes and run tests"
+
+# Optional model ID for your account (up to 256 bytes, no leading dash,
+# whitespace or control characters). For both model and effort, delegation
+# overrides the worker setting. Omit both to use the CLI defaults.
+# model = "YOUR_CODEX_MODEL_ID"
+
+# Optional reasoning effort. Availability depends on the CLI and model.
+# Run "agenta call workers.list" to check the values accepted for each worker.
+# codex accepts none, minimal, low, medium, high, xhigh, max, ultra or persistent.
+# opencode uses its native defaults and accepts no model, effort or profile.
+effort = "high"
+
+# Optional native profile for codex or omp. Only the user file can set this.
+# Use an existing profile name of up to 256 ASCII letters, digits, underscores,
+# dots or hyphens. The first character cannot be a dot or hyphen.
+# profile = "work"
+
+[workers.review]
+agent = "agy"
+description = "Check changes for regressions and missing tests"
+
+# Roles group workers by responsibility and limit the access they can request.
+[roles.reviewer]
+# Optional summary shown by "agenta call roles.list" (up to 2048 bytes).
+description = "Review code and tests without editing files"
+
+# Required list of 1-128 distinct worker names. The first is the default.
+# Select another candidate explicitly when delegating. There is no automatic retry
+# with a different worker if the selected worker fails.
+workers = ["review", "dev"]
+
+# Optional access limit. "read" prevents writes. "write" or an omitted mode
+# allows write requests. Delegation still defaults to read-only access.
+mode = "read"
+
+# Optional Markdown file relative to this file's directory. Avoid "." and ".."
+# path components. Create a nonempty UTF-8 file of at most 16 KiB before enabling.
+# The worker receives its contents, so keep secrets out of the file.
+# instructions = "roles/reviewer.md"
