@@ -242,6 +242,103 @@ func TestStartRecreatesConfirmedMissingSavedSession(t *testing.T) {
 	}
 }
 
+func TestStartRecoversWhenSessionClosesDuringLaunch(t *testing.T) {
+	for _, step := range []string{"target.resolve", "session.view", "session.new_split", "session.new_window"} {
+		t.Run(step, func(t *testing.T) {
+			launch := validLaunch(t)
+			launch.Anchor, launch.Session = "block:worker", "session:team"
+			missing := false
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				if method == "session.create" && missing {
+					assertWorkerOptions(t, requestMap(t, req)["initial_windows"].([]any)[0], launch)
+					return json.Unmarshal([]byte(`{"session_id":"session:new","initial_windows":[{"block_ids":["block:new"]}]}`), out)
+				}
+				if method == "target.resolve" {
+					if reflect.DeepEqual(requestMap(t, req)["queries"], []any{launch.Anchor}) {
+						return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:worker","session_id":"session:team","window_id":"window:w"}}]}`), out)
+					}
+					if method == step {
+						missing = true
+						return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+					}
+					return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:team"}}]}`), out)
+				}
+				if method == step {
+					missing = true
+					return &rexAPIError{method: method, code: "session_not_found"}
+				}
+				if method == "session.view" {
+					if step == "session.new_window" {
+						return json.Unmarshal([]byte(`{"windows":[]}`), out)
+					}
+					return json.Unmarshal([]byte(`{"windows":[{"window_id":"window:w","layers":[{"layout":{"block_id":"block:worker"}}]}]}`), out)
+				}
+				t.Fatalf("unexpected %s", method)
+				return nil
+			}}
+			if block, session, err := a.start(t.Context(), launch); err != nil || block != "block:new" || session != "session:new" {
+				t.Fatalf("Start returned %q, %q, %v", block, session, err)
+			}
+		})
+	}
+}
+
+func TestStartRechecksSplitOnlyAfterDefiniteRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		closed     bool
+		views      int
+	}{
+		{"pane closed", "not_found", true, 2},
+		{"unknown terminal flavor", "not_found", false, 2},
+		{"uncertain delivery", "timeout", false, 1},
+		{"permission denied", "refused", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			launch := validLaunch(t)
+			launch.Anchor = "block:caller"
+			rejected := &rexAPIError{method: "session.new_split", code: tc.code}
+			views, splits := 0, 0
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				switch method {
+				case "target.resolve":
+					return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"block_id":"block:caller","session_id":"session:team","window_id":"window:w"}}]}`), out)
+				case "session.view":
+					views++
+					if tc.closed && views == 2 {
+						return json.Unmarshal([]byte(`{"windows":[]}`), out)
+					}
+					return json.Unmarshal([]byte(`{"windows":[{"window_id":"window:w","layers":[{"layout":{"block_id":"block:caller"}}]}]}`), out)
+				case "session.new_split":
+					splits++
+					if splits > 1 {
+						t.Fatal("repeated the same launch")
+					}
+					return rejected
+				case "session.new_window":
+					assertRequest(t, req, map[string]any{"session_id": "session:team", "focus": false})
+					assertWorkerOptions(t, req, launch)
+					return json.Unmarshal([]byte(`{"block_ids":["block:new"]}`), out)
+				default:
+					t.Fatalf("unexpected method %q", method)
+					return nil
+				}
+			}}
+			block, session, err := a.start(t.Context(), launch)
+			if views != tc.views || splits != 1 {
+				t.Fatalf("views=%d splits=%d err=%v", views, splits, err)
+			}
+			if tc.closed {
+				if err != nil || session != "session:team" || block != "block:new" {
+					t.Fatalf("Start returned %q, %q, %v", block, session, err)
+				}
+			} else if !errors.Is(err, rejected) || block != "" || session != "" {
+				t.Fatalf("lost placement error: %q, %q, %v", block, session, err)
+			}
+		})
+	}
+}
+
 func TestStartNeverUsesAnchorFromAnotherSession(t *testing.T) {
 	launch := validLaunch(t)
 	launch.Session = "session:owned"

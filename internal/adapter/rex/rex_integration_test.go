@@ -12,27 +12,80 @@ import (
 	"time"
 )
 
-func TestRexIntegration(t *testing.T) {
+func rexIntegrationContext(t *testing.T) context.Context {
+	t.Helper()
 	if os.Getenv("AGENTA_REX_INTEGRATION") != "1" {
 		t.Skip("set AGENTA_REX_INTEGRATION=1 to run against a local Rex server")
 	}
 	t.Setenv("REX_BLOCK", "")
 	t.Setenv("REX_SERVER", "should-not-be-used")
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func cleanupRexIntegrationSession(t *testing.T, session string) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req := map[string]string{"session_id": session}
+		if err := callRex(ctx, "session.destroy", req, &struct{}{}); err != nil {
+			t.Errorf("destroy integration session: %v", err)
+		}
+	})
+}
+
+func TestRexSplitTargetClosesDuringLaunch(t *testing.T) {
+	ctx := rexIntegrationContext(t)
+	launch := Launch{
+		Team: fmt.Sprintf("Split race %d", time.Now().UnixNano()), Member: "Existing worker",
+		Dir: t.TempDir(), Argv: []string{"/bin/sleep", "30"},
+	}
+	first, session, err := Start(ctx, launch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupRexIntegrationSession(t, session)
+	launch.Anchor, launch.Session, launch.Index = first, session, 1
+	launch.Member = "Second worker"
+	second, _, err := Start(ctx, launch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Worker three would split the left pane. Close it just after reading
+	// the layout, leaving the right pane as the only viable split target.
+	launch.Anchor, launch.Index, launch.Member = second, 2, "Third worker"
+	splits := 0
+	a := adapter{call: func(ctx context.Context, method string, req, out any) error {
+		if method == "session.new_split" {
+			splits++
+			if splits == 1 {
+				assertRequest(t, req, map[string]any{"anchor_id": first})
+				if err := CloseWorker(ctx, session, first); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				assertRequest(t, req, map[string]any{"anchor_id": second})
+			}
+		}
+		return callRex(ctx, method, req, out)
+	}}
+	third, got, err := a.start(ctx, launch)
+	if err != nil || got != session || splits != 2 {
+		t.Fatalf("replacement returned %q, %q, %v in %d splits", third, got, err, splits)
+	}
+	blocks, err := a.listBlocks(ctx, session)
+	if err != nil || len(blocks) != 2 || blocks[0].WindowID != blocks[1].WindowID {
+		t.Fatalf("expected two panes in the same tab: %+v, %v", blocks, err)
+	}
+}
+
+func TestRexIntegration(t *testing.T) {
+	ctx := rexIntegrationContext(t)
 	a := adapter{call: callRex}
 	team := fmt.Sprintf("%s %d", strings.Repeat("Index 🚀 ", 10), time.Now().UnixNano())
 	var sessionID string
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if sessionID != "" {
-			req := map[string]string{"session_id": sessionID}
-			if err := callRex(cleanupCtx, "session.destroy", req, &struct{}{}); err != nil {
-				t.Errorf("destroy integration session: %v", err)
-			}
-		}
-	})
 
 	var previous string
 	var placed []target
@@ -60,6 +113,7 @@ func TestRexIntegration(t *testing.T) {
 		}
 		if sessionID == "" {
 			sessionID = returnedSession
+			cleanupRexIntegrationSession(t, sessionID)
 		} else if returnedSession != sessionID {
 			t.Fatalf("worker %d started in %q, want %q", i, returnedSession, sessionID)
 		}

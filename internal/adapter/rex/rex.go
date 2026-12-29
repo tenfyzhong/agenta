@@ -44,14 +44,28 @@ func CloseWorker(ctx context.Context, session, block string) error {
 	if !hasSessionID(session) || !hasBlockID(block) {
 		return errors.New("closing a Rex worker requires full session and block IDs")
 	}
-	target, err := (adapter{call: callRex}).resolve(ctx, "block", block)
+	a := adapter{call: callRex}
+	target, err := a.resolve(ctx, "block", block)
 	if err != nil || target.BlockID == "" {
 		return err
 	}
 	if target.SessionID != session || target.BlockID != block {
 		return errors.New("the Rex worker target changed")
 	}
-	return callRex(ctx, "block.close", map[string]string{"session_id": session, "block_id": block}, &struct{}{})
+	err = a.closeBlock(ctx, session, block)
+	if hasRexCode(err, "session_not_found") {
+		return nil
+	}
+	return err
+}
+
+func (a adapter) closeBlock(ctx context.Context, session, block string) error {
+	err := a.call(ctx, "block.close", map[string]string{"session_id": session, "block_id": block}, &struct{}{})
+	// The block may have exited between inspection and the exact-ID close.
+	if hasRexCode(err, "not_found") {
+		return nil
+	}
+	return err
 }
 
 // Alive reports whether the process started in blockID has yet to exit.
@@ -82,9 +96,6 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 		if err != nil {
 			return "", "", err
 		}
-		if anchor.BlockID != "" && anchor.BlockID != l.Anchor {
-			return "", "", errors.New("the Rex server returned a different block")
-		}
 	}
 
 	sessionID = anchor.SessionID
@@ -99,9 +110,6 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 		if session.SessionID != "" && session.SessionID != l.Session {
 			return "", "", errors.New("the Rex server returned a different session")
 		}
-		if sessionID != "" && session.SessionID == "" {
-			return "", "", errors.New("the Rex session disappeared while locating its anchor")
-		}
 		sessionID = session.SessionID
 	} else if l.Index > 0 && anchor.BlockID == "" {
 		return "", "", errors.New("the Rex anchor block was not found")
@@ -109,33 +117,53 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 
 	tabLabel := rexLabel(l.Member)
 	layout := workerLayout(l, tabLabel)
-	if sessionID == "" {
-		return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), tabLabel, layout)
+	if sessionID != "" {
+		blockID, err = a.placeWorker(ctx, sessionID, anchor, tabLabel, layout)
+		if err == nil {
+			return blockID, sessionID, nil
+		}
+		if !hasRexCode(err, "session_not_found") || (l.Index > 0 && l.Session == "") {
+			return "", "", err
+		}
 	}
+	return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), tabLabel, layout)
+}
 
-	req := map[string]any{"session_id": sessionID, "layout": layout, "focus": false}
-	method := "session.new_window"
-	anchorID, direction, err := a.workerSplit(ctx, anchor)
-	if err != nil {
-		return "", "", err
+func (a adapter) placeWorker(ctx context.Context, session string, anchor target, tabLabel string, layout map[string]any) (string, error) {
+	var rejected string
+	var splitErr error
+	for {
+		id, direction, err := a.workerSplit(ctx, anchor)
+		if err != nil {
+			return "", err
+		}
+		if splitErr != nil && id == rejected {
+			return "", splitErr
+		}
+		req := map[string]any{"session_id": session, "layout": layout, "focus": false}
+		method := "session.new_window"
+		if id != "" {
+			method = "session.new_split"
+			req["anchor_id"] = id
+			req["direction"] = direction
+			req["side"] = "after"
+		} else if tabLabel != "" {
+			req["window_label"] = tabLabel
+		}
+		var result windowBlocks
+		err = a.call(ctx, method, req, &result)
+		// Rex rejects a missing split target before placing any blocks. It
+		// also uses not_found for unknown flavors. Only try a changed layout
+		// once, and never repeat a launch with an uncertain outcome.
+		if id != "" && splitErr == nil && hasRexCode(err, "not_found") {
+			rejected, splitErr = id, err
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return result.singleBlock()
 	}
-	if anchorID != "" {
-		method = "session.new_split"
-		req["anchor_id"] = anchorID
-		req["direction"] = direction
-		req["side"] = "after"
-	} else if tabLabel != "" {
-		req["window_label"] = tabLabel
-	}
-	var result windowBlocks
-	if err := a.call(ctx, method, req, &result); err != nil {
-		return "", "", err
-	}
-	blockID, err = result.singleBlock()
-	if err != nil {
-		return "", "", err
-	}
-	return blockID, sessionID, nil
 }
 
 // The latest worker identifies the tab, but the next split may be in the
@@ -350,6 +378,9 @@ func (a adapter) resolve(ctx context.Context, kind, query string) (target, error
 		if !hasSessionID(match.Target.SessionID) || (kind == "block" && !hasBlockID(match.Target.BlockID)) {
 			return target{}, errors.New("the Rex server returned an invalid target")
 		}
+		if kind == "block" && match.Target.BlockID != query {
+			return target{}, errors.New("the Rex server returned a different block")
+		}
 		return match.Target, nil
 	case "not_found":
 		return target{}, nil
@@ -398,9 +429,6 @@ func (a adapter) alive(ctx context.Context, blockID string) (bool, error) {
 	block, err := a.resolve(ctx, "block", blockID)
 	if err != nil || block.BlockID == "" {
 		return false, err
-	}
-	if block.BlockID != blockID || block.SessionID == "" {
-		return false, errors.New("the Rex server returned an invalid block target")
 	}
 	req := map[string]string{"session_id": block.SessionID, "block_id": block.BlockID}
 	var result struct {
@@ -455,6 +483,11 @@ type rexAPIError struct {
 	detail string
 	code   string
 	err    error
+}
+
+func hasRexCode(err error, code string) bool {
+	var apiErr *rexAPIError
+	return errors.As(err, &apiErr) && apiErr.code == code
 }
 
 func (e *rexAPIError) Error() string {

@@ -101,6 +101,16 @@ tab. The second pane opens to the right. The third opens below the left pane
 and the fourth below the right pane. A fifth pane opens a new tab in the
 background. For a follow-up after a worker exits, delegate to the same queue.
 
+If a pane closes during a split, Agenta checks the layout again. It can split
+another pane in that tab or open a background tab in the same session. If
+Rex confirms the team session has closed, Agenta creates a replacement.
+It never repeats a launch after a timeout.
+
+When opening a worker from the dashboard, Agenta first uses the originating
+Rex client. If that client has gone away, Agenta checks which client owns
+the dashboard pane. Without an owner it can select a window automatically
+only when a single connected app is attached to the team session.
+
 ## Native conversations
 
 Agenta uses the conversation identity available to the calling CLI.
