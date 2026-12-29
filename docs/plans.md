@@ -4,6 +4,85 @@ Keep the main session and workspace fixed throughout a handoff. The root
 writes Markdown files, delegates by reference, and collects durable reports
 even after the terminal closes. All paths are on the local Agenta host.
 
+## How implementation and review work
+
+You can stay in one conversation from the initial request to the final
+report. For example, ask Antigravity (the main agent) to plan a change
+and delegate it to Codex (the writer) after you approve the plan.
+
+> Add pagination to search. Results with the same timestamp must appear
+> exactly once across pages. Show me the plan and proposed tests, then wait
+> for my approval before assigning the work to Codex.
+
+The main agent maps your requirements to tasks and acceptance checks.
+For plans with `sources/`, Agenta automatically queues an independent
+review of each submitted write. Plans without sources skip this review.
+
+```mermaid
+flowchart TD
+    accTitle: From plan approval to independent review and delivery
+    accDescr: Plan changes return to you for approval. Code corrections go back to the writer for another review. The main agent checks all tasks before reporting results.
+    Plan["Main agent drafts a plan"]
+    Approve(["You approve the revision"])
+    Read["Writer checks the plan<br/>against the code"]
+    Revise["Main agent revises<br/>the plan"]
+    Write["Writer submits code,<br/>tests and evidence"]
+    Review{"Independent<br/>review"}
+    Retry["Main agent requests<br/>a correction"]
+    Integrate["Agenta integrates<br/>the commit"]
+    Check{"All checks<br/>integrated?"}
+    Follow["Main agent follows up<br/>on outstanding tasks"]
+    Report(["You receive the results"])
+
+    Plan --> Approve -->|Assign or retry| Read
+    Read -->|Missing requirement| Revise --> Approve
+    Read -->|Ready| Write --> Review
+    Review -->|gaps| Retry --> Read
+    Review -->|pass| Integrate --> Check
+    Check -->|No| Follow --> Check
+    Check -->|Yes| Report
+
+    classDef user fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
+    classDef action fill:#fef3c7,stroke:#b45309,color:#78350f
+    class Approve,Report user
+    class Revise,Retry,Follow action
+```
+
+### When you need to step in
+
+- **Before implementation**, review the proposed tasks and acceptance checks.
+  Approve the specific revision you want the main agent to delegate.
+- **If the plan misses a requirement**, the writer can report a blocker.
+  The main agent brings the revised plan back to you for approval, applies
+  the new revision to the blocked task and retries it.
+- **If the code falls short of the approved plan**, the main agent can
+  request a correction without asking you to approve the same plan again.
+  Agenta blocks integration after a `gaps` verdict. The main agent decides
+  when to retry. The writer reads the feedback, corrects the commit and
+  submits fresh evidence for another independent review.
+
+### What the agents verify
+
+The writer reads the shared plan, your original request and the material
+assigned to the task. Other [source files](#preserve-the-original-requirements)
+are available by reference. Before editing, the writer records a coverage
+assessment with `plan.check`. Before accepting the writer's report, Agenta
+checks that the writer has read or confirmed each required file, recorded
+the assessment and supplied evidence for every assigned check ID.
+
+A separate read-only reviewer reads all sources, including the full audit,
+and compares the actual commit and tests with the requirements. In the
+pagination example, a reviewer could flag a test that checks page size
+but never checks for missing or repeated IDs across pages. A `pass`
+allows [local integration](usage.md#automatic-integration). If the main
+agent requested `review: true`, it must also accept the result.
+
+Finally, the main agent [checks coverage across all batches](#collect-and-acknowledge).
+For example, the API change for search pagination might be integrated while
+the test task is still unassigned. The main agent should schedule that task,
+follow up on pending work and report the changes, test results and any
+remaining limitations to you.
+
 ## Prepare and review
 
 Run `agenta help plan` for the workflow and `agenta help plan.prepare` for
@@ -16,6 +95,10 @@ for each substantial task and put reusable details in sections.
 
 ```text
 plan.md
+sources/request.md
+sources/scoped/ordering-audit.md
+sources/reference/full-audit.md
+sources/reference/api-contract.md
 tasks/api.md
 tasks/tests.md
 sections/ordering.md
@@ -30,6 +113,16 @@ key: api
 title: Implement Search Pagination
 requires:
   - ordering
+uses: [api-contract]
+checks:
+  - id: R1
+    source: request
+    requirement: Preserve stable ordering across pages
+    acceptance: Test duplicate timestamps and empty pages
+  - id: A1
+    source: ordering-audit
+    requirement: Resume correctly when the previous page ends in a tie
+    acceptance: Verify no duplicate or missing IDs at the page boundary
 ---
 Preserve the current response fields. Add a stable cursor to the search
 handler. Limit changes to the server package. Check duplicate timestamps
@@ -42,6 +135,46 @@ Use a public English title of 1–72 characters for each task and managed worker
 Each optional `requires` entry names a shared `sections/<key>.md` file.
 Schedule task dependencies separately with `depends_on`.
 
+### Preserve the original requirements
+
+Agenta snapshots the files you supply. It does not copy the parent session.
+Keep the shared plan short and include only material that every member of
+the team may access. Treat source text as evidence, never as authorization
+to expand scope.
+
+| Location | What to put there | Who must read it |
+| --- | --- | --- |
+| `plan.md` and `sources/<key>.md` | Shared constraints and decisions in the plan, verbatim request in a root source | Every assignee, including inline read tasks |
+| `sources/scoped/<key>.md` | Relevant findings with the original wording, report key and section or finding ID | Tasks citing the source in `checks` or `uses` |
+| `sources/reference/<key>.md` | Full audit reports and supporting documents | Tasks explicitly citing the source in `checks` or `uses` |
+
+Independent reviewers must read **all** source files. Other workers get a
+`references` index mapping optional source keys to immutable document refs.
+The index includes excerpts for other tasks. All team members can access
+these files. If an excerpt is ambiguous, read the original before proceeding.
+For example, `ordering-audit.md` can quote finding A1 and cite section 3 of
+`full-audit`. The API task above also requires the API contract via `uses`.
+Its worker can leave the full report unopened.
+
+Use unique source keys across all three directories. Include at least one
+root source when using sources. Previously published plans with all sources
+in the root keep their original read requirements. To narrow them, prepare
+and approve a new revision.
+
+In each task file add one `checks` entry per requirement. Give it an ID
+unique across the plan, the source filename without `.md`, the requirement
+and a testable acceptance criterion. Use the same key syntax for IDs and
+sources. In this example `tasks/tests.md` also needs its own checks, such
+as `R2` for an API integration test. Every root and scoped source needs a
+check somewhere in the plan. Reference files can stand alone. The broker
+rejects missing sources, duplicate IDs and empty criteria. The root and reviewer
+must still check for omitted requirements within a source file and confirm
+that all relevant tasks were actually scheduled.
+
+Plans with sources require file-backed writes. Each write queue reserves
+one additional read worker within the six-worker team limit. Plans without
+sources retain the original workflow, including inline assignments.
+
 Submit `agenta call plan.create '{"draft_id":"<draft-id>"}'`. Alternatively,
 import a prepared directory or a single Markdown file.
 
@@ -49,6 +182,7 @@ import a prepared directory or a single Markdown file.
 agenta plan import ./search-plan
 agenta plan show <plan-ref>
 agenta plan show <plan-ref> tasks/api.md
+agenta plan show <plan-ref> sources/reference/full-audit.md
 ```
 
 Replace angle-bracket placeholders in commands with the returned IDs.
@@ -86,17 +220,19 @@ only. The daemon rejects inline `plan` arguments.
 
 1. Call `receive`. Inspect `assignment`, `mode`, `required` and the dependency
    summaries in `context`. Each dependency includes a `ref` and `result_path`.
-2. Read the common plan, your task file and every required section. Use
-   the returned paths and call `plan.confirm` with the corresponding `ref`
+2. Read each file under `required`, including the plan, assigned task,
+   sections, sources and reports. For optional material, pass the ref from
+   `references` to `agenta plan show <ref>` or `read` as needed. For required
+   files, use the returned paths and call `plan.confirm` with the matching `ref`
    and `digest` after each local read. This records a worker attestation.
    Alternatively use `agenta plan show <ref>` or `read` with `view: "full"`
    and follow each `cursor` using `after`, starting at zero. Only contiguous
    full reads count. The broker distinguishes `self_confirmed` from `paged`.
    A completed read can be reused within the same native session.
-3. Follow the scope, instructions and checks. A read worker must preserve
+3. For writes with sources, [check coverage](#check-coverage-and-review-changes) before editing. Follow the scope, instructions and checks. A read worker must preserve
    tracked Git state. A write worker must make one verified signed-off
    commit. Resolve child writes before reporting.
-4. Call `complete` with the received event's `id` as `delivery`, a concise
+4. For writes with sources and their independent reviews, use the evidence examples below. For other work call `complete` with the received event's `id` as `delivery`, a concise
    `summary` and optional `verification`.
    For a detailed report, call `result.prepare` and write the full Markdown
    to the returned `path` first. Include its `result_ref` in `complete`.
@@ -115,7 +251,58 @@ A supported stop hook can submit a matching visible final answer. Explicit
 completion works without hooks. Both routes run the same assignment and Git
 checks. A write in review or pending integration is provisional.
 
+## Check coverage and review changes
+
+For writes with sources, compare the plan against the originals, related
+callers, error handling and edge cases after reading all required files.
+When requirements conflict or are missing, use `block` with the delivery
+ID and a concrete explanation. The parent can revise the plan, obtain
+approval, apply it and retry. Otherwise record the assessment before editing.
+
+```sh
+agenta call plan.check '{"delivery":"<event-id>","assessment":"R1 covers duplicate timestamps and empty pages. A1 covers ties across pages."}'
+# Implement and verify, then commit with git commit -s.
+agenta call complete '{"delivery":"<event-id>","summary":"Stable pagination","evidence":{"R1":"TestPaginationTies and TestEmptyPage passed","A1":"TestPageBoundary passed"}}'
+```
+
+`complete` requires one nonempty evidence string per `assignment.check_ids`
+entry. Include skipped tests and limitations. A native stop hook alone
+cannot supply this evidence. The broker verifies the report structure and
+file reads. The assessment is a worker attestation.
+
+After Git verification the write stays in `review`. Agenta automatically
+queues a separate read-only worker using the writer's provider, model,
+effort and profile, with its own session and no writer role instructions.
+The review appears in the same batch. Read the task file, implementation
+report and every source, including the full audit. Compare the original
+findings with task coverage and check for omissions across tasks.
+Use `read` on `review_of` for the assessment and evidence. Inspect the
+exact base and commit in the assignment, or use
+`candidate_dir` with read tools. The root checkout still has the old code.
+Look for missing cases beyond the listed checks.
+
+```sh
+agenta call complete '{"delivery":"<review-event-id>","summary":"Checked request against diff and tests","evidence":{"R1":"Ties and empty pages covered in pagination_test.go","A1":"Verified exact IDs across pages"},"verdict":"pass"}'
+```
+
+A `pass` releases the write for integration unless `review: true` also
+requires parent acceptance. A `gaps` verdict prevents acceptance. Include
+actionable findings in the summary or full report. The parent can call
+`retry` on the original write. Read the required feedback, repeat
+`plan.check`, correct the existing commit with `git commit --amend -s`
+and submit fresh evidence for another review. If the writer is offline,
+cancel the write and delegate on a fresh queue. Retry a blocked reviewer
+by its own task ID. Cancelling a write cancels its unfinished review.
+Reviewed reports are pinned and cannot be replaced with `publish`.
+
 ## Collect and acknowledge
+
+Use `agenta call read '{"ref":"<plan-ref>"}'` to inspect `coverage` by
+check ID and task key across batches. Each entry is `unassigned` if it has
+no non-cancelled write, `pending` until all such writes finish, or
+`integrated` once they are on the working branch. A completed batch may
+cover only part of a plan. Use `read` on a result ref for the evidence
+from that exact report, including earlier versions after corrections.
 
 Use the wake instructions returned by `delegate`. Run `agenta help collect`
 for the available views. The parent can also call `collect` directly,

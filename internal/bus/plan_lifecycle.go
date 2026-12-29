@@ -216,6 +216,9 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	if j == nil || j.Owner != tx.me.ID {
 		return nil, errors.New("operation requires the delegating parent")
 	}
+	if j.ReviewOf != "" {
+		return nil, errors.New("review uses the implementation plan revision")
+	}
 	if err := tx.checkPlan(ref); err != nil {
 		return nil, err
 	}
@@ -239,12 +242,22 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	default:
 		return nil, errors.New("apply a plan to queued, active, blocked or failed work")
 	}
+	if j.Mode == "write" && len(v.Sources) > 0 && !j.FileTask {
+		return nil, errors.New("redelegate using a task_key with checks")
+	}
+	if j.ReviewerQueue != "" && len(v.Sources) == 0 {
+		return nil, errors.New("cannot drop sources from an active mapped write")
+	}
 	j.PlanRef = ref
+	j.Assessment = ""
 	if j.FileTask {
 		if err := tx.bindTask(j); err != nil {
 			return nil, err
 		}
 	}
 	tx.dirty = true
+	if tx.capacityUsed() > 6 {
+		return nil, errors.New("reserve a worker slot for independent review")
+	}
 	return object{"task": j.ID, "state": j.State, "plan_ref": v.Ref, "plan_id": v.ID, "plan_version": v.Version}, nil
 }

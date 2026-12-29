@@ -88,7 +88,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	var workers []string
 	if p.Queue != "" {
 		for _, a := range tx.Members {
-			if a.Parent == tx.me.ID && a.Queue == p.Queue {
+			if a.Parent == tx.me.ID && a.Queue == p.Queue && a.ReviewsQueue == "" {
 				if !p.matches(a) {
 					return nil, workerSelectionError(errors.New("queue settings do not match"))
 				}
@@ -192,7 +192,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		tx.Tasks = append(tx.Tasks, j)
 	}
 	if tx.capacityUsed() > 6 {
-		return nil, errors.New("queue would exceed the six-worker team limit")
+		return nil, errors.New("queue would exceed the six-worker team limit. Writes with sources need one extra reviewer per queue")
 	}
 	seen := map[string]int{}
 	var visit func(string) bool
@@ -230,6 +230,10 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		reply["target_branch"] = branch
 		reply["integration"] = "automatic"
 		reply["strategy"] = "rebase"
+		if len(tx.PlanVersions[ref].Sources) > 0 {
+			reply["independent_review"] = true
+			reply["next"] = reply["next"].(string) + " Collect the independent review in this batch. Resolve gaps before integration."
+		}
 	}
 	if len(keys) == 1 && len(workers) == 1 {
 		reply["task"], reply["agent"] = keys[p.Tasks[0].Key], workers[0]
@@ -294,6 +298,9 @@ func (t *team) capacityUsed() int {
 		switch j.State {
 		case "waiting", "paused", "preparing", "assigned", "running":
 			queues[j.Queue] = true
+			if j.ReviewerQueue != "" {
+				queues[j.ReviewerQueue] = true
+			}
 		}
 	}
 	n := 0
@@ -561,10 +568,21 @@ func (t *team) prompt(m message) string {
 		}
 		if j != nil && j.PlanRef != "" {
 			if a == nil || !t.hasReadAssignment(a, j) {
-				instructions += " Before starting, read every required file (plan_ref, task and required sections) via read with view full following each cursor, or open each path locally and call plan.confirm with ref and digest after reading."
+				instructions += " Before starting, read every required file (plan_ref, task, sections, sources and reports) via read with view full following each cursor, or open each path locally and call plan.confirm with ref and digest after reading."
 			} else {
 				instructions += " Follow the plan_ref already read in this session."
 			}
+			if len(t.references(j)) > 0 {
+				instructions += " Use references (key to ref) with read on demand for supporting details or unclear excerpts."
+			}
+		}
+		if j != nil && j.ReviewerQueue != "" {
+			if j.Feedback != "" {
+				instructions += " Read feedback_ref in full. Correct the reviewed commit with git commit --amend -s, preserving the original base."
+			}
+			instructions += " Before coding, compare original sources, checks, callers and edge cases. If anything is missing or conflicting, block with details for the parent. Otherwise run agenta call plan.check with delivery and assessment. Include evidence keyed by every check ID in complete."
+		} else if j != nil && j.ReviewOf != "" {
+			instructions += " Independent read-only review. Check all sources including full audits for omissions across tasks. The task file is a specification only. Inspect the exact commit in receive. Include evidence keyed by every check ID and verdict pass or gaps in complete."
 		}
 		instructions += " Follow assignment instructions and check dependency result_path files. Respect read mode. For write tasks make one signed-off commit after verification. Report with agenta call complete using summary and verification before ending the turn. For long reports see agenta help result.prepare. Report an obstacle with block or fail."
 	}
@@ -660,6 +678,9 @@ func (b *Broker) Run(ctx context.Context, report func(error)) {
 }
 
 func (tx *transaction) bindTask(j *task) error {
+	if err := tx.reserveReviewer(j); err != nil {
+		return err
+	}
 	if j.FileTask {
 		v := tx.PlanVersions[j.PlanRef]
 		if v == nil || !markdown.ValidKey(j.Key) {

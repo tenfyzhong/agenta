@@ -11,6 +11,8 @@ import (
 )
 
 type report struct {
+	Evidence     map[string]string
+	Verdict      string
 	Delivery     string
 	Summary      string
 	ResultRef    string `json:"result_ref"`
@@ -44,12 +46,12 @@ func (tx *transaction) stageReport(j *task, text string, p report) (string, erro
 		return "", errors.New("invalid or oversized result")
 	}
 	dir := filepath.Join("results", tx.ID, j.ID, j.Execution)
-	if tx.Documents[j.Result.Ref].Execution == j.Execution {
+	if j.Feedback != "" || tx.Documents[j.Result.Ref].Execution == j.Execution {
 		dir = filepath.Join(dir, ref)
 	} else {
 		tx.resultFile = filepath.Join(dir, "result.md")
 	}
-	tx.stage(document{Ref: ref, Kind: "result", Execution: j.Execution, Task: j.ID, Title: j.Title, Path: filepath.Join(dir, "result.md"), Verification: p.Verification}, body)
+	tx.stage(document{Ref: ref, Kind: "result", Evidence: p.Evidence, Execution: j.Execution, Task: j.ID, Title: j.Title, Path: filepath.Join(dir, "result.md"), Verification: p.Verification}, body)
 	return ref, nil
 }
 
@@ -89,12 +91,14 @@ func (tx *transaction) collect(method string, raw json.RawMessage) (object, erro
 		return nil, errors.New("full needs result ref")
 	}
 	total, completed := 0, 0
+	var mapped bool
 	tasks := []object{}
 	for _, j := range tx.Tasks {
 		if j.Batch != p.Batch || j.Owner != tx.me.ID {
 			continue
 		}
 		total++
+		mapped = mapped || j.ReviewerQueue != ""
 		if j.State == "done" && !j.Hold {
 			completed++
 		}
@@ -103,6 +107,7 @@ func (tx *transaction) collect(method string, raw json.RawMessage) (object, erro
 				continue
 			}
 			out := object{"task": j.ID, "ref": p.Ref, "result": j.Result}
+			tx.coverageInfo(j, out, true)
 			cursor, err := tx.readPage(p.Ref, "full", p.After, out)
 			if cursor != 0 {
 				out["next"] = "Continue agenta call collect with view full and after set to cursor."
@@ -116,6 +121,7 @@ func (tx *transaction) collect(method string, raw json.RawMessage) (object, erro
 		}
 		item := object{"task": j.ID, "title": j.Title, "key": j.Key, "state": j.State, "hold": j.Hold, "reason": j.Reason, "execution": j.Execution, "plan_ref": j.PlanRef, "changed": j.Changed}
 		j.addIntegrationInfo(item)
+		tx.coverageInfo(j, item, false)
 		if len(j.ReadEvidence) > 0 {
 			item["reads"] = j.ReadEvidence
 		}
@@ -153,6 +159,9 @@ func (tx *transaction) collect(method string, raw json.RawMessage) (object, erro
 		next = "Verify unacknowledged results. Run agenta call ack with batch and each processed ref."
 	} else if acknowledged && completed == total {
 		next = "Results on this page are acknowledged."
+	}
+	if mapped && total == completed {
+		next += " Read each plan_ref and check coverage for pending or unassigned IDs before declaring the plan complete."
 	}
 	if end < int64(len(tasks)) {
 		out["offset"] = end

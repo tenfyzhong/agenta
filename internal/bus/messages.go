@@ -12,8 +12,13 @@ import (
 )
 
 type message struct {
+	CandidateDir     string              `json:"candidate_dir,omitempty"`
+	Feedback         string              `json:"feedback_ref,omitempty"`
+	ReviewOf         string              `json:"review_of,omitempty"`
+	Verdict          string              `json:"verdict,omitempty"`
 	Batch            string              `json:"batch,omitempty"`
 	Assignment       *document           `json:"assignment,omitempty"`
+	References       map[string]string   `json:"references,omitempty"`
 	Required         []document          `json:"required,omitempty"`
 	ResultPath       string              `json:"result_path,omitempty"`
 	Role             string              `json:"role,omitempty"`
@@ -252,17 +257,24 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 				m.Required = append(m.Required, tx.describe(ref))
 			}
 			m.Title = j.Title
+			m.ReviewOf = j.ReviewOf
+			m.Feedback = j.Feedback
+			if target := tx.task(j.ReviewOf); target != nil {
+				m.CandidateDir = tx.member(target.Worker).Dir
+			}
 			m.Mode = j.Mode
 			m.Role, m.RoleInstructions = tx.me.Role, tx.me.RoleInstructions
 			m.PlanRef = j.PlanRef
 			if version := tx.PlanVersions[j.PlanRef]; version != nil {
 				m.PlanVersion = version.Version
+				m.References = tx.references(j)
 				m.PlanReadRequired = !tx.hasReadAssignment(tx.me, j)
 			}
 		}
 		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "task.integration_blocked" || m.Kind == "task.rebase_conflict" {
 			if j := tx.task(m.Task); j != nil && j.Execution == m.Execution {
 				m.TaskState, m.IntegrationHead = j.State, j.IntegrationHead
+				m.ReviewOf, m.Verdict = j.ReviewOf, j.Verdict
 				m.IntegrationBatch, m.Conflict = j.IntegrationBatch, j.Conflict
 				if m.Text == j.Result.Ref {
 					m.AppliedCommit = j.AppliedCommit
@@ -356,6 +368,7 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		}
 		out := object{"batch": t.Batch, "assignment": tx.describe(t.Assignment), "id": t.ID, "key": t.Key, "title": t.Title, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
 		t.addIntegrationInfo(out)
+		tx.coverageInfo(t, out, true)
 		if len(t.ReadEvidence) > 0 {
 			out["reads"] = t.ReadEvidence
 		}
@@ -363,6 +376,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			out["plan_ref"] = t.PlanRef
 			if v := tx.PlanVersions[t.PlanRef]; v != nil {
 				out["plan_id"], out["plan_version"] = v.ID, v.Version
+				if index := tx.references(t); len(index) > 0 {
+					out["references"] = index
+				}
 			}
 			if a := tx.member(t.Worker); a != nil {
 				out["plan_read_required"] = !tx.hasReadAssignment(a, t)
@@ -376,6 +392,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			out["plan_id"], out["plan_ref"], out["version"], out["state"] = v.ID, v.Ref, v.Version, v.State
 			if d.Kind == "plan" && p.View != "full" {
 				out["files"] = v.Files
+				if len(v.Sources) > 0 {
+					out["coverage"] = tx.planCoverage(v)
+				}
 			}
 		}
 		cursor, err := tx.readPage(p.Ref, p.View, p.After, out)
@@ -420,7 +439,13 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			out["applied_commit"] = j.AppliedCommit
 		}
 		out["document"] = tx.describe(p.Ref)
-		_, err := tx.readPage(p.Ref, p.View, p.After, out)
+		if evidence := tx.Documents[p.Ref].Evidence; len(evidence) > 0 {
+			out["evidence"] = evidence
+		}
+		cursor, err := tx.readPage(p.Ref, p.View, p.After, out)
+		if j := tx.task(tx.me.Active); err == nil && j != nil && (p.Ref == j.ReviewRef || p.Ref == j.Feedback) {
+			tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
+		}
 		return out, err
 	}
 	m, err := tx.message(p.Ref)
