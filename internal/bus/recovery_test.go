@@ -51,6 +51,68 @@ func TestOfflineRecoveryNeedsPositiveEvidence(t *testing.T) {
 		t.Fatal("dead target was reused")
 	}
 }
+
+func TestCodexTemporaryThreadCannotEndUnboundDelivery(t *testing.T) {
+	for _, kind := range []string{"exit", "interrupt"} {
+		t.Run(kind, func(t *testing.T) {
+			root, host, _ := integrationSetup(t)
+			root.call("delegate", obj{"agent": "codex", "mode": "write", "plan_ref": root.approved("approved"), "task": "implement"})
+			root.tick()
+			worker := assignedWriter(root, host.launches[0])
+			worker.call("event", obj{"kind": kind, "session": "temporary"})
+			if kind == "interrupt" {
+				worker.call("block", obj{"text": "real blocker"})
+				if got := root.take(); got["text"] != "real blocker" {
+					t.Fatal(got)
+				}
+				return
+			}
+			worker.call("complete", obj{"summary": "verified"})
+			worker.call("event", obj{"kind": "stop", "session": "main", "text": "final"})
+			root.tick()
+			if got := root.take(); got["task_state"] != "done" || got["text"] != "verified" || len(host.batches) != 1 {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestCodexBindsOnlyDeliveryThreadAndHonorsItsExit(t *testing.T) {
+	root, host, _ := setup(t)
+	root.call("delegate", obj{"agent": "codex", "task": "inspect"})
+	root.tick()
+	launch := host.launches[0]
+	worker := root.worker(launch)
+	worker.call("event", obj{"kind": "start", "session": "temporary", "text": "Agenta delivery unrelated."})
+	worker.call("event", obj{"kind": "start", "session": "main", "turn": "1", "text": launch.Prompt})
+	worker.take()
+	worker.call("event", obj{"kind": "exit", "session": "temporary"})
+	worker.call("event", obj{"kind": "exit", "session": "main"})
+	if got := root.take(); got["text"] != "worker exit" {
+		t.Fatal(got)
+	}
+	worker.bad("read", obj{"ref": "self"})
+}
+
+func TestCodexRetryDoesNotInheritPreviousTurn(t *testing.T) {
+	root, host, _ := setup(t)
+	job := root.call("delegate", obj{"agent": "codex", "task": "inspect"})
+	root.tick()
+	first := root.worker(host.launches[0])
+	first.call("event", obj{"kind": "start", "session": "old", "turn": "old-turn", "text": host.launches[0].Prompt})
+	first.call("offline", nil)
+	root.take()
+	root.call("retry", obj{"task": job["task"]})
+	root.tick()
+	second := root.worker(host.launches[1])
+	second.r.CodexThread = "11111111-2222-3333-4444-555555555555"
+	second.take()
+	second.call("event", obj{"kind": "interrupt", "session": second.r.CodexThread, "turn": "new-turn"})
+	if got := root.take(); got["text"] != "worker interrupt" {
+		t.Fatal(got)
+	}
+}
+
 func TestChangedInputBeforeHandoffIsRechecked(t *testing.T) {
 	r, h, _ := setup(t)
 	probe := &hostWithProbe{fakeHost: h}

@@ -57,6 +57,7 @@ func TestCollaborationEndToEnd(t *testing.T) {
 	run("nested", testE2ENested)
 	run("restart", testE2ERestart)
 	run("offlineRetry", testE2EOffline)
+	run("codexThread", testE2ECodexThread)
 	run("hookRetry", testE2EHookRetry)
 	run("dashboard", testE2EDashboard)
 	run("readBaseline", testE2EReadBaseline)
@@ -295,21 +296,40 @@ func testE2EOffline(r *e2eClient) {
 	r.take("task.result", job["task"])
 }
 
+func testE2ECodexThread(r *e2eClient) {
+	const main = "11111111-2222-3333-4444-555555555555"
+	const temporary = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	job := r.delegate("codex")
+	w := r.launch("codex")
+	w.env = append(w.env, "CODEX_THREAD_ID="+main)
+	// A first-run hook review can leave the initial prompt unobserved.
+	w.take("task.assign", job["task"])
+	w.runHook("codex", fields{"hook_event_name": "SessionEnd", "session_id": temporary})
+	r.empty()
+	w.runHook("codex", fields{"hook_event_name": "Interrupt", "session_id": main})
+	r.check(r.take("task.blocked", job["task"]), fields{"text": "worker interrupt"})
+}
+
+func (w *e2eClient) runHook(provider string, payload fields) {
+	w.t.Helper()
+	data, err := json.Marshal(payload)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	cmd := exec.CommandContext(w.ctx, w.binary, "hook", provider)
+	cmd.Dir, cmd.Env, cmd.Stdin = w.dir, w.env, strings.NewReader(string(data))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		w.t.Fatalf("hook %s: %v %s", provider, err, out)
+	}
+}
+
 func testE2EHookRetry(r *e2eClient) {
 	job := r.call("delegate", fields{"agent": "pi", "task": "inspect", "plan_ref": r.approved("check input")})
 	w := r.launch("pi")
 	msg := w.take("task.assign", job["task"])
 	hook := func(kind, turn, text string) {
 		r.t.Helper()
-		data, err := json.Marshal(fields{"kind": kind, "turn": turn, "session": "fixture", "text": text})
-		if err != nil {
-			r.t.Fatal(err)
-		}
-		cmd := exec.CommandContext(w.ctx, w.binary, "hook", "event")
-		cmd.Dir, cmd.Env, cmd.Stdin = w.dir, w.env, strings.NewReader(string(data))
-		if out, err := cmd.CombinedOutput(); err != nil {
-			r.t.Fatalf("hook %s: %v %s", kind, err, out)
-		}
+		w.runHook("event", fields{"kind": kind, "turn": turn, "session": "fixture", "text": text})
 	}
 	hook("start", "initial", "Agenta delivery "+msg["id"].(string)+".")
 	hook("stop", "initial", "unread plan")

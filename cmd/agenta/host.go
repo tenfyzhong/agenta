@@ -429,7 +429,7 @@ func ownerMethod(method string) bool {
 
 func busRequest(ctx context.Context, q transport.Request) bus.Request {
 	req := bus.Request{
-		Token: q.Token, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
+		Token: q.Token, CodexThread: q.CodexThread, Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
 		Method: q.Method, RequestID: q.RequestID, Params: q.Params,
 	}
 	if q.Token == "" {

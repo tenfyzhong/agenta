@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
@@ -162,7 +163,7 @@ type receiveParams struct {
 
 const unreadStates = `'queued','delivering','uncertain','delivered'`
 
-func (tx *transaction) receive(p receiveParams) (any, bool, error) {
+func (tx *transaction) receive(p receiveParams, codexThread string) (any, bool, error) {
 	if p.Limit == 0 {
 		p.Limit = 10
 	}
@@ -221,6 +222,11 @@ func (tx *transaction) receive(p receiveParams) (any, bool, error) {
 			j := tx.task(m.Task)
 			if j == nil || j.Worker != tx.me.ID || j.Execution != m.Execution {
 				return nil, false, errors.New("assignment expired")
+			}
+			// The initial prompt hook may be absent during hook review. Only
+			// the worker acknowledging its assignment can fill in the thread.
+			if tx.me.Provider == "codex" && tx.me.Session == "" && origin.IsNativeID(codexThread) {
+				tx.me.Session = codexThread
 			}
 			tx.me.Current = m.ID
 			j.State = "running"

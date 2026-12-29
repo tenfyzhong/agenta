@@ -55,7 +55,14 @@ if you want automatic delivery confirmation and completion reporting.
 
 Codex reports prompts, final visible assistant text, interruptions, and session
 end when the corresponding hooks fire. The native thread and turn IDs identify
-these events. Queue acceptance and prompt-hook acknowledgment are separate.
+these events. Temporary Codex threads can end while the worker is still running.
+Agenta binds the worker to the thread whose prompt matches the delivery ID.
+If the initial prompt hook was missed, an authenticated `agenta call receive`
+can supply `CODEX_THREAD_ID` when acknowledging the assignment. Other threads
+cannot interrupt or retire that worker. The worker wrapper and Rex process
+checks still detect exits if no thread has been identified.
+
+Queue acceptance and prompt-hook acknowledgment are separate.
 Agenta does not request `codex queue --resume`, so a closed or unavailable Rex
 worker is not reopened by a queue operation.
 

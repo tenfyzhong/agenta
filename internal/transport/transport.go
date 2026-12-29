@@ -34,6 +34,7 @@ var ErrUnavailable = errors.New("agenta transport unavailable")
 
 type Request struct {
 	Token        string          `json:"token,omitempty"`
+	CodexThread  string          `json:"codex_thread,omitempty"`
 	Root         string          `json:"root,omitempty"`
 	Directory    string          `json:"directory,omitempty"`
 	Anchor       string          `json:"anchor,omitempty"`

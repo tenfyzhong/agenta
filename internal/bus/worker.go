@@ -236,7 +236,17 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 	if p.Session != "" && a.Session != "" && p.Session != a.Session {
 		return ignored, nil
 	}
+	// A temporary Codex thread can end before the worker thread is known.
+	// Process exits reported by the wrapper or Rex use offline directly.
+	if method == "event" && a.Provider == "codex" && (p.Kind == "exit" || p.Kind == "interrupt") &&
+		(a.Session == "" || p.Session == "") {
+		return ignored, nil
+	}
 	if p.Kind == "start" {
+		id, _ := delivery.Parse(p.Text)
+		if a.Provider == "codex" && a.Session == "" && p.Session != "" && a.Current != "" && id != a.Current {
+			return ignored, nil
+		}
 		a.ExitAfter = 0
 		if a.Current == "" {
 			// A manual turn takes ownership of the interactive session.
@@ -251,16 +261,14 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		a.Turn = p.Turn
 		a.TurnDelivery = ""
 		tx.dirty = true
-		if a.Current != "" {
-			if id, _ := delivery.Parse(p.Text); id == a.Current {
-				a.TurnDelivery = a.Current
-				m, e := tx.message(a.Current)
-				if e != nil {
-					return nil, e
-				}
-				if m.State != "acknowledged" {
-					return ok, tx.setState(a.Current, "delivered")
-				}
+		if a.Current != "" && id == a.Current {
+			a.TurnDelivery = a.Current
+			m, e := tx.message(a.Current)
+			if e != nil {
+				return nil, e
+			}
+			if m.State != "acknowledged" {
+				return ok, tx.setState(a.Current, "delivered")
 			}
 		}
 		return ok, nil
@@ -368,7 +376,7 @@ func (tx *transaction) markOffline(a *member) error {
 			}
 		}
 	}
-	a.Session = ""
+	a.Session, a.Turn, a.TurnDelivery = "", "", ""
 	a.PlanReads = nil
 	tx.dirty = true
 	_, err := tx.db.Exec("DELETE FROM identities WHERE actor=?", a.ID)

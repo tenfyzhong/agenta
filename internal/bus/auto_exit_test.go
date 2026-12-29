@@ -198,8 +198,8 @@ func TestAutoExitRestartsGraceAfterFollowUpAndPreservesManualSession(t *testing.
 		a.call("complete", obj{"summary": "saved"})
 		b.call("complete", obj{"summary": "saved"})
 		root.tick()
-		b.call("event", obj{"kind": "start", "turn": "manual"})
-		b.call("event", obj{"kind": "stop", "turn": "manual", "text": "manual answer"})
+		b.call("event", obj{"kind": "start", "session": "manual-session", "turn": "manual"})
+		b.call("event", obj{"kind": "stop", "session": "manual-session", "turn": "manual", "text": "manual answer"})
 		root.call("send", obj{"to": h.launches[0].Member, "text": "clarify"})
 		prompt := a.call("next", nil)["prompt"]
 		a.call("event", obj{"kind": "start", "turn": "question", "text": prompt})

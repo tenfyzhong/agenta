@@ -28,6 +28,7 @@ import (
 type object = map[string]any
 
 type Request struct {
+	CodexThread                                       string
 	Token, Root, Directory, Anchor, Method, RequestID string
 	MainAgent, MainSession                            string
 	SessionTitle                                      string
@@ -625,7 +626,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, 
 	case "send":
 		v, err = tx.send(r.Params)
 	case "receive":
-		v, empty, err = tx.receive(p)
+		v, empty, err = tx.receive(p, r.CodexThread)
 	case "read":
 		v, err = tx.read(r.Params)
 	case "publish", "pause", "resume", "retry", "cancel", "accept", "refresh", "integrate":
