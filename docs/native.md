@@ -15,7 +15,7 @@ task title to use in their own sessions.
 
 | Provider | Read profile | Write profile | Follow-up delivery |
 | --- | --- | --- | --- |
-| Codex | `--sandbox read-only` | `--sandbox workspace-write` | `codex queue` on versions that support it. Delivery is confirmed by the matching prompt hook. |
+| Codex | `--sandbox read-only` | Codex configuration and active profile | `codex queue` on versions that support it. Delivery is confirmed by the matching prompt hook. |
 | Claude Code | `--permission-mode plan` | `--permission-mode manual` | Submit from the native composer. |
 | Antigravity CLI | `--mode plan --sandbox` | CLI permission settings | Submit from the native composer. |
 
@@ -31,15 +31,25 @@ The main session's prompt path stays unchanged.
 
 ## Codex
 
+Agenta passes `--sandbox read-only` for read tasks. For write tasks it omits
+`--sandbox`, so the selected Codex profile and normal Codex configuration
+determine access. A write assignment can still run with read-only permissions.
+Review your Codex settings before delegating writes.
+
 Agenta supplies command hooks and session-scoped workspace trust
 (`projects.<dir>.trust_level="trusted"`) through CLI overrides. The CLI
 gets its assigned worker identity from `AGENTA_TOKEN`. Some Codex sandboxes
 restrict Unix socket access. Review any request to run the specific Agenta
 command outside the sandbox. Keep the worker's filesystem restrictions in place.
 
-On first launch, review the Agenta commands in Codex's native hook trust
-prompt or in `/hooks`. Approve them if you want automatic delivery
-confirmation and completion reporting.
+The worker launcher sets `AGENTA_BIN` to its absolute executable path after
+shell startup. The four Codex hooks use this variable so that moving to a
+new versioned install directory keeps the reviewed command unchanged.
+Missing or relative paths fail without a `PATH` lookup.
+
+Review the commands in Codex's native prompt or in `/hooks` on first launch
+and when switching from the old commands with embedded paths. Approve them
+if you want automatic delivery confirmation and completion reporting.
 
 Codex reports prompts, final visible assistant text, interruptions, and session
 end when the corresponding hooks fire. The native thread and turn IDs identify

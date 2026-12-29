@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -262,6 +263,11 @@ func TestResolveLocalPaths(t *testing.T) {
 }
 
 func TestCallStartsOnlyUnavailableDaemon(t *testing.T) {
+	t.Run("owner", func(t *testing.T) { testAutostart(t, "") })
+	t.Run("worker", func(t *testing.T) { testAutostart(t, "worker") })
+}
+
+func testAutostart(t *testing.T, token string) {
 	settings, err := resolveLocalPaths(filepath.Join(t.TempDir(), "home"))
 	if err != nil {
 		t.Fatal(err)
@@ -298,13 +304,30 @@ func TestCallStartsOnlyUnavailableDaemon(t *testing.T) {
 		}()
 		return nil
 	}
-	v, err := settings.callWithAutostart(ctx, transport.Request{Method: "test", RequestID: "request"}, start)
+	v, err := settings.callWithAutostart(ctx, transport.Request{Token: token, Method: "test", RequestID: "request"}, start)
 	if err != nil || string(v) != `"request"` || starts != 1 {
 		t.Fatalf("initial call = %s, %v; starts = %d", v, err, starts)
 	}
-	_, err = settings.callWithAutostart(ctx, transport.Request{Method: "error"}, start)
+	_, err = settings.callWithAutostart(ctx, transport.Request{Token: token, Method: "error"}, start)
 	if err == nil || err.Error() != "handler refused" || starts != 1 {
 		t.Fatalf("failed call = %v; starts = %d", err, starts)
+	}
+	if token == "" {
+		return
+	}
+	// A running daemon must be reachable even if a worker cannot open the lock.
+	lock := filepath.Join(settings.home, "startup.lock")
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(lock, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"receive", "block", "event"} {
+		got, err := settings.callWithAutostart(ctx, transport.Request{Token: token, Method: method, RequestID: method}, start)
+		if err != nil || string(got) != strconv.Quote(method) || starts != 1 {
+			t.Fatalf("worker %s: %s, %v; starts = %d", method, got, err, starts)
+		}
 	}
 }
 

@@ -39,8 +39,8 @@ func canonical(provider string) (string, error) {
 }
 
 // Command returns a native interactive launch command. binary is the absolute
-// path to Agenta. Keep each argument separate and never interpolate user
-// input into shell source.
+// path to Agenta. The launcher exports the same path as AGENTA_BIN after
+// shell initialization. Keep user input separate from shell source.
 func Command(provider, binary, prompt, mode string) ([]string, error) {
 	host, err := canonical(provider)
 	if err != nil {
@@ -58,11 +58,7 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 
 	switch host {
 	case codex:
-		sandbox := "workspace-write"
-		if mode == "read" {
-			sandbox = "read-only"
-		}
-		return codexCommand(binary, prompt, sandbox), nil
+		return codexCommand(prompt, mode), nil
 	case claude:
 		permission := "manual"
 		if mode == "read" {
@@ -78,9 +74,15 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 	}
 }
 
-func codexCommand(binary, prompt, sandbox string) []string {
-	args := []string{codex, "--sandbox", sandbox}
-	command := strconv.Quote(shellHook(binary, codex))
+func codexCommand(prompt, mode string) []string {
+	args := []string{codex}
+	// Write workers inherit the sandbox selected by Codex and its active profile.
+	if mode == "read" {
+		args = append(args, "--sandbox", "read-only")
+	}
+	// Codex hashes the command for hook review. Keep versioned installation
+	// paths out of it and never fall back to a PATH lookup.
+	command := strconv.Quote(`case "$AGENTA_BIN" in /*) exec "$AGENTA_BIN" hook codex ;; *) exit 1 ;; esac`)
 	for _, event := range []string{"UserPromptSubmit", "Stop", "Interrupt", "SessionEnd"} {
 		args = append(args, "-c", fmt.Sprintf(`hooks.%s=[{hooks=[{type="command",command=%s}]}]`, event, command))
 	}

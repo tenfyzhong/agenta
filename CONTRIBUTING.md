@@ -77,6 +77,13 @@ daemon over a private Unix socket. Local executables stand in for Rex and
 the six provider CLIs. No model requests, account credentials or agent
 installations are needed.
 
+To verify sandbox selection with an installed Codex CLI, run
+`AGENTA_CODEX_INTEGRATION=1 go test ./cmd/agenta -run '^TestCodexAppServerWorker$' -count=1`.
+The test uses isolated Codex settings and the app server to compare hook
+hashes across install paths, verify read and write policies, and run
+`agenta call receive` and `agenta call block`
+under a policy that permits local socket access. It requires no model turn.
+
 | Area | Scenarios |
 | --- | --- |
 | Daemon and plugins | On-demand startup, idle shutdown, restart, status, install preview, repeat installation and removal, workspace and thread isolation |
