@@ -232,7 +232,7 @@ func TestDashboardWatchWakesWithoutNewMessageAndIgnoresOtherTeams(t *testing.T) 
 	case <-time.After(25 * time.Millisecond):
 	}
 	worker := root.worker(launch)
-	worker.call("event", obj{"kind": "start", "turn": "provider-turn"})
+	worker.call("event", obj{"kind": "start", "session": "main", "turn": "provider-turn", "text": launch.Prompt})
 	select {
 	case v := <-done:
 		if v.err != nil || v.data.Team.Version <= before.Team.Version || !v.data.Workers[0].Busy {

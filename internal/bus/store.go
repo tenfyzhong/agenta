@@ -38,6 +38,7 @@ type Request struct {
 
 type Launch struct {
 	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
+	PaneProof                                                            string
 	Model, Effort, Profile                                               string
 	SyncBranch, SyncFrom, SyncTo                                         string
 	TeamTitle, SessionTitle, Title, RexSession                           string
@@ -68,6 +69,7 @@ type Broker struct {
 	home          string
 	host          Host
 	tick          sync.Mutex
+	cleanupRetry  map[string]time.Time // Protected by tick.
 	mu            sync.Mutex
 	signal        chan struct{}
 	signalVersion int64
@@ -101,7 +103,10 @@ type team struct {
 	DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 }
 type member struct {
+	LaunchUncertain                                          bool            `json:",omitempty"`
+	PaneProofHash                                            string          `json:",omitempty"`
 	FirstDelivery                                            string          `json:",omitempty"`
+	TurnEndAfter                                             int64           `json:",omitempty"`
 	EndedTurns                                               map[string]bool `json:",omitempty"`
 	RetryDelivery                                            string
 	Worker, Model, Effort, Profile                           string `json:",omitempty"`
@@ -535,6 +540,9 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 	if r.Method == "help" {
 		return Help(r.Params)
 	}
+	if r.Method == "worker.pane" {
+		return b.registerWorkerPane(ctx, r)
+	}
 	var p receiveParams
 	if r.Method == "receive" {
 		if err := decode(r.Params, &p); err != nil {
@@ -682,11 +690,19 @@ func (b *Broker) recover() error {
 				}
 				if a.Starting {
 					a.Starting = false
+					tx.dirty = true
 					// Older daemons could persist the previous pane with a
 					// replacement credential before Start returned.
 					a.Block = ""
-					if _, e := tx.emit(message{From: a.ID, To: a.Parent, Task: a.Active, Kind: "task.blocked", Text: "Launch outcome uncertain. Check the terminal before retrying."}); e != nil {
-						return e
+					if !a.Online {
+						continue
+					}
+					a.LaunchUncertain = true
+					if j := tx.task(a.Active); j != nil && a.hasUnconfirmedLaunch(j) {
+						j.Reason = launchUncertainReason
+						if _, e := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: launchUncertainReason}); e != nil {
+							return e
+						}
 					}
 				}
 			}

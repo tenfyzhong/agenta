@@ -30,7 +30,7 @@ func (tx *transaction) failTask(j *task, a *member, state, reason string) error 
 		a.Active = ""
 	}
 	if a.Current == j.Message {
-		a.Current = ""
+		a.releaseDelivery()
 	}
 	_, err := tx.emit(message{From: a.ID, To: j.Owner, Kind: "task." + state, Text: j.Reason, Task: j.ID, Execution: j.Execution})
 	return err
@@ -101,7 +101,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 		if p.ResultRef != "" {
 			return nil, errors.New("result_ref requires a task assignment")
 		}
-		a.Current = ""
+		a.releaseDelivery()
 		tx.dirty = true
 		if m.Kind == "message.question" || m.Kind == "decision.request" {
 			_, err = tx.emit(message{From: a.ID, To: m.From, Task: m.Task, Kind: "message.reply", Reply: m.ID, Thread: m.Thread, Text: text, Depth: m.Depth + 1})
@@ -151,7 +151,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 		j.State = "review"
 	}
 	a.Active = ""
-	a.Current = ""
+	a.releaseDelivery()
 	a.ExitTask = j.ID
 	if j.State != "pending_integration" || j.ParentTask != "" {
 		err = tx.resultNotice(j)
@@ -284,11 +284,13 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		}
 		a.Online = true
 		a.Busy = true
+		a.TurnEndAfter = 0
 		a.Turn = p.Turn
 		a.TurnDelivery = ""
 		tx.dirty = true
 		if a.Current != "" && id == a.Current {
 			a.TurnDelivery = a.Current
+			tx.task(a.Active).confirmLaunch()
 			m, e := tx.message(a.Current)
 			if e != nil {
 				return nil, e
@@ -406,6 +408,7 @@ func (tx *transaction) markOffline(a *member) error {
 		}
 	}
 	a.Session, a.Turn, a.TurnDelivery = "", "", ""
+	a.TurnEndAfter = 0
 	a.EndedTurns = nil
 	a.PlanReads = nil
 	tx.dirty = true
@@ -424,6 +427,10 @@ func (tx *transaction) redeliver(j *task) error {
 		return err
 	}
 	if a.Current == j.Message {
+		// An explicit retry resolves the ambiguous end of this delivery.
+		if j.State == "awaiting_result" && a.TurnDelivery == a.Current && a.TurnEndAfter != 0 {
+			a.settleUnconfirmedTurn()
+		}
 		a.Current = ""
 	}
 	m, err := tx.emit(message{From: j.Owner, To: a.ID, Task: j.ID, Execution: j.Execution, Kind: "task.assign", Text: j.Description})
@@ -458,8 +465,12 @@ func (tx *transaction) cancelTask(j *task) error {
 	if err := tx.retireIntegrationNotice(j); err != nil {
 		return err
 	}
-	j.State = "cancelled"
 	a := tx.member(j.Worker)
+	if a.hasUnconfirmedLaunch(j) {
+		j.State = "cancelled"
+		return tx.releaseUnconfirmedLaunch(j, a)
+	}
+	j.State = "cancelled"
 	if a == nil || a.Active != j.ID {
 		return nil
 	}
@@ -509,7 +520,11 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			}
 			break
 		}
-		if j.State != "blocked" && j.State != "failed" {
+		if a.hasUnconfirmedLaunch(j) {
+			if err := tx.releaseUnconfirmedLaunch(j, a); err != nil {
+				return nil, err
+			}
+		} else if j.State != "blocked" && j.State != "failed" {
 			return nil, errors.New("only blocked or failed tasks can be retried")
 		}
 		j.State = "waiting"

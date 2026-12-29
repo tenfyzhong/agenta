@@ -58,6 +58,39 @@ func Alive(ctx context.Context, blockID string) (bool, error) {
 	return (adapter{call: callRex}).alive(ctx, blockID)
 }
 
+// WorkerPaneSession verifies that blockID owns the supplied wrapper process.
+func WorkerPaneSession(ctx context.Context, blockID string, pid int) (string, error) {
+	return (adapter{call: callRex}).workerPaneSession(ctx, blockID, pid)
+}
+
+// ErrWorkerPaneVerificationUnavailable indicates that Rex could not check the pane.
+var ErrWorkerPaneVerificationUnavailable = errors.New("Rex worker pane verification unavailable")
+
+func (a adapter) workerPaneSession(ctx context.Context, blockID string, pid int) (string, error) {
+	if !hasBlockID(blockID) || pid <= 0 {
+		return "", errors.New("worker pane recovery requires a full block ID and process ID")
+	}
+	block, err := a.resolve(ctx, "block", blockID)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrWorkerPaneVerificationUnavailable, err)
+	}
+	if block.BlockID != blockID {
+		return "", errors.New("the Rex worker block was not found")
+	}
+	req := map[string]string{"session_id": block.SessionID, "block_id": block.BlockID}
+	var process struct {
+		Child    *struct{ PID int } `json:"child"`
+		LastExit json.RawMessage    `json:"last_exit"`
+	}
+	if err := a.call(ctx, "com.superlogical.terminal.process", req, &process); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrWorkerPaneVerificationUnavailable, err)
+	}
+	if process.Child == nil || process.Child.PID != pid || !bytes.Equal(process.LastExit, []byte("null")) {
+		return "", errors.New("the Rex worker block does not own the live wrapper process")
+	}
+	return block.SessionID, nil
+}
+
 // Notify reports that there is no supported out-of-band notification for
 // the block. It never sends input to the terminal program.
 func Notify(ctx context.Context, blockID, notice string) error {

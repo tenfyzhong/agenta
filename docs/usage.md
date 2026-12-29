@@ -330,11 +330,13 @@ task ID.
   pick up more work before closing its Rex pane. Rex removes the tab when
   its last pane closes. After the last worker exits, Agenta closes the
   team's automatic dashboard and removes the Rex session if empty.
-  Other tabs, panes and manually opened dashboards stay open. Workers
-  stay available during review, integration, active turns and pending
-  deliveries. Reused Codex and Claude workers with no turn ID on either
-  hook stay open for manual exit or reuse. Blocked or failed tasks remain
-  available for inspection.
+  Other tabs, panes and manually opened dashboards stay open. A retained
+  pane does not prevent daemon idle exit. Cleanup can resume on restart.
+  Workers stay available during review, integration, active turns and pending
+  deliveries. If Agenta cannot confirm a native turn has ended, the pane
+  stays open. See [native completion](native.md#explicit-completion) for
+  queue reuse and manual exit. Blocked or failed tasks remain available
+  for inspection.
 - To keep a worker open, call `hold` before it finishes. A manual turn
   reported by the CLI in the idle pane also cancels automatic exit for
   that assignment. Some CLIs cannot report an unsent draft.
@@ -357,10 +359,17 @@ task ID.
   that records delivery IDs. Workers carried over from older daemons must
   include the ID. A completion can also include a valid `result_ref` bound to
   the current assignment instead of a delivery ID.
-- An ambiguous launch or submission is never blindly repeated. Inspect the
-  native pane and the task's delivery state. Missing hooks may require manual
-  inbox retrieval. A positive process exit blocks unfinished work. Use
-  `retry` after investigating. Timeouts do not cancel messages.
+- If the daemon restarts during launch, the wrapper can register its pane
+  for up to 45 seconds after starting. Agenta checks the launch proof and
+  the live Rex process before tracking the pane. An unconfirmed launch
+  with an unclaimed assignment sends the owner a `task.blocked` notice.
+  Check the terminal first. If no worker started and the task is still
+  unclaimed with no confirmed prompt or pane, use `retry` to launch again or `cancel`
+  to free the slot. Both invalidate the old worker identity and leave any
+  unverified pane untouched. Agenta never repeats the launch automatically.
+- Missing hooks may require manual inbox retrieval. A confirmed process
+  exit blocks unfinished work. Use `retry` after investigating. Timeouts
+  do not cancel messages.
 - The private SQLite database includes task text, messages,
   results and receipts. Treat it as sensitive local data. The daemon serves
   a single trusted OS account through a private Unix socket. Model traffic

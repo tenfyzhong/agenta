@@ -372,6 +372,11 @@ func (b *Broker) Tick(ctx context.Context) error {
 			var run, renameBlock string
 			var deps []string
 			e = b.update(ctx, k, func(tx *transaction) error {
+				if i == 0 {
+					if err := tx.settleNativeEnds(b); err != nil {
+						return err
+					}
+				}
 				j, a := tx.nextTask()
 				if j == nil {
 					return nil
@@ -466,12 +471,15 @@ func (b *Broker) Tick(ctx context.Context) error {
 				// This credential belongs to a new process. A restart before
 				// Start returns must never probe its predecessor's pane.
 				a.Block = ""
+				a.LaunchUncertain = false
 				a.Starting = true
 				a.Online = true
 				a.PlanReads = nil
 				a.Current = msg.ID
 				a.FirstDelivery = msg.ID
 				l.Token = id(workerPrefix) + id("")
+				l.PaneProof = id("") + id("")
+				a.PaneProofHash = hash(l.PaneProof)
 				l.Prompt = tx.prompt(msg)
 				if _, err = tx.db.Exec("INSERT OR REPLACE INTO identities VALUES(?,?,?)", workerKey(l.Token), k, a.ID); err != nil {
 					return err

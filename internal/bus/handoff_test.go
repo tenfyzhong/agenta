@@ -135,7 +135,7 @@ func TestUnboundManualTurnCannotClaimWorkerExit(t *testing.T) {
 	for _, provider := range []string{"codex", "claude"} {
 		t.Run(provider, func(t *testing.T) {
 			root, host, _ := setup(t)
-			root.call("delegate", obj{"agent": provider, "task": "inspect"})
+			first := root.call("delegate", obj{"agent": provider, "task": "inspect"})
 			root.tick()
 			w := root.worker(host.launches[0])
 			w.take()
@@ -143,6 +143,79 @@ func TestUnboundManualTurnCannotClaimWorkerExit(t *testing.T) {
 			w.call("event", obj{"kind": "start", "session": "other", "text": "manual"})
 			w.call("event", obj{"kind": "exit", "session": "other"})
 			w.call("read", obj{"ref": "self"})
+			next := root.call("delegate", obj{"queue": first["queue"], "task": "next"})
+			root.tick()
+			if state := root.call("read", obj{"ref": next["task"]})["state"]; state != "assigned" {
+				t.Fatalf("unbound session left worker busy: %v", state)
+			}
+		})
+	}
+}
+
+func TestNativeCompleteWithoutHookOrEnvironmentKeepsIdentity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, host, _ := setup(t)
+		terminal := &exitHost{fakeHost: host}
+		root.b.host = terminal
+		root.call("delegate", obj{"agent": "codex", "task": "inspect"})
+		root.tick()
+		w := root.worker(host.launches[0])
+		w.take()
+		w.call("complete", obj{"summary": "verified"})
+		root.tick()
+		time.Sleep(4 * time.Second)
+		root.tick()
+		if len(terminal.closed) > 0 {
+			t.Fatal("retired a worker without any evidence that its turn ended")
+		}
+		w.call("event", obj{"kind": "stop", "session": "unidentified", "turn": "late", "text": "final"})
+		w.call("offline", nil)
+		w.bad("read", obj{"ref": "self"})
+	})
+}
+
+func TestCodexMissedPromptReportsInterruption(t *testing.T) {
+	root, w, _, second := queuedCodex(t)
+	w.take()
+	w.call("event", obj{"kind": "interrupt", "session": handoffThread, "turn": "second"})
+	if notice := root.take(); notice["task"] != second["task"] || !strings.Contains(notice["text"].(string), "interrupt") {
+		t.Fatal(notice)
+	}
+	root.call("retry", obj{"task": second["task"]})
+	root.tick()
+	if retry := w.take(); retry["task"] != second["task"] {
+		t.Fatal(retry)
+	}
+}
+
+func TestReusedCodexRequiresTurnBeforeNextWake(t *testing.T) {
+	for _, when := range []string{"before", "after"} {
+		t.Run(when, func(t *testing.T) {
+			root, w, wake, second := queuedCodex(t)
+			w.r.CodexThread = handoffThread
+			id := w.take()["id"]
+			third := root.call("delegate", obj{"queue": second["queue"], "task": "third"})
+			stale := obj{"kind": "stop", "session": handoffThread, "text": "stale"}
+			if when == "before" {
+				w.call("event", stale)
+				w.call("event", obj{"kind": "interrupt", "session": handoffThread})
+				if notices := events(root.call("receive", nil)); len(notices) != 0 {
+					t.Fatalf("a turnless callback reported a blocker: %v", notices)
+				}
+			}
+			w.call("complete", obj{"delivery": id, "summary": "second"})
+			if when == "after" {
+				w.call("event", stale)
+			}
+			root.tick()
+			if len(wake.prompts) != 1 || root.call("read", obj{"ref": third["task"]})["state"] != "waiting" {
+				t.Fatal("a turnless callback dispatched the third assignment")
+			}
+			w.call("event", obj{"kind": "stop", "session": handoffThread, "turn": "second"})
+			root.tick()
+			if len(wake.prompts) != 2 || w.take()["task"] != third["task"] {
+				t.Fatal("the actual Stop did not release the queue")
+			}
 		})
 	}
 }

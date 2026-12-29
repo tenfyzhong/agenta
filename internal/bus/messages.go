@@ -125,7 +125,7 @@ func (tx *transaction) send(raw json.RawMessage) (any, error) {
 		m.Reply = src.ID
 		m.Depth = src.Depth + 1
 		if tx.me.Current == p.Reply {
-			tx.me.Current = ""
+			tx.me.releaseDelivery()
 		}
 		if err := tx.setState(src.ID, "acknowledged"); err != nil {
 			return nil, err
@@ -218,23 +218,30 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 		if j := tx.task(m.Task); j != nil {
 			m.Batch = j.Batch
 		}
+		// A receipt for an assignment or the offered inbox message can
+		// recover a missed prompt hook without starting a turn for other mail.
+		if a := tx.me; a.nativeHooks() && (m.Kind == "task.assign" || m.ID == a.Current) {
+			if origin.IsNativeID(nativeSession) {
+				if a.Session != "" && a.Session != nativeSession {
+					return nil, false, errors.New("delivery belongs to a different native session")
+				}
+				if !a.Busy {
+					a.Session = nativeSession
+				}
+			}
+			if !a.Busy && a.Session != "" {
+				a.Busy = true
+				a.Turn, a.TurnDelivery = "", m.ID
+			}
+		}
 		if m.Kind == "task.assign" {
 			j := tx.task(m.Task)
 			if j == nil || j.Worker != tx.me.ID || j.Execution != m.Execution {
 				return nil, false, errors.New("assignment expired")
 			}
-			// A missed prompt hook must not leave the native turn looking idle.
-			if a := tx.me; origin.IsNativeID(nativeSession) {
-				if a.Session != "" && a.Session != nativeSession {
-					return nil, false, errors.New("assignment belongs to a different native session")
-				}
-				if !a.Busy {
-					a.Session, a.Busy = nativeSession, true
-					a.Turn, a.TurnDelivery = "", m.ID
-				}
-			}
 			tx.me.Current = m.ID
 			j.State = "running"
+			j.confirmLaunch()
 			m.Context = slices.Clone(j.Snapshot)
 			for i, v := range m.Context {
 				m.Context[i].ResultPath = tx.describe(v.Ref).Path

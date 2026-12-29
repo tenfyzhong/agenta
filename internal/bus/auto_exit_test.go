@@ -5,6 +5,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 )
 
 type exitHost struct {
@@ -13,6 +15,13 @@ type exitHost struct {
 	err        error
 	cleaned    []string
 	cleanupErr error
+}
+
+func completeCodexTurn(w client, launch Launch, summary string) {
+	w.t.Helper()
+	w.call("event", obj{"kind": "start", "session": launch.Member, "turn": "first", "text": launch.Prompt})
+	w.call("complete", obj{"summary": summary})
+	w.call("event", obj{"kind": "stop", "session": launch.Member, "turn": "first"})
 }
 
 func (h *exitHost) CleanupSession(_ context.Context, session, team string, _ []string) (bool, error) {
@@ -27,7 +36,7 @@ func TestCleanupSessionAfterLastWorkerExit(t *testing.T) {
 		root.b.host = h
 		team := h.launches[0].Team
 		queue := root.call("read", obj{"ref": h.launches[0].Member})["queue"]
-		a.call("complete", obj{"summary": "first"})
+		completeCodexTurn(a, h.launches[0], "first")
 		root.tick()
 		time.Sleep(5 * time.Second)
 		root.tick()
@@ -50,6 +59,64 @@ func TestCleanupSessionAfterLastWorkerExit(t *testing.T) {
 	})
 }
 
+func TestRetainedRexPaneAllowsDaemonIdleExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, fake, db := setup(t)
+		host := &exitHost{fakeHost: fake, cleanupErr: rex.ErrWorkerRunning}
+		root.b.host = host
+		root.call("delegate", obj{"agent": "codex", "task": "inspect"})
+		root.tick()
+		launch := fake.launches[0]
+		worker := root.worker(launch)
+		worker.take()
+		worker.call("complete", obj{"summary": "verified"})
+		root.take()
+		worker.call("offline", nil)
+		state := func() string {
+			t.Helper()
+			var value string
+			if err := root.b.db.QueryRow("SELECT state FROM teams WHERE id=?", launch.Team).Scan(&value); err != nil {
+				t.Fatal(err)
+			}
+			return value
+		}
+		retained := state()
+		for range 4 {
+			root.tick()
+			root.tick()
+			time.Sleep(16 * time.Second)
+		}
+		root.tick()
+		if len(host.cleaned) != 5 || len(host.closed) != 0 {
+			t.Fatalf("expected paced cleanup attempts without closing the worker: cleaned=%v, closed=%v", host.cleaned, host.closed)
+		}
+		if delay := root.b.IdleDelay(t.Context(), time.Minute); delay != 0 {
+			t.Fatalf("cleanup retries kept the daemon active: idle delay %v", delay)
+		}
+		if got := state(); got != retained {
+			t.Fatal("cleanup retries rewrote the retained team")
+		}
+
+		// The pane exits while the daemon is stopped. The next daemon
+		// must still know which session to clean up.
+		if err := root.b.Close(); err != nil {
+			t.Fatal(err)
+		}
+		host.cleanupErr = nil
+		reopened, err := Open(db, host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		root.b = reopened
+		root.tick()
+		root.tick()
+		if len(host.cleaned) != 6 || len(host.closed) != 0 {
+			t.Fatalf("cleanup did not resume after daemon restart: cleaned=%v, closed=%v", host.cleaned, host.closed)
+		}
+	})
+}
+
 func (h *exitHost) CloseWorker(_ context.Context, session, block string) error {
 	h.closed = append(h.closed, session+"/"+block)
 	return h.err
@@ -62,7 +129,7 @@ func TestAutoExitClosesOnlyFinishedWorkerAndReopensQueue(t *testing.T) {
 		root.b.host = h
 		first := h.launches[0]
 		queue := root.call("read", obj{"ref": first.Member})["queue"]
-		a.call("complete", obj{"summary": "saved result"})
+		completeCodexTurn(a, first, "saved result")
 		root.tick()
 		if len(h.closed) != 0 {
 			t.Fatal("closed before the result call could return")
@@ -195,18 +262,18 @@ func TestAutoExitRestartsGraceAfterFollowUpAndPreservesManualSession(t *testing.
 		root, a, b, host := pair(t)
 		h := &exitHost{fakeHost: host}
 		root.b.host = h
-		a.call("complete", obj{"summary": "saved"})
-		b.call("complete", obj{"summary": "saved"})
+		completeCodexTurn(a, h.launches[0], "saved")
+		completeCodexTurn(b, h.launches[1], "saved")
 		root.tick()
-		b.call("event", obj{"kind": "start", "session": "manual-session", "turn": "manual"})
-		b.call("event", obj{"kind": "stop", "session": "manual-session", "turn": "manual", "text": "manual answer"})
+		b.call("event", obj{"kind": "start", "session": h.launches[1].Member, "turn": "manual"})
+		b.call("event", obj{"kind": "stop", "session": h.launches[1].Member, "turn": "manual", "text": "manual answer"})
 		root.call("send", obj{"to": h.launches[0].Member, "text": "clarify"})
 		prompt := a.call("next", nil)["prompt"]
-		a.call("event", obj{"kind": "start", "turn": "question", "text": prompt})
+		a.call("event", obj{"kind": "start", "session": h.launches[0].Member, "turn": "question", "text": prompt})
 		a.take()
 		time.Sleep(5 * time.Second)
 		root.tick()
-		a.call("event", obj{"kind": "stop", "turn": "question", "text": "answer"})
+		a.call("event", obj{"kind": "stop", "session": h.launches[0].Member, "turn": "question", "text": "answer"})
 		root.tick()
 		if len(h.closed) != 0 {
 			t.Fatal("closed during a manual session or while the follow-up hook was returning")
