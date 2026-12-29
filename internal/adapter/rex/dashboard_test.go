@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestOpenDashboardKeepsFocusAndReusesTeamTab(t *testing.T) {
@@ -120,6 +122,111 @@ func TestCleanupSessionOnlyRemovesTeamDashboardAndEmptySession(t *testing.T) {
 	}
 }
 
+func TestCleanupHandlesTargetsClosingDuringInspection(t *testing.T) {
+	for _, tc := range []struct {
+		step, code string
+		wantErr    bool
+	}{
+		{"block.close", "not_found", false},
+		{"block.close", "session_not_found", false},
+		{"session.view", "session_not_found", false},
+		{"recheck", "session_not_found", false},
+		{"session.destroy", "session_not_found", false},
+		{"session.view", "not_found", true},
+		{"block.close", "refused", true},
+		{"session.destroy", "timeout", true},
+	} {
+		t.Run(tc.step+"/"+tc.code, func(t *testing.T) {
+			lists, failed := 0, false
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				assertRequest(t, req, map[string]any{"session_id": "session:team"})
+				if failed && tc.code != "not_found" {
+					t.Fatal("continued cleanup after failure")
+				}
+				if method == "session.list_blocks" {
+					lists++
+					if lists == 1 {
+						return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:board","label":"Agenta Dashboard: gteam","placement":"placed","window_id":"window:board"}]}`), out)
+					}
+				}
+				if method == tc.step || (tc.step == "recheck" && lists == 2) {
+					failed = true
+					return &rexAPIError{method: method, code: tc.code}
+				}
+				if method == "session.view" {
+					return json.Unmarshal([]byte(`{"session_id":"session:team"}`), out)
+				}
+				return nil
+			}}
+			gone, err := a.cleanupSession(t.Context(), "session:team", "gteam", nil)
+			if !failed || (err != nil) != tc.wantErr || gone == tc.wantErr {
+				t.Fatalf("failed=%v gone=%v err=%v", failed, gone, err)
+			}
+		})
+	}
+}
+
+func TestCleanupKeepsRetainedFailurePane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := adapter{call: func(_ context.Context, method string, req, out any) error {
+			switch method {
+			case "session.list_blocks":
+				return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:w","placement":"placed","window_id":"window:w"}]}`), out)
+			case "target.resolve":
+				return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:s","block_id":"block:w"}}]}`), out)
+			case "com.superlogical.terminal.process":
+				return json.Unmarshal([]byte(`{"last_exit":{"exit_code":127}}`), out)
+			case "session.view":
+				return json.Unmarshal([]byte(`{"session_id":"session:s","windows":[{}]}`), out)
+			default:
+				t.Fatal("unexpected operation on retained pane", method)
+				return nil
+			}
+		}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if gone, err := a.cleanupSession(ctx, "session:s", "gteam", []string{"block:w"}); err != nil || gone {
+			t.Fatal(gone, err)
+		}
+	})
+}
+
+func TestCleanupWaitsForLayoutAfterProcessExit(t *testing.T) {
+	probes := 0
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		switch method {
+		case "session.list_blocks":
+			if probes < 3 {
+				return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:w","placement":"placed","window_id":"window:w"}]}`), out)
+			}
+			return json.Unmarshal([]byte(`{"blocks":[]}`), out)
+		case "target.resolve":
+			probes++
+			if probes < 3 {
+				return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:s","block_id":"block:w"}}]}`), out)
+			}
+			return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+		case "com.superlogical.terminal.process":
+			return json.Unmarshal([]byte(`{"last_exit":{"exit_code":0}}`), out)
+		case "session.view":
+			if probes < 3 {
+				return json.Unmarshal([]byte(`{"session_id":"session:s","windows":[{}]}`), out)
+			}
+			return json.Unmarshal([]byte(`{"session_id":"session:s"}`), out)
+		case "session.destroy":
+			if probes < 3 {
+				t.Fatal("destroyed before layout settled")
+			}
+		default:
+			t.Fatal(method)
+		}
+		return nil
+	}}
+	if gone, err := a.cleanupSession(t.Context(), "session:s", "gteam", []string{"block:w"}); err != nil || !gone {
+		t.Fatal("left empty session", gone, err)
+	}
+}
+
 func TestCleanupSessionWaitsForExitingWorker(t *testing.T) {
 	lists, probes := 0, 0
 	a := adapter{call: func(_ context.Context, method string, req, out any) error {
@@ -205,6 +312,7 @@ func TestFocusRexWorkerRejectsMovedOutOrDetachedPane(t *testing.T) {
 
 func TestDashboardSelectsTheOriginatingRexClient(t *testing.T) {
 	t.Setenv("REX_CLIENT", "client:origin")
+	t.Setenv("REX_BLOCK", "")
 	// This test exercises the API through the adapter and must never use a
 	// real Rex executable even if the selection transport regresses.
 	t.Setenv("AGENTA_REX_BIN", t.TempDir()+"/not-a-rex-binary")
@@ -225,8 +333,121 @@ func TestDashboardSelectsTheOriginatingRexClient(t *testing.T) {
 	}
 }
 
+func TestDashboardFallsBackOnlyForMissingClient(t *testing.T) {
+	t.Setenv("REX_BLOCK", "")
+	t.Setenv("REX_CLIENT", "client:gone")
+	for _, tc := range []struct {
+		name, code, clients string
+		wantErr, selected   bool
+	}{
+		{"single app", "not_found", `[{"client_id":"client:app"}]`, false, true},
+		{"headless", "not_found", `[]`, false, false},
+		{"ambiguous", "not_found", `[{"client_id":"client:app"},{"client_id":"client:other"}]`, true, false},
+		{"refused", "refused", "", true, false},
+		{"uncertain", "timeout", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected, attempts := false, 0
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				switch method {
+				case "client.perform":
+					attempts++
+					if attempts == 1 {
+						assertRequest(t, req, map[string]any{"client_id": "client:gone"})
+						return &rexAPIError{method: method, code: tc.code}
+					}
+					assertRequest(t, req, map[string]any{"client_id": "client:app"})
+					selected = true
+					return nil
+				case "client.list":
+					assertRequest(t, req, map[string]any{"session_id": "session:team", "kinds": []any{"app"}})
+					return json.Unmarshal([]byte(`{"clients":`+tc.clients+`}`), out)
+				case "target.resolve":
+					assertRequest(t, req, map[string]any{"kinds": []any{"client"}, "queries": []any{"client:gone"}})
+					return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+				default:
+					t.Fatalf("unexpected %s", method)
+					return nil
+				}
+			}}
+			err := a.selectWindow(t.Context(), "session:team", "window:worker")
+			if (err != nil) != tc.wantErr || selected != tc.selected {
+				t.Fatalf("selected=%v err=%v", selected, err)
+			}
+		})
+	}
+}
+
+func TestDashboardRechecksCallerBeforeChoosingAnotherClient(t *testing.T) {
+	t.Setenv("REX_CLIENT", "client:gone")
+	t.Setenv("REX_BLOCK", "block:dashboard")
+	for _, tc := range []struct {
+		name, lookupError, owner, want string
+	}{
+		{"live owner", "", "client:owner", "client:owner"},
+		{"stale owner", "", "client:gone", "client:app"},
+		{"closed caller session", "session_not_found", "", "client:app"},
+		{"unable to inspect owner", "refused", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var selected string
+			attempts := 0
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				switch method {
+				case "target.resolve":
+					if reflect.DeepEqual(requestMap(t, req)["kinds"], []any{"client"}) {
+						return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+					}
+					return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:caller","block_id":"block:dashboard"}}]}`), out)
+				case "session.list_blocks":
+					if tc.lookupError != "" {
+						return &rexAPIError{method: method, code: tc.lookupError}
+					}
+					return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:dashboard","owner":"`+tc.owner+`"}]}`), out)
+				case "client.list":
+					return json.Unmarshal([]byte(`{"clients":[{"client_id":"client:app"}]}`), out)
+				case "client.perform":
+					attempts++
+					if attempts == 1 {
+						return &rexAPIError{method: method, code: "not_found"}
+					}
+					selected = requestMap(t, req)["client_id"].(string)
+					return nil
+				default:
+					t.Fatalf("unexpected %s", method)
+					return nil
+				}
+			}}
+			err := a.selectWindow(t.Context(), "session:team", "window:worker")
+			if (err != nil) != (tc.want == "") || selected != tc.want {
+				t.Fatalf("selected=%q err=%v", selected, err)
+			}
+		})
+	}
+}
+
+func TestDashboardDoesNotRedirectWhenClientIsStillConnected(t *testing.T) {
+	t.Setenv("REX_CLIENT", "client:live")
+	t.Setenv("REX_BLOCK", "")
+	rejected := &rexAPIError{method: "client.perform", code: "not_found"}
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		switch method {
+		case "client.perform":
+			return rejected
+		case "target.resolve":
+			assertRequest(t, req, map[string]any{"kinds": []any{"client"}, "queries": []any{"client:live"}})
+			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"client_id":"client:live"}}]}`), out)
+		default:
+			t.Fatalf("redirected a live client via %s", method)
+			return nil
+		}
+	}}
+	if err := a.selectWindow(t.Context(), "session:team", "window:closed"); err != rejected {
+		t.Fatalf("lost selection error: %v", err)
+	}
+}
+
 func TestDashboardSkipsClientSelectWhenAlreadyInTargetWindow(t *testing.T) {
-	t.Setenv("REX_CLIENT", "")
 	t.Setenv("REX_BLOCK", "block:dashboard")
 	calls := 0
 	a := adapter{call: func(_ context.Context, method string, req, out any) error {
@@ -237,8 +458,12 @@ func TestDashboardSkipsClientSelectWhenAlreadyInTargetWindow(t *testing.T) {
 		assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{"block:dashboard"}})
 		return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:team","window_id":"window:shared","block_id":"block:dashboard"}}]}`), out)
 	}}
-	if err := a.selectWindow(t.Context(), "session:team", "window:shared"); err != nil || calls != 1 {
-		t.Fatalf("select returned %v after %d calls, want nil after 1 call", err, calls)
+	for _, client := range []string{"", "client:live"} {
+		t.Setenv("REX_CLIENT", client)
+		calls = 0
+		if err := a.selectWindow(t.Context(), "session:team", "window:shared"); err != nil || calls != 1 {
+			t.Fatalf("select returned %v after %d calls, want nil after 1 call", err, calls)
+		}
 	}
 }
 

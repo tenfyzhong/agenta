@@ -43,6 +43,11 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 		// The provider can receive before the scheduler stores its Rex IDs.
 		waitRexDashboard(t, ctx, "dashboard team session", func(ctx context.Context) (bool, error) {
 			status = dashboardFixtureStatus(t, ctx, agentaBin, workspace, env, team)
+			for _, task := range status.Tasks {
+				if task.State == "blocked" {
+					t.Fatalf("worker launch blocked: %s", task.Reason)
+				}
+			}
 			session = status.Team.Session
 			return session != "", nil
 		})
@@ -82,7 +87,7 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	if err := rexIntegrationAPI(ctx, rexBin, env, "session.focus_block", focus, &struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, "assigned")
+	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, status.Team.MainSession, "assigned")
 	// Tab managers can replace the original window label with the terminal's OSC title.
 	var terminal struct{ Title string }
 	target := map[string]any{"session_id": session, "block_id": boardBlock, "args": map[string]any{}}
@@ -95,7 +100,7 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	if err := os.WriteFile(gate, []byte(rexFixtureRunWorker), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, "running")
+	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, status.Team.MainSession, "running")
 	status = dashboardFixtureStatus(t, ctx, agentaBin, workspace, env, team)
 	var workerBlock string
 	for _, worker := range status.Workers {
@@ -172,14 +177,14 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	}
 }
 
-func waitRexDashboardTaskRow(t *testing.T, ctx context.Context, rexBin string, env []string, session, block, state string) {
+func waitRexDashboardTaskRow(t *testing.T, ctx context.Context, rexBin string, env []string, session, block, mainSession, state string) {
 	t.Helper()
 	waitRexDashboard(t, ctx, "rendered "+state+" task", func(ctx context.Context) (bool, error) {
 		screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", block, "--trim")
 		if err != nil {
 			return false, err
 		}
-		for _, field := range []string{"Agenta / Fixture Design", "Team title  Fixture Design", "Main session title  Fixture Parent", "Main agent", "Main session ID", "fixture-root", "Team ID", "Created"} {
+		for _, field := range []string{"Agenta / Fixture Design", "Team title  Fixture Design", "Main session title  Fixture Parent", "Main agent", "Main session ID", mainSession, "Team ID", "Created"} {
 			if !strings.Contains(screen, field) {
 				return false, fmt.Errorf("waiting for %q in team details, last screen:\n%s", field, screen)
 			}

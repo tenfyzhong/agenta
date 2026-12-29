@@ -143,7 +143,7 @@ func (c dashboardClient) OpenPlan(path, digest string) (*exec.Cmd, func(), error
 // at a stronger level must never be broken by a weaker hint.
 func currentDashboard(teams []board.Summary, block, session, dir string, activeOnly bool) string {
 	for _, match := range []func(board.Summary) bool{
-		func(s board.Summary) bool { return block != "" && s.Origin == block },
+		func(s board.Summary) bool { return session != "" && block != "" && s.Origin == block },
 		func(s board.Summary) bool { return session != "" && s.Session == session },
 		func(s board.Summary) bool { return dir != "" && s.Directory == dir },
 	} {

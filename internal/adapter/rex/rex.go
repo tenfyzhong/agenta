@@ -27,8 +27,12 @@ type Launch struct {
 // terminal notification method for this adapter.
 var ErrNotificationUnsupported = errors.New("the Rex adapter does not support out-of-band terminal notifications")
 
+// ErrWorkerMoved means the exact pane now belongs to another session.
+var ErrWorkerMoved = errors.New("the Rex worker moved to another session")
+
 // Start launches a worker in Anchor's tab or a new tab and returns its
-// block and session IDs. A first worker with no target gets a new session.
+// block and session IDs. Without a saved session, the first worker gets a
+// new session if the caller supplied no block or Rex confirms it is gone.
 func Start(ctx context.Context, l Launch) (blockID, sessionID string, err error) {
 	return (adapter{call: callRex}).start(ctx, l)
 }
@@ -43,14 +47,28 @@ func CloseWorker(ctx context.Context, session, block string) error {
 	if !hasSessionID(session) || !hasBlockID(block) {
 		return errors.New("closing a Rex worker requires full session and block IDs")
 	}
-	target, err := (adapter{call: callRex}).resolve(ctx, "block", block)
+	a := adapter{call: callRex}
+	target, err := a.resolve(ctx, "block", block)
 	if err != nil || target.BlockID == "" {
 		return err
 	}
-	if target.SessionID != session || target.BlockID != block {
-		return errors.New("the Rex worker target changed")
+	if target.SessionID != session {
+		return ErrWorkerMoved
 	}
-	return callRex(ctx, "block.close", map[string]string{"session_id": session, "block_id": block}, &struct{}{})
+	err = a.closeBlock(ctx, session, block)
+	if hasRexCode(err, "session_not_found") {
+		return nil
+	}
+	return err
+}
+
+func (a adapter) closeBlock(ctx context.Context, session, block string) error {
+	err := a.call(ctx, "block.close", map[string]string{"session_id": session, "block_id": block}, &struct{}{})
+	// The block may have exited between inspection and the exact-ID close.
+	if hasRexCode(err, "not_found") {
+		return nil
+	}
+	return err
 }
 
 // Alive reports whether the process started in blockID has yet to exit.
@@ -81,9 +99,6 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 		if err != nil {
 			return "", "", err
 		}
-		if anchor.BlockID != "" && anchor.BlockID != l.Anchor {
-			return "", "", errors.New("the Rex server returned a different block")
-		}
 	}
 
 	sessionID = anchor.SessionID
@@ -98,43 +113,64 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 		if session.SessionID != "" && session.SessionID != l.Session {
 			return "", "", errors.New("the Rex server returned a different session")
 		}
-		if sessionID != "" && session.SessionID == "" {
-			return "", "", errors.New("the Rex session disappeared while locating its anchor")
-		}
 		sessionID = session.SessionID
-	} else if l.Anchor != "" && anchor.BlockID == "" {
+	} else if l.Index > 0 && anchor.BlockID == "" {
 		return "", "", errors.New("the Rex anchor block was not found")
 	}
 
 	tabLabel := rexLabel(l.Member)
 	layout := workerLayout(l, tabLabel)
-	if sessionID == "" {
-		return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), tabLabel, layout)
+	if sessionID != "" {
+		blockID, err = a.placeWorker(ctx, sessionID, anchor, tabLabel, layout)
+		if err == nil {
+			return blockID, sessionID, nil
+		}
+		if !hasRexCode(err, "session_not_found") || (l.Index > 0 && l.Session == "") {
+			return "", "", err
+		}
 	}
+	return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), tabLabel, layout)
+}
 
-	req := map[string]any{"session_id": sessionID, "layout": layout, "focus": false}
-	method := "session.new_window"
-	anchorID, direction, err := a.workerSplit(ctx, anchor)
-	if err != nil {
-		return "", "", err
+func (a adapter) placeWorker(ctx context.Context, session string, anchor target, tabLabel string, layout map[string]any) (string, error) {
+	rejected := make(map[string]error)
+	for {
+		id, direction, err := a.workerSplit(ctx, anchor)
+		if err != nil {
+			return "", err
+		}
+		if previous := rejected[id]; previous != nil {
+			return "", previous
+		}
+		// A split can start with at most three existing panes. Bound layout
+		// churn even if other clients keep replacing panes under us.
+		if len(rejected) >= 3 {
+			id = ""
+		}
+		req := map[string]any{"session_id": session, "layout": layout, "focus": false}
+		method := "session.new_window"
+		if id != "" {
+			method = "session.new_split"
+			req["anchor_id"] = id
+			req["direction"] = direction
+			req["side"] = "after"
+		} else if tabLabel != "" {
+			req["window_label"] = tabLabel
+		}
+		var result windowBlocks
+		err = a.call(ctx, method, req, &result)
+		// Rex rejects a missing split target before placing any blocks. It
+		// also uses not_found for unknown flavors. Never try the same target
+		// twice or repeat a launch with an uncertain outcome.
+		if id != "" && hasRexCode(err, "not_found") {
+			rejected[id] = err
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return result.singleBlock()
 	}
-	if anchorID != "" {
-		method = "session.new_split"
-		req["anchor_id"] = anchorID
-		req["direction"] = direction
-		req["side"] = "after"
-	} else if tabLabel != "" {
-		req["window_label"] = tabLabel
-	}
-	var result windowBlocks
-	if err := a.call(ctx, method, req, &result); err != nil {
-		return "", "", err
-	}
-	blockID, err = result.singleBlock()
-	if err != nil {
-		return "", "", err
-	}
-	return blockID, sessionID, nil
 }
 
 // The latest worker identifies the tab, but the next split may be in the
@@ -349,6 +385,9 @@ func (a adapter) resolve(ctx context.Context, kind, query string) (target, error
 		if !hasSessionID(match.Target.SessionID) || (kind == "block" && !hasBlockID(match.Target.BlockID)) {
 			return target{}, errors.New("the Rex server returned an invalid target")
 		}
+		if kind == "block" && match.Target.BlockID != query {
+			return target{}, errors.New("the Rex server returned a different block")
+		}
 		return match.Target, nil
 	case "not_found":
 		return target{}, nil
@@ -398,9 +437,10 @@ func (a adapter) alive(ctx context.Context, blockID string) (bool, error) {
 	if err != nil || block.BlockID == "" {
 		return false, err
 	}
-	if block.BlockID != blockID || block.SessionID == "" {
-		return false, errors.New("the Rex server returned an invalid block target")
-	}
+	return a.processAlive(ctx, block)
+}
+
+func (a adapter) processAlive(ctx context.Context, block target) (bool, error) {
 	req := map[string]string{"session_id": block.SessionID, "block_id": block.BlockID}
 	var result struct {
 		LastExit json.RawMessage `json:"last_exit"`
@@ -408,7 +448,7 @@ func (a adapter) alive(ctx context.Context, blockID string) (bool, error) {
 	if err := a.call(ctx, "com.superlogical.terminal.process", req, &result); err != nil {
 		// A block can close after target resolution. Recheck before treating
 		// the process lookup failure as an unavailable Rex server.
-		if after, checkErr := a.resolve(ctx, "block", blockID); checkErr == nil && after.BlockID == "" {
+		if after, checkErr := a.resolve(ctx, "block", block.BlockID); checkErr == nil && after.BlockID == "" {
 			return false, nil
 		}
 		return false, err
@@ -454,6 +494,11 @@ type rexAPIError struct {
 	detail string
 	code   string
 	err    error
+}
+
+func hasRexCode(err error, code string) bool {
+	var apiErr *rexAPIError
+	return errors.As(err, &apiErr) && apiErr.code == code
 }
 
 func (e *rexAPIError) Error() string {

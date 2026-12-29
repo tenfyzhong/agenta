@@ -102,7 +102,10 @@ func TestMain(m *testing.M) {
 }
 
 // Exercise explicit completion without a native Stop hook.
-func runRexIntegrationAgy(_ string) error {
+func runRexIntegrationAgy(workspace string) error {
+	if err := checkRexIntegrationWorkspace(workspace); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	gate, bin := os.Getenv("FIXTURE_DASHBOARD_GATE"), os.Getenv("AGENTA_BIN")
@@ -128,16 +131,27 @@ func runRexIntegrationAgy(_ string) error {
 	})
 }
 
-func runRexIntegrationCodex(workspace string) error {
+func checkRexIntegrationWorkspace(workspace string) error {
 	current, err := os.Getwd()
 	if err != nil {
 		return err
 	}
 	current, err = filepath.EvalSymlinks(current)
 	if err != nil || current != workspace {
-		return fmt.Errorf("fake Codex was launched outside the fixture workspace")
+		return fmt.Errorf("fixture provider was launched outside the fixture workspace")
+	}
+	return nil
+}
+
+func runRexIntegrationCodex(workspace string) error {
+	if err := checkRexIntegrationWorkspace(workspace); err != nil {
+		return err
 	}
 	args := os.Args[1:]
+	if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" && len(args) == 6 &&
+		slices.Equal(args[:5], []string{"queue", "--thread", thread, "--resume", "--message"}) {
+		return nil
+	}
 	sandbox := slices.Index(args, "--sandbox")
 	if sandbox < 0 || sandbox+1 >= len(args) || args[sandbox+1] != "read-only" {
 		return fmt.Errorf("fake Codex requires read-only sandbox arguments")
@@ -170,7 +184,7 @@ func runRexIntegrationCodex(workspace string) error {
 	if err != nil {
 		return fmt.Errorf("prepare expected provider arguments: %w", err)
 	}
-	trust, err := native.TrustArgs("codex", current)
+	trust, err := native.TrustArgs("codex", workspace)
 	if err != nil {
 		return fmt.Errorf("prepare expected codex trust arguments: %w", err)
 	}
@@ -308,6 +322,12 @@ func TestRexAgyAutoExitEndToEnd(t *testing.T) {
 	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{agy: true})
 }
 
+func TestRexCodexToAgyWithStaleBlockEndToEnd(t *testing.T) {
+	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{
+		agy: true, standalone: true, staleCaller: true,
+	})
+}
+
 func TestRexDashboardAutoRefreshEndToEnd(t *testing.T) {
 	testRexDelegationEndToEnd(t, installedRexForIntegration(t), "/bin/bash", delegationScenario{watchPicker: true})
 }
@@ -356,6 +376,7 @@ func TestRexFixtureReviewEndToEnd(t *testing.T) {
 
 type delegationScenario struct {
 	standalone   bool
+	staleCaller  bool
 	agy          bool
 	role, review bool
 	watchPicker  bool
@@ -426,10 +447,16 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		"USER=" + os.Getenv("USER"),
 		"XDG_DATA_HOME=" + data,
 		"XDG_CONFIG_HOME=" + config,
-		"AGENTA_SESSION=fixture-root",
 		"GORACE=atexit_sleep_ms=0",
 		"FIXTURE_BIN=" + fakeBin,
 		"FIXTURE_SHELL=" + shell,
+	}
+	mainSession := "fixture-root"
+	if scenario.staleCaller {
+		mainSession = "01971234-5678-7000-8000-000000000001"
+		env = append(env, "CODEX_THREAD_ID="+mainSession)
+	} else {
+		env = append(env, "AGENTA_SESSION="+mainSession)
 	}
 	if scenario.role {
 		writeRexFixtureRole(t, workspace)
@@ -447,7 +474,9 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		copyRexIntegrationExecutable(t, rexBin)
 		errorLogs = append(errorLogs, rexLog)
 		anchor = ""
-		if !scenario.standalone {
+		if scenario.staleCaller {
+			anchor = "block:01971234-5678-7000-8000-000000000002"
+		} else if !scenario.standalone {
 			sessionLabel := "Agenta e2e " + filepath.Base(root)
 			anchor = createRexIntegrationAnchor(t, ctx, rexBin, env, sessionLabel, workspace)
 		}
@@ -571,7 +600,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		}
 	}
 	status := dashboardFixtureStatus(t, ctx, binary, workspace, env, self.Team)
-	if status.Team.DisplayTitle() != "Fixture Design" || status.Team.Title != "Fixture Parent" || status.Team.MainSession != "fixture-root" {
+	if status.Team.DisplayTitle() != "Fixture Design" || status.Team.Title != "Fixture Parent" || status.Team.MainSession != mainSession {
 		t.Fatalf("dashboard lost the creating session: %+v", status.Team)
 	}
 	if status.Team.ID != self.Team || status.Team.Total != 1 || status.Team.Done != 1 ||

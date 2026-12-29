@@ -464,6 +464,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return nil
 				}
 				a.Starting = true
+				a.Block = ""
 				a.Online = true
 				a.PlanReads = nil
 				a.Current = msg.ID
@@ -490,15 +491,13 @@ func (b *Broker) Tick(ctx context.Context) error {
 			block, session, startErr := b.host.Start(ctx, l)
 			if e = b.update(ctx, k, func(tx *transaction) error {
 				a := tx.member(l.Member)
+				if startErr != nil {
+					return tx.failLaunch(a, startErr.Error())
+				}
 				a.Starting = false
 				tx.dirty = true
-				if startErr != nil {
-					a.Online = false
-					a.Current = ""
-					if a.Active != l.Task {
-						return nil
-					}
-					return tx.failTask(tx.task(l.Task), a, "blocked", startErr.Error())
+				if tx.RexSession != session {
+					tx.Anchor = ""
 				}
 				tx.RexSession = session
 				// Record the pane ID even if the worker exited before Start
@@ -507,6 +506,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 				if a.Online {
 					tx.SessionCleanupAt = 0
 					tx.Anchor = block
+					return tx.retireIfIdle(b, a)
 				}
 				return nil
 			}); e != nil {
