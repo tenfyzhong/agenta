@@ -3,6 +3,8 @@ package rex
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -131,6 +133,100 @@ func TestDashboardSelectsTheOriginatingRexClient(t *testing.T) {
 	}}
 	if err := a.selectWindow(t.Context(), "session:team", "window:moved"); err != nil || calls != 1 {
 		t.Fatalf("select returned %v after %d calls", err, calls)
+	}
+}
+
+func TestDashboardSkipsClientSelectWhenAlreadyInTargetWindow(t *testing.T) {
+	t.Setenv("REX_CLIENT", "")
+	t.Setenv("REX_BLOCK", "block:dashboard")
+	calls := 0
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		calls++
+		if method != "target.resolve" {
+			t.Fatalf("unexpected method %q for same-window focus", method)
+		}
+		assertRequest(t, req, map[string]any{"kinds": []any{"block"}, "queries": []any{"block:dashboard"}})
+		return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:team","window_id":"window:shared","block_id":"block:dashboard"}}]}`), out)
+	}}
+	if err := a.selectWindow(t.Context(), "session:team", "window:shared"); err != nil || calls != 1 {
+		t.Fatalf("select returned %v after %d calls, want nil after 1 call", err, calls)
+	}
+}
+
+func TestDashboardIgnoresInvalidBlockOwnerAndFallsBackToAppClient(t *testing.T) {
+	t.Setenv("REX_CLIENT", "")
+	t.Setenv("REX_BLOCK", "block:dashboard")
+	var methods []string
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		methods = append(methods, method)
+		switch method {
+		case "target.resolve":
+			return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:team","window_id":"window:board","block_id":"block:dashboard"}}]}`), out)
+		case "session.list_blocks":
+			return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:dashboard","owner":"invalid-owner","placement":"placed","window_id":"window:board"}]}`), out)
+		case "client.list":
+			return json.Unmarshal([]byte(`{"clients":[{"client_id":"client:app","connection_state":"connected"}]}`), out)
+		case "client.perform":
+			assertRequest(t, req, map[string]any{
+				"client_id": "client:app", "action": "session.select",
+				"args": map[string]any{"session_id": "session:team", "window_id": "window:worker"},
+			})
+			return json.Unmarshal([]byte(`{"performed_by":"client:app"}`), out)
+		default:
+			t.Fatalf("unexpected method %q", method)
+			return nil
+		}
+	}}
+	if err := a.selectWindow(t.Context(), "session:team", "window:worker"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"target.resolve", "session.list_blocks", "client.list", "client.perform"}; !reflect.DeepEqual(methods, want) {
+		t.Fatalf("methods = %v, want %v", methods, want)
+	}
+}
+
+func TestFocusSurfacesRefusedRemoteControlGuidance(t *testing.T) {
+	t.Setenv("REX_CLIENT", "")
+	t.Setenv("REX_BLOCK", "block:dashboard")
+	bin := filepath.Join(t.TempDir(), "fake-rex")
+	script := `#!/bin/sh
+method="$4"
+input=$(cat)
+case "$method" in
+  target.resolve)
+    case "$input" in
+      *block:worker*)
+        printf '%s' '{"results":[{"status":"resolved","target":{"session_id":"session:team","window_id":"window:worker","block_id":"block:worker"}}]}'
+        ;;
+      *block:dashboard*)
+        printf '%s' '{"results":[{"status":"resolved","target":{"session_id":"session:team","window_id":"window:board","block_id":"block:dashboard"}}]}'
+        ;;
+    esac
+    ;;
+  session.focus_block)
+    printf '%s' '{"revision":1}'
+    ;;
+  session.list_blocks)
+    printf '%s' '{"blocks":[{"block_id":"block:dashboard","owner":"client:app","placement":"placed","window_id":"window:board"}]}'
+    ;;
+  client.perform)
+    printf '%s\n' 'Error: stream response "control-1" failed: Rex.app is not accepting actions. Turn on Remote Control in its Settings under General. (status=403 code=refused)' >&2
+    exit 1
+    ;;
+  *)
+    printf 'unexpected method: %s\n' "$method" >&2
+    exit 2
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENTA_REX_BIN", bin)
+	err := Focus(t.Context(), "session:team", "block:worker")
+	want := "Rex.app is not accepting actions. Turn on Remote Control in its Settings under General."
+	if err == nil || err.Error() != want {
+		t.Fatalf("Focus error = %v, want %q", err, want)
 	}
 }
 

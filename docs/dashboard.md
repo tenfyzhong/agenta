@@ -165,7 +165,9 @@ Typing in the search box inserts text, including `q` and `gg`.
 Rex navigation targets the worker's current pane by ID. A worker can
 already be on a later assignment. Check the task details for the current
 assignment. If the pane closed or left the team session, the dashboard
-stays open. Use Rex's tab switcher to return to the dashboard.
+stays open. Switching to a worker in another Rex tab or session requires
+**Remote Control** to be enabled in Rex under **Settings > General**. Use
+Rex's tab switcher to return to the dashboard.
 
 When a task or a worker's active task is attached to an implementation plan,
 its details show a clickable `Plan` link. Click the link (or press `p`) to

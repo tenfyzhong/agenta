@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -359,6 +361,62 @@ func TestCLIEnvironmentRemovesRexRoutingOverrides(t *testing.T) {
 	env := localEnvironment([]string{"PATH=/bin", "REX_SERVER=remote", "REX_BLOCK=block:elsewhere", "REX_CLIENT=remote", "OTHER=1"})
 	if want := []string{"PATH=/bin", "OTHER=1"}; !reflect.DeepEqual(env, want) {
 		t.Fatalf("environment = %#v, want %#v", env, want)
+	}
+}
+
+func TestCallRexSurfacesCleanedStderrAndWrapsExitError(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, stderr, want string
+	}{
+		{
+			name:   "refused client perform",
+			method: "client.perform",
+			stderr: "Error: stream response \"control-1\" failed: Rex.app is not accepting actions. Turn on Remote Control in its Settings under General. (status=403 code=refused)\n",
+			want:   "the Rex server client.perform failed: Rex.app is not accepting actions. Turn on Remote Control in its Settings under General.",
+		},
+		{
+			name:   "cobra usage output",
+			method: "session.focus_block",
+			stderr: "Error: invalid session_id: bad id\n\nUsage:\n  rex api call METHOD [ARGS] [flags]\n",
+			want:   "the Rex server session.focus_block failed: invalid session_id: bad id",
+		},
+		{
+			name:   "server unavailable",
+			method: "server.status",
+			stderr: "Error: no Rex server is running at /tmp/rex.sock, and autostart is disabled\n",
+			want:   "the Rex server server.status failed: no Rex server is running at /tmp/rex.sock, and autostart is disabled",
+		},
+		{
+			name:   "empty stderr falls back to exit status",
+			method: "client.perform",
+			stderr: "",
+			want:   "the Rex server client.perform failed: exit status 1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stderrFile := filepath.Join(dir, "stderr.txt")
+			if err := os.WriteFile(stderrFile, []byte(tc.stderr), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			bin := filepath.Join(dir, "fake-rex")
+			script := fmt.Sprintf("#!/bin/sh\ncat %q >&2\nexit 1\n", stderrFile)
+			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AGENTA_REX_BIN", bin)
+			err := callRex(t.Context(), tc.method, map[string]string{}, &struct{}{})
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if got := err.Error(); got != tc.want {
+				t.Fatalf("error = %q, want %q", got, tc.want)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatalf("expected *exec.ExitError in error chain, got %T: %v", err, err)
+			}
+		})
 	}
 }
 
