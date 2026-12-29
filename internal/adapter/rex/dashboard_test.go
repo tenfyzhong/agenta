@@ -65,6 +65,95 @@ func TestOpenDashboardKeepsFocusAndReusesTeamTab(t *testing.T) {
 	}
 }
 
+func TestCleanupSessionOnlyRemovesTeamDashboardAndEmptySession(t *testing.T) {
+	const board = `{"block_id":"block:board","label":"Agenta Dashboard: gteam","placement":"placed","window_id":"window:board"}`
+	const other = `{"block_id":"block:other","label":"Agenta Dashboard: gother","placement":"placed","window_id":"window:other"}`
+	for _, tc := range []struct {
+		name, blocks, windows string
+		closeBoard, destroy   bool
+	}{
+		{"last tab", "[" + board + "]", "[]", true, true},
+		{"shared session", "[" + board + "," + other + "]", "[{}]", true, false},
+		{"standalone picker", `[{"block_id":"block:picker","label":"Agenta Dashboard: Team picker","placement":"placed","window_id":"window:picker"}]`, "[{}]", false, false},
+		{"dashboard already gone", "[]", "null", false, true},
+		{"empty Rex view omits windows", "[]", "", false, true},
+		{"new tab after close", "[" + board + "]", "[{}]", true, false},
+		{"new detached block after close", "[" + board + "]", "[]", true, false},
+		{"detached terminal", `[{"block_id":"block:user","placement":"detached"}]`, "[]", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			closed, destroyed := false, false
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				assertRequest(t, req, map[string]any{"session_id": "session:team"})
+				switch method {
+				case "session.list_blocks":
+					if closed {
+						if tc.name == "new detached block after close" {
+							return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:late","placement":"detached"}]}`), out)
+						}
+						return json.Unmarshal([]byte(`{"blocks":[]}`), out)
+					}
+					return json.Unmarshal([]byte(`{"blocks":`+tc.blocks+`}`), out)
+				case "block.close":
+					assertRequest(t, req, map[string]any{"block_id": "block:board"})
+					closed = true
+				case "session.view":
+					if tc.closeBoard && !closed {
+						t.Fatal("checked for empty session before closing the dashboard")
+					}
+					if tc.windows == "" {
+						return json.Unmarshal([]byte(`{"session_id":"session:team","revision":5}`), out)
+					}
+					return json.Unmarshal([]byte(`{"session_id":"session:team","windows":`+tc.windows+`}`), out)
+				case "session.destroy":
+					destroyed = true
+				default:
+					t.Fatalf("unexpected Rex method %s", method)
+				}
+				return nil
+			}}
+			gone, err := a.cleanupSession(t.Context(), "session:team", "gteam", nil)
+			if err != nil || closed != tc.closeBoard || destroyed != tc.destroy || gone != tc.destroy {
+				t.Fatalf("dashboard closed=%v session destroyed=%v gone=%v err=%v", closed, destroyed, gone, err)
+			}
+		})
+	}
+}
+
+func TestCleanupSessionWaitsForExitingWorker(t *testing.T) {
+	lists, probes := 0, 0
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		switch method {
+		case "session.list_blocks":
+			lists++
+			if lists == 1 {
+				return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:worker","placement":"placed","window_id":"window:w"}]}`), out)
+			}
+			return json.Unmarshal([]byte(`{"blocks":[]}`), out)
+		case "target.resolve":
+			probes++
+			if probes == 1 {
+				return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:team","block_id":"block:worker"}}]}`), out)
+			}
+			return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+		case "com.superlogical.terminal.process":
+			return json.Unmarshal([]byte(`{"last_exit":null}`), out)
+		case "session.view":
+			return json.Unmarshal([]byte(`{"session_id":"session:team","revision":3}`), out)
+		case "session.destroy":
+			if lists < 2 || probes < 2 {
+				t.Fatal("destroyed session with the worker still running")
+			}
+		default:
+			t.Fatalf("unexpected Rex method %s", method)
+		}
+		return nil
+	}}
+	if gone, err := a.cleanupSession(t.Context(), "session:team", "gteam", []string{"block:worker"}); err != nil || !gone {
+		t.Fatalf("session left behind after worker exited: %v", err)
+	}
+}
+
 func TestFocusRexWorkerResolvesCurrentWindowThenSelectsOnClient(t *testing.T) {
 	var methods []string
 	a := adapter{

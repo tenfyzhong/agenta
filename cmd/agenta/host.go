@@ -108,6 +108,10 @@ func (host) CloseWorker(ctx context.Context, session, block string) error {
 	return rex.CloseWorker(ctx, session, block)
 }
 
+func (host) CleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
+	return rex.CleanupSession(ctx, session, team, workers)
+}
+
 func (h host) Rename(ctx context.Context, block, title string) error {
 	return rex.Rename(ctx, block, title)
 }
@@ -145,8 +149,8 @@ func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	})
 	if err != nil {
 		_ = os.Remove(path)
-	} else if l.RexSession != session && h.dashboard != nil {
-		// Only open a tab when the team gains a session. Never delay
+	} else if (l.Index == 0 || l.RexSession != session) && h.dashboard != nil {
+		// A new round can reuse a session that still has user tabs. Never delay
 		// recording the worker's block or retry its launch on a viewer error.
 		go h.openDashboard(ctx, session, l.Team, l.Root)
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
 )
@@ -358,6 +359,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 func (tx *transaction) markOffline(a *member) error {
 	a.cancelExit()
 	a.Online = false
+	tx.SessionCleanupAt = time.Now().UnixMilli()
 	if tx.Anchor == a.Block {
 		tx.Anchor = ""
 		for _, peer := range tx.Members {

@@ -49,6 +49,7 @@ type Host interface {
 	Prepare(context.Context, Launch, []string) (string, string, error)
 	Start(context.Context, Launch) (string, string, error)
 	CloseWorker(ctx context.Context, session, block string) error
+	CleanupSession(ctx context.Context, session, team string, workers []string) (gone bool, err error)
 	Rename(context.Context, string, string) error
 	Verify(context.Context, string, string, string) (string, error)
 	Wake(context.Context, string, string, string) error
@@ -84,6 +85,7 @@ type team struct {
 	TeamTitle                     string `json:",omitempty"`
 	SessionTitle, RexSession      string
 	PendingCloses                 map[string]workerClose `json:",omitempty"`
+	SessionCleanupAt              int64                  `json:",omitempty"`
 	MainAgent, MainSession        string
 	RootWakeSeq                   int64 `json:",omitempty"`
 	RootWakeAt                    int64 `json:",omitempty"`

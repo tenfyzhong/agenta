@@ -5,13 +5,94 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"time"
 )
 
 const dashboardLabel = "Agenta Dashboard"
 
-// Serialize the existence check and creation across callers in the service.
+// Serialize dashboard creation and removal across callers in the service.
 var dashboardWindows sync.Mutex
+
+// CleanupSession closes only the team's automatic dashboard. The return
+// value reports whether subsequent launches need a new Rex session.
+func CleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
+	dashboardWindows.Lock()
+	defer dashboardWindows.Unlock()
+	return (adapter{call: callRex}).cleanupSession(ctx, session, team, workers)
+}
+
+func (a adapter) cleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
+	if !hasSessionID(session) || !hasRexID("team:"+team, "team:") {
+		return false, errors.New("cleanup requires full Rex session and team IDs")
+	}
+	blocks, err := a.listBlocks(ctx, session)
+	if err != nil {
+		var apiErr *rexAPIError
+		if errors.As(err, &apiErr) && apiErr.code == "session_not_found" {
+			return true, nil
+		}
+		return false, err
+	}
+	var dashboard string
+	for _, block := range blocks {
+		if slices.Contains(workers, block.BlockID) {
+			if err := a.waitForExit(ctx, block.BlockID); err != nil {
+				return false, err
+			}
+		} else if block.teamDashboard(team) {
+			dashboard = block.BlockID
+		}
+	}
+	if dashboard != "" {
+		req := map[string]string{"session_id": session, "block_id": dashboard}
+		if err := a.call(ctx, "block.close", req, &struct{}{}); err != nil {
+			return false, err
+		}
+	}
+	req := map[string]string{"session_id": session}
+	var view struct {
+		ID           string `json:"session_id"`
+		ActiveWindow string `json:"active_window_id"`
+		Windows      []struct{}
+	}
+	if err := a.call(ctx, "session.view", req, &view); err != nil {
+		return false, err
+	}
+	if view.ID != session {
+		return false, errors.New("cannot verify the Rex session is empty")
+	}
+	// Rex omits windows and active_window_id when the last tab closes.
+	if view.ActiveWindow != "" || len(view.Windows) != 0 {
+		return false, nil
+	}
+	// session.destroy would also terminate detached blocks, which don't
+	// appear in session.view. Recheck after the dashboard has closed.
+	if remaining, err := a.listBlocks(ctx, session); err != nil || len(remaining) != 0 {
+		return false, err
+	}
+	if err := a.call(ctx, "session.destroy", req, &struct{}{}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// A native exit hook can arrive before Rex reaps the worker. Wait only
+// for live worker terminals, leaving quick startup failures inspectable.
+func (a adapter) waitForExit(ctx context.Context, block string) error {
+	for {
+		alive, err := a.alive(ctx, block)
+		if err != nil || !alive {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
 
 // OpenDashboard places the team's dedicated dashboard tab first, creating it if needed.
 // It preserves the selected tab and has no effect on the worker layout.
@@ -42,7 +123,7 @@ func (a adapter) openDashboard(ctx context.Context, session, team, dir, executab
 		return err
 	}
 	for _, block := range blocks {
-		if block.Label == label && block.placed() {
+		if block.teamDashboard(team) {
 			return a.placeDashboardFirst(ctx, session, block.WindowID)
 		}
 	}
@@ -206,6 +287,10 @@ type dashboardBlock struct {
 
 func (b dashboardBlock) placed() bool {
 	return b.Placement == "placed" && hasBlockID(b.BlockID) && hasRexID(b.WindowID, "window:")
+}
+
+func (b dashboardBlock) teamDashboard(team string) bool {
+	return b.Label == dashboardLabel+": "+team && b.placed()
 }
 
 func (a adapter) listBlocks(ctx context.Context, session string) ([]dashboardBlock, error) {

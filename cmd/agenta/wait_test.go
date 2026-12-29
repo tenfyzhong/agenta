@@ -150,7 +150,10 @@ func (f *waitTestHost) Start(_ context.Context, l bus.Launch) (string, string, e
 	return "block:" + l.Member, "session:" + l.Team, nil
 }
 func (*waitTestHost) CloseWorker(context.Context, string, string) error { return nil }
-func (f *waitTestHost) Rename(context.Context, string, string) error    { return nil }
+func (*waitTestHost) CleanupSession(context.Context, string, string, []string) (bool, error) {
+	return false, nil
+}
+func (f *waitTestHost) Rename(context.Context, string, string) error { return nil }
 func (f *waitTestHost) Verify(context.Context, string, string, string) (string, error) {
 	return "", nil
 }
