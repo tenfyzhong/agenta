@@ -336,7 +336,9 @@ task ID.
 - Once a task reaches `done`, Agenta gives an idle worker three seconds to
   pick up more work before closing its Rex pane. Rex removes the tab when
   its last pane closes. After the last worker exits, Agenta closes the
-  team's automatic dashboard and removes the Rex session if empty.
+  team's automatic dashboard and gives Rex one second to close the session.
+  Agenta then removes the session only if it still exists and has no tabs
+  or detached blocks.
   Other tabs, panes, workers moved to another session and manually opened
   dashboards stay open. Pending cleanup keeps the daemon awake unless
   it is waiting for a retained worker pane. Cleanup can resume on restart.

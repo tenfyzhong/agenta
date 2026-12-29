@@ -10,9 +10,12 @@ running, and you can reopen the dashboard at any time.
 
 When the last worker exits, Agenta waits for any pending dashboard creation
 in that session and briefly allows Rex to remove exited panes. It then closes
-the team's automatic dashboard. It removes the Rex session only if no tabs
-or detached blocks remain. Your other terminals and dashboards opened by
-hand stay open.
+the team's automatic dashboard. The Rex desktop app can close the selected
+session when its last tab exits. Background sessions and sessions without
+a desktop client can stay open. After one second, Agenta checks the session
+again and removes it only if no tabs or detached blocks remain. Starting
+another worker cancels that check. Your other terminals and dashboards
+opened by hand stay open.
 The next worker opens the team dashboard again. Use `agenta dashboard --all`
 to browse saved results after the session closes.
 

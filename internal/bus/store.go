@@ -52,6 +52,7 @@ type Host interface {
 	Start(context.Context, Launch) (string, string, error)
 	CloseWorker(ctx context.Context, session, block string) error
 	CleanupSession(ctx context.Context, session, team string, workers []string) (gone bool, err error)
+	DestroyEmptySession(ctx context.Context, session string) (gone bool, err error)
 	Rename(context.Context, string, string) error
 	Verify(context.Context, string, string, string) (string, error)
 	Wake(context.Context, string, string, string) error

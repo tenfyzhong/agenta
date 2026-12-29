@@ -17,6 +17,75 @@ type exitHost struct {
 	cleanupErr error
 }
 
+type retainedSessionHost struct {
+	*exitHost
+	rechecked   []string
+	exitOnStart *client
+}
+
+func (h *retainedSessionHost) Start(ctx context.Context, l Launch) (string, string, error) {
+	if h.exitOnStart != nil {
+		h.exitOnStart.worker(l).call("offline", nil)
+	}
+	return h.fakeHost.Start(ctx, l)
+}
+
+func (h *retainedSessionHost) CleanupSession(_ context.Context, session, team string, _ []string) (bool, error) {
+	h.cleaned = append(h.cleaned, session+"/"+team)
+	return false, nil
+}
+
+func (h *retainedSessionHost) DestroyEmptySession(_ context.Context, session string) (bool, error) {
+	h.rechecked = append(h.rechecked, session)
+	return true, nil
+}
+
+func TestEmptySessionRecheckYieldsAndRespectsNewWork(t *testing.T) {
+	for _, followUp := range []string{"none", "live", "exited"} {
+		synctest.Test(t, func(t *testing.T) {
+			root, fake, _ := setup(t)
+			h := &retainedSessionHost{exitHost: &exitHost{fakeHost: fake}}
+			root.b.host = h
+			root.call("delegate", obj{"agent": "codex", "task": "inspect"})
+			root.tick()
+			l := h.launches[0]
+			worker := root.worker(l)
+			worker.take()
+			worker.call("complete", obj{"summary": "done"})
+			root.take()
+			worker.call("offline", nil)
+			start := time.Now()
+			root.tick()
+			root.tick()
+			if len(h.cleaned) != 1 || len(h.rechecked) != 0 || time.Since(start) != 0 {
+				t.Fatal("cleanup should defer without waiting in the scheduler", h)
+			}
+			if followUp != "none" {
+				if followUp == "exited" {
+					h.exitOnStart = &root
+				}
+				root.call("delegate", obj{"agent": "codex", "task": "more"})
+				root.tick()
+				if len(h.launches) != 2 {
+					t.Fatal("follow-up did not start")
+				}
+				if followUp == "exited" && len(h.cleaned) != 2 {
+					t.Fatal("new dashboard skipped cleanup after a fast worker exit")
+				}
+			}
+			time.Sleep(2 * time.Second)
+			root.tick()
+			root.tick()
+			if followUp == "live" && len(h.rechecked) != 0 {
+				t.Fatal("cleanup continued after a new worker started", h.rechecked)
+			}
+			if followUp != "live" && (len(h.rechecked) != 1 || h.rechecked[0] != "session:"+l.Team) {
+				t.Fatal("expected a single delayed recheck of the same session", h.rechecked)
+			}
+		})
+	}
+}
+
 func completeCodexTurn(w client, launch Launch, summary string) {
 	w.t.Helper()
 	w.call("event", obj{"kind": "start", "session": launch.Member, "turn": "first", "text": launch.Prompt})

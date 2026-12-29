@@ -135,6 +135,10 @@ func (host) CleanupSession(ctx context.Context, session, team string, workers []
 	return rex.CleanupSession(ctx, session, team, workers)
 }
 
+func (host) DestroyEmptySession(ctx context.Context, session string) (bool, error) {
+	return rex.DestroyEmptySession(ctx, session)
+}
+
 func (h host) Rename(ctx context.Context, block, title string) error {
 	return rex.Rename(ctx, block, title)
 }

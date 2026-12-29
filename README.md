@@ -87,8 +87,9 @@ See the [dashboard guide](docs/dashboard.md) for shortcuts and JSON output.
 
 After a task reaches `done`, an idle worker exits automatically. Rex closes
 its pane and removes an empty worker tab. When the last worker exits,
-Agenta closes the team's automatic dashboard and removes the Rex session
-if it's empty. Run `agenta dashboard --all` to see saved results.
+Agenta closes the team's automatic dashboard. Rex gets the first chance
+to close the session. Agenta checks a second later and removes it only
+if it still exists and is empty. Run `agenta dashboard --all` to see saved results.
 For a follow-up, ask your main agent to reuse the queue.
 
 > Reuse the Codex queue to check which configuration errors lack test coverage.

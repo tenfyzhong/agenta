@@ -153,6 +153,9 @@ func (*waitTestHost) CloseWorker(context.Context, string, string) error { return
 func (*waitTestHost) CleanupSession(context.Context, string, string, []string) (bool, error) {
 	return false, nil
 }
+func (*waitTestHost) DestroyEmptySession(context.Context, string) (bool, error) {
+	return false, nil
+}
 func (f *waitTestHost) Rename(context.Context, string, string) error { return nil }
 func (f *waitTestHost) Verify(context.Context, string, string, string) (string, error) {
 	return "", nil
