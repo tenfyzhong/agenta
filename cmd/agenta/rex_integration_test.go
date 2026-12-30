@@ -618,10 +618,10 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		t.Fatalf("task completion missing from dashboard events: %+v", status.Events)
 	}
 	if simulated {
-		waitRexDashboard(t, ctx, "automatic fixture dashboard", func(ctx context.Context) (bool, error) {
-			data, err := os.ReadFile(filepath.Join(root, rexFixtureDashboardMarker))
-			return string(data) == self.Team, err
-		})
+		data, err := os.ReadFile(filepath.Join(root, rexFixtureDashboardMarker))
+		if err != nil || string(data) != self.Team {
+			t.Fatalf("dashboard team = %q, want %q, error: %v", data, self.Team, err)
+		}
 	} else {
 		data, err := os.ReadFile(filepath.Join(root, rexFixtureDashboardGate+".pid"))
 		if err != nil {

@@ -52,42 +52,36 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 			return session != "", nil
 		})
 	}
-	var boardWindow, boardBlock string
 	viewParams := map[string]string{"session_id": session}
-	waitRexDashboard(t, ctx, "automatic dashboard in launch order", func(ctx context.Context) (bool, error) {
-		var view dashboardRexView
-		if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {
-			return false, err
-		}
-		boardWindow, boardBlock = "", ""
-		for _, window := range view.Windows {
-			for _, layer := range window.Layers {
-				for _, block := range layer.Blocks {
-					if block.Label != rexDashboardBlockPrefix+team {
-						continue
-					}
-					if boardBlock != "" {
-						t.Fatal("Rex created two dashboard blocks for one team")
-					}
-					boardWindow, boardBlock = window.ID, block.ID
-					if boardWindow == "" || boardBlock == "" || window.Label != rexDashboardWindowLabel || view.ActiveWindow == boardWindow {
-						t.Fatalf("dashboard tab has incorrect label or took focus: %+v", view)
-					}
+	var view dashboardRexView
+	if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {
+		t.Fatal(err)
+	}
+	// An existing caller tab stays in place when the worker splits it.
+	boardIndex := 0
+	if !scenario.standalone {
+		boardIndex = 1
+	}
+	if len(view.Windows) != 2 || view.ActiveWindow != view.Windows[1-boardIndex].ID {
+		t.Fatalf("unexpected tabs or focus: %+v", view)
+	}
+	var boardWindow, boardBlock string
+	for i, window := range view.Windows {
+		for _, layer := range window.Layers {
+			for _, block := range layer.Blocks {
+				if block.Label != rexDashboardBlockPrefix+team {
+					continue
 				}
+				if boardBlock != "" || i != boardIndex || window.Label != rexDashboardWindowLabel || window.ID == view.ActiveWindow {
+					t.Fatalf("unexpected dashboard tab: %+v", view)
+				}
+				boardWindow, boardBlock = window.ID, block.ID
 			}
 		}
-		if boardBlock != "" {
-			// An existing caller tab stays in place when the worker splits it.
-			boardIndex := 0
-			if !scenario.standalone {
-				boardIndex = 1
-			}
-			if len(view.Windows) != 2 || view.Windows[boardIndex].ID != boardWindow || view.ActiveWindow != view.Windows[1-boardIndex].ID {
-				t.Fatalf("unexpected dashboard order or focus: %+v", view)
-			}
-		}
-		return boardBlock != "", nil
-	})
+	}
+	if boardWindow == "" || boardBlock == "" {
+		t.Fatalf("missing dashboard at worker launch: %+v", view)
+	}
 	// Give the isolated dashboard focus and drive the same terminal keys a user
 	// presses. Session view can verify server focus without a GUI client.
 	focus := map[string]string{"session_id": session, "block_id": boardBlock}
