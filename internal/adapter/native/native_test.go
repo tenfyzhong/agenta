@@ -21,7 +21,7 @@ func TestCommandStartsNativeTUI(t *testing.T) {
 		mode     string
 		want     []string
 	}{
-		{"codex", "read", []string{"codex", "--sandbox", "read-only", prompt}},
+		{"codex", "read", []string{"codex", prompt}},
 		{"codex", "write", []string{"codex", prompt}},
 		{"claude", "read", []string{"claude", "--permission-mode", "plan", prompt}},
 		{"claude", "write", []string{"claude", "--permission-mode", "manual", prompt}},
@@ -42,10 +42,10 @@ func TestCommandStartsNativeTUI(t *testing.T) {
 			if !slices.Equal(present, tc.want) || argv[0] != tc.want[0] {
 				t.Fatalf("unexpected argv: %q", argv)
 			}
-			if tc.provider == "codex" && tc.mode == "write" {
+			if tc.provider == "codex" {
 				for _, arg := range argv {
 					if arg == "-s" || strings.HasPrefix(arg, "--sandbox") || strings.HasPrefix(arg, "sandbox_mode=") || strings.HasPrefix(arg, "default_permissions=") {
-						t.Errorf("write worker overrides Codex configuration with %q", arg)
+						t.Errorf("%s worker overrides Codex configuration with %q", tc.mode, arg)
 					}
 				}
 			}

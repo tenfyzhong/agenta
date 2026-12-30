@@ -152,9 +152,8 @@ func runRexIntegrationCodex(workspace string) error {
 		slices.Equal(args[:5], []string{"queue", "--thread", thread, "--resume", "--message"}) {
 		return nil
 	}
-	sandbox := slices.Index(args, "--sandbox")
-	if sandbox < 0 || sandbox+1 >= len(args) || args[sandbox+1] != "read-only" {
-		return fmt.Errorf("fake Codex requires read-only sandbox arguments")
+	if slices.Contains(args, "--sandbox") {
+		return fmt.Errorf("fake Codex must inherit Codex sandbox configuration without --sandbox")
 	}
 	hasRole := os.Getenv("FIXTURE_ROLE") == rexIntegrationRole
 	prompt := os.Args[len(os.Args)-1]

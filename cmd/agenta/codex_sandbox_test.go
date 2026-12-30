@@ -23,7 +23,8 @@ func TestCodexAppServerWorker(t *testing.T) {
 	binary := buildDaemonCLI(t, "dev")
 	var previousHashes map[string]string
 	for _, tc := range []struct{ mode, configured, want string }{
-		{"read", "danger-full-access", "readOnly"},
+		{"read", "read-only", "readOnly"},
+		{"read", "danger-full-access", "dangerFullAccess"},
 		{"write", "read-only", "readOnly"},
 		{"write", "danger-full-access", "dangerFullAccess"},
 	} {
@@ -52,12 +53,11 @@ func TestCodexAppServerWorker(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
 				t.Fatal(err)
 			}
-			// app-server takes the TUI's sandbox flag via thread/start.
+			// Codex workers inherit the active Codex sandbox configuration.
 			thread := fields{"cwd": worker.dir, "ephemeral": true}
 			flags := args[1 : len(args)-2]
 			if i := slices.Index(flags, "--sandbox"); i >= 0 {
-				thread["sandbox"] = flags[i+1]
-				flags = slices.Delete(flags, i, i+2)
+				t.Fatalf("unexpected --sandbox override in %q", flags)
 			}
 			cmd := exec.CommandContext(ctx, "codex", append([]string{"app-server"}, flags...)...)
 			cmd.Dir, cmd.Env = worker.dir, append(worker.env, "CODEX_HOME="+home, "AGENTA_BIN="+installed)

@@ -58,7 +58,7 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 
 	switch host {
 	case codex:
-		return codexCommand(prompt, mode), nil
+		return codexCommand(prompt), nil
 	case claude:
 		permission := "manual"
 		if mode == "read" {
@@ -74,12 +74,9 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 	}
 }
 
-func codexCommand(prompt, mode string) []string {
+func codexCommand(prompt string) []string {
 	args := []string{codex}
-	// Write workers inherit the sandbox selected by Codex and its active profile.
-	if mode == "read" {
-		args = append(args, "--sandbox", "read-only")
-	}
+	// Codex workers inherit the sandbox selected by Codex and its active profile.
 	// Codex hashes the command for hook review. Keep versioned installation
 	// paths out of it and never fall back to a PATH lookup.
 	// Codex may launch the hook with fish, which cannot parse POSIX case.
