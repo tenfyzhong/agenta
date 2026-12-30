@@ -3,6 +3,7 @@ package rex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,59 +12,128 @@ import (
 	"time"
 )
 
-func TestOpenDashboardKeepsFocusAndReusesTeamTab(t *testing.T) {
-	launch := validLaunch(t)
-	home := t.TempDir()
-	opens, moves := 0, 0
-	a := adapter{call: func(_ context.Context, method string, req, out any) error {
-		switch method {
-		case "session.list_blocks":
-			assertRequest(t, req, map[string]any{"session_id": "session:team"})
-			body := `{"blocks":[{"block_id":"block:other","label":"Agenta Dashboard: gother","placement":"placed","window_id":"window:other"}]}`
-			if opens > 0 {
-				body = `{"blocks":[{"block_id":"block:dashboard","label":"Agenta Dashboard: gteam","placement":"placed","window_id":"window:dashboard"}]}`
-			}
-			return json.Unmarshal([]byte(body), out)
-		case "session.new_window":
-			opens++
-			assertRequest(t, req, map[string]any{"session_id": "session:team", "focus": false, "window_label": "Agenta Dashboard"})
-			body := requestMap(t, req)
-			block := body["layout"].(map[string]any)["block"].(map[string]any)
-			assertRequest(t, block, map[string]any{"label": "Agenta Dashboard: gteam", "flavor": "com.superlogical.terminal.shell"})
-			assertRequest(t, block["options"], map[string]any{
-				"cwd": launch.Dir, "shell": "none", "login": false, "command": []any{"/usr/bin/env", "AGENTA_HOME=" + home, launch.Argv[0], "dashboard", "--team", "gteam"},
-				"exit": map[string]any{"on_completion": true},
-			})
-			return json.Unmarshal([]byte(`{"window_id":"window:dashboard","block_ids":["block:dashboard"]}`), out)
-		case "session.view":
-			assertRequest(t, req, map[string]any{"session_id": "session:team"})
-			// The second open finds a reused tab that is no longer first.
-			body := `{"windows":[{"window_id":"window:z"},{"window_id":"window:a"},{"window_id":"window:dashboard"}]}`
-			if moves == 2 {
-				body = `{"windows":[{"window_id":"window:dashboard"},{"window_id":"window:z"},{"window_id":"window:a"}]}`
-			}
-			return json.Unmarshal([]byte(body), out)
-		case "session.move_window":
-			assertRequest(t, req, map[string]any{
-				"session_id": "session:team", "window_id": "window:dashboard", "before_window_id": "window:z",
-			})
-			moves++
-			return nil
-		default:
-			t.Fatalf("unexpected method %q", method)
-			return nil
+func dashboardLaunch(t *testing.T) Launch {
+	t.Helper()
+	l := validLaunch(t)
+	l.Dashboard = &Dashboard{Team: "gteam", Dir: t.TempDir(), Executable: l.Argv[0], Home: t.TempDir()}
+	return l
+}
+
+func assertDashboardWindow(t *testing.T, window any, d *Dashboard) {
+	t.Helper()
+	assertRequest(t, window, map[string]any{"window_label": "Agenta Dashboard"})
+	block := requestMap(t, window)["layout"].(map[string]any)["block"].(map[string]any)
+	assertRequest(t, block, map[string]any{"label": "Agenta Dashboard: gteam", "flavor": "com.superlogical.terminal.shell"})
+	assertRequest(t, block["options"], map[string]any{
+		"cwd": d.Dir, "shell": "none", "login": false, "command": []any{"/usr/bin/env", "AGENTA_HOME=" + d.Home, d.Executable, "__dashboard", "--team", "gteam"},
+		"exit": map[string]any{"on_completion": true},
+	})
+}
+
+func TestStartCreatesDashboardAndWorkerInOrder(t *testing.T) {
+	for _, previous := range []string{"", "session:gone"} {
+		l := dashboardLaunch(t)
+		if previous != "" {
+			l.Index, l.Session = 2, previous
 		}
-	}}
-	for i, wantMoves := range []int{1, 2, 2} {
-		if err := a.openDashboard(t.Context(), "session:team", "gteam", launch.Dir, launch.Argv[0], home); err != nil {
-			t.Fatal(err)
-		}
-		if moves != wantMoves {
-			t.Fatalf("after open %d moved dashboard to first tab %d times, want %d", i+1, moves, wantMoves)
+		creates := 0
+		a := adapter{call: func(_ context.Context, method string, req, out any) error {
+			if method == "target.resolve" && previous != "" {
+				return json.Unmarshal([]byte(`{"results":[{"status":"not_found"}]}`), out)
+			}
+			if method != "session.create" {
+				t.Fatalf("unexpected method %s", method)
+			}
+			creates++
+			windows := requestMap(t, req)["initial_windows"].([]any)
+			if len(windows) != 2 {
+				t.Fatalf("initial windows: %v", windows)
+			}
+			assertDashboardWindow(t, windows[0], l.Dashboard)
+			assertWorkerOptions(t, windows[1], l)
+			return json.Unmarshal([]byte(`{"session_id":"session:team","initial_windows":[{"block_ids":["block:dashboard"]},{"block_ids":["block:worker"]}]}`), out)
+		}}
+		if block, session, err := a.start(t.Context(), l); err != nil || block != "block:worker" || session != "session:team" || creates != 1 {
+			t.Fatalf("Start returned %q, %q, %v after %d creates", block, session, err, creates)
 		}
 	}
-	if opens != 1 {
-		t.Fatalf("created %d dashboard tabs, want 1", opens)
+}
+
+func TestDashboardLaunchNeverMistakesViewerForWorker(t *testing.T) {
+	l := dashboardLaunch(t)
+	calls := 0
+	a := adapter{call: func(_ context.Context, method string, req, out any) error {
+		calls++
+		if method != "session.create" {
+			t.Fatalf("unexpected method %q", method)
+		}
+		return json.Unmarshal([]byte(`{"session_id":"session:team","initial_windows":[{"block_ids":["block:dashboard"]}]}`), out)
+	}}
+	if block, _, err := a.start(t.Context(), l); err == nil || block != "" || calls != 1 {
+		t.Fatalf("incomplete response: got %q, %v after %d calls", block, err, calls)
+	}
+}
+
+func TestDashboardBeforeWorkerInExistingSession(t *testing.T) {
+	for _, scenario := range []string{"new", "reuse", "later worker", "dashboard failed", "worker failed", "reuse worker failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			l := dashboardLaunch(t)
+			l.Session = "session:team"
+			later := scenario == "later worker"
+			if later {
+				l.Index = 1
+			}
+			reuse := scenario == "reuse" || scenario == "reuse worker failed"
+			fail := scenario == "worker failed" || scenario == "reuse worker failed"
+			var methods []string
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				switch method {
+				case "target.resolve":
+					return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:team"}}]}`), out)
+				case "session.list_blocks":
+					methods = append(methods, "list")
+					if reuse {
+						return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:dashboard","label":"Agenta Dashboard: gteam","placement":"placed","window_id":"window:d"}]}`), out)
+					}
+					return json.Unmarshal([]byte(`{"blocks":[{"block_id":"block:other","label":"Agenta Dashboard: gother","placement":"placed","window_id":"window:o"}]}`), out)
+				case "session.new_window":
+					assertRequest(t, req, map[string]any{"session_id": l.Session, "focus": false})
+					if requestMap(t, req)["window_label"] == dashboardLabel {
+						methods = append(methods, "dashboard")
+						assertDashboardWindow(t, req, l.Dashboard)
+						if scenario == "dashboard failed" {
+							return errors.New("viewer unavailable")
+						}
+						return json.Unmarshal([]byte(`{"block_ids":["block:dashboard"]}`), out)
+					}
+					methods = append(methods, "worker")
+					assertWorkerOptions(t, req, l)
+					if fail {
+						return errors.New("worker unavailable")
+					}
+					return json.Unmarshal([]byte(`{"block_ids":["block:worker"]}`), out)
+				case "block.close":
+					methods = append(methods, "close")
+					assertRequest(t, req, map[string]any{"session_id": l.Session, "block_id": "block:dashboard"})
+					return nil
+				default:
+					t.Fatalf("unexpected method %q", method)
+					return nil
+				}
+			}}
+			block, _, err := a.start(t.Context(), l)
+			want := []string{"list", "dashboard", "worker"}
+			if later {
+				want = []string{"worker"}
+			} else if reuse {
+				want = []string{"list", "worker"}
+			} else if fail {
+				want = append(want, "close")
+			}
+			if !reflect.DeepEqual(methods, want) || (err != nil) != fail || (!fail && block != "block:worker") {
+				t.Fatalf("got %v, %q, %v, want %v", methods, block, err, want)
+			}
+		})
 	}
 }
 

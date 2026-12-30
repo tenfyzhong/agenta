@@ -103,7 +103,7 @@ func run(ctx context.Context, args []string, stdin *os.File, stdout io.Writer) e
 		})
 	case "install", "uninstall":
 		return runPluginCommand(ctx, args[0], args[1:], stdout)
-	case "dashboard", "status":
+	case "dashboard", "__dashboard", "status":
 		return runDashboard(ctx, args, stdout)
 	case "wait":
 		return runWait(ctx, args[1:], stdout)

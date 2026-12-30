@@ -66,19 +66,6 @@ func runRexFixture(workspace string) error {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"blocks": []any{}})
 	case "session.new_window":
 		return launchRexFixtureDashboard(workspace)
-	case "session.move_window":
-		var req map[string]string
-		if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
-			return err
-		}
-		if req["session_id"] != rexFixtureSession || req["window_id"] != "window:fixture-dashboard" || req["before_window_id"] != rexFixtureWindow {
-			return fmt.Errorf("unexpected Rex dashboard move: %v", req)
-		}
-		marker := filepath.Join(filepath.Dir(workspace), rexFixtureDashboardMarker)
-		if err := os.Rename(marker+".pending", marker); err != nil {
-			return err
-		}
-		return json.NewEncoder(os.Stdout).Encode(fields{})
 	default:
 		return fmt.Errorf("unexpected Rex fixture method: %s", args[3])
 	}
@@ -115,11 +102,11 @@ func launchRexFixtureDashboard(workspace string) error {
 	root := filepath.Dir(workspace)
 	home := filepath.Join(root, "data", "agenta")
 	if len(opts.Command) != 6 || !slices.Equal(opts.Command[:5], []string{
-		"/usr/bin/env", "AGENTA_HOME=" + home, filepath.Join(root, "agenta"), "dashboard", "--team",
+		"/usr/bin/env", "AGENTA_HOME=" + home, filepath.Join(root, "agenta"), "__dashboard", "--team",
 	}) || block.Label != rexDashboardBlockPrefix+opts.Command[5] {
 		return fmt.Errorf("unexpected Rex fixture dashboard command")
 	}
-	if err := os.WriteFile(filepath.Join(root, rexFixtureDashboardMarker+".pending"), []byte(opts.Command[5]), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, rexFixtureDashboardMarker), []byte(opts.Command[5]), 0o600); err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
@@ -128,6 +115,9 @@ func launchRexFixtureDashboard(workspace string) error {
 }
 
 func launchRexFixtureWorker(workspace string) error {
+	if _, err := os.Stat(filepath.Join(filepath.Dir(workspace), rexFixtureDashboardMarker)); err != nil {
+		return fmt.Errorf("worker launched before dashboard: %w", err)
+	}
 	var req struct {
 		SessionID string `json:"session_id"`
 		AnchorID  string `json:"anchor_id"`
@@ -230,16 +220,9 @@ func isolatedRexTerminalInput() ([]byte, error) {
 	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
 		return nil, err
 	}
-	window := req
-	if initial, ok := req["initial_windows"].([]any); ok && len(initial) == 1 {
-		window, _ = initial[0].(map[string]any)
-	}
-	layout, _ := window["layout"].(map[string]any)
-	block, _ := layout["block"].(map[string]any)
-	options, _ := block["options"].(map[string]any)
-	args, _ := options["command"].([]any)
-	if len(args) == 0 || options["shell"] != "none" {
-		return nil, fmt.Errorf("expected a direct Rex terminal command")
+	windows := []any{req}
+	if initial, ok := req["initial_windows"].([]any); ok {
+		windows = initial
 	}
 
 	// Rex can reset HOME and SHELL to the account defaults. Set fixture
@@ -265,7 +248,23 @@ func isolatedRexTerminalInput() ([]byte, error) {
 			prefix = append(prefix, key+"="+value)
 		}
 	}
-	options["command"] = append(prefix, args...)
+	for i, raw := range windows {
+		window, _ := raw.(map[string]any)
+		layout, _ := window["layout"].(map[string]any)
+		block, _ := layout["block"].(map[string]any)
+		options, _ := block["options"].(map[string]any)
+		args, _ := options["command"].([]any)
+		if len(args) == 0 || options["shell"] != "none" {
+			return nil, fmt.Errorf("expected a direct Rex terminal command")
+		}
+		if _, creating := req["initial_windows"]; creating && slices.Contains(args, any("worker")) {
+			first, _ := windows[0].(map[string]any)
+			if i != 1 || first["window_label"] != rexDashboardWindowLabel {
+				return nil, fmt.Errorf("team session must create the dashboard before the worker")
+			}
+		}
+		options["command"] = append(slices.Clone(prefix), args...)
+	}
 	return json.Marshal(req)
 }
 

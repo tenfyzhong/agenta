@@ -38,6 +38,19 @@ func TestDashboardNoServiceDoesNotCreateState(t *testing.T) {
 	}
 }
 
+func TestAutomaticDashboardDoesNotStartOrReplaceDaemon(t *testing.T) {
+	t.Setenv("AGENTA_TOKEN", "")
+	home := filepath.Join(t.TempDir(), "absent")
+	t.Setenv("AGENTA_HOME", home)
+	err := run(t.Context(), []string{"__dashboard", "--team", "gtest"}, nil, &bytes.Buffer{})
+	if !errors.Is(err, errDashboardUnavailable) {
+		t.Fatalf("expected automatic dashboard to require its launching daemon, got %v", err)
+	}
+	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("automatic dashboard created state: %v", err)
+	}
+}
+
 func TestDashboardOwnerOnly(t *testing.T) {
 	for _, method := range []string{"dashboard.list", "dashboard.watch_list", "dashboard.snapshot", "dashboard.watch"} {
 		if !ownerMethod(method) {
@@ -49,7 +62,7 @@ func TestDashboardOwnerOnly(t *testing.T) {
 	}
 	t.Setenv("AGENTA_TOKEN", "worker")
 	t.Setenv("AGENTA_HOME", t.TempDir())
-	for _, cmd := range []string{"status", "dashboard"} {
+	for _, cmd := range []string{"status", "dashboard", "__dashboard"} {
 		if err := run(t.Context(), []string{cmd, "--all"}, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "worker") {
 			t.Errorf("managed worker %s: %v", cmd, err)
 		}
@@ -113,6 +126,14 @@ func TestDashboardCLI(t *testing.T) {
 	}
 	if got := strings.TrimSpace(call("status", "--all", "--json")); got != "[]" {
 		t.Fatalf("empty list = %s", got)
+	}
+	// The automatic viewer should use dashboard.list directly. This server
+	// handles only dashboard requests, so a daemon upgrade probe would fail.
+	if err := run(ctx, []string{"__dashboard", "--team", "gmissing"}, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "unknown team") {
+		t.Fatalf("automatic dashboard did not query the existing service: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "startup.lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("automatic dashboard tried to manage the daemon: %v", err)
 	}
 	dir, _ := os.Getwd()
 	dir, _ = filepath.EvalSymlinks(dir)
@@ -238,30 +259,23 @@ func TestDashboardSelection(t *testing.T) {
 	}
 }
 
-func TestDashboardNeverDelaysWorkerLaunch(t *testing.T) {
-	opened := make(chan struct{})
-	release := make(chan struct{})
-	defer close(release)
-	h := host{home: t.TempDir(), launch: func(context.Context, rex.Launch) (string, string, error) { return "block:1", "session:1", nil },
-		dashboard: func(context.Context, string, string, string, string, string) error {
-			close(opened)
-			<-release
-			return nil
+func TestHostPassesDashboardWithWorkerLaunch(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		home := t.TempDir()
+		h := host{home: home, binary: "/agenta", dashboard: enabled, launch: func(_ context.Context, l rex.Launch) (string, string, error) {
+			if enabled {
+				want := rex.Dashboard{Team: "g", Dir: "/project", Executable: "/agenta", Home: home}
+				if l.Dashboard == nil || *l.Dashboard != want {
+					t.Fatalf("dashboard = %+v, want %+v", l.Dashboard, want)
+				}
+			} else if l.Dashboard != nil {
+				t.Fatal("dashboard disabled")
+			}
+			return "block:w", "session:s", nil
 		}}
-	done := make(chan error, 1)
-	go func() { _, _, err := h.Start(t.Context(), bus.Launch{}); done <- err }()
-	select {
-	case <-opened:
-	case <-time.After(time.Second):
-		t.Fatal("dashboard did not start")
-	}
-	select {
-	case err := <-done:
-		if err != nil {
+		if _, _, err := h.Start(t.Context(), bus.Launch{Root: "/project", Team: "g"}); err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("worker launch waited for dashboard")
 	}
 }
 
@@ -282,36 +296,6 @@ func TestDefaultDashboardSelectionSkipsFinishedTeams(t *testing.T) {
 	}
 }
 
-func TestCleanupWaitsOnlyForItsOwnPendingDashboard(t *testing.T) {
-	home := t.TempDir()
-	bin := filepath.Join(home, "rex")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 'Error: gone (status=404 code=session_not_found)' >&2\nexit 1\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AGENTA_REX_BIN", bin)
-	gate := make(chan struct{})
-	defer close(gate)
-	h := host{home: home, launch: func(context.Context, rex.Launch) (string, string, error) {
-		return "block:w", "session:pending", nil
-	}, dashboard: func(ctx context.Context, session, team, dir, exe, data string) error {
-		<-gate
-		return nil
-	}}
-	if _, _, err := h.Start(t.Context(), bus.Launch{Team: "g"}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	if gone, err := h.CleanupSession(ctx, "session:other", "gother", nil); err != nil || !gone {
-		t.Fatal("unrelated session", gone, err)
-	}
-	wait, stop := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer stop()
-	if gone, err := h.CleanupSession(wait, "session:pending", "g", nil); !errors.Is(err, context.DeadlineExceeded) || gone {
-		t.Fatal("cleanup overtook dashboard creation", gone, err)
-	}
-}
-
 func TestHostReleasesMovedWorkerWithoutClosingIt(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "rex")
 	const script = `#!/bin/sh
@@ -329,47 +313,6 @@ esac
 	}
 	if err := (host{}).CloseWorker(t.Context(), "session:team", "block:w"); err != nil {
 		t.Fatal("would retry moved pane", err)
-	}
-}
-
-func TestOpenDashboardOnceDoesNotFailWorker(t *testing.T) {
-	home := t.TempDir()
-	attempts := make(chan [5]string, 2)
-	h := host{home: home, binary: "/agenta", launch: func(ctx context.Context, l rex.Launch) (string, string, error) { return "block:w", "session:s", nil },
-		dashboard: func(ctx context.Context, session, team, dir, exe, data string) error {
-			attempts <- [5]string{session, team, dir, exe, data}
-			return errors.New("no dashboard")
-		}}
-	l := bus.Launch{Root: "/project", Team: "g"}
-	for i := 0; i < 2; i++ {
-		l.Index = i
-		block, session, err := h.Start(t.Context(), l)
-		if err != nil || block != "block:w" {
-			t.Fatalf("worker failed: %s %v", block, err)
-		}
-		l.RexSession = session
-	}
-	select {
-	case got := <-attempts:
-		if got != [5]string{"session:s", "g", "/project", "/agenta", home} {
-			t.Fatalf("incorrect dashboard target: %v", got)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("missing dashboard")
-	}
-	select {
-	case <-attempts:
-		t.Fatal("opened two dashboards")
-	case <-time.After(25 * time.Millisecond):
-	}
-	l.Index = 0 // First worker after the prior workers exited, same parent tab.
-	if _, _, err := h.Start(t.Context(), l); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-attempts:
-	case <-time.After(time.Second):
-		t.Fatal("did not reopen the dashboard in the retained session")
 	}
 }
 
