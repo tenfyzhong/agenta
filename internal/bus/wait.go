@@ -10,11 +10,12 @@ import (
 
 // WaitRequest waits for unread team events without acknowledging them.
 type WaitRequest struct {
-	Team  string        `json:"team,omitempty"`
-	Token string        `json:"-"`
-	After int64         `json:"after,omitempty"`
-	Until string        `json:"until,omitempty"`
-	Wait  time.Duration `json:"wait_ns,omitempty"`
+	Team   string        `json:"team,omitempty"`
+	Token  string        `json:"-"`
+	After  int64         `json:"after,omitempty"`
+	Until  string        `json:"until,omitempty"`
+	Stream bool          `json:"stream,omitempty"`
+	Wait   time.Duration `json:"wait_ns,omitempty"`
 }
 
 // WaitEvent is a compact read-only summary of a queued event.
@@ -36,6 +37,7 @@ type WaitResult struct {
 	Workspace string      `json:"workspace,omitempty"`
 	Cursor    int64       `json:"cursor"`
 	AllDone   bool        `json:"all_done"`
+	More      bool        `json:"more,omitempty"`
 	Prompt    string      `json:"prompt,omitempty"`
 	Events    []WaitEvent `json:"events"`
 }
@@ -78,7 +80,7 @@ func (b *Broker) WaitEvents(ctx context.Context, req WaitRequest) (WaitResult, e
 			return WaitResult{}, err
 		}
 		ready := (until == "any" && len(res.Events) > 0) || (until == "all_done" && res.AllDone)
-		if ready || req.Wait == 0 {
+		if ready || req.Wait == 0 || req.Stream && res.AllDone {
 			return res, nil
 		}
 		remaining := time.Until(deadline)
@@ -139,24 +141,13 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 	if err := tx.loadTeam(teamID); err != nil {
 		return WaitResult{}, err
 	}
-	rows, err := db.QueryContext(ctx,
-		selectMsg+` AND d.actor=? AND d.state='queued' AND m.seq>? AND m.kind IN (`+rootWakeKindsSQL+`) ORDER BY m.seq LIMIT 50`,
-		teamID, actorID, after,
-	)
+	msgs, err := tx.pendingEvents(ctx, actorID, after, wakePageSize+1)
 	if err != nil {
 		return WaitResult{}, err
 	}
-	defer func() { _ = rows.Close() }()
-	var msgs []message
-	for rows.Next() {
-		m, err := scan(rows)
-		if err != nil {
-			return WaitResult{}, err
-		}
-		msgs = append(msgs, m)
-	}
-	if err := rows.Err(); err != nil {
-		return WaitResult{}, err
+	more := len(msgs) > wakePageSize
+	if more {
+		msgs = msgs[:wakePageSize]
 	}
 
 	cur := after
@@ -172,7 +163,7 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 			}
 		}
 		text := m.Text
-		if m.Kind == "task.result" || m.Kind == "task.review" {
+		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
 			ev.Ref = m.Text
 			var body string
 			if db.QueryRowContext(ctx, "SELECT body FROM results WHERE team=? AND ref=?", teamID, m.Text).Scan(&body) == nil {
@@ -188,6 +179,7 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 		Workspace: tx.Root,
 		Cursor:    cur,
 		AllDone:   actorTasksAllDone(tx.team, actorID),
+		More:      more,
 		Events:    outEvents,
 	}
 	if len(msgs) > 0 {

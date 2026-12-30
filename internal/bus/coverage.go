@@ -167,9 +167,7 @@ func (tx *transaction) retryGaps(j *task, a *member) error {
 	if a == nil || !a.Online || a.Active != "" || a.Current != "" || a.SyncFrom != j.Result.Commit {
 		return errors.New("original writer unavailable. Cancel and redelegate on a fresh queue")
 	}
-	if _, err := tx.db.Exec(`UPDATE deliveries SET state='cancelled',changed=unixepoch()
-        WHERE state='queued' AND seq IN (SELECT seq FROM messages
-        WHERE team=? AND task=? AND execution=? AND kind='task.review' AND body=?)`, tx.ID, j.ID, j.Execution, j.Result.Ref); err != nil {
+	if err := tx.setResultNotice(j, "task.review", "cancelled"); err != nil {
 		return err
 	}
 	a.cancelExit()

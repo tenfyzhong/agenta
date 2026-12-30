@@ -69,13 +69,12 @@ func (tx *transaction) collect(method string, raw json.RawMessage) (object, erro
 	if method == "ack" {
 		for _, j := range tx.Tasks {
 			if j.Batch == p.Batch && j.Owner == tx.me.ID && j.Result.Ref == p.Ref && p.Ref != "" {
+				// Integration may have queued a final notice for a ref the
+				// owner already acknowledged during review.
+				if err := tx.setResultNotice(j, "task.result", "acknowledged"); err != nil {
+					return nil, err
+				}
 				if j.AckedRef != p.Ref {
-					// A receipt covers this publication only. Leave reviews, questions and other deliveries queued.
-					if _, err := tx.db.Exec(`UPDATE deliveries SET state='acknowledged',changed=unixepoch()
- WHERE actor=? AND state='queued' AND seq IN
- (SELECT seq FROM messages WHERE team=? AND task=? AND execution=? AND kind='task.result' AND body=?)`, tx.me.ID, tx.ID, j.ID, j.Execution, p.Ref); err != nil {
-						return nil, err
-					}
 					j.AckedRef = p.Ref
 					tx.dirty = true
 				}

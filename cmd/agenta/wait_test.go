@@ -129,6 +129,29 @@ func TestWaitCommandOneShotAndStream(t *testing.T) {
 	if got.Team != teamID || len(got.Events) != 2 || !got.AllDone {
 		t.Fatalf("unexpected one-shot wait result: %+v", got)
 	}
+
+	// The owner may attach after a burst of events and completion.
+	sender := h.launches[0]
+	owner, err := engine.Handle(ctx, bus.Request{Root: "thread:t1", Directory: workspace, Method: "read", Params: json.RawMessage(`{"ref":"self"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := json.Marshal(map[string]any{"to": owner.(map[string]any)["self"], "text": "update"})
+	for range 50 {
+		if _, err := engine.Handle(ctx, bus.Request{Token: sender.Token, Method: "send", Params: msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out.Reset()
+	if err := run(ctx, []string{"wait", "--team", teamID, "--stream", "--timeout", "2s"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines = strings.Split(strings.TrimSpace(out.String()), "\n")
+	var first, final bus.WaitResult
+	if len(lines) != 2 || json.Unmarshal([]byte(lines[0]), &first) != nil || json.Unmarshal([]byte(lines[1]), &final) != nil ||
+		first.AllDone || !final.AllDone || len(first.Events) != 50 || len(final.Events) != 2 || first.Cursor >= final.Events[0].Seq {
+		t.Fatalf("stream truncated or repeated the last page: %d pages, sizes %d, %d", len(lines), len(first.Events), len(final.Events))
+	}
 }
 
 type waitTestHost struct {

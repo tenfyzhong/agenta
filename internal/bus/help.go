@@ -168,7 +168,7 @@ var helpTopics = map[string]helpTopic{
 	"pause":   taskHelp("Pause a queued task."),
 	"resume":  taskHelp("Return a paused task to the queue."),
 	"cancel":  taskHelp("Cancel a delegated task. An active worker receives a cancellation notice."),
-	"retry":   taskHelp("After a gaps verdict, retry the implementation task to correct and re-review the commit. Return blocked or failed work to the queue. After an uncertain launch, check the terminal and retry only if the worker did not start. For awaiting_result, awaiting_plan or awaiting_children, redeliver to the same worker without changing its Git base once child writes are resolved."),
+	"retry":   taskHelp("After a gaps verdict, retry the implementation task to correct and re-review the commit. Return blocked or failed work to the queue. After an uncertain launch or Codex queue delivery, check the terminal and retry only if the worker did not start the task. For awaiting_result, awaiting_plan or awaiting_children, redeliver to the same worker without changing its Git base once child writes are resolved."),
 	"accept":  taskHelp("Accept a reviewed result. Accepted writes wait for automatic integration."),
 	"refresh": taskHelp("Refresh a task's dependency context."),
 	"publish": {
@@ -203,7 +203,7 @@ var helpTopics = map[string]helpTopic{
 		},
 	},
 	"collect": {example: json.RawMessage(`{"batch":"b..."}`), summary: "Read a repeatable batch snapshot. Only the delegating parent may collect. Use ack after processing each result.", fields: map[string]string{"batch": "From delegate or receive.", "view": "summary (default), changes since a revision, or full for a result ref.", "after": "Previous revision for changes or cursor for full.", "offset": "Next offset for list pages.", "ref": "Current result reference for full."}},
-	"ack":     {summary: "Record processing independently from receive and review.", fields: map[string]string{"batch": "Owned batch.", "ref": "Current result ref."}},
+	"ack":     {summary: "Record processing independently from receive and review. On agy, claude and opencode, automatic exit can cancel your still-queued questions for this task sent during the assignment. Use hold first if you need a separate answer.", fields: map[string]string{"batch": "Owned batch.", "ref": "Current result ref."}},
 	"block":   workerReportHelp("Report an obstacle to the active task."),
 	"fail":    workerReportHelp("Report the active task as failed."),
 	"hold":    {summary: "Suspend automatic deliveries and keep the worker open after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},

@@ -62,6 +62,12 @@ func scan(row interface{ Scan(...any) error }) (message, error) {
 func (tx *transaction) message(mid string) (message, error) {
 	return scan(tx.db.QueryRow(selectMsg+"AND m.id=?", tx.ID, mid))
 }
+func (tx *transaction) queuedAssignment(a *member, j *task) (bool, error) {
+	m, err := tx.message(j.Message)
+	return m.State == "queued" && m.Kind == "task.assign" && m.To == a.ID &&
+		m.Task == j.ID && m.Execution == j.Execution, err
+}
+
 func (tx *transaction) emit(m message) (message, error) {
 	recipient := tx.member(m.To)
 	if recipient == nil {
@@ -95,6 +101,54 @@ func (tx *transaction) setState(mid, state string) error {
 	return err
 }
 
+// Only withdraw notices still in the recipient's queue. Keep the thread and
+// any delivery already offered to an interactive turn intact.
+func (tx *transaction) updateQueuedNotice(j *task, actor, kind, body, state string) error {
+	q := `UPDATE deliveries SET state=?,changed=unixepoch()
+		WHERE actor=? AND state='queued' AND seq IN (SELECT seq FROM messages
+		WHERE team=? AND task=? AND execution=? AND kind=?`
+	args := []any{state, actor, tx.ID, j.ID, j.Execution, kind}
+	if body != "" {
+		q += " AND body=?"
+		args = append(args, body)
+	}
+	res, err := tx.db.Exec(q+")", args...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	tx.dirty = tx.dirty || n > 0
+	return err
+}
+
+func (tx *transaction) setResultNotice(j *task, kind, state string) error {
+	if j.Result.Ref == "" {
+		return nil
+	}
+	return tx.updateQueuedNotice(j, j.Owner, kind, j.Result.Ref, state)
+}
+
+func (tx *transaction) retireResultNotices(j *task) error {
+	if err := tx.setResultNotice(j, "task.review", "cancelled"); err != nil {
+		return err
+	}
+	return tx.setResultNotice(j, "task.result", "cancelled")
+}
+
+func (tx *transaction) retireFailureNotices(j *task) error {
+	if err := tx.updateQueuedNotice(j, j.Owner, "task.blocked", "", "cancelled"); err != nil {
+		return err
+	}
+	return tx.updateQueuedNotice(j, j.Owner, "task.failed", "", "cancelled")
+}
+
+func (m message) replyKind() string {
+	if m.Kind == "decision.request" {
+		return "decision.response"
+	}
+	return "message.reply"
+}
+
 type outgoing struct {
 	To, Text, Task, Kind string
 	Reply                string `json:"reply_to"`
@@ -120,10 +174,7 @@ func (tx *transaction) send(raw json.RawMessage) (any, error) {
 		if src.Depth >= 8 {
 			return nil, errors.New("reply limit reached. Request a parent decision")
 		}
-		m.Kind = "message.reply"
-		if src.Kind == "decision.request" {
-			m.Kind = "decision.response"
-		}
+		m.Kind = src.replyKind()
 		m.Thread = src.Thread
 		m.To = src.From
 		m.Task = src.Task
@@ -189,8 +240,8 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 	}
 	if tx.me.Held {
 		q += " AND m.kind!='task.assign'"
-	} else if tx.me.Busy {
-		// A native turn can receive its own assignment, never its successor.
+	} else if tx.me.Busy || tx.me.Current != "" {
+		// An offered turn reserves the worker even before the start hook.
 		q += " AND (m.kind!='task.assign' OR m.id=?)"
 		args = append(args, tx.me.Current)
 	}
@@ -244,9 +295,12 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			if j == nil || j.Worker != tx.me.ID || j.Execution != m.Execution {
 				return nil, false, errors.New("assignment expired")
 			}
+			if err := tx.confirmDelivery(j); err != nil {
+				return nil, false, err
+			}
+			tx.me.cancelExit()
 			tx.me.Current = m.ID
 			j.State = "running"
-			j.confirmLaunch()
 			m.Context = slices.Clone(j.Snapshot)
 			for i, v := range m.Context {
 				m.Context[i].ResultPath = tx.describe(v.Ref).Path
@@ -300,13 +354,10 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 		}
 		m.State = "acknowledged"
 	}
+	// Only a successful push advances RootWakeSeq. A filtered receive can
+	// acknowledge a later event while earlier events still need a wake.
 	if cur == 0 {
 		cur = p.After
-	} else if tx.me.Parent == "" && cur > tx.RootWakeSeq {
-		tx.RootWakeSeq = cur
-		tx.RootWakeFailedSeq = 0
-		tx.RootWakeFailures = 0
-		tx.dirty = true
 	}
 	return object{"events": ms, "cursor": cur}, len(ms) == 0, nil
 }

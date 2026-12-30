@@ -100,27 +100,38 @@ For a single snapshot use `agenta status --team <team-id> --json`. To wait
 asynchronously for unread events without acknowledging them (used by
 background watchers and root wake extensions), run
 `agenta wait --team <team-id> [--after <seq>] [--until any|all_done] [--stream]`.
+Each page has up to 50 events. If `more` is true, pass the returned `cursor`
+as `--after` to read the next page. With `--stream`, Agenta drains the pages
+and reports `all_done` only on the last one. Inside a worker, `wait` also
+reports decision responses, cancellations and changes to dependency results.
 The [dashboard guide](dashboard.md) explains task counts, worker activity and
 terminal navigation.
 
 ### Resume the main agent
 
 Follow the `next` field returned by `delegate`. Keep the returned `team`
-and `batch` IDs. When the main agent wakes, use `agenta call receive` for
-the queued events, `agenta call collect '{"batch":"<batch-id>"}'` for the
-results, and `ack` for each result it has processed.
+and `batch` IDs. When the main agent wakes, run `agenta call receive` until
+the inbox is empty. Use `agenta call collect '{"batch":"<batch-id>"}'` for
+the results and `ack` for each result it has processed. If you acknowledged
+a write during review, you can acknowledge the same ref again to clear
+its final integration notice. Acceptance, retry, cancellation and revision
+withdraw superseded notices from the queue and preserve their history.
 
 - **Codex App and CLI** and **OpenCode server** can receive wake prompts
   through their native session APIs when the conversation ID is known.
 - **Pi**, **OMP** and **OpenCode standalone** use their root plugins to
   watch qualifying CLI delegation receipts and resume an idle session.
+  While the session is busy, the plugin keeps a pending update for each
+  team. If the listener exits unexpectedly, check the inbox with `receive`.
 - **Claude Code**, **Antigravity** and other sessions can follow the
   returned `watch_command` to receive a background notification where the
   host supports it. For a synchronous shell, run the same wait in the
   foreground, then use `receive`.
 
-An active watcher suppresses duplicate daemon notifications. Results stay
-available after workers exit and after the daemon shuts down. See
+An active watcher or unfiltered blocking `receive` suppresses duplicate
+daemon notifications. Filtered reads leave other events eligible to wake
+the main agent. Results stay available after workers exit and after the
+daemon shuts down. See
 `agenta help receive` and `agenta help collect` for recovery commands.
 
 ## CLI calls
@@ -345,11 +356,33 @@ task ID.
   Other tabs, panes, workers moved to another session and manually opened
   dashboards stay open. Pending cleanup keeps the daemon awake unless
   it is waiting for a retained worker pane. Cleanup can resume on restart.
-  Workers stay available during review, integration, active turns and pending
-  deliveries. If Agenta cannot confirm a native turn has ended, the pane
+  Pending review or integration alone keeps the worker available. Active
+  turns and outstanding deliveries also keep it open. If Agenta cannot
+  confirm a native turn has ended, the pane
   stays open. See [native completion](native.md#explicit-completion) for
   queue reuse and manual exit. Blocked or failed tasks remain available
   for inspection.
+- Antigravity CLI, Claude Code and OpenCode require manual follow-up delivery.
+  If a new assignment on the same queue remains unclaimed after the
+  three-second grace period, Agenta can close the idle worker and start
+  the task in a fresh session. It rechecks the checkout and dependencies.
+  This handoff also works while a read result awaits acceptance or a
+  write awaits integration outside a frozen batch. It preserves the review
+  decision and synchronizes the checkout if integration rewrites the commit.
+  If `refresh` requeues the previous task after an input changes, the
+  handoff still works, even when the refreshed task itself runs next.
+  If another worker takes the refreshed task, later changes to its inputs
+  no longer block the original worker's handoff.
+  Refreshing a queued assignment updates its inputs without sending an
+  extra reminder. Workers already handling the task still receive a notice.
+  A hold, manual takeover, other pending mail or a delivery already offered
+  to the worker prevents this restart.
+  When you explicitly `ack` a finished result, questions you queued for that
+  worker with the same task ID during the assignment can expire on automatic
+  exit. They remain visible as `cancelled` in `read` with `view: "threads"`.
+  Use `hold` before acknowledging if you still need a separate answer.
+  Questions sent after submission, notes, peer messages and questions without
+  a task ID still keep the worker open.
 - To keep a worker open, call `hold` before it finishes. A manual turn
   reported by the CLI in the idle pane also cancels automatic exit for
   that assignment. Some CLIs cannot report an unsent draft.
@@ -362,6 +395,11 @@ task ID.
   `cancel` invalidates an execution. If you cancel during launch before
   the worker takes the assignment, Agenta retires the idle pane as soon
   as Rex reports its ID. A running worker receives a cancellation notice.
+  After the matching turn ends, Agenta withdraws any unread stop request
+  for that execution and lets the idle worker exit after the usual grace
+  period. Cancelling a task after `refresh` still respects the previous
+  turn's exit checks. Cancelling a queued assignment before it is offered
+  leaves no stop request for the next turn.
   Stop a running native command in Rex for immediate interruption.
 - Worker delivery starts with an opaque message ID. A matching lifecycle event
   confirms the turn. Workers use `receive` to load the task and context.
@@ -380,6 +418,8 @@ task ID.
   for up to 45 seconds after starting. Agenta checks the launch proof and
   the live Rex process before tracking the pane. An unconfirmed launch
   with an unclaimed assignment sends the owner a `task.blocked` notice.
+  Agenta withdraws the unread warning when it verifies pane registration,
+  recognizes a matching prompt or receives an assignment receipt.
   Check the terminal first. If no worker started and the task is still
   unclaimed with no confirmed prompt or pane, use `retry` to launch again or `cancel`
   to free the slot. Both invalidate the old worker identity and leave any

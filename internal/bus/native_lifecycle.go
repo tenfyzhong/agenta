@@ -26,6 +26,21 @@ func (a *member) nativeHooks() bool {
 	return a.Provider == "codex" || a.Provider == "claude"
 }
 
+// A turnless Claude callback is unambiguous only on the first delivery.
+func (a *member) firstClaudeDelivery() bool {
+	return a.Provider == "claude" && a.TurnDelivery != "" && a.TurnDelivery == a.FirstDelivery
+}
+
+func (a *member) matchesCancelledTurn(p hookEvent) bool {
+	if p.Turn == a.Turn {
+		return p.Turn != "" || !a.nativeHooks() || a.firstClaudeDelivery()
+	}
+	// Antigravity reads the optional transcript independently at each
+	// hook. One missing ID is safe only within the bound session.
+	return (a.Provider == "agy" || a.Provider == "antigravity") &&
+		(p.Turn == "" || a.Turn == "") && a.Session != "" && p.Session == a.Session
+}
+
 func (a *member) acceptsNativeStart(p hookEvent, delivery string) bool {
 	if a.EndedTurns[p.Turn] {
 		return false

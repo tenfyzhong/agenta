@@ -251,6 +251,13 @@ func TestDAGContextAndHold(t *testing.T) {
 	r.call("refresh", obj{"task": v["task"]})
 	a.bad("complete", obj{"summary": "stale", "result_ref": draft["result_ref"]})
 	a.call("complete", obj{"delivery": v["id"], "summary": "new"})
+	got := events(r.call("receive", nil))
+	if len(got) != 2 || got[0].(obj)["task"] != y.Task || got[1].(obj)["text"] != "new" {
+		t.Fatal("obsolete dependency result or blocker", got)
+	}
+	if got := events(a.call("receive", obj{"type": "context.updated"})); len(got) != 0 {
+		t.Fatal("obsolete dependency warning", got)
+	}
 	if len(h.launches) != 2 {
 		t.Fatal("worker not reused")
 	}
@@ -404,6 +411,60 @@ func TestMessageFollowupCannotCompleteNextTask(t *testing.T) {
 	r.tick()
 	if e := a.take(); e["text"] != "second" {
 		t.Fatal(e)
+	}
+}
+
+func TestOfferedQuestionReservesWorkerUntilAnswerOrInterrupt(t *testing.T) {
+	for _, interrupt := range []bool{true, false} {
+		r, h, _ := setup(t)
+		d := r.call("delegate", obj{"agent": "pi", "task": "first"})
+		r.tick()
+		w := r.worker(h.launches[0])
+		w.take()
+		w.call("complete", obj{"summary": "first"})
+		r.take()
+		q := r.call("send", obj{"to": d["agent"], "text": "clarify"})
+		next := r.call("delegate", obj{"queue": d["queue"], "task": "next"})
+		r.tick()
+		prompt := w.call("next", nil)["prompt"]
+		if !interrupt {
+			if got := events(w.call("receive", obj{"task": next["task"]})); len(got) != 0 {
+				t.Fatal("filtered receive stole the offered turn")
+			}
+		}
+		w.call("event", obj{"kind": "start", "text": prompt, "turn": "q"})
+		w.take()
+		if interrupt {
+			w.call("event", obj{"kind": "interrupt", "turn": "q"})
+			if got := w.call("read", obj{"ref": q["id"]}); got["state"] != "uncertain" {
+				t.Fatal("interrupted question lost", got)
+			}
+		} else {
+			w.call("event", obj{"kind": "stop", "turn": "q", "text": "answered"})
+		}
+		if got := w.call("next", nil)["prompt"]; got == "" {
+			t.Fatal("successor stalled behind a finished turn")
+		}
+	}
+}
+
+func TestWorkerCompletionRepliesToDecision(t *testing.T) {
+	r, h, _ := setup(t)
+	r.call("delegate", obj{"agent": "pi", "task": "research"})
+	r.tick()
+	parent := r.worker(h.launches[0])
+	parent.take()
+	parent.call("delegate", obj{"agent": "pi", "task": "child"})
+	r.tick()
+	child := r.worker(h.launches[1])
+	child.take()
+	parent.call("complete", obj{"summary": "reported"})
+	q := child.call("send", obj{"kind": "decision", "text": "which?"})
+	parent.call("next", nil)
+	parent.take()
+	parent.call("complete", obj{"delivery": q["id"], "summary": "A"})
+	if got := child.take(); got["type"] != "decision.response" || got["reply_to"] != q["id"] {
+		t.Fatal("wrong decision event", got)
 	}
 }
 

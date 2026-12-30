@@ -71,7 +71,7 @@ func (b *Broker) hasWork(ctx context.Context, key string) (bool, error) {
 	}
 	// A queued result for a host without push, or an already notified result,
 	// stays on disk without keeping the process alive.
-	msgs, err := tx.rootPending(tx.RootWakeSeq)
+	msgs, err := tx.rootPending(ctx, tx.RootWakeSeq)
 	if err != nil || len(msgs) == 0 {
 		return false, err
 	}

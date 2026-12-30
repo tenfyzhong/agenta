@@ -27,6 +27,7 @@ type waitPollParams struct {
 	After  int64  `json:"after,omitempty"`
 	Until  string `json:"until,omitempty"`
 	WaitMS int    `json:"wait_ms,omitempty"`
+	Stream bool   `json:"stream,omitempty"`
 }
 
 func waitMethod(method string) bool {
@@ -47,11 +48,12 @@ func waitRequest(ctx context.Context, b *bus.Broker, q transport.Request) (any, 
 		p.WaitMS = 25000
 	}
 	return b.WaitEvents(ctx, bus.WaitRequest{
-		Team:  p.Team,
-		Token: q.Token,
-		After: p.After,
-		Until: p.Until,
-		Wait:  time.Duration(p.WaitMS) * time.Millisecond,
+		Team:   p.Team,
+		Token:  q.Token,
+		After:  p.After,
+		Until:  p.Until,
+		Stream: p.Stream,
+		Wait:   time.Duration(p.WaitMS) * time.Millisecond,
 	})
 }
 
@@ -158,6 +160,7 @@ func runWait(ctx context.Context, args []string, out io.Writer) error {
 			Team:   teamID,
 			After:  after,
 			Until:  pollUntil,
+			Stream: opts.stream,
 			WaitMS: int(waitSlice / time.Millisecond),
 		})
 		if err != nil {
@@ -200,17 +203,19 @@ func runWait(ctx context.Context, args []string, out io.Writer) error {
 		if err := json.Unmarshal(raw, &res); err != nil {
 			return fmt.Errorf("decode wait response: %w", err)
 		}
-		if res.Cursor > after {
-			after = res.Cursor
-		}
-
 		if opts.stream {
+			// Root extensions stop watching on all_done. Announce it only
+			// after every queued page has been emitted.
+			if res.More {
+				res.AllDone = false
+			}
 			if len(res.Events) > 0 || res.AllDone {
 				if err := enc.Encode(res); err != nil {
 					return err
 				}
+				after = max(after, res.Cursor)
 			}
-			if res.AllDone || opts.timeout == 0 {
+			if res.AllDone || opts.timeout == 0 && !res.More {
 				return nil
 			}
 			continue

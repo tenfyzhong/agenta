@@ -198,6 +198,9 @@ func TestDeliveryFenceAfterStaleStop(t *testing.T) {
 		t.Fatal(got)
 	}
 	r.call("refresh", obj{"task": y["task"]})
+	if got := events(a.call("receive", obj{"type": "context.updated"})); len(got) != 0 {
+		t.Fatal("obsolete dependency warning", got)
+	}
 	if next := a.call("next", nil); !strings.Contains(asJSON(next), "Agenta delivery") {
 		t.Fatal("refreshed worker never woken", next)
 	}

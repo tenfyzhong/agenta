@@ -433,6 +433,71 @@ test('Pi and OMP root extensions watch delegated teams and wake only when idle a
     }
 });
 
+function delegationReceipt(team, cursor) {
+    return [{ type: 'text', text: JSON.stringify({ team, cursor, watch_command: `agenta wait --team ${team} --after ${cursor}` }) }];
+}
+
+for (const provider of ['pi', 'omp', 'opencode']) {
+    test(`${provider} retains every team's wake and reuses active watchers`, async (t) => {
+        const handlers = new Map();
+        const on = (name, handler) => { handlers.set(name, handler); };
+        const sent = [];
+        const notices = [];
+        const watches = [];
+        const watch = (team, after, emit, error) => {
+            watches.push({ team, after, emit, error });
+            return { stop() {} };
+        };
+        let idle = false;
+        let delegate, settle;
+        if (provider === 'opencode') {
+            const close = openCodeRootLifecycle({
+                ui: { toast: { show: ({ message }) => notices.push(message) } },
+                data: { on, session: { status: () => idle ? 'idle' : 'running' } },
+                client: { session: { prompt: async ({ text }) => sent.push(text) } },
+            }, { managed: false, watch });
+            t.after(close);
+            delegate = (content) => handlers.get('session.part.updated')({ data: { sessionID: 'root',
+                part: { type: 'tool', name: 'shell', state: { status: 'completed', content } } } });
+            settle = () => handlers.get('session.execution.succeeded')({ data: { sessionID: 'root' } });
+        } else {
+            attachRoot({ on, sendUserMessage: async text => sent.push(text) }, provider, { managed: false, watch });
+            t.after(() => handlers.get('session_shutdown')());
+            handlers.get('session_start')({}, { isIdle: () => idle, hasPendingMessages: () => false,
+                ui: { getEditorText: () => '', notify: text => notices.push(text) } });
+            delegate = content => handlers.get('message_end')({ message: { role: 'toolResult', toolName: 'bash', content } });
+            settle = () => handlers.get(provider === 'pi' ? 'agent_settled' : 'agent_end')();
+        }
+        delegate(delegationReceipt('gA', 1));
+        delegate(delegationReceipt('gA', 5));
+        delegate(delegationReceipt('gB', 0));
+        assert.deepEqual(watches.map(w => [w.team, w.after]), [['gA', 1], ['gB', 0]]);
+        watches[0].emit({ cursor: 6, prompt: 'first team', all_done: true });
+        watches[1].emit({ cursor: 1, prompt: 'second team', all_done: true });
+        assert.equal(watches.length, 2, 'no restart when the stream covered the latest receipt');
+        assert.deepEqual(sent, []);
+        idle = true;
+        await settle();
+        assert.deepEqual(sent, ['first team\nsecond team']);
+        delegate(delegationReceipt('gC', 0));
+        watches.at(-1).error(new Error('watch interrupted'));
+        assert.deepEqual(notices, ['watch interrupted']);
+        delegate(delegationReceipt('gC', 0));
+        assert.equal(watches.length, 4, 'retry after listener exit');
+        watches[2].emit({ prompt: 'stale', all_done: true });
+        assert.equal(sent.length, 1, 'ignore callbacks from a closed listener');
+
+        // An older all_done page may already be in the pipe when we delegate again.
+        delegate(delegationReceipt('gC', 7));
+        assert.equal(watches.length, 4);
+        watches[3].emit({ cursor: 5, all_done: true });
+        assert.equal(watches.length, 5, 'recheck a stale terminal page once');
+        assert.equal(watches[4].after, 5, 'do not skip unread events before the new receipt');
+        watches[4].emit({ cursor: 5, all_done: true });
+        assert.equal(watches.length, 5, 'no restart loop for an empty inbox');
+    });
+}
+
 test('Pi and OMP root extensions no-op inside managed workers', () => {
     const registered = [];
     const api = { on(name) { registered.push(name); } };

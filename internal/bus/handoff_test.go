@@ -41,6 +41,61 @@ func queuedCodex(t *testing.T) (client, client, *codexQueueHost, obj) {
 	return root, w, wake, next
 }
 
+func TestLateCompletionWithdrawsPendingBlock(t *testing.T) {
+	root, h, _ := setup(t)
+	root.call("delegate", obj{"agent": "pi", "task": "check"})
+	root.tick()
+	w := root.worker(h.launches[0])
+	w.call("event", obj{"kind": "start", "text": h.launches[0].Prompt, "turn": "one"})
+	delivery := w.take()
+	if got := w.call("event", obj{"kind": "stop", "turn": "one"}); got["status"] != "awaiting_result" {
+		t.Fatal(got)
+	}
+	w.call("complete", obj{"delivery": delivery["id"], "summary": "recovered"})
+	if got := events(root.call("receive", nil)); len(got) != 1 || got[0].(obj)["type"] != "task.result" {
+		t.Fatal(got)
+	}
+}
+
+func TestCodexWakeFailureNotifiesOwnerAndAllowsRecovery(t *testing.T) {
+	for _, recovery := range []string{"late receipt", "retry"} {
+		t.Run(recovery, func(t *testing.T) {
+			root, h, _ := setup(t)
+			first := root.call("delegate", obj{"agent": "codex", "task": "first"})
+			root.tick()
+			w := root.worker(h.launches[0])
+			w.take()
+			completeCodexTurn(w, h.launches[0], "first")
+			root.take()
+			next := root.call("delegate", obj{"queue": first["queue"], "task": "second"})
+			root.tick() // fakeHost cannot queue a Codex prompt.
+			root.tick()
+			ref := obj{"ref": next["task"]}
+			before := root.call("read", ref)
+			if before["delivery"] != "uncertain" || before["state"] != "awaiting_result" {
+				t.Fatal("owner cannot recover a failed wake", before)
+			}
+			if recovery == "retry" {
+				if got := root.take(); got["type"] != "task.blocked" || got["task"] != next["task"] {
+					t.Fatal(got)
+				}
+				root.b.host = &codexQueueHost{fakeHost: h}
+				root.call("retry", obj{"task": next["task"]})
+				root.tick()
+				w.bad("complete", obj{"delivery": before["message"], "summary": "obsolete"})
+			}
+			delivery := w.take()
+			if (delivery["id"] == before["message"]) != (recovery == "late receipt") {
+				t.Fatal("incorrect recovery delivery")
+			}
+			w.call("complete", obj{"delivery": delivery["id"], "summary": "recovered"})
+			if got := root.take(); got["type"] != "task.result" || got["text"] != "recovered" {
+				t.Fatal("stale alert or missing result", got)
+			}
+		})
+	}
+}
+
 func TestCodexQueuedDeliveryRejectsOldTurn(t *testing.T) {
 	root, w, wake, next := queuedCodex(t)
 	old := obj{"kind": "interrupt", "session": handoffThread, "turn": "old"}

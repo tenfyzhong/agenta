@@ -202,6 +202,44 @@ func TestBatchCollectionAfterRestartAndAck(t *testing.T) {
 	}
 }
 
+func TestAcknowledgmentAfterIntegrationClearsFinalNotice(t *testing.T) {
+	r, h, _ := setup(t)
+	job := r.call("delegate", obj{"agent": "pi", "mode": "write", "task": "edit", "review": true, "plan_ref": r.approved("plan")})
+	r.tick()
+	w := assignedWriter(r, h.launches[0])
+	result := w.call("complete", obj{"summary": "ready"})
+	ack := obj{"batch": job["batch"], "ref": result["ref"]}
+	r.call("ack", ack)
+	if r.take()["type"] != "task.review" {
+		t.Fatal("ack swallowed a request for approval")
+	}
+	r.call("accept", obj{"task": job["task"]})
+	r.tick()
+	r.call("ack", ack)
+	if got := events(r.call("receive", nil)); len(got) != 0 {
+		t.Fatal("final result still queued after ack", got)
+	}
+}
+
+func TestCancelReviewWithdrawsQueuedNotice(t *testing.T) {
+	for _, mode := range []string{"read", "write"} {
+		t.Run(mode, func(t *testing.T) {
+			r, h, _ := setup(t)
+			job := r.call("delegate", obj{"agent": "pi", "mode": mode, "task": "work", "review": true, "plan_ref": r.approved("plan")})
+			r.tick()
+			w := assignedWriter(r, h.launches[0])
+			result := w.call("complete", obj{"summary": "ready"})
+			r.call("cancel", obj{"task": job["task"]})
+			if got := events(r.call("receive", nil)); len(got) != 0 {
+				t.Fatal("stale notification after cancellation", got)
+			}
+			if got := r.call("read", obj{"ref": result["ref"]}); got["text"] != "ready" {
+				t.Fatal("lost review history", got)
+			}
+		})
+	}
+}
+
 func TestBoundTaskReassignment(t *testing.T) {
 	r, h, _ := setup(t)
 	draft := func(title string) any {
@@ -241,6 +279,29 @@ verify`} {
 	}
 	w.bad("complete", obj{"summary": "wrong plan", "result_ref": d["result_ref"]})
 	w.call("complete", obj{"delivery": m["id"], "summary": "updated"})
+}
+
+func TestOwnerActionsWithdrawObsoleteNotices(t *testing.T) {
+	for _, action := range []string{"accept", "retry"} {
+		t.Run(action, func(t *testing.T) {
+			r, h, _ := setup(t)
+			job := r.call("delegate", obj{"agent": "pi", "mode": "write", "task": "edit", "review": true, "plan_ref": r.approved("plan")})
+			r.tick()
+			w := assignedWriter(r, h.launches[0])
+			if action == "accept" {
+				w.call("complete", obj{"summary": "ready"})
+			} else {
+				w.call("block", obj{"text": "missing input"})
+			}
+			r.call(action, obj{"task": job["task"]})
+			r.tick()
+			got := events(r.call("receive", nil))
+			if action == "accept" && len(got) == 1 && got[0].(obj)["type"] == "task.result" || action == "retry" && len(got) == 0 {
+				return
+			}
+			t.Fatal("obsolete notification after owner action", got)
+		})
+	}
 }
 
 func TestResultSnapshotRecoveryAndRevision(t *testing.T) {

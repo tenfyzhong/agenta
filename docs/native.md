@@ -73,6 +73,10 @@ turn has finished, exit the worker CLI to free the queue. The worker wrapper
 and Rex process checks can detect an exit even without a prompt hook.
 
 Queue acceptance and prompt-hook acknowledgment are separate.
+If the queue command fails before Agenta can confirm delivery of a task,
+the task enters `awaiting_result` and the owner gets a `task.blocked`
+notice. A late prompt hook or receipt can still confirm the assignment.
+Check the worker before using `retry` to avoid submitting a prompt twice.
 Agenta does not request `codex queue --resume`, so a closed or unavailable Rex
 worker is not reopened by a queue operation.
 
@@ -92,6 +96,10 @@ interruption without a matching turn ID cannot identify the current delivery.
 For these deliveries, use an [explicit completion report](#explicit-completion)
 or report the blocker with the delivery ID before ending the turn.
 A terminal interrupt may also arrive without a Stop hook.
+
+After cancellation, a Stop or interruption in the bound session can close
+the first Claude delivery even when the hook omits the turn ID. Later
+deliveries still require a matching turn ID for automatic exit.
 
 On a reused Claude worker, Agenta never publishes text from a Stop with
 no turn ID. It waits three seconds for a matching event or explicit report.
@@ -113,6 +121,10 @@ Review hook trust in `/hooks` and open a new CLI session after installing.
 Agenta passes a temporary `--settings` overlay to managed CLI sessions.
 It preserves existing permissions and trusts the worker's workspace for
 that session. The worker removes the temporary file on exit.
+
+For a cancelled assignment, Agenta can match the start and end hooks in
+the same Antigravity session when only one hook has a transcript turn ID.
+Conflicting turn IDs still prevent cleanup.
 
 The native stop payload has no assistant text. When the CLI's local transcript
 has a complete matching explicit user step, Agenta can project its turn ID and
