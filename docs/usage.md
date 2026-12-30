@@ -355,8 +355,9 @@ task ID.
   Other tabs, panes, workers moved to another session and manually opened
   dashboards stay open. Pending cleanup keeps the daemon awake unless
   it is waiting for a retained worker pane. Cleanup can resume on restart.
-  Workers stay available during review, integration, active turns and pending
-  deliveries. If Agenta cannot confirm a native turn has ended, the pane
+  Pending review or integration alone keeps the worker available. Active
+  turns and outstanding deliveries also keep it open. If Agenta cannot
+  confirm a native turn has ended, the pane
   stays open. See [native completion](native.md#explicit-completion) for
   queue reuse and manual exit. Blocked or failed tasks remain available
   for inspection.
@@ -364,6 +365,11 @@ task ID.
   If a new assignment on the same queue remains unclaimed after the
   three-second grace period, Agenta can close the idle worker and start
   the task in a fresh session. It rechecks the checkout and dependencies.
+  This handoff also works while a read result awaits acceptance or a
+  write awaits integration outside a frozen batch. It preserves the review
+  decision and synchronizes the checkout if integration rewrites the commit.
+  Refreshing a queued assignment updates its inputs without sending an
+  extra reminder. Workers already handling the task still receive a notice.
   A hold, manual takeover, other pending mail or a delivery already offered
   to the worker prevents this restart.
   When you explicitly `ack` a finished result, questions you queued for that

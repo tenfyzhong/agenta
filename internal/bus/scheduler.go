@@ -460,7 +460,11 @@ func (b *Broker) Tick(ctx context.Context) error {
 				}
 				j.Base = head
 				a.Dir = dir
-				a.SyncBranch, a.SyncFrom, a.SyncTo = "", "", ""
+				// Until integration supplies SyncTo, SyncFrom identifies the
+				// tip to synchronize if this assignment is never claimed.
+				if l.SyncTo != "" {
+					a.SyncBranch, a.SyncFrom, a.SyncTo = "", "", ""
+				}
 				l.Dir = dir
 				snapshot, err := json.Marshal(j.Snapshot)
 				if err != nil {

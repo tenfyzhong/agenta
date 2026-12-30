@@ -438,7 +438,7 @@ function delegationReceipt(team, cursor) {
 }
 
 for (const provider of ['pi', 'omp', 'opencode']) {
-    test(`${provider} retains every team's wake and ignores superseded watchers`, async (t) => {
+    test(`${provider} retains every team's wake and reuses active watchers`, async (t) => {
         const handlers = new Map();
         const on = (name, handler) => { handlers.set(name, handler); };
         const sent = [];
@@ -471,10 +471,10 @@ for (const provider of ['pi', 'omp', 'opencode']) {
         delegate(delegationReceipt('gA', 1));
         delegate(delegationReceipt('gA', 5));
         delegate(delegationReceipt('gB', 0));
-        assert.equal(watches[1].after, 1, 'do not skip unread events between delegations');
-        watches[0].emit({ prompt: 'stale', all_done: true });
-        watches[1].emit({ prompt: 'first team', all_done: true });
-        watches[2].emit({ prompt: 'second team', all_done: true });
+        assert.deepEqual(watches.map(w => [w.team, w.after]), [['gA', 1], ['gB', 0]]);
+        watches[0].emit({ cursor: 6, prompt: 'first team', all_done: true });
+        watches[1].emit({ cursor: 1, prompt: 'second team', all_done: true });
+        assert.equal(watches.length, 2, 'no restart when the stream covered the latest receipt');
         assert.deepEqual(sent, []);
         idle = true;
         await settle();
@@ -483,7 +483,18 @@ for (const provider of ['pi', 'omp', 'opencode']) {
         watches.at(-1).error(new Error('watch interrupted'));
         assert.deepEqual(notices, ['watch interrupted']);
         delegate(delegationReceipt('gC', 0));
-        assert.equal(watches.length, 5, 'retry after listener exit');
+        assert.equal(watches.length, 4, 'retry after listener exit');
+        watches[2].emit({ prompt: 'stale', all_done: true });
+        assert.equal(sent.length, 1, 'ignore callbacks from a closed listener');
+
+        // An older all_done page may already be in the pipe when we delegate again.
+        delegate(delegationReceipt('gC', 7));
+        assert.equal(watches.length, 4);
+        watches[3].emit({ cursor: 5, all_done: true });
+        assert.equal(watches.length, 5, 'recheck a stale terminal page once');
+        assert.equal(watches[4].after, 5, 'do not skip unread events before the new receipt');
+        watches[4].emit({ cursor: 5, all_done: true });
+        assert.equal(watches.length, 5, 'no restart loop for an empty inbox');
     });
 }
 

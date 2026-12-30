@@ -346,7 +346,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		}
 	}
 	if a.Busy && a.Current == "" && a.Active == "" && a.TurnDelivery != "" &&
-		(p.Kind == "stop" || p.Kind == "interrupt") && p.Turn == a.Turn && (!native || p.Turn != "") {
+		(p.Kind == "stop" || p.Kind == "interrupt") && a.matchesCancelledTurn(p) {
 		if j := tx.task(a.ExitTask); j != nil && j.State == "cancelled" && j.Message == a.TurnDelivery {
 			// Once that exact turn ends, its stop request must not reach
 			// another assignment. A held worker still stays online.
@@ -736,6 +736,17 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 				return nil, e
 			}
 			break
+		}
+		if j.State == "assigned" {
+			// An unoffered assignment loads the new snapshot on receipt.
+			// A separate note would keep an idle manual inbox open forever.
+			queued, err := tx.queuedAssignment(a, j)
+			if err != nil {
+				return nil, err
+			}
+			if queued {
+				break
+			}
 		}
 		if _, e = tx.emit(message{From: tx.me.ID, To: a.ID, Task: j.ID, Kind: "message.send", Text: "Review the updated task context before delivery."}); e != nil {
 			return nil, e

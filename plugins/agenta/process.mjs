@@ -170,24 +170,32 @@ export function teamWatchers(watch, notify) {
         active.delete(team);
         entry?.handle?.stop();
     }
-    return {
-        start({ team, cursor }, session, onPrompt) {
-            const previous = active.get(team);
-            if (previous && (previous.session !== session || previous.start >= cursor)) return;
-            const entry = { session, start: cursor, after: previous?.after ?? cursor };
-            stop(team);
-            active.set(team, entry);
-            entry.handle = watch(team, entry.after, event => {
-                if (active.get(team) !== entry) return;
-                if (Number.isSafeInteger(event?.cursor)) entry.after = Math.max(entry.after, event.cursor);
-                if (event?.all_done) stop(team);
-                if (typeof event?.prompt === 'string' && event.prompt.trim()) onPrompt(team, event.prompt);
-            }, error => {
-                if (active.get(team) !== entry) return;
+    function start({ team, cursor }, session, onPrompt) {
+        const previous = active.get(team);
+        if (previous) {
+            if (previous.session === session) previous.recheck = Math.max(previous.recheck, cursor);
+            return;
+        }
+        const entry = { session, after: cursor, recheck: -1 };
+        active.set(team, entry);
+        entry.handle = watch(team, cursor, event => {
+            if (active.get(team) !== entry) return;
+            if (Number.isSafeInteger(event?.cursor)) entry.after = Math.max(entry.after, event.cursor);
+            if (event?.all_done) {
                 stop(team);
-                notify(error);
-            });
-        },
+                // A terminal page may predate a second delegation. Recheck
+                // once from the last emitted cursor, never the receipt cursor.
+                if (entry.after <= entry.recheck) start({ team, cursor: entry.after }, session, onPrompt);
+            }
+            if (typeof event?.prompt === 'string' && event.prompt.trim()) onPrompt(team, event.prompt);
+        }, error => {
+            if (active.get(team) !== entry) return;
+            stop(team);
+            notify(error);
+        });
+    }
+    return {
+        start,
         close(session) {
             for (const [team, entry] of active) {
                 if (session === undefined || entry.session === session) stop(team);

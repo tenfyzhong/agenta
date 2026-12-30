@@ -533,6 +533,48 @@ func TestWriteRebaseConflictResolvesInIsolatedWorktree(t *testing.T) {
 	}
 }
 
+func TestManualWriteHandoffSyncsRebasedCheckout(t *testing.T) {
+	f := newGitDAGRepo(t)
+	root := f.owner
+	plan := root.approved("Write independent files.")
+	root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "parallel", "plan_ref": plan})
+	first := root.call("delegate", obj{"agent": "agy", "mode": "write", "task": "first", "plan_ref": plan})
+	second := root.call("delegate", obj{"queue": first["queue"], "task": "next", "plan_ref": plan})
+	root.tick()
+	other, initial := f.host.launches[0], f.host.launches[1]
+	parallel := assignedWriter(root, other)
+	writer := assignedWriter(root, initial)
+	original := gitDAGCommit(t, initial.Dir, "first.txt", "first")
+	writer.call("complete", obj{"summary": "first ready"})
+	root.tick()
+	gitDAGCommit(t, other.Dir, "parallel.txt", "parallel")
+	parallel.call("complete", obj{"summary": "parallel ready"})
+	if err := root.b.update(t.Context(), initial.Team, func(tx *transaction) error {
+		a := tx.member(initial.Member)
+		if a.Active != second["task"] || a.ExitAfter == 0 {
+			t.Fatal("pending write did not schedule the handoff")
+		}
+		a.ExitAfter, tx.dirty = 1, true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root.tick()
+	root.tick()
+	if len(f.host.launches) != 3 {
+		t.Fatal("missing relaunch", root.call("read", obj{"ref": second["task"]}))
+	}
+	next := f.host.launches[2]
+	head := gitDAGCommand(t, f.root, "rev-parse", "HEAD")
+	if head == original || head == f.base || next.Task != second["task"] || next.Dir != initial.Dir ||
+		gitDAGCommand(t, next.Dir, "rev-parse", "HEAD") != head {
+		t.Fatal("worker must start at the integrated root tip")
+	}
+	for _, name := range []string{"first.txt", "parallel.txt"} {
+		gitDAGCommand(t, next.Dir, "show", "HEAD:"+name)
+	}
+}
+
 func TestWriteIntegrationKeepsRootStableDuringRead(t *testing.T) {
 	f := newGitDAGRepo(t)
 	write := f.owner.call("delegate", obj{

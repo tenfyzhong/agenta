@@ -78,18 +78,30 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		return nil
 	}
 	j := tx.task(a.ExitTask)
-	if j == nil || (j.State != "done" && j.State != "cancelled") || j.Hold || a.Parent == "" || !a.Online ||
+	if j == nil || j.Hold || a.Parent == "" || !a.Online ||
 		a.Busy || a.Held || a.Starting || a.Current != "" ||
 		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
 		return nil
 	}
+	// A queued successor can itself prevent the previous write from
+	// integrating. Only recycle for a handoff, never for idle cleanup.
+	if j.State != "done" && j.State != "cancelled" {
+		pendingWrite := j.State == "pending_integration" && !j.inFrozenBatch()
+		readReview := j.Mode == "read" && j.State == "review"
+		if a.Active == "" || !(pendingWrite || readReview) {
+			return nil
+		}
+	}
 	// A completed native turn needs a confirmed end. A launch cancelled
 	// before its first receipt has no active turn to wait for.
-	if j.State == "cancelled" && a.TurnDelivery == j.Message && a.nativeHooks() && a.Turn == "" {
-		return nil
-	}
-	if j.State == "done" && a.nativeHooks() && a.Turn == "" && (a.TurnDelivery == "" || a.isFollowUp(a.TurnDelivery)) {
-		return nil
+	if a.nativeHooks() && a.Turn == "" {
+		if j.State == "cancelled" {
+			if a.TurnDelivery == j.Message && !a.firstClaudeDelivery() {
+				return nil
+			}
+		} else if a.TurnDelivery == "" || a.isFollowUp(a.TurnDelivery) {
+			return nil
+		}
 	}
 	for _, child := range tx.Tasks {
 		if child.Owner == a.ID && !child.finished() {

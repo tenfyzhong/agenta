@@ -369,6 +369,138 @@ func TestAutoExitKeepsOtherUnreadMessages(t *testing.T) {
 	}
 }
 
+// Reuse the previous process only while the next delivery is still claimable.
+func restartManualWorker(t *testing.T, root client, h *fakeHost, taskID any) client {
+	t.Helper()
+	before := len(h.launches)
+	root.tick()
+	time.Sleep(2 * time.Second)
+	root.tick()
+	if got := root.call("read", obj{"ref": taskID}); got["state"] != "assigned" || len(h.launches) != before {
+		t.Fatal("expected an assignment in the original session during grace", got)
+	}
+	time.Sleep(2 * time.Second)
+	root.tick()
+	root.tick()
+	if len(h.launches) != before+1 || h.launches[before].Task != taskID {
+		t.Fatalf("expected a fresh session for %v, launches %d -> %d", taskID, before, len(h.launches))
+	}
+	return root.worker(h.launches[before])
+}
+
+func TestManualWriteHandoffBeforeIntegration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, h, _ := integrationSetup(t)
+		first := root.call("delegate", obj{"agent": "agy", "mode": "write", "task": "first", "plan_ref": root.approved("plan")})
+		root.call("delegate", obj{"agent": "pi", "task": "parallel read"})
+		root.tick()
+		l := h.launches[0]
+		writer := assignedWriter(root, l)
+		reader := root.worker(h.launches[1])
+		reader.take()
+		writer.call("complete", obj{"summary": "first commit"})
+		root.tick()
+		time.Sleep(4 * time.Second)
+		root.tick()
+		writer.call("read", obj{"ref": "self"})
+		second := root.call("delegate", obj{"queue": first["queue"], "task": "second", "plan_ref": first["plan_ref"]})
+		root.tick()
+		reader.call("complete", obj{"summary": "read complete"})
+		next := restartManualWorker(t, root, &h.fakeHost, second["task"])
+		writer.bad("receive", nil)
+		if len(h.batches) != 1 || len(h.batches[0]) != 1 {
+			t.Fatal("first commit did not integrate before relaunch", h.batches)
+		}
+		last := h.prepared[len(h.prepared)-1]
+		commit := "commit-" + l.Member
+		if last.SyncBranch != h.branch || last.SyncFrom != commit || last.SyncTo != "rebased-"+commit {
+			t.Fatalf("lost checkout synchronization on relaunch: %q -> %q", last.SyncFrom, last.SyncTo)
+		}
+		if got := next.take(); got["task"] != second["task"] {
+			t.Fatal(got)
+		}
+	})
+}
+
+func TestManualNestedWritesShareParentIntegration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, h, _ := integrationSetup(t)
+		root.call("delegate", obj{"agent": "pi", "mode": "write", "task": "parent", "plan_ref": root.approved("plan")})
+		root.tick()
+		parent := assignedWriter(root, h.launches[0])
+		first := parent.call("delegate", obj{"agent": "agy", "mode": "write", "task": "first child"})
+		second := parent.call("delegate", obj{"queue": first["queue"], "task": "second child"})
+		root.tick()
+		child := assignedWriter(root, h.launches[1])
+		child.call("complete", obj{"summary": "first ready"})
+		restartManualWorker(t, root, &h.fakeHost, second["task"])
+		if len(h.batches) != 0 || h.launches[2].Member != h.launches[1].Member {
+			t.Fatal("child changed checkout or integrated without parent")
+		}
+		next := assignedWriter(root, h.launches[2])
+		next.call("complete", obj{"summary": "second ready"})
+		parent.call("complete", obj{"summary": "parent ready"})
+		root.tick()
+		if len(h.batches) != 1 || len(h.batches[0]) != 3 {
+			t.Fatal("expected both children and their parent in one batch", h.batches)
+		}
+	})
+}
+
+func TestManualReadHandoffPreservesReview(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, h, _ := setup(t)
+		first := root.call("delegate", obj{"agent": "agy", "task": "first", "review": true})
+		root.tick()
+		w := root.worker(h.launches[0])
+		w.take()
+		w.call("complete", obj{"summary": "review me"})
+		second := root.call("delegate", obj{"queue": first["queue"], "task": "second"})
+		next := restartManualWorker(t, root, h, second["task"])
+		next.take()
+		if state := root.call("read", obj{"ref": first["task"]})["state"]; state != "review" {
+			t.Fatalf("lost owner review: %v", state)
+		}
+		root.call("accept", obj{"task": first["task"]})
+	})
+}
+
+func TestRefreshManualSuccessor(t *testing.T) {
+	for _, claimed := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			root, h, _ := setup(t)
+			input := root.call("delegate", obj{"agent": "pi", "task": "source"})
+			first := root.call("delegate", obj{"agent": "agy", "task": "first"})
+			root.tick()
+			for _, l := range h.launches {
+				w := root.worker(l)
+				w.take()
+				w.call("complete", obj{"summary": "initial"})
+			}
+			second := root.call("delegate", obj{"queue": first["queue"], "tasks": []obj{
+				{"key": "second", "task": "use input", "depends_on": []any{input["task"]}},
+			}})
+			root.tick()
+			w := root.worker(h.launches[1])
+			if claimed {
+				w.take()
+			}
+			ref := root.call("publish", obj{"task": input["task"], "text": "updated"})["ref"]
+			root.call("refresh", obj{"task": second["task"]})
+			if claimed {
+				if got := w.take(); got["type"] != "message.send" || got["task"] != second["task"] {
+					t.Fatal("missing context change notice", got)
+				}
+				return
+			}
+			next := restartManualWorker(t, root, h, second["task"])
+			if got := next.take(); got["context"].([]any)[0].(obj)["ref"] != ref {
+				t.Fatal("stale context", got)
+			}
+		})
+	}
+}
+
 func TestManualQueueRestartsOnlyUnclaimedSuccessors(t *testing.T) {
 	for _, variant := range []string{"queued", "offered", "taken", "held", "takeover", "note", "blocked", "cancelled", "cancel first"} {
 		t.Run(variant, func(t *testing.T) {
@@ -522,6 +654,75 @@ func TestAutoExitWaitsForReviewHoldAndQueuedWork(t *testing.T) {
 			t.Fatalf("worker stayed open after final task: %v", h.closed)
 		}
 	})
+}
+
+func TestCancelledWorkerKeepsUnconfirmedNativeTurn(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root, h, _ := setup(t)
+				job := root.call("delegate", obj{"agent": provider, "task": "first"})
+				root.tick()
+				w := root.worker(h.launches[0])
+				prompt := h.launches[0].Prompt
+				if provider == "claude" {
+					w.call("event", obj{"kind": "start", "session": "main", "text": prompt})
+					w.take()
+					w.call("event", obj{"kind": "stop", "session": "main", "text": "first"})
+					job = root.call("delegate", obj{"queue": job["queue"], "task": "second"})
+					root.tick()
+					prompt = w.call("next", nil)["prompt"].(string)
+				}
+				w.call("event", obj{"kind": "start", "session": "main", "text": prompt})
+				w.take()
+				root.call("cancel", obj{"task": job["task"]})
+				if got := w.take(); got["type"] != "task.cancel" {
+					t.Fatal(got)
+				}
+				w.call("event", obj{"kind": "stop", "session": "main"})
+				for range 3 {
+					root.tick()
+					time.Sleep(4 * time.Second)
+				}
+				if _, err := w.run("read", obj{"ref": "self"}); err != nil {
+					t.Fatalf("turnless stop closed a protected native worker: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestCancelledManualWorkerWithMissingTurnID(t *testing.T) {
+	for _, tc := range []struct{ provider, start, end string }{
+		{"claude", "", ""},
+		{"agy", "", "recorded"},
+		{"agy", "recorded", ""},
+	} {
+		for _, end := range []string{"stop", "interrupt"} {
+			t.Run(tc.provider+"/"+tc.start+"-"+tc.end+"/"+end, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					root, h, _ := setup(t)
+					first := root.call("delegate", obj{"agent": tc.provider, "task": "cancel me"})
+					root.tick()
+					l := h.launches[0]
+					w := root.worker(l)
+					w.call("event", obj{"kind": "start", "session": "main", "turn": tc.start, "text": l.Prompt})
+					w.take()
+					root.call("cancel", obj{"task": first["task"]})
+					w.call("event", obj{"kind": end, "session": "other", "turn": tc.end})
+					root.tick()
+					time.Sleep(4 * time.Second)
+					root.tick()
+					w.call("event", obj{"kind": end, "session": "main", "turn": tc.end})
+					next := root.call("delegate", obj{"queue": first["queue"], "task": "continue"})
+					replacement := restartManualWorker(t, root, h, next["task"])
+					if got := replacement.take(); got["task"] != next["task"] {
+						t.Fatal("cancel leaked to new worker", got)
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestCancelledWorkerRetiresOnlyAfterMatchingEnd(t *testing.T) {

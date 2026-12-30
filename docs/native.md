@@ -97,6 +97,10 @@ For these deliveries, use an [explicit completion report](#explicit-completion)
 or report the blocker with the delivery ID before ending the turn.
 A terminal interrupt may also arrive without a Stop hook.
 
+After cancellation, a Stop or interruption in the bound session can close
+the first Claude delivery even when the hook omits the turn ID. Later
+deliveries still require a matching turn ID for automatic exit.
+
 On a reused Claude worker, Agenta never publishes text from a Stop with
 no turn ID. It waits three seconds for a matching event or explicit report.
 If the assignment still needs a result, it enters `awaiting_result` and the
@@ -117,6 +121,10 @@ Review hook trust in `/hooks` and open a new CLI session after installing.
 Agenta passes a temporary `--settings` overlay to managed CLI sessions.
 It preserves existing permissions and trusts the worker's workspace for
 that session. The worker removes the temporary file on exit.
+
+For a cancelled assignment, Agenta can match the start and end hooks in
+the same Antigravity session when only one hook has a transcript turn ID.
+Conflicting turn IDs still prevent cleanup.
 
 The native stop payload has no assistant text. When the CLI's local transcript
 has a complete matching explicit user step, Agenta can project its turn ID and
