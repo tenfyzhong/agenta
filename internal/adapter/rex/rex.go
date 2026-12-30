@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +22,7 @@ type Launch struct {
 	Team, Member, Dir, Anchor, Session string
 	Index                              int
 	Argv                               []string
+	Dashboard                          *Dashboard
 }
 
 // ErrNotificationUnsupported indicates that Rex does not expose a safe
@@ -167,15 +169,27 @@ func (a adapter) start(ctx context.Context, l Launch) (blockID, sessionID string
 	tabLabel := rexLabel(l.Member)
 	layout := workerLayout(l, tabLabel)
 	if sessionID != "" {
+		var created string
+		if l.Dashboard != nil && (l.Index == 0 || l.Session != sessionID) {
+			created, err = a.ensureDashboard(ctx, sessionID, l.Dashboard)
+			if err != nil {
+				log.Printf("open dashboard: %v", err)
+			}
+		}
 		blockID, err = a.placeWorker(ctx, sessionID, anchor, tabLabel, layout)
 		if err == nil {
 			return blockID, sessionID, nil
+		}
+		if created != "" {
+			if closeErr := a.closeBlock(ctx, sessionID, created); closeErr != nil && !hasRexCode(closeErr, "session_not_found") {
+				log.Printf("close dashboard after failed worker launch: %v", closeErr)
+			}
 		}
 		if !hasRexCode(err, "session_not_found") || (l.Index > 0 && l.Session == "") {
 			return "", "", err
 		}
 	}
-	return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), tabLabel, layout)
+	return a.createSession(ctx, rexLabel("Agenta "+strings.TrimSpace(l.Team)), tabLabel, layout, l.Dashboard)
 }
 
 func (a adapter) placeWorker(ctx context.Context, session string, anchor target, tabLabel string, layout map[string]any) (string, error) {
@@ -367,17 +381,22 @@ func (w windowBlocks) singleBlock() (string, error) {
 	return w.BlockIDs[0], nil
 }
 
-func (a adapter) createSession(ctx context.Context, label, tabLabel string, layout map[string]any) (blockID, sessionID string, err error) {
+func (a adapter) createSession(ctx context.Context, label, tabLabel string, layout map[string]any, dashboard *Dashboard) (blockID, sessionID string, err error) {
 	window := map[string]any{"layout": layout}
 	if tabLabel != "" {
 		window["window_label"] = tabLabel
 	}
-	req := map[string]any{
-		"label": label,
-		"initial_windows": []map[string]any{
-			window,
-		},
+	// Rex creates initial windows in order and focuses the last one.
+	windows := []map[string]any{}
+	if dashboard != nil {
+		if board, err := dashboard.window(); err != nil {
+			log.Printf("open dashboard: %v", err)
+		} else {
+			windows = append(windows, board)
+		}
 	}
+	windows = append(windows, window)
+	req := map[string]any{"label": label, "initial_windows": windows}
 	var result struct {
 		SessionID      string         `json:"session_id"`
 		InitialWindows []windowBlocks `json:"initial_windows"`
@@ -388,10 +407,10 @@ func (a adapter) createSession(ctx context.Context, label, tabLabel string, layo
 	if !hasSessionID(result.SessionID) {
 		return "", "", errors.New("the Rex server did not return the created session ID")
 	}
-	if len(result.InitialWindows) != 1 {
+	if len(result.InitialWindows) != len(windows) {
 		return "", "", errors.New("the Rex server did not return the initial window")
 	}
-	blockID, err = result.InitialWindows[0].singleBlock()
+	blockID, err = result.InitialWindows[len(windows)-1].singleBlock()
 	if err != nil {
 		return "", "", err
 	}

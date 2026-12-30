@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -34,7 +33,7 @@ import (
 type host struct {
 	home, binary, socket string
 	launch               func(context.Context, rex.Launch) (string, string, error)
-	dashboard            func(ctx context.Context, session, team, dir, executable, home string) error
+	dashboard            bool
 }
 
 func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (string, string, error) {
@@ -119,19 +118,7 @@ func (host) CloseWorker(ctx context.Context, session, block string) error {
 	return err
 }
 
-// The scheduler serializes Start and CleanupSession, but dashboard opens
-// run asynchronously. Register each open before returning from Start so a
-// fast worker exit cannot let cleanup overtake it.
-var dashboardOpens sync.Map // Rex session ID -> chan struct{}
-
 func (host) CleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
-	if done, ok := dashboardOpens.Load(session); ok {
-		select {
-		case <-done.(chan struct{}):
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
-	}
 	return rex.CleanupSession(ctx, session, team, workers)
 }
 
@@ -172,34 +159,17 @@ func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	args := []string{"/usr/bin/env", "AGENTA_HOME=" + h.home, h.binary, "worker", key}
 	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	block, session, err := h.launch(bounded, rex.Launch{
+	launch := rex.Launch{
 		Team: cmp.Or(l.TeamTitle, l.SessionTitle), Member: l.Title, Dir: l.Dir, Session: l.RexSession, Anchor: l.Anchor, Index: l.Index, Argv: args,
-	})
+	}
+	if h.dashboard {
+		launch.Dashboard = &rex.Dashboard{Team: l.Team, Dir: l.Root, Executable: h.binary, Home: h.home}
+	}
+	block, session, err := h.launch(bounded, launch)
 	if err != nil {
 		_ = os.Remove(path)
-	} else if (l.Index == 0 || l.RexSession != session) && h.dashboard != nil {
-		// A new round can reuse a session that still has user tabs. Never delay
-		// recording the worker's block or retry its launch on a viewer error.
-		h.queueDashboard(ctx, session, l.Team, l.Root)
 	}
 	return block, session, err
-}
-
-func (h host) queueDashboard(ctx context.Context, session, team, dir string) {
-	done := make(chan struct{})
-	previous, queued := dashboardOpens.Swap(session, done)
-	go func() {
-		defer dashboardOpens.CompareAndDelete(session, done)
-		defer close(done)
-		if queued {
-			<-previous.(chan struct{})
-		}
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		if err := h.dashboard(ctx, session, team, dir, h.binary, h.home); err != nil && ctx.Err() != context.Canceled {
-			log.Printf("open dashboard: %v", err)
-		}
-	}()
 }
 
 func claim(home, key string) (ticketData, error) {
@@ -452,10 +422,7 @@ func serve(ctx context.Context, home, socket string) error {
 	}
 	timeout := cmp.Or(settings.IdleTimeout, config.DefaultIdleTimeout)
 	started := time.Now()
-	h := host{home: home, binary: binary, socket: socket, launch: rex.Start}
-	if !settings.DisableDashboard {
-		h.dashboard = rex.OpenDashboard
-	}
+	h := host{home: home, binary: binary, socket: socket, launch: rex.Start, dashboard: !settings.DisableDashboard}
 	engine, err := bus.Open(filepath.Join(home, "bus.sqlite"), h)
 	if err != nil {
 		return err

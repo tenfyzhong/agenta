@@ -54,7 +54,7 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	}
 	var boardWindow, boardBlock string
 	viewParams := map[string]string{"session_id": session}
-	waitRexDashboard(t, ctx, "automatic dashboard in the first tab", func(ctx context.Context) (bool, error) {
+	waitRexDashboard(t, ctx, "automatic dashboard in launch order", func(ctx context.Context) (bool, error) {
 		var view dashboardRexView
 		if err := rexIntegrationAPI(ctx, rexBin, env, "session.view", viewParams, &view); err != nil {
 			return false, err
@@ -76,8 +76,15 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 				}
 			}
 		}
-		if boardBlock != "" && view.Windows[0].ID != boardWindow {
-			return false, fmt.Errorf("first tab is %q, want %q", view.Windows[0].Label, rexDashboardWindowLabel)
+		if boardBlock != "" {
+			// An existing caller tab stays in place when the worker splits it.
+			boardIndex := 0
+			if !scenario.standalone {
+				boardIndex = 1
+			}
+			if len(view.Windows) != 2 || view.Windows[boardIndex].ID != boardWindow || view.ActiveWindow != view.Windows[1-boardIndex].ID {
+				t.Fatalf("unexpected dashboard order or focus: %+v", view)
+			}
 		}
 		return boardBlock != "", nil
 	})

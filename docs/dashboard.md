@@ -1,23 +1,27 @@
 # Watch an Agenta team
 
-In Rex, **Agenta Dashboard** is the first tab by default, followed by
-the team's worker tabs. The first successful worker launch for a
-new team opens this tab in the background. It leaves the current focus and
-the [worker pane layout](#worker-panes) intact. Press `Esc` or `q` to
-go back one level. From the team list, either key closes the dashboard.
-Press Ctrl+D or Ctrl+C to exit immediately from any view. Workers continue
-running, and you can reopen the dashboard at any time.
+In a new Rex team session, Agenta creates **Agenta Dashboard** first
+and the worker tab second in a single request. Rex focuses the worker.
 
-When the last worker exits, Agenta waits for any pending dashboard creation
-in that session and briefly allows Rex to remove exited panes. It then closes
-the team's automatic dashboard. The Rex desktop app can close the selected
-session when its last tab exits. Background sessions and sessions without
-a desktop client can stay open. After one second, Agenta checks the session
-again and removes it only if no tabs or detached blocks remain. Starting
-another worker cancels that check. Your other terminals and dashboards
-opened by hand stay open.
-The next worker opens the team dashboard again. Use `agenta dashboard --all`
-to browse saved results after the session closes.
+In an existing session, Agenta opens or reuses the team's dashboard before
+starting the first worker. Existing tabs keep their positions and focus.
+If the worker [shares the caller's tab](#worker-panes), that tab can
+precede the dashboard.
+
+Press `Esc` or `q` to go back one level. From the team list, either key
+closes the dashboard. Press Ctrl+D or Ctrl+C to exit immediately from any
+view. Workers continue running, and you can reopen the dashboard at any time.
+
+When the last worker exits, Agenta briefly waits for Rex to remove exited
+panes and then closes the team's automatic dashboard. The Rex desktop
+app can close the selected session when its last tab exits. Background
+sessions and sessions without a desktop client can stay open. After one
+second, Agenta checks the session again and removes it only if no tabs or
+detached blocks remain. Starting another worker cancels that check. Your
+other terminals and dashboards opened by hand stay open.
+
+Agenta reopens the team dashboard before the next worker starts. Use
+`agenta dashboard --all` to browse saved results after the session closes.
 
 ## Find a team
 

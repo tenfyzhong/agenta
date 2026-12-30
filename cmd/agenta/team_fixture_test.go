@@ -56,7 +56,7 @@ func recordE2ETerminal(root string) error {
 		return rexFixtureView()
 	case "session.new_split", "session.new_window":
 		terminal := request.Layout.Block.Options
-		if slices.Contains(terminal.Command, "dashboard") {
+		if slices.Contains(terminal.Command, "__dashboard") {
 			return reply.Encode(fields{"window_id": "window:fixture-dashboard", "block_ids": []string{rexFixtureBoard}})
 		}
 		f, err := os.CreateTemp(root, "pending-")
@@ -77,7 +77,7 @@ func recordE2ETerminal(root string) error {
 		return reply.Encode(fields{"block_ids": []string{"block:" + id}})
 	case "session.list_blocks":
 		return reply.Encode(fields{"blocks": []any{}})
-	case "session.set_block_label", "session.set_window_label", "session.move_window":
+	case "session.set_block_label", "session.set_window_label":
 		return reply.Encode(fields{})
 	case "com.superlogical.terminal.process":
 		return reply.Encode(fields{"last_exit": nil})

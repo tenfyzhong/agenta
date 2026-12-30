@@ -27,7 +27,8 @@ from the main session that needs the daemon (for example, `agenta call read`,
 `agenta dashboard` or `agenta wait`) restarts an older daemon with the new
 CLI before sending the request. Existing workers can still report results
 to the same team. An in-flight request can lose its connection during the
-restart. Status checks and managed worker calls never trigger an upgrade.
+restart. Status checks, managed worker calls and dashboards opened
+automatically by the daemon never trigger an upgrade.
 
 Agenta compares release versions and never downgrades a newer daemon.
 For development builds (`<tag>+dev.<commit>` or `dev`), it restarts when the

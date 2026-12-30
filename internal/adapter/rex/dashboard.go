@@ -123,79 +123,46 @@ func (a adapter) waitForExit(ctx context.Context, session, block string) error {
 	}
 }
 
-// OpenDashboard places the team's dedicated dashboard tab first, creating it if needed.
-// It preserves the selected tab and has no effect on the worker layout.
-func OpenDashboard(ctx context.Context, session, team, dir, executable, home string) error {
-	return (adapter{call: callRex}).openDashboard(ctx, session, team, dir, executable, home)
+// Dashboard describes the optional team viewer launched alongside a worker.
+type Dashboard struct {
+	Team, Dir, Executable, Home string
 }
 
-func (a adapter) openDashboard(ctx context.Context, session, team, dir, executable, home string) error {
-	label := dashboardLabel + ": " + team
-	if !hasSessionID(session) || !hasRexID("team:"+team, "team:") || rexLabel(label) != label || !filepath.IsAbs(home) {
-		return errors.New("a dashboard requires a Rex session ID, team ID, and absolute data directory")
+func (d *Dashboard) window() (map[string]any, error) {
+	label := dashboardLabel + ": " + d.Team
+	if !hasRexID("team:"+d.Team, "team:") || rexLabel(label) != label || !filepath.IsAbs(d.Home) || !filepath.IsAbs(d.Executable) {
+		return nil, errors.New("a dashboard requires a team ID and absolute data and executable paths")
 	}
-	launch := Launch{
-		Dir:     dir,
-		Session: session,
-		Argv:    []string{"/usr/bin/env", "AGENTA_HOME=" + home, executable, "dashboard", "--team", team},
+	argv := []string{"/usr/bin/env", "AGENTA_HOME=" + d.Home, d.Executable, "__dashboard", "--team", d.Team}
+	if err := validateLaunch(Launch{Dir: d.Dir, Argv: argv}); err != nil {
+		return nil, err
 	}
-	if !filepath.IsAbs(executable) {
-		return errors.New("the Agenta executable must be an absolute path")
-	}
-	if err := validateLaunch(launch); err != nil {
-		return err
-	}
+	return map[string]any{"window_label": dashboardLabel, "layout": terminalLayout(argv, d.Dir, label)}, nil
+}
+
+// Return only a newly created block so a failed launch never closes a reused tab.
+func (a adapter) ensureDashboard(ctx context.Context, session string, d *Dashboard) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	blocks, err := a.listBlocks(ctx, session)
 	if err != nil {
-		return err
+		return "", err
 	}
 	for _, block := range blocks {
-		if block.teamDashboard(team) {
-			return a.placeDashboardFirst(ctx, session, block.WindowID)
+		if block.teamDashboard(d.Team) {
+			return "", nil
 		}
 	}
-
-	// Closing this dedicated TUI tab should not leave an exited dashboard pane.
-	layout := terminalLayout(launch.Argv, launch.Dir, label)
-	req := map[string]any{
-		"session_id": session, "window_label": dashboardLabel, "layout": layout, "focus": false,
+	req, err := d.window()
+	if err != nil {
+		return "", err
 	}
-	var result struct {
-		windowBlocks
-		WindowID string `json:"window_id"`
-	}
+	req["session_id"], req["focus"] = session, false
+	var result windowBlocks
 	if err := a.call(ctx, "session.new_window", req, &result); err != nil {
-		return err
+		return "", err
 	}
-	if !hasRexID(result.WindowID, "window:") {
-		return errors.New("the Rex server did not return the created window ID")
-	}
-	if _, err := result.singleBlock(); err != nil {
-		return err
-	}
-	return a.placeDashboardFirst(ctx, session, result.WindowID)
-}
-
-func (a adapter) placeDashboardFirst(ctx context.Context, session, window string) error {
-	// session.list_blocks is sorted by block ID. Only session.view gives tab order.
-	var view struct {
-		Windows []struct {
-			ID string `json:"window_id"`
-		}
-	}
-	if err := a.call(ctx, "session.view", map[string]string{"session_id": session}, &view); err != nil {
-		return err
-	}
-	if len(view.Windows) == 0 || !hasRexID(view.Windows[0].ID, "window:") {
-		return errors.New("the Rex server did not return the first window ID")
-	}
-	first := view.Windows[0].ID
-	if first == window {
-		return nil
-	}
-	return a.call(ctx, "session.move_window", map[string]string{
-		"session_id": session, "window_id": window, "before_window_id": first,
-	}, &struct{}{})
+	return result.singleBlock()
 }
 
 // SessionForBlock finds the session that currently contains a full block ID.

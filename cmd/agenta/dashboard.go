@@ -187,7 +187,10 @@ func parseDashboardArgs(args []string) (dashboardOptions, error) {
 }
 
 func runDashboard(ctx context.Context, args []string, out io.Writer) error {
-	interactive := args[0] == "dashboard"
+	// Rex starts __dashboard inside a worker launch. It must never replace
+	// the daemon that is still recording the worker's pane.
+	interactive := args[0] != "status"
+	manual := args[0] == "dashboard"
 	opts, err := parseDashboardArgs(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -206,7 +209,7 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 		return showDaemonStatus(ctx, home, opts.asJSON, out)
 	}
 	check := checkPrivateDirectory
-	if interactive {
+	if manual {
 		check = privateDirectory
 	}
 	local, err := resolveLocalPathsWith(home, check)
@@ -216,7 +219,7 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if interactive {
+	if manual {
 		if err := local.ensureDaemon(ctx, true, local.start); err != nil {
 			return err
 		}
