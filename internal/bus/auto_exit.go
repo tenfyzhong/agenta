@@ -78,9 +78,13 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		return nil
 	}
 	j := tx.task(a.ExitTask)
-	if j == nil || j.Hold || a.Parent == "" || !a.Online ||
+	if j == nil || a.Parent == "" || !a.Online ||
 		a.Busy || a.Held || a.Starting || a.Current != "" ||
 		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
+		return nil
+	}
+	// After refresh the same task can be on hold on a different worker.
+	if j.Worker == a.ID && j.Hold {
 		return nil
 	}
 	// Only recycle unfinished work for a handoff, never for idle cleanup.
@@ -94,11 +98,13 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 			return nil
 		}
 	}
-	// A completed native turn needs a confirmed end. A launch cancelled
-	// before its first receipt has no active turn to wait for.
-	if a.nativeHooks() && a.Turn == "" {
+	// Only a cancellation of this process's unclaimed launch can skip
+	// turn confirmation and grace. Refresh can clear or replace j.Message.
+	cancelledLaunch := j.State == "cancelled" && j.Worker == a.ID &&
+		j.Message != "" && j.Message == a.FirstDelivery && a.TurnDelivery == ""
+	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch {
 		if j.State == "cancelled" {
-			if a.TurnDelivery == j.Message && !a.firstClaudeDelivery() {
+			if !a.firstClaudeDelivery() {
 				return nil
 			}
 		} else if a.TurnDelivery == "" || a.isFollowUp(a.TurnDelivery) {
@@ -139,7 +145,7 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 			return err
 		}
 	}
-	if (successor != nil || j.State == "done" || a.TurnDelivery == j.Message) && a.ExitAfter == 0 {
+	if (successor != nil || !cancelledLaunch) && a.ExitAfter == 0 {
 		a.ExitAfter = time.Now().Add(3 * time.Second).UnixMilli()
 		tx.dirty = true
 	}

@@ -370,6 +370,8 @@ task ID.
   decision and synchronizes the checkout if integration rewrites the commit.
   If `refresh` requeues the previous task after an input changes, the
   handoff still works, even when the refreshed task itself runs next.
+  If another worker takes the refreshed task, later changes to its inputs
+  no longer block the original worker's handoff.
   Refreshing a queued assignment updates its inputs without sending an
   extra reminder. Workers already handling the task still receive a notice.
   A hold, manual takeover, other pending mail or a delivery already offered
@@ -393,8 +395,10 @@ task ID.
   the worker takes the assignment, Agenta retires the idle pane as soon
   as Rex reports its ID. A running worker receives a cancellation notice.
   After the matching turn ends, Agenta withdraws any unread stop request
-  for that execution and lets the idle worker exit. Cancelling a queued
-  assignment before it is offered leaves no stop request for the next turn.
+  for that execution and lets the idle worker exit after the usual grace
+  period. Cancelling a task after `refresh` still respects the previous
+  turn's exit checks. Cancelling a queued assignment before it is offered
+  leaves no stop request for the next turn.
   Stop a running native command in Rex for immediate interruption.
 - Worker delivery starts with an opaque message ID. A matching lifecycle event
   confirms the turn. Workers use `receive` to load the task and context.

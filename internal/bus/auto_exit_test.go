@@ -533,6 +533,49 @@ func TestRefreshManualPredecessor(t *testing.T) {
 	}
 }
 
+func TestRefreshOnAnotherWorkerDoesNotHoldManualHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, h, _ := setup(t)
+		input := root.call("delegate", obj{"agent": "pi", "task": "source"})
+		root.tick()
+		source := root.worker(h.launches[0])
+		source.take()
+		source.call("complete", obj{"summary": "initial"})
+		group := root.call("delegate", obj{"agent": "agy", "count": 2, "tasks": []obj{
+			{"key": "first", "task": "use input", "depends_on": []any{input["task"]}},
+		}})
+		root.tick()
+		w := root.worker(h.launches[1])
+		first := w.take()["task"]
+		w.call("complete", obj{"summary": "old result"})
+		root.call("delegate", obj{"queue": group["queue"], "task": "independent"})
+		root.tick()
+		root.call("publish", obj{"task": input["task"], "text": "revision one"})
+		root.call("refresh", obj{"task": first})
+		root.tick()
+		if len(h.launches) != 3 || h.launches[2].Member == h.launches[1].Member {
+			t.Fatal("refreshed task did not move to a different worker")
+		}
+		other := root.worker(h.launches[2])
+		if got := other.take(); got["task"] != first {
+			t.Fatal("wrong task moved", got)
+		}
+		root.call("publish", obj{"task": input["task"], "text": "revision two"})
+		second := root.call("read", obj{"ref": h.launches[1].Member})["active"]
+		next := restartManualWorker(t, root, h, second)
+		w.bad("receive", nil)
+		if got := next.take(); got["text"] != "independent" {
+			t.Fatal("lost queued assignment", got)
+		}
+		if got := other.take(); got["type"] != "context.updated" || got["task"] != first {
+			t.Fatal("lost dependency change on the new worker", got)
+		}
+		if got := root.call("read", obj{"ref": first}); got["hold"] != true || got["worker"] != h.launches[2].Member {
+			t.Fatal("lost hold on the new worker", got)
+		}
+	})
+}
+
 func TestRefreshManualSuccessor(t *testing.T) {
 	for _, claimed := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
@@ -722,6 +765,52 @@ func TestAutoExitWaitsForReviewHoldAndQueuedWork(t *testing.T) {
 			t.Fatalf("worker stayed open after final task: %v", h.closed)
 		}
 	})
+}
+
+func TestCancelRefreshedClaudeFollowUp(t *testing.T) {
+	for _, end := range []string{"confirmed", "unconfirmed", "unconfirmed after reassignment"} {
+		t.Run(end, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root, worker, first := completeFirstClaudeDelivery(t)
+				second := root.call("delegate", obj{"queue": first["queue"], "tasks": []obj{
+					{"key": "second", "task": "use input", "depends_on": []any{first["task"]}},
+				}})
+				root.tick()
+				prompt := worker.call("next", nil)["prompt"]
+				worker.call("event", obj{"kind": "start", "session": handoffThread, "turn": "second", "text": prompt})
+				id := worker.take()["id"]
+				worker.call("complete", obj{"summary": "old result", "delivery": id})
+				stop := obj{"kind": "stop", "session": handoffThread}
+				if end == "confirmed" {
+					stop["turn"] = "second"
+				}
+				worker.call("event", stop)
+				root.call("publish", obj{"task": first["task"], "text": "updated"})
+				root.call("refresh", obj{"task": second["task"]})
+				if end == "unconfirmed after reassignment" {
+					time.Sleep(4 * time.Second)
+					root.tick()
+					if got := root.call("read", obj{"ref": second["task"]}); got["state"] != "assigned" || got["message"] == id {
+						t.Fatal("expected a new delivery on the same worker", got)
+					}
+				}
+				root.call("cancel", obj{"task": second["task"]})
+				root.tick()
+				time.Sleep(2 * time.Second)
+				root.tick()
+				worker.call("read", obj{"ref": "self"})
+				time.Sleep(2 * time.Second)
+				root.tick()
+				if end == "confirmed" {
+					worker.bad("read", obj{"ref": "self"})
+					return
+				}
+				time.Sleep(4 * time.Second)
+				root.tick()
+				worker.call("read", obj{"ref": "self"})
+			})
+		})
+	}
 }
 
 func TestCancelledWorkerKeepsUnconfirmedNativeTurn(t *testing.T) {
