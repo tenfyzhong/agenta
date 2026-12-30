@@ -14,4 +14,4 @@ Use Agenta CLI for delegation. Preserve the requested agent, workspace and conve
 - Gather results — `agenta help collect`
 - Managed worker — `agenta call receive` or its restricted CLI bridge
 
-Load only the current topic and follow the returned `next` instructions. Verify results before reporting completion.
+Load only the current topic and follow the returned `wake_mode` and `next` instructions without polling loops. Verify results before reporting completion.

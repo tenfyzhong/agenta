@@ -1,58 +1,30 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/tenfyzhong/agenta/internal/adapter/native"
 )
 
-// Match Agentix's selection order. A long-lived Rex server can have a
-// stale SHELL even after the user changes their account's login shell.
 func loginShell() (string, error) {
-	shell := os.Getenv("AGENTA_LOGIN_SHELL")
-	if shell == "" {
-		shell = accountLoginShell()
-	}
-	if shell == "" {
-		shell = os.Getenv("SHELL")
-	}
-	if shell == "" {
-		shell = "/bin/sh"
-	}
-	if !filepath.IsAbs(shell) {
-		return "", errors.New("worker login shell must have an absolute path")
-	}
-	return shell, nil
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return native.LoginShell(ctx)
 }
 
 func accountLoginShell() string {
-	account, err := user.Current()
-	if err != nil {
-		return ""
-	}
-	if runtime.GOOS == "darwin" {
-		data, err := exec.Command("/usr/bin/dscl", ".", "-read", "/Users/"+account.Username, "UserShell").Output()
-		if err != nil {
-			return ""
-		}
-		_, shell, _ := strings.Cut(string(data), "UserShell:")
-		return strings.TrimSpace(shell)
-	}
-	data, err := exec.Command("/usr/bin/getent", "passwd", account.Uid).Output()
-	if err != nil {
-		return ""
-	}
-	parts := strings.Split(strings.TrimSpace(string(data)), ":")
-	if len(parts) != 7 {
-		return ""
-	}
-	return parts[6]
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return native.AccountLoginShell(ctx)
 }
 
 // The provider name comes from the adapters' fixed list. All user data stays
@@ -63,7 +35,7 @@ func accountLoginShell() string {
 const fishLaunch = `
 set -g fish_trace ''
 cd -- "$argv[1]"; or exit 1
-set -eg AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID
+set -eg AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_PROJECT_ID ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CSRF_TOKEN
 set -gx AGENTA_HOME "$argv[2]"
 set -gx AGENTA_BIN "$argv[3]"
 @settings@
@@ -80,7 +52,7 @@ end
 const posixLaunch = `
 set +x
 cd -- "$1" || exit 1
-unset AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID
+unset AGENTA_SESSION AGENTA_REQUEST_ID AGENTA_WORKSPACE CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_PROJECT_ID ANTIGRAVITY_LS_ADDRESS ANTIGRAVITY_CSRF_TOKEN
 export AGENTA_HOME="$2" AGENTA_BIN="$3"
 @settings@
 shift 4
@@ -150,6 +122,7 @@ func runInShell(provider *providerCommand, t ticketData, binary, home string) er
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
 		case "SHELL", "AGENTA_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE",
+			"ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
 			"AGENTA_EXPECTED_MODEL", "AGENTA_EXPECTED_EFFORT":
 			continue
 		}

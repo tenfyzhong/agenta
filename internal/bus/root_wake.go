@@ -2,6 +2,7 @@ package bus
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -11,6 +12,10 @@ type rootWaker interface {
 	WakeRoot(ctx context.Context, agent, session, prompt string) error
 }
 
+type rootWakeProbe interface {
+	CanWakeRoot(ctx context.Context, agent, session string) bool
+}
+
 const (
 	wakeKindsSQL = `'task.result','task.review','task.rebase_conflict','task.integration_blocked','task.blocked','task.failed',
 		'task.cancel','context.updated','decision.request','decision.response','message.question','message.send','message.reply'`
@@ -18,12 +23,77 @@ const (
 	maxWakeRetries = 3
 )
 
+const (
+	wakeModePush           = "push"
+	wakeModePluginWatch    = "plugin_watch"
+	wakeModeBackgroundWait = "background_wait"
+	wakeModeWait           = "wait"
+)
+
 func supportsRootPush(agent string) bool {
 	switch strings.ToLower(strings.TrimSpace(agent)) {
-	case "codex", "opencode":
+	case "codex", "opencode", "open code":
 		return true
 	default:
 		return false
+	}
+}
+
+func (b *Broker) probeRootPush(ctx context.Context, r Request) bool {
+	agent := strings.TrimSpace(r.MainAgent)
+	session := strings.TrimSpace(r.MainSession)
+	if agent == "" || session == "" {
+		if savedAgent, savedSession := b.lookupRootIdentity(ctx, r.Root, r.Directory); savedAgent != "" || savedSession != "" {
+			if agent == "" {
+				agent = savedAgent
+			}
+			if session == "" {
+				session = savedSession
+			}
+		}
+	}
+	if !supportsRootPush(agent) || session == "" {
+		return false
+	}
+	if probe, ok := b.host.(rootWakeProbe); ok {
+		return probe.CanWakeRoot(ctx, agent, session)
+	}
+	_, ok := b.host.(rootWaker)
+	return ok
+}
+
+func (b *Broker) lookupRootIdentity(ctx context.Context, root, directory string) (string, string) {
+	teamID := b.lookupRootTeam(ctx, root, directory)
+	if teamID == "" {
+		return "", ""
+	}
+	db, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", ""
+	}
+	defer func() { _ = db.Rollback() }()
+	tx := &transaction{db: db}
+	if err := tx.loadTeam(teamID); err != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(tx.MainAgent), strings.TrimSpace(tx.MainSession)
+}
+
+func (tx *transaction) rootWakeMode() string {
+	agent := strings.ToLower(strings.TrimSpace(tx.MainAgent))
+	session := strings.TrimSpace(tx.MainSession)
+	switch agent {
+	case "codex", "opencode", "open code":
+		if tx.pushReady && session != "" {
+			return wakeModePush
+		}
+		return wakeModeWait
+	case "pi", "omp":
+		return wakeModePluginWatch
+	case "antigravity", "agy", "claude code", "claude":
+		return wakeModeBackgroundWait
+	default:
+		return wakeModeWait
 	}
 }
 
@@ -42,15 +112,26 @@ func (tx *transaction) latestActorSeq(actorID string) int64 {
 	return seq
 }
 
-func rootDelegateNext(mainAgent string, writeMode bool) string {
+func rootDelegateNext(mode, mainAgent string, writeMode bool) string {
 	var wait string
-	switch strings.ToLower(strings.TrimSpace(mainAgent)) {
-	case "claude code", "claude":
-		wait = "Run watch_command with --stream in Monitor, or run it in a background shell that notifies this session."
-	case "codex", "opencode", "pi", "omp":
-		wait = "Agenta can automatically wake this session after agenta install. Use watch_command if wake is unavailable."
+	switch mode {
+	case wakeModePush:
+		wait = "Agenta will automatically wake this session. End your turn without polling."
+	case wakeModePluginWatch:
+		wait = "Agenta will automatically wake this session after agenta install; end your turn without polling, or run watch_command if wake is unavailable."
+	case wakeModeBackgroundWait:
+		switch strings.ToLower(strings.TrimSpace(mainAgent)) {
+		case "claude code", "claude":
+			wait = "Run watch_command with --stream in Monitor, or run it once in a background shell without polling."
+		default:
+			wait = "Run watch_command once in the background and end your turn to wait for notification; do not poll."
+		}
 	default:
-		wait = "Run watch_command in the background if the shell can notify this session. Otherwise wait in the foreground."
+		if supportsRootPush(mainAgent) {
+			wait = "Automatic wake is unavailable; run watch_command once in the background or foreground without short polling loops."
+		} else {
+			wait = "Run watch_command once in the background if the shell notifies this session, otherwise once in the foreground without polling."
+		}
 	}
 	next := wait + " On wake run agenta call receive. See agenta help collect for the batch."
 	if writeMode {

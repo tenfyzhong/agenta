@@ -169,6 +169,7 @@ type transaction struct {
 	pages                                      *pageCache
 	requireTitle                               bool
 	mainConflict                               bool
+	pushReady                                  bool
 	previousTeam                               []byte
 }
 
@@ -580,11 +581,15 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 			}
 		}
 	}
+	pushReady := false
+	if r.Method == "delegate" && r.Token == "" {
+		pushReady = b.probeRootPush(ctx, r)
+	}
 	registered := false
 	until := time.Now().Add(time.Duration(p.Wait) * time.Millisecond)
 	for {
 		changed := b.watch()
-		v, empty, err := b.attempt(ctx, r, p)
+		v, empty, err := b.attempt(ctx, r, p, pushReady)
 		if err != nil || !empty || p.Wait == 0 {
 			return v, err
 		}
@@ -610,13 +615,13 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 	}
 }
 
-func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams) (any, bool, error) {
+func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams, pushReady bool) (any, bool, error) {
 	db, err := b.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	defer func() { _ = db.Rollback() }()
-	tx := &transaction{pages: &b.pages, db: db, host: b.host, home: b.home}
+	tx := &transaction{pages: &b.pages, db: db, host: b.host, home: b.home, pushReady: pushReady}
 	if err := tx.identify(r); err != nil {
 		return nil, false, err
 	}

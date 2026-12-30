@@ -77,7 +77,7 @@ var helpTopics = map[string]helpTopic{
 		summary: "Send related tasks together with agenta call delegate. Use count to choose parallel workers. A task with depends_on waits for its prerequisites.",
 		guidance: []string{
 			"Give each task a key and scope. For write tasks use agenta help plan. Supply plan_ref and omit tasks[].task when using tasks/<key>.md.",
-			"Save the returned batch and follow next. On wake run agenta call receive, then see agenta help collect.",
+			"Save the returned batch and follow wake_mode and next without polling. On wake run agenta call receive, then see agenta help collect.",
 		},
 		example: json.RawMessage(`{"method":"delegate","params":{"agent":"agy","count":2,"team_title":"Review CLI rollout","tasks":[{"key":"help","title":"Inspect Help","task":"Check CLI help"},{"key":"docs","title":"Verify Docs","task":"Compare the docs against the help findings","depends_on":["help"]}]}}`),
 	},

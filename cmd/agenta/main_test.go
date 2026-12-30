@@ -56,7 +56,7 @@ func TestReadCallParams(t *testing.T) {
 }
 
 func TestRequestOrigin(t *testing.T) {
-	t.Setenv("CODEX_THREAD_ID", "")
+	clearNativeHost(t)
 	t.Setenv("AGENTA_TOKEN", "")
 	t.Setenv("AGENTA_SESSION", "")
 	t.Setenv("REX_BLOCK", "")
@@ -118,7 +118,7 @@ func TestRequestOrigin(t *testing.T) {
 
 func clearNativeHost(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"AGENTA_MAIN_AGENT", "AGENTA_MAIN_SESSION", "PI_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_CALL_ID", "OMP_PROFILE", "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"} {
+	for _, key := range []string{"AGENTA_MAIN_AGENT", "AGENTA_MAIN_SESSION", "PI_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_CALL_ID", "OMP_PROFILE", "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID"} {
 		t.Setenv(key, "")
 	}
 }
@@ -132,6 +132,7 @@ func TestNativeShellSessionIdentity(t *testing.T) {
 		{"OMP", "PI_SESSION_ID", "omp-2", "PI_TOOL_CALL_ID", "tool-42"},
 		{"OpenCode", "OPENCODE_SESSION_ID", "ses_one", "", ""},
 		{"Claude Code", "CLAUDE_CODE_SESSION_ID", uuid, "", ""},
+		{"Antigravity", "ANTIGRAVITY_CONVERSATION_ID", uuid, "", ""},
 	} {
 		t.Run(tc.agent, func(t *testing.T) {
 			t.Setenv(tc.key, tc.id)
@@ -143,7 +144,17 @@ func TestNativeShellSessionIdentity(t *testing.T) {
 			}
 		})
 	}
-	env := daemonEnvironment([]string{"PI_SESSION_ID=one", "PI_TOOL_CALL_ID=two", "PI_SESSION_FILE=file"}, "home")
+	t.Run("rejects malformed antigravity conversation id", func(t *testing.T) {
+		t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "bad\nid")
+		if name, id := hostSession(); name != "" || id != "" {
+			t.Fatalf("accepted malformed antigravity ID: %q %q", name, id)
+		}
+	})
+	env := daemonEnvironment([]string{
+		"PI_SESSION_ID=one", "PI_TOOL_CALL_ID=two", "PI_SESSION_FILE=file",
+		"ANTIGRAVITY_CONVERSATION_ID=" + uuid, "ANTIGRAVITY_PROJECT_ID=proj",
+		"ANTIGRAVITY_LS_ADDRESS=127.0.0.1:1234", "ANTIGRAVITY_CSRF_TOKEN=secret",
+	}, "home")
 	if len(env) != 1 {
 		t.Fatalf("session metadata leaked to daemon: %q", env)
 	}

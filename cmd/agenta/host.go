@@ -97,6 +97,11 @@ func (h host) WakeRoot(ctx context.Context, agent, session, prompt string) error
 	defer cancel()
 	return native.WakeRoot(bounded, agent, session, prompt)
 }
+func (h host) CanWakeRoot(ctx context.Context, agent, session string) bool {
+	bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return native.CanWakeRoot(bounded, agent, session)
+}
 func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
 
 func (host) WorkerPaneSession(ctx context.Context, block string, pid int, previousSession string) (string, error) {

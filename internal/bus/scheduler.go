@@ -220,8 +220,10 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	cursor := tx.latestActorSeq(tx.me.ID)
 	reply["cursor"] = cursor
 	if tx.me.Parent == "" {
+		mode := tx.rootWakeMode()
+		reply["wake_mode"] = mode
 		reply["watch_command"] = fmt.Sprintf("agenta wait --team %s --after %d", tx.ID, cursor)
-		reply["next"] = rootDelegateNext(tx.MainAgent, p.Mode == "write")
+		reply["next"] = rootDelegateNext(mode, tx.MainAgent, p.Mode == "write")
 	} else {
 		reply["watch_command"] = fmt.Sprintf("agenta wait --after %d", cursor)
 		reply["next"] = "Run watch_command, then agenta call receive. If you use the CLI bridge, call receive with wait_ms. Collect by batch and acknowledge processed results."

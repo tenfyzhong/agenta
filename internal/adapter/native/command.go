@@ -2,11 +2,11 @@
 package native
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
-	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
 const (
@@ -153,10 +152,15 @@ func Wake(ctx context.Context, provider, session, prompt string) error {
 	if host != codex {
 		return fmt.Errorf("%s: %w", host, ErrWakeUnsupported)
 	}
-	if strings.TrimSpace(session) == "" || strings.TrimSpace(prompt) == "" {
-		return errors.New("native queue requires a session and a prompt")
+	session = strings.TrimSpace(session)
+	if !validCodexSession(session) || strings.TrimSpace(prompt) == "" {
+		return errors.New("native queue requires a valid session and a prompt")
 	}
-	cmd := exec.CommandContext(ctx, host, "queue", "--thread", session, "--message", prompt)
+	binary, pathEnv, err := resolveExecutable(ctx, host)
+	if err != nil {
+		return fmt.Errorf("queue Codex prompt: %w", err)
+	}
+	cmd := commandWithPath(ctx, binary, pathEnv, "queue", "--thread", session, "--message", prompt)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		if detail := strings.TrimSpace(string(output)); detail != "" {
 			return fmt.Errorf("queue Codex prompt: %w (%s)", err, detail)
@@ -184,31 +188,53 @@ func WakeRoot(ctx context.Context, agent, session, prompt string) error {
 
 func wakeCodexRoot(ctx context.Context, session, prompt string) error {
 	session = strings.TrimSpace(session)
-	if session == "" || strings.HasPrefix(session, "-") || strings.ContainsFunc(session, func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsControl(r)
-	}) {
+	if !validCodexSession(session) {
 		return errors.New("invalid Codex thread ID")
 	}
-	cmd := exec.CommandContext(ctx, codex, "queue", "--thread", session, "--resume", "--message", prompt)
-	output, err := cmd.CombinedOutput()
-	detail := strings.TrimSpace(string(output))
+	binary, pathEnv, err := resolveExecutable(ctx, codex)
 	if err != nil {
+		return fmt.Errorf("queue Codex root prompt: %w", err)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := commandWithPath(ctx, binary, pathEnv, "queue", "--thread", session, "--resume", "--message", prompt)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(strings.TrimSpace(stderr.String()) + "\n" + strings.TrimSpace(stdout.String()))
 		if detail != "" {
 			return fmt.Errorf("queue Codex root prompt: %w (%s)", err, detail)
 		}
 		return fmt.Errorf("queue Codex root prompt: %w", err)
 	}
-	lower := strings.ToLower(detail)
-	if strings.Contains(lower, "warning") && strings.Contains(lower, "resume") {
-		return fmt.Errorf("resume Codex root thread failed (%s)", detail)
+	return codexResumeWarning(stderr.String())
+}
+
+func codexResumeWarning(stderr string) error {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(stderr, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		lower := strings.ToLower(line)
+		if !strings.Contains(lower, "warning") || !strings.Contains(lower, "resume") {
+			continue
+		}
+		// When Codex Desktop or an interactive Codex TUI already owns the thread,
+		// `codex queue --resume` queues the prompt and only warns that resume
+		// skipped attaching a second writer. The active writer consumes the queue.
+		if strings.Contains(lower, "message was queued") && strings.Contains(lower, "already has an active writer") {
+			continue
+		}
+		return fmt.Errorf("resume Codex root thread failed (%s)", line)
 	}
 	return nil
 }
 
 func wakeOpenCodeRoot(ctx context.Context, session, prompt string) error {
 	session = strings.TrimSpace(session)
-	if !origin.ValidOpenCodeID(session) {
+	if !validOpenCodeSession(session) {
 		return errors.New("invalid OpenCode session ID")
+	}
+	binary, pathEnv, err := resolveExecutable(ctx, "opencode")
+	if err != nil {
+		return fmt.Errorf("prompt OpenCode root session: %w", err)
 	}
 	payload, err := json.Marshal(struct {
 		Text   string `json:"text"`
@@ -217,7 +243,7 @@ func wakeOpenCodeRoot(ctx context.Context, session, prompt string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "opencode", "api", "session.prompt", "--param", "sessionID="+session, "--data", string(payload))
+	cmd := commandWithPath(ctx, binary, pathEnv, "api", "session.prompt", "--param", "sessionID="+session, "--data", string(payload))
 	if output, err := cmd.CombinedOutput(); err != nil {
 		if detail := strings.TrimSpace(string(output)); detail != "" {
 			return fmt.Errorf("prompt OpenCode root session: %w (%s)", err, detail)
