@@ -21,7 +21,48 @@ type cleanupDelay struct {
 }
 
 func (a *member) cancelExit() {
-	a.ExitTask, a.ExitAfter = "", 0
+	a.ExitTask, a.ExitAfter, a.ExitInboxSeq = "", 0, 0
+}
+
+// A manual inbox will never drain itself after the worker's last turn.
+// Only the owner's still-queued questions from this assignment can expire,
+// and only after the owner explicitly acknowledges the submitted result.
+func (tx *transaction) exitQuestions(a *member, j *task) ([]string, error) {
+	switch a.Provider {
+	case "agy", "antigravity", "claude", "opencode":
+	default:
+		return nil, nil
+	}
+	if j.State != "done" || j.Result.Ref == "" || j.AckedRef != j.Result.Ref || j.Worker != a.ID {
+		return nil, nil
+	}
+	through := a.ExitInboxSeq
+	if j.Mode == "read" {
+		// Read results are announced in the submission transaction. The
+		// persisted sequence also works for workers left open across upgrades.
+		if err := tx.db.QueryRow(`SELECT coalesce(min(seq)-1,0) FROM messages
+			WHERE team=? AND task=? AND execution=? AND kind='task.result' AND body=?`,
+			tx.ID, j.ID, j.Execution, j.Result.Ref).Scan(&through); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := tx.db.Query(`SELECT m.id FROM deliveries d JOIN messages m USING(seq)
+		WHERE d.actor=? AND d.state='queued' AND m.team=? AND m.sender=? AND m.task=? AND m.kind='message.question'
+		AND m.seq>(SELECT seq FROM messages WHERE id=?) AND m.seq<=?`,
+		a.ID, tx.ID, j.Owner, j.ID, j.Message, through)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // Give the final hook time to return and the scheduler a chance to reuse
@@ -46,10 +87,18 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 			return nil
 		}
 	}
-	var unread bool
-	if err := tx.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM deliveries
-		WHERE actor=? AND state IN (`+unreadStates+`))`, a.ID).Scan(&unread); err != nil || unread {
+	var unread int
+	if err := tx.db.QueryRow(`SELECT count(*) FROM deliveries
+		WHERE actor=? AND state IN (`+unreadStates+`)`, a.ID).Scan(&unread); err != nil {
 		return err
+	}
+	var questions []string
+	if unread > 0 {
+		var err error
+		questions, err = tx.exitQuestions(a, j)
+		if err != nil || len(questions) != unread {
+			return err
+		}
 	}
 	if j.State == "done" && a.ExitAfter == 0 {
 		a.ExitAfter = time.Now().Add(3 * time.Second).UnixMilli()
@@ -58,6 +107,11 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	if delay := time.Until(time.UnixMilli(a.ExitAfter)); delay > 0 {
 		b.scheduleWake("exit:"+a.ID, delay)
 		return nil
+	}
+	for _, id := range questions {
+		if err := tx.setState(id, "cancelled"); err != nil {
+			return err
+		}
 	}
 	// Persist the exact pane with the offline transition. A later assignment
 	// can safely start a new process even if Rex is temporarily unavailable.

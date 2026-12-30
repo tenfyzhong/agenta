@@ -119,6 +119,7 @@ type member struct {
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
 	Online, Busy, Held, Starting                             bool
 	ExitTask                                                 string `json:",omitempty"`
+	ExitInboxSeq                                             int64  `json:",omitempty"`
 	ExitAfter                                                int64  `json:",omitempty"`
 	Index, Depth                                             int
 	DashboardUpdated                                         int64

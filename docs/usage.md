@@ -349,6 +349,13 @@ task ID.
   stays open. See [native completion](native.md#explicit-completion) for
   queue reuse and manual exit. Blocked or failed tasks remain available
   for inspection.
+- Antigravity CLI, Claude Code and OpenCode require manual follow-up delivery.
+  When you explicitly `ack` a finished result, questions you queued for that
+  worker with the same task ID during the assignment can expire on automatic
+  exit. They remain visible as `cancelled` in `read` with `view: "threads"`.
+  Use `hold` before acknowledging if you still need a separate answer.
+  Questions sent after submission, notes, peer messages and questions without
+  a task ID still keep the worker open.
 - To keep a worker open, call `hold` before it finishes. A manual turn
   reported by the CLI in the idle pane also cancels automatic exit for
   that assignment. Some CLIs cannot report an unsent draft.

@@ -203,7 +203,7 @@ var helpTopics = map[string]helpTopic{
 		},
 	},
 	"collect": {example: json.RawMessage(`{"batch":"b..."}`), summary: "Read a repeatable batch snapshot. Only the delegating parent may collect. Use ack after processing each result.", fields: map[string]string{"batch": "From delegate or receive.", "view": "summary (default), changes since a revision, or full for a result ref.", "after": "Previous revision for changes or cursor for full.", "offset": "Next offset for list pages.", "ref": "Current result reference for full."}},
-	"ack":     {summary: "Record processing independently from receive and review.", fields: map[string]string{"batch": "Owned batch.", "ref": "Current result ref."}},
+	"ack":     {summary: "Record processing independently from receive and review. On agy, claude and opencode, automatic exit can cancel your still-queued questions for this task sent during the assignment. Use hold first if you need a separate answer.", fields: map[string]string{"batch": "Owned batch.", "ref": "Current result ref."}},
 	"block":   workerReportHelp("Report an obstacle to the active task."),
 	"fail":    workerReportHelp("Report the active task as failed."),
 	"hold":    {summary: "Suspend automatic deliveries and keep the worker open after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},

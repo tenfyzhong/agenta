@@ -543,8 +543,8 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 		t.Fatal(err)
 	}
 	var assignment struct {
-		Agent, Task, Status string
-		PlanRef             string `json:"plan_ref"`
+		Agent, Task, Status, Batch string
+		PlanRef                    string `json:"plan_ref"`
 	}
 	if err := json.Unmarshal(call("delegate", string(params)), &assignment); err != nil {
 		t.Fatal(err)
@@ -565,7 +565,7 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 	}
 	if !simulated {
 		checkLiveRexDashboard(t, ctx, rexBin, binary, workspace, env, self.Team, assignment.Agent,
-			filepath.Join(root, rexFixtureDashboardGate), scenario)
+			filepath.Join(root, rexFixtureDashboardGate), scenario, call)
 	}
 	var results rexIntegrationMessage
 	if err := json.Unmarshal(call("receive", `{"wait_ms":20000}`), &results); err != nil {
@@ -577,6 +577,9 @@ func testRexDelegationEndToEnd(t *testing.T, rexBin, shell string, scenario dele
 	result := results.Events[0]
 	if result.Type != "task.result" || result.Text != rexIntegrationResult || result.Task != assignment.Task || result.Ref == "" {
 		t.Fatalf("unexpected result %+v%s", result, rexIntegrationLogs(errorLogs...))
+	}
+	if scenario.agy && !scenario.standalone {
+		call("ack", fmt.Sprintf(`{"batch":%q,"ref":%q}`, assignment.Batch, result.Ref))
 	}
 	if scenario.review {
 		pending := dashboardFixtureStatus(t, ctx, binary, workspace, env, self.Team)

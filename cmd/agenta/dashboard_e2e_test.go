@@ -34,7 +34,7 @@ type dashboardRexView struct {
 	}
 }
 
-func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin, workspace string, env []string, team, member, gate string, scenario delegationScenario) {
+func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin, workspace string, env []string, team, member, gate string, scenario delegationScenario, call func(string, string) []byte) {
 	t.Helper()
 	watchPicker := scenario.watchPicker
 	status := dashboardFixtureStatus(t, ctx, agentaBin, workspace, env, team)
@@ -110,6 +110,9 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	}
 	if status.Team.Running != 1 || workerBlock == "" {
 		t.Fatalf("expected a running task and worker pane: %+v", status)
+	}
+	if scenario.agy && !scenario.standalone {
+		call("send", fmt.Sprintf(`{"to":%q,"task":%q,"text":"Please report your findings"}`, member, status.Tasks[0].ID))
 	}
 	sendKey := func(key string) {
 		t.Helper()

@@ -157,6 +157,10 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	a.Active = ""
 	a.releaseDelivery()
 	a.ExitTask = j.ID
+	if j.Mode == "write" {
+		// Integration can delay the result notice past a new follow-up.
+		a.ExitInboxSeq = tx.latestActorSeq(a.ID)
+	}
 	if j.ReviewerQueue != "" {
 		tx.queueReview(j)
 	} else if j.State != "pending_integration" || j.ParentTask != "" {

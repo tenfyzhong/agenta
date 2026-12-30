@@ -191,6 +191,161 @@ func (h *exitHost) CloseWorker(_ context.Context, session, block string) error {
 	return h.err
 }
 
+func TestAutoExitWithQueuedQuestionAfterResultAck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, fake, db := setup(t)
+		h := &exitHost{fakeHost: fake}
+		root.b.host = h
+		job := root.call("delegate", obj{"agent": "agy", "task": "review"})
+		root.tick()
+		l := h.launches[0]
+		w := root.worker(l)
+		w.call("event", obj{"kind": "start", "session": "s", "text": l.Prompt})
+		w.take()
+		q := root.call("send", obj{"to": l.Member, "task": l.Task, "text": "Please report your findings"})
+		w.call("complete", obj{"summary": "reviewed"})
+		result := root.take()
+		w.call("event", obj{"kind": "stop", "session": "s"})
+		root.tick()
+		time.Sleep(5 * time.Second)
+		root.tick()
+		if len(h.closed) != 0 {
+			t.Fatal("receive alone must not retire a worker with an unread question")
+		}
+		root.call("ack", obj{"batch": job["batch"], "ref": result["ref"]})
+		if err := root.b.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := Open(db, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		root.b = reopened
+		root.tick()
+		time.Sleep(2 * time.Second)
+		root.tick()
+		if len(h.closed) != 0 || root.call("read", obj{"ref": q["id"]})["state"] != "queued" {
+			t.Fatal("skipped the grace period")
+		}
+		root.call("hold", obj{"agent": l.Member})
+		time.Sleep(4 * time.Second)
+		root.tick()
+		if len(h.closed) != 0 || root.call("read", obj{"ref": q["id"]})["state"] != "queued" {
+			t.Fatal("hold must preserve the pending question")
+		}
+		root.call("release", obj{"agent": l.Member})
+		root.tick()
+		time.Sleep(4 * time.Second)
+		root.tick()
+		root.tick()
+		if len(h.closed) != 1 || len(h.cleaned) != 1 {
+			t.Fatalf("queued question kept the completed worker open: closed=%v cleaned=%v", h.closed, h.cleaned)
+		}
+		if got := root.call("read", obj{"ref": q["id"]}); got["state"] != "cancelled" || got["text"] != "Please report your findings" {
+			t.Fatal("expected a preserved, undelivered question", got)
+		}
+		root.call("delegate", obj{"queue": job["queue"], "task": "next"})
+		root.tick()
+		if len(h.launches) != 2 {
+			t.Fatal("queue did not reopen after retirement")
+		}
+		if got := root.worker(h.launches[1]).take(); got["text"] != "next" {
+			t.Fatal("stale question leaked into the new session", got)
+		}
+	})
+}
+
+func TestAutoExitUsesWriteSubmissionBeforeIntegration(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			root, fake, _ := setup(t)
+			h := &exitHost{fakeHost: fake}
+			root.b.host = h
+			job := root.call("delegate", obj{"agent": "agy", "task": "implement", "mode": "write", "plan_ref": root.approved("plan")})
+			root.tick()
+			l := h.launches[0]
+			w := assignedWriter(root, l)
+			send := func() {
+				root.call("send", obj{"to": l.Member, "task": l.Task, "text": "update?"})
+			}
+			if !after {
+				send()
+			}
+			w.call("complete", obj{"summary": "implemented"})
+			if after {
+				send()
+			}
+			root.tick()
+			root.call("ack", obj{"batch": job["batch"], "ref": root.take()["ref"]})
+			root.tick()
+			time.Sleep(4 * time.Second)
+			root.tick()
+			if after && (len(h.closed) != 0 || w.take()["text"] != "update?") {
+				t.Fatal("lost question sent during integration")
+			}
+			if !after && len(h.closed) != 1 {
+				t.Fatal("question kept integrated worker open")
+			}
+		})
+	}
+}
+
+func TestAutoExitKeepsOtherUnreadMessages(t *testing.T) {
+	for _, variant := range []string{"after result", "unscoped", "note", "peer", "automatic delivery"} {
+		t.Run(variant, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root, fake, _ := setup(t)
+				h := &exitHost{fakeHost: fake}
+				root.b.host = h
+				provider := "agy"
+				if variant == "automatic delivery" {
+					provider = "pi"
+				}
+				job := root.call("delegate", obj{"agent": provider, "task": "review"})
+				root.tick()
+				l := h.launches[0]
+				w := root.worker(l)
+				w.take()
+				sender := root
+				msg := obj{"to": l.Member, "task": l.Task, "text": "clarify"}
+				switch variant {
+				case "unscoped":
+					delete(msg, "task")
+				case "note":
+					msg["kind"] = "note"
+				case "peer":
+					root.call("delegate", obj{"agent": "agy", "task": "also review"})
+					root.tick()
+					sender = root.worker(h.launches[1])
+				}
+				var earlier obj
+				if variant == "after result" {
+					earlier = root.call("send", msg)
+					w.call("complete", obj{"summary": "done"})
+				}
+				q := sender.call("send", msg)
+				if variant != "after result" {
+					w.call("complete", obj{"summary": "done"})
+				}
+				root.call("ack", obj{"batch": job["batch"], "ref": root.take()["ref"]})
+				root.tick()
+				time.Sleep(5 * time.Second)
+				root.tick()
+				if earlier != nil {
+					got := events(w.call("receive", obj{"limit": 1}))
+					if len(got) != 1 || got[0].(obj)["id"] != earlier["id"] {
+						t.Fatal("mixed inbox must preserve earlier mail too", got)
+					}
+				}
+				if len(h.closed) != 0 || w.take()["id"] != q["id"] {
+					t.Fatal("worker must stay available for pending mail")
+				}
+			})
+		})
+	}
+}
+
 func TestAutoExitClosesOnlyFinishedWorkerAndReopensQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root, a, b, host := pair(t)
