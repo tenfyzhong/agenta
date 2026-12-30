@@ -185,7 +185,7 @@ end
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(home, "result"))
-	if err != nil || !strings.HasPrefix(string(data), "--profile\nproject one\n--sandbox\nread-only\n") || !strings.HasSuffix(string(data), "--\nAgenta delivery m2.\n") {
+	if err != nil || !strings.HasPrefix(string(data), "--profile\nproject one\n-c\nhooks.UserPromptSubmit=") || strings.Contains(string(data), "--sandbox\n") || !strings.HasSuffix(string(data), "--\nAgenta delivery m2.\n") {
 		t.Fatalf("missing wrapper profile or managed arguments: %v %q", err, data)
 	}
 }

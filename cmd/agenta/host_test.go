@@ -129,10 +129,13 @@ func TestPrivateOneShotTicket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, arg := range []string{"--model", v.Model, "-c", `model_reasoning_effort="high"`, "--profile", v.Profile, "--sandbox", "read-only"} {
+	for _, arg := range []string{"--model", v.Model, "-c", `model_reasoning_effort="high"`, "--profile", v.Profile} {
 		if !slices.Contains(cmd.Args, arg) {
 			t.Fatalf("missing %s in %q", arg, cmd.Args)
 		}
+	}
+	if slices.Contains(cmd.Args, "--sandbox") {
+		t.Fatalf("unexpected --sandbox override in %q", cmd.Args)
 	}
 	if cmd.Args[len(cmd.Args)-1] != v.Prompt {
 		t.Fatal("provider options must precede the prompt")

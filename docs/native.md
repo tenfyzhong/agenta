@@ -15,12 +15,13 @@ task title to use in their own sessions.
 
 | Provider | Read profile | Write profile | Follow-up delivery |
 | --- | --- | --- | --- |
-| Codex | `--sandbox read-only` | Codex configuration and active profile | `codex queue` on versions that support it. Delivery is confirmed by the matching prompt hook. |
+| Codex | Codex configuration and active profile | Codex configuration and active profile | `codex queue` on versions that support it. Delivery is confirmed by the matching prompt hook. |
 | Claude Code | `--permission-mode plan` | `--permission-mode manual` | Submit from the native composer. |
 | Antigravity CLI | `--mode plan --sandbox` | CLI permission settings | Submit from the native composer. |
 
-Claude Code and Antigravity plan mode rely on provider behavior and configured
-permissions. For a hard filesystem access boundary, run the worker in an
+Codex read tasks, Claude Code and Antigravity plan mode rely on provider
+behavior and configured permissions. For a hard filesystem access boundary, run
+the worker in an
 environment where the OS enforces that boundary. Review the worktree permissions
 and available tools when choosing an execution environment.
 
@@ -31,10 +32,11 @@ The main session's prompt path stays unchanged.
 
 ## Codex
 
-Agenta passes `--sandbox read-only` for read tasks. For write tasks it omits
-`--sandbox`, so the selected Codex profile and normal Codex configuration
-determine access. A write assignment can still run with read-only permissions.
-Review your Codex settings before delegating writes.
+Agenta omits `--sandbox` for both read and write tasks, so the selected Codex
+profile and normal Codex configuration determine access. Read tasks rely on
+assignment instructions and Codex settings rather than forcing
+`--sandbox read-only`. A write assignment can still run with read-only
+permissions. Review your Codex settings before delegating tasks.
 
 Agenta supplies command hooks and session-scoped workspace trust through CLI
 overrides. It passes the workspace and its resolved path in a single TOML table
