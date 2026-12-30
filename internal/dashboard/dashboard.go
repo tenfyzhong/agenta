@@ -426,7 +426,12 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 			}
 		}
 		if m.panel == tasksPanel || m.panel == workersPanel || m.panel == detailsPanel {
-			return m.openPlan(m.selectedPlanPath())
+			task := m.selectedTask()
+			if m.list == workersPanel {
+				task = m.findTask(m.selectedWorker().Active)
+			}
+			_, path := m.taskDocument(task)
+			return m.openPlan(path)
 		}
 	case "enter":
 		if m.browsing() {
@@ -659,7 +664,7 @@ func (m *model) openPlan(path string) tea.Cmd {
 		return nil
 	}
 	if path == "" {
-		m.notice = "No implementation plan is attached to this item"
+		m.notice = "No implementation plan or assignment is attached to this item"
 		return nil
 	}
 	m.openingPlan = true
@@ -675,14 +680,6 @@ func (m *model) openPlan(path string) tea.Cmd {
 		cmd, cleanup, err := client.OpenPlan(path, digest)
 		return planPreparedMsg{generation: generation, cmd: cmd, cleanup: cleanup, err: err}
 	}
-}
-
-func (m *model) selectedPlanPath() string {
-	if m.list == workersPanel {
-		worker := m.selectedWorker()
-		return m.findTask(worker.Active).PlanPath
-	}
-	return m.selectedTask().PlanPath
 }
 
 func (m *model) findTask(id string) board.Task {

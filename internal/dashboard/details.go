@@ -77,8 +77,13 @@ func detail(label, value string) string {
 	return muted.Render(label+"  ") + CleanText(fallback(value, "—"))
 }
 
-func planDetail(version int, path string) string {
-	return muted.Render("Plan  ") + link.Render(CleanText(planDisplayLabel(version, path))) + muted.Render("  [click / p]")
+func (m *model) appendTaskDocument(rows []docLine, task board.Task) []docLine {
+	label, path := m.taskDocument(task)
+	if path == "" {
+		return rows
+	}
+	text := muted.Render(label+"  ") + link.Render(CleanText(planDisplayLabel(task.PlanVersion, path))) + muted.Render("  [click / p]")
+	return append(rows, docLine{text: text, planPath: path})
 }
 
 func planDisplayLabel(version int, path string) string {
@@ -153,9 +158,7 @@ func (m *model) taskDetailLines(task board.Task) []docLine {
 	if task.Reason != "" {
 		rows = append(rows, docLine{text: detail("Reason", task.Reason)})
 	}
-	if task.PlanPath != "" {
-		rows = append(rows, docLine{text: planDetail(task.PlanVersion, task.PlanPath), planPath: task.PlanPath})
-	}
+	rows = m.appendTaskDocument(rows, task)
 	rows = append(rows, docLine{text: detail("Worker", m.workerName(worker))}, docLine{text: detail("Task ID", task.ID)})
 	if task.Result != "" {
 		rows = append(rows, docLine{text: detail("Result", task.Result)})
@@ -205,9 +208,7 @@ func (m *model) workerDetailLines(worker board.Worker) []docLine {
 		{text: detail("Activity", worker.Activity())},
 		{text: detail("Current task", m.taskLabel(worker.Active))},
 	}
-	if active := m.findTask(worker.Active); active.PlanPath != "" {
-		rows = append(rows, docLine{text: planDetail(active.PlanVersion, active.PlanPath), planPath: active.PlanPath})
-	}
+	rows = m.appendTaskDocument(rows, m.findTask(worker.Active))
 	rows = append(rows,
 		docLine{text: detail("Worker ID", worker.ID)},
 		docLine{text: detail("Provider", worker.Provider)},
@@ -351,7 +352,7 @@ func helpRows() []string {
 		detail("Tab", "Switch between Tasks and Workers"),
 		detail("Enter", "Open the selected worker terminal"),
 		detail("P / R", "Browse plans and results. Search with / and preview with Enter or a click."),
-		detail("p / click Plan", "Open the attached plan read-only in your default editor"),
+		detail("p / click link", "Open the plan or assignment read-only in your default editor"),
 		detail("d", "Show details"),
 		detail("g", "Press once to show task dependencies"),
 		detail("e", "Show recent activity"),

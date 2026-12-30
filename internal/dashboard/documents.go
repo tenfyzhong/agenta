@@ -16,6 +16,20 @@ type previewMsg struct {
 
 func (m *model) browsing() bool { return m.panel == plansPanel || m.panel == resultsPanel }
 
+func (m *model) taskDocument(task board.Task) (label, path string) {
+	if task.PlanPath != "" {
+		return "Plan", task.PlanPath
+	}
+	if task.ID != "" {
+		for _, doc := range m.snapshot.Documents {
+			if doc.Kind == "assignment" && doc.Task == task.ID {
+				return "Assignment", doc.Path
+			}
+		}
+	}
+	return "", ""
+}
+
 func (m *model) documents() []board.Document {
 	var docs []board.Document
 	query := strings.ToLower(strings.TrimSpace(string(m.fileQuery)))

@@ -19,8 +19,9 @@ type fixtureClient struct {
 		team    string
 		version int64
 	}
-	focused    [2]string
-	openedPlan string
+	focused      [2]string
+	openedPlan   string
+	openedDigest string
 }
 
 func fixtureTeams() []board.Summary {
@@ -97,6 +98,7 @@ func (*fixtureClient) Terminals(context.Context, string, []string) (map[string]s
 
 func (f *fixtureClient) OpenPlan(path, digest string) (*exec.Cmd, func(), error) {
 	f.openedPlan = path
+	f.openedDigest = digest
 	return nil, nil, nil
 }
 
@@ -623,10 +625,56 @@ func TestTerminalPollingSkipsHistoricalWorkers(t *testing.T) {
 	}
 }
 
+func TestOpenAssignmentWithoutImplementationPlan(t *testing.T) {
+	m := fixtureModel(t)
+	m.send(tea.WindowSizeMsg{Width: 120, Height: 26})
+	task := board.Document{Kind: "assignment", Task: "t1", Path: "/assignments/g1/t1/task.md", Digest: "first"}
+	active := board.Document{Kind: "assignment", Task: "t2", Path: "/assignments/g1/t2/task.md", Digest: "second"}
+	m.snapshot.Documents = []board.Document{
+		{Kind: "result", Task: "t1", Path: "/results/g1/t1/result.md"},
+		active, task,
+	}
+	client := m.client.(*fixtureClient)
+	checkOpen := func(cmd tea.Cmd, want board.Document) {
+		t.Helper()
+		if cmd == nil {
+			t.Fatalf("no editor command for %s: %s", want.Task, m.notice)
+		}
+		m.send(cmd())
+		if client.openedPlan != want.Path || client.openedDigest != want.Digest {
+			t.Fatalf("opened %q (%s), want %q (%s)", client.openedPlan, client.openedDigest, want.Path, want.Digest)
+		}
+	}
+	for _, want := range []board.Document{task, active} {
+		checkOpen(m.key('p'), want)
+		m.key('d')
+		view := ansi.Strip(m.View())
+		clicked := false
+		for y, line := range strings.Split(view, "\n") {
+			if strings.Contains(line, "Assignment") && strings.Contains(line, want.Path) {
+				checkOpen(m.send(tea.MouseMsg{X: 12, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}), want)
+				clicked = true
+				break
+			}
+		}
+		if !clicked {
+			t.Fatalf("missing assignment link in details:\n%s", view)
+		}
+		m.key('h')
+		m.send(tea.KeyMsg{Type: tea.KeyTab})
+	}
+	m.key('j')
+	m.key('j')
+	if cmd := m.key('p'); cmd != nil || !strings.Contains(m.notice, "assignment") {
+		t.Fatalf("task without documents must not open another task's assignment: %q", m.notice)
+	}
+}
+
 func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
 	const planPath = "/tmp/agenta/plans/g1/pplan1/v1/plan.md"
 	m := fixtureModel(t)
 	snap := fixtureSnapshot()
+	snap.Documents = []board.Document{{Kind: "assignment", Task: "t1", Path: "/assignments/g1/t1/task.md"}}
 	snap.Tasks[0].PlanRef = "pplan1"
 	snap.Tasks[0].PlanVersion = 1
 	snap.Tasks[0].PlanPath = planPath

@@ -168,7 +168,7 @@ or the first `g` of a command.
 | `Enter` | Open the selected team or focus the selected worker's Rex pane |
 | `P` or `R` | Browse plans, task files and sections or published results |
 | `Enter` or click in the file list | Preview the selected Markdown file. Press `q` to return to the list |
-| `p` or click `Plan` | Open the selected task's or worker's implementation plan read-only in your default editor |
+| `p` or click `Plan` or `Assignment` | Open the implementation plan or task instructions read-only in your default editor |
 | `d` | Inspect a task or worker, including reasons, plan link, timestamps and available results |
 | `g` | Show task dependencies after a short pause for a possible second `g` |
 | `e` | Show the latest 200 events, newest first |
@@ -194,12 +194,13 @@ stays open. Switching to a worker in another Rex tab or session requires
 **Remote Control** to be enabled in Rex under **Settings > General**. Use
 Rex's tab switcher to return to the dashboard.
 
-When a task or a worker's active task is attached to an implementation plan,
-its details show a clickable `Plan` link. Click the link (or press `p`) to
-view a read-only copy of the Markdown snapshot in your default editor
+Press `p` to open the selected task's implementation plan. For a worker,
+this opens the plan for its active task. If the task has no plan, as in a
+standalone code review, `p` opens its saved instructions (`task.md`) when
+available. You can also click `Plan` or `Assignment` in the details.
+Both actions open a read-only copy of the Markdown snapshot in your default editor
 (`$VISUAL` or `$EDITOR`, falling back to your login shell's editor or a
-standard terminal viewer). The original file under `plans/` is never
-modified.
+standard terminal viewer). The original file is never modified.
 
 The Plans view includes drafts before delegation and historical approvals.
 The Results view keeps reports after worker exit. Use `/` to filter by
