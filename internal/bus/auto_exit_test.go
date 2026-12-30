@@ -465,6 +465,74 @@ func TestManualReadHandoffPreservesReview(t *testing.T) {
 	})
 }
 
+func TestRefreshManualPredecessor(t *testing.T) {
+	for _, variant := range []string{"queued", "review", "pending write", "paused", "claimed", "same task"} {
+		t.Run(variant, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root, h, _ := setup(t)
+				input := root.call("delegate", obj{"agent": "pi", "task": "source"})
+				root.tick()
+				source := root.worker(h.launches[0])
+				source.take()
+				source.call("complete", obj{"summary": "initial"})
+				request := obj{"agent": "agy", "review": variant == "review", "tasks": []obj{
+					{"key": "first", "task": "use input", "depends_on": []any{input["task"]}},
+				}}
+				if variant == "pending write" {
+					request["mode"], request["plan_ref"] = "write", root.approved("plan")
+					// Keep integration pending until after refresh.
+					root.call("delegate", obj{"queue": input["queue"], "task": "parallel read"})
+				}
+				first := root.call("delegate", request)
+				root.tick()
+				w := root.worker(h.launches[1])
+				w.take()
+				if variant == "pending write" {
+					readFullPlan(w, first["plan_ref"])
+				}
+				w.call("complete", obj{"summary": "old result"})
+				want := first["task"]
+				if variant != "same task" {
+					// Keep the successor ahead of the refreshed task on relaunch.
+					second := root.call("delegate", obj{"queue": first["queue"], "plan_ref": first["plan_ref"], "tasks": []obj{
+						{"key": "second", "task": "independent", "priority": 1},
+					}})
+					want = second["task"]
+					root.tick()
+					if variant == "pending write" && root.call("read", obj{"ref": first["task"]})["state"] != "pending_integration" {
+						t.Fatal("write integrated before refresh")
+					}
+				}
+				ref := root.call("publish", obj{"task": input["task"], "text": "updated"})["ref"]
+				root.call("refresh", obj{"task": first["task"]})
+				if variant == "paused" {
+					root.call("pause", obj{"task": first["task"]})
+				}
+				if variant == "claimed" {
+					msg := w.take()
+					root.tick()
+					time.Sleep(4 * time.Second)
+					root.tick()
+					if msg["task"] != want || len(h.launches) != 2 {
+						t.Fatal("claimed successor was replaced", msg)
+					}
+					w.call("complete", obj{"delivery": msg["id"], "summary": "finished"})
+					return
+				}
+				next := restartManualWorker(t, root, h, want)
+				w.bad("receive", nil)
+				msg := next.take()
+				if msg["task"] != want {
+					t.Fatal("wrong assignment", msg)
+				}
+				if variant == "same task" && msg["context"].([]any)[0].(obj)["ref"] != ref {
+					t.Fatal("refreshed assignment used stale input", msg)
+				}
+			})
+		})
+	}
+}
+
 func TestRefreshManualSuccessor(t *testing.T) {
 	for _, claimed := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {

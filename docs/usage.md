@@ -368,6 +368,8 @@ task ID.
   This handoff also works while a read result awaits acceptance or a
   write awaits integration outside a frozen batch. It preserves the review
   decision and synchronizes the checkout if integration rewrites the commit.
+  If `refresh` requeues the previous task after an input changes, the
+  handoff still works, even when the refreshed task itself runs next.
   Refreshing a queued assignment updates its inputs without sending an
   extra reminder. Workers already handling the task still receive a notice.
   A hold, manual takeover, other pending mail or a delivery already offered

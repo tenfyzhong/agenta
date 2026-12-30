@@ -83,12 +83,14 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
 		return nil
 	}
-	// A queued successor can itself prevent the previous write from
-	// integrating. Only recycle for a handoff, never for idle cleanup.
+	// Only recycle unfinished work for a handoff, never for idle cleanup.
 	if j.State != "done" && j.State != "cancelled" {
 		pendingWrite := j.State == "pending_integration" && !j.inFrozenBatch()
 		readReview := j.Mode == "read" && j.State == "review"
-		if a.Active == "" || !(pendingWrite || readReview) {
+		// Refresh detaches the previous result from this worker. The task
+		// can even be its own successor, with a new assignment below.
+		requeued := j.Worker != a.ID || j.ID == a.Active
+		if a.Active == "" || !(pendingWrite || readReview || requeued) {
 			return nil
 		}
 	}
