@@ -12,8 +12,10 @@ type rootWaker interface {
 }
 
 const (
-	rootWakeKindsSQL = `'task.result','task.review','task.rebase_conflict','task.integration_blocked','task.blocked','task.failed','decision.request','message.question','message.send','message.reply'`
-	maxWakeRetries   = 3
+	wakeKindsSQL = `'task.result','task.review','task.rebase_conflict','task.integration_blocked','task.blocked','task.failed',
+		'task.cancel','context.updated','decision.request','decision.response','message.question','message.send','message.reply'`
+	wakePageSize   = 50
+	maxWakeRetries = 3
 )
 
 func supportsRootPush(agent string) bool {
@@ -57,14 +59,18 @@ func rootDelegateNext(mainAgent string, writeMode bool) string {
 	return next
 }
 
-func (tx *transaction) rootPending(after int64) ([]message, error) {
+func (tx *transaction) rootPending(ctx context.Context, after int64) ([]message, error) {
 	root := tx.rootMember()
 	if root == nil {
 		return nil, nil
 	}
-	rows, err := tx.db.Query(
-		selectMsg+` AND d.actor=? AND d.state='queued' AND m.seq>? AND m.kind IN (`+rootWakeKindsSQL+`) ORDER BY m.seq LIMIT 50`,
-		tx.ID, root.ID, after,
+	return tx.pendingEvents(ctx, root.ID, after, wakePageSize)
+}
+
+func (tx *transaction) pendingEvents(ctx context.Context, actor string, after int64, limit int) ([]message, error) {
+	rows, err := tx.db.QueryContext(ctx,
+		selectMsg+` AND d.actor=? AND d.state='queued' AND m.seq>? AND m.kind IN (`+wakeKindsSQL+`) ORDER BY m.seq LIMIT ?`,
+		tx.ID, actor, after, limit,
 	)
 	if err != nil {
 		return nil, err
@@ -111,7 +117,7 @@ func rootWakePrompt(t *team, msgs []message) string {
 	}
 	summary := rootWakeSummary(t, msgs)
 	return fmt.Sprintf(
-		"%s: %d new %s ready (%s). In workspace %q, run agenta call receive in this session. Then use agenta help collect for results.",
+		"%s: %d new %s ready (%s). In workspace %q, run agenta call receive in this session until the inbox is empty. Then use agenta help collect for results.",
 		header, len(msgs), noun, summary, t.Root,
 	)
 }
@@ -133,7 +139,7 @@ func (b *Broker) wakeRoot(ctx context.Context, k string) error {
 		if root == nil {
 			return nil
 		}
-		msgs, err := tx.rootPending(tx.RootWakeSeq)
+		msgs, err := tx.rootPending(ctx, tx.RootWakeSeq)
 		if err != nil || len(msgs) == 0 {
 			return err
 		}

@@ -73,6 +73,10 @@ turn has finished, exit the worker CLI to free the queue. The worker wrapper
 and Rex process checks can detect an exit even without a prompt hook.
 
 Queue acceptance and prompt-hook acknowledgment are separate.
+If the queue command fails before Agenta can confirm delivery of a task,
+the task enters `awaiting_result` and the owner gets a `task.blocked`
+notice. A late prompt hook or receipt can still confirm the assignment.
+Check the worker before using `retry` to avoid submitting a prompt twice.
 Agenta does not request `codex queue --resume`, so a closed or unavailable Rex
 worker is not reopened by a queue operation.
 

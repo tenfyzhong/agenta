@@ -168,7 +168,7 @@ var helpTopics = map[string]helpTopic{
 	"pause":   taskHelp("Pause a queued task."),
 	"resume":  taskHelp("Return a paused task to the queue."),
 	"cancel":  taskHelp("Cancel a delegated task. An active worker receives a cancellation notice."),
-	"retry":   taskHelp("After a gaps verdict, retry the implementation task to correct and re-review the commit. Return blocked or failed work to the queue. After an uncertain launch, check the terminal and retry only if the worker did not start. For awaiting_result, awaiting_plan or awaiting_children, redeliver to the same worker without changing its Git base once child writes are resolved."),
+	"retry":   taskHelp("After a gaps verdict, retry the implementation task to correct and re-review the commit. Return blocked or failed work to the queue. After an uncertain launch or Codex queue delivery, check the terminal and retry only if the worker did not start the task. For awaiting_result, awaiting_plan or awaiting_children, redeliver to the same worker without changing its Git base once child writes are resolved."),
 	"accept":  taskHelp("Accept a reviewed result. Accepted writes wait for automatic integration."),
 	"refresh": taskHelp("Refresh a task's dependency context."),
 	"publish": {

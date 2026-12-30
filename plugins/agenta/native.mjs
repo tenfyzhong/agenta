@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { callArgs, isShellTool, deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle, visibleText, watchTeam } from './process.mjs';
+import { callArgs, isShellTool, deliveryID, lifecycleReport, parseDelegateReceipt, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle, teamWatchers, visibleText, watchTeam } from './process.mjs';
 
 const kind = Symbol.for('TypeBox.Kind');
 const optional = Symbol.for('TypeBox.Optional');
@@ -186,21 +186,21 @@ export function attachRoot(api, provider, {
 } = {}) {
     if (managed) return {};
     let context;
-    let pendingPrompt = '';
+    const pending = new Map();
     let sending = false;
     let stopped = false;
     let retryTimer;
-    const watchers = new Map();
+    const watchers = teamWatchers(watch, error => context?.ui?.notify?.(error.message, 'warning'));
 
     function ready() {
-        return !stopped && !sending && pendingPrompt !== ''
+        return !stopped && !sending && pending.size > 0
             && context?.isIdle?.() === true
             && context.hasPendingMessages?.() === false
             && context.ui?.getEditorText?.() === '';
     }
 
     function scheduleFlush() {
-        if (stopped || retryTimer || !pendingPrompt) return;
+        if (stopped || retryTimer || !pending.size) return;
         retryTimer = setTimeout(() => {
             retryTimer = undefined;
             void flush();
@@ -209,7 +209,7 @@ export function attachRoot(api, provider, {
     }
 
     async function flush() {
-        if (!pendingPrompt || stopped) return;
+        if (!pending.size || stopped) return;
         if (!ready()) {
             scheduleFlush();
             return;
@@ -217,47 +217,31 @@ export function attachRoot(api, provider, {
         clearTimeout(retryTimer);
         retryTimer = undefined;
         sending = true;
-        const prompt = pendingPrompt;
-        pendingPrompt = '';
+        const prompt = [...pending.values()].join('\n');
+        pending.clear();
         try {
             await api.sendUserMessage(prompt);
         } catch (error) {
             context?.ui?.notify?.(error.message, 'warning');
         } finally {
             sending = false;
-            if (pendingPrompt) scheduleFlush();
+            if (pending.size) scheduleFlush();
         }
     }
 
-    function startWatch(team, cursor) {
-        if (stopped) return;
-        const existing = watchers.get(team);
-        if (existing && existing.cursor >= cursor) return;
-        existing?.handle.stop();
-        const handle = watch(team, cursor, (event) => {
-            if (stopped) return;
-            if (typeof event?.cursor === 'number' && watchers.has(team)) {
-                watchers.get(team).cursor = Math.max(watchers.get(team).cursor, event.cursor);
-            }
-            if (typeof event?.prompt === 'string' && event.prompt.trim() !== '') {
-                pendingPrompt = event.prompt;
-                void flush();
-            }
-            if (event?.all_done) {
-                watchers.get(team)?.handle.stop();
-                watchers.delete(team);
-            }
-        });
-        watchers.set(team, { cursor, handle });
-    }
-
     api.on('session_start', (_event, current) => {
+        watchers.close();
+        pending.clear();
         context = current;
+        stopped = false;
     });
     api.on('message_end', ({ message }) => {
         if (stopped || message?.role !== 'toolResult' || !isShellTool(message.toolName) || message.isError) return;
         const receipt = parseDelegateReceipt(visibleText(message.content));
-        if (receipt) startWatch(receipt.team, receipt.cursor);
+        if (receipt) watchers.start(receipt, context, (team, prompt) => {
+            pending.set(team, prompt);
+            void flush();
+        });
     });
     api.on(provider === 'pi' ? 'agent_settled' : 'agent_end', () => {
         void flush();
@@ -266,8 +250,8 @@ export function attachRoot(api, provider, {
         stopped = true;
         clearTimeout(retryTimer);
         retryTimer = undefined;
-        for (const entry of watchers.values()) entry.handle.stop();
-        watchers.clear();
+        watchers.close();
+        pending.clear();
     });
     return { flush };
 }

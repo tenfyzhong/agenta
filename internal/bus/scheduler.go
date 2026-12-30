@@ -453,7 +453,11 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return nil
 				}
 				j.State = "assigned"
-				a.cancelExit()
+				// Keep the previous idle exit until a manual inbox actually
+				// picks up this assignment. Automatic providers wake in place.
+				if !a.manualInbox() || !a.Online {
+					a.cancelExit()
+				}
 				j.Base = head
 				a.Dir = dir
 				a.SyncBranch, a.SyncFrom, a.SyncTo = "", "", ""
@@ -590,6 +594,17 @@ func (t *team) prompt(m message) string {
 	return instructions
 }
 
+const uncertainWakeReason = "Codex did not confirm queue delivery. Inspect the worker and retry only if the prompt was not received."
+
+func (tx *transaction) confirmDelivery(j *task) error {
+	if j.State != "awaiting_result" || j.Reason != uncertainWakeReason {
+		return tx.confirmLaunch(j)
+	}
+	j.State, j.Reason = "assigned", ""
+	tx.dirty = true
+	return tx.updateQueuedNotice(j, j.Owner, "task.blocked", uncertainWakeReason, "cancelled")
+}
+
 func (b *Broker) wake(ctx context.Context, k string) error {
 	type delivery struct{ provider, session, id, prompt string }
 	var pending []delivery
@@ -648,7 +663,15 @@ func (b *Broker) wake(ctx context.Context, k string) error {
 				if m.State != "delivering" {
 					return nil
 				}
-				return tx.setState(m.ID, "uncertain")
+				if e := tx.setState(m.ID, "uncertain"); e != nil {
+					return e
+				}
+				// Never replay an ambiguous queue operation. The original
+				// receipt can still arrive until the owner retries.
+				if j := tx.task(m.Task); m.Kind == "task.assign" && j != nil && j.Message == m.ID && j.State == "assigned" {
+					_, e = tx.awaitResult(j, uncertainWakeReason)
+				}
+				return e
 			}); e != nil {
 				return e
 			}

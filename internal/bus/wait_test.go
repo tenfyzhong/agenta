@@ -123,6 +123,25 @@ func TestWaitEventsWorkerTokenWaitsForChildTask(t *testing.T) {
 	}
 }
 
+func TestWorkerWaitIncludesDecisionsAndCancellation(t *testing.T) {
+	root, h, _ := setup(t)
+	root.call("delegate", obj{"agent": "agy", "task": "inspect"})
+	root.tick()
+	l := h.launches[0]
+	w := root.worker(l)
+	w.take()
+	w.call("send", obj{"kind": "decision", "text": "continue?"})
+	root.call("send", obj{"reply_to": root.take()["id"], "text": "yes"})
+	root.call("cancel", obj{"task": l.Task})
+	res, err := root.b.WaitEvents(t.Context(), WaitRequest{Token: l.Token})
+	if err != nil || len(res.Events) != 2 || res.Events[0].Kind != "decision.response" || res.Events[1].Kind != "task.cancel" {
+		t.Fatalf("missing worker notifications: %+v, %v", res, err)
+	}
+	if got := events(w.call("receive", nil)); len(got) != 2 {
+		t.Fatal("wait consumed mail", got)
+	}
+}
+
 func TestDelegateNextGuidanceByMainAgent(t *testing.T) {
 	for _, tc := range []struct {
 		agent string

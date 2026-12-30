@@ -151,6 +151,31 @@ func TestRootWakeCoalescesEventsAndAdvancesWatermark(t *testing.T) {
 	}
 }
 
+func TestFilteredReceiveDoesNotHideEarlierRootWake(t *testing.T) {
+	root, h := setupRootWake(t, "Codex", "019a2222-2222-7222-8222-222222222222")
+	root.call("delegate", obj{"agent": "agy", "count": 2, "tasks": []obj{
+		{"key": "first", "title": "First", "task": "review"},
+		{"key": "second", "title": "Second", "task": "review"},
+	}})
+	root.tick()
+	for _, l := range h.launches {
+		w := root.worker(l)
+		w.take()
+		w.call("complete", obj{"summary": l.Title})
+	}
+	if got := events(root.call("receive", obj{"task": h.launches[1].Task, "wait_ms": 1000})); len(got) != 1 {
+		t.Fatal(got)
+	}
+	root.tick()
+	root.tick()
+	if got := h.wakes(); len(got) != 1 || !strings.Contains(got[0].prompt, "First") || strings.Contains(got[0].prompt, "Second") {
+		t.Fatalf("expected one wake for the skipped event, got %v", got)
+	}
+	if root.take()["task"] != h.launches[0].Task {
+		t.Fatal("wake consumed the skipped result")
+	}
+}
+
 func TestRootWakeSkippedWhenEventsAlreadyReceived(t *testing.T) {
 	const threadID = "019a2222-2222-7222-8222-222222222222"
 	root, h := setupRootWake(t, "Codex", threadID)

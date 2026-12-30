@@ -108,6 +108,9 @@ func TestRecoveryDiscardsPreviousWorkerPaneDuringLaunch(t *testing.T) {
 			defer reopened.Close()
 			root.b = reopened
 			second := root.worker(host.launches[1])
+			if notice := root.take(); notice["type"] != "task.blocked" {
+				t.Fatal(notice)
+			}
 			delivery := second.take()
 
 			if err := reopened.Probe(t.Context()); err != nil {
@@ -124,9 +127,6 @@ func TestRecoveryDiscardsPreviousWorkerPaneDuringLaunch(t *testing.T) {
 				t.Fatalf("replacement task is %v, want running", got["state"])
 			}
 
-			if notice := root.take(); notice["type"] != "task.blocked" {
-				t.Fatal(notice)
-			}
 			if legacy {
 				second.bad("complete", obj{"summary": "ambiguous legacy result"})
 			}
@@ -288,7 +288,13 @@ func TestLiveWorkerRecoversOwnedPaneAfterInterruptedLaunch(t *testing.T) {
 	host.paneTeam = "session:other"
 	worker.bad("worker.pane", registration)
 	host.paneTeam = paneTeam
+	if got, err := root.b.WaitEvents(t.Context(), WaitRequest{Team: host.launches[1].Team}); err != nil || len(got.Events) != 1 || got.Events[0].Kind != "task.blocked" {
+		t.Fatalf("missing interruption before verified registration: %+v, %v", got, err)
+	}
 	worker.call("worker.pane", registration)
+	if got := events(root.call("receive", nil)); len(got) != 0 {
+		t.Fatal("verified pane still reports a missing worker", got)
+	}
 	root.bad("retry", obj{"task": job["task"]})
 	if err := root.b.Probe(t.Context()); err != nil {
 		t.Fatal(err)
@@ -298,7 +304,6 @@ func TestLiveWorkerRecoversOwnedPaneAfterInterruptedLaunch(t *testing.T) {
 	}
 	delivery := worker.take()
 	root.bad("retry", obj{"task": job["task"]})
-	root.take() // interrupted launch notice
 	worker.call("complete", obj{"delivery": delivery["id"], "summary": "replacement result"})
 	if got := root.take(); got["text"] != "replacement result" {
 		t.Fatal(got)
@@ -366,6 +371,9 @@ func TestRecoveredPromptProtectsWorkerBeforeReceive(t *testing.T) {
 	launch := host.launches[1]
 	worker := root.worker(launch)
 	worker.call("event", obj{"kind": "start", "session": "live", "turn": "one", "text": launch.Prompt})
+	if got := events(root.call("receive", nil)); len(got) != 0 {
+		t.Fatal("confirmed prompt still reports a missing worker", got)
+	}
 	root.bad("retry", obj{"task": job["task"]})
 	if got := root.call("read", obj{"ref": job["task"]}); got["reason"] != nil && got["reason"] != "" {
 		t.Fatalf("worker confirmed launch but still showed a launch problem: %v", got)
@@ -385,6 +393,9 @@ func TestReceivedWorkerAfterInterruptedLaunchCannotBeReplaced(t *testing.T) {
 	root, host, job := interruptedWorkerLaunch(t, nil)
 	worker := root.worker(host.launches[1])
 	worker.take()
+	if got := events(root.call("receive", nil)); len(got) != 0 {
+		t.Fatal("acknowledged assignment still reports a missing worker", got)
+	}
 	if got := root.call("read", obj{"ref": job["task"]}); got["state"] != "running" || got["reason"] != nil && got["reason"] != "" {
 		t.Fatalf("acknowledged assignment still shows a launch problem: %v", got)
 	}

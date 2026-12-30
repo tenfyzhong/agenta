@@ -256,6 +256,29 @@ func TestAutoExitWithQueuedQuestionAfterResultAck(t *testing.T) {
 	})
 }
 
+func TestRevisionKeepsOriginalSubmissionBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, fake, _ := setup(t)
+		h := &exitHost{fakeHost: fake}
+		root.b.host = h
+		job := root.call("delegate", obj{"agent": "agy", "task": "review"})
+		root.tick()
+		l := h.launches[0]
+		w := root.worker(l)
+		w.take()
+		q := root.call("send", obj{"to": l.Member, "task": l.Task, "text": "status?"})
+		w.call("complete", obj{"summary": "report"})
+		revised := root.call("publish", obj{"task": l.Task, "text": "revised report"})
+		root.call("ack", obj{"batch": job["batch"], "ref": revised["ref"]})
+		root.tick()
+		time.Sleep(5 * time.Second)
+		root.tick()
+		if len(h.closed) != 1 || root.call("read", obj{"ref": q["id"]})["state"] != "cancelled" {
+			t.Fatal("revising the report stranded the original reminder")
+		}
+	})
+}
+
 func TestAutoExitUsesWriteSubmissionBeforeIntegration(t *testing.T) {
 	for _, after := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
@@ -346,6 +369,86 @@ func TestAutoExitKeepsOtherUnreadMessages(t *testing.T) {
 	}
 }
 
+func TestManualQueueRestartsOnlyUnclaimedSuccessors(t *testing.T) {
+	for _, variant := range []string{"queued", "offered", "taken", "held", "takeover", "note", "blocked", "cancelled", "cancel first"} {
+		t.Run(variant, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root, fake, _ := setup(t)
+				h := &exitHost{fakeHost: fake}
+				root.b.host = h
+				first := root.call("delegate", obj{"agent": "agy", "task": "first"})
+				root.tick()
+				l := h.launches[0]
+				worker := root.worker(l)
+				worker.call("event", obj{"kind": "start", "session": "s", "turn": "one", "text": l.Prompt})
+				worker.take()
+				second := root.call("delegate", obj{"queue": first["queue"], "task": "second"})
+				if variant == "cancel first" {
+					root.call("cancel", obj{"task": first["task"]})
+				} else {
+					worker.call("complete", obj{"summary": "first result"})
+				}
+				worker.call("event", obj{"kind": "stop", "session": "s", "turn": "one"})
+				fake.dirty = variant == "blocked"
+				root.tick()
+				if len(h.launches) != 1 || len(h.closed) != 0 {
+					t.Fatal("worker must have time to pick up a follow-up")
+				}
+				switch variant {
+				case "cancelled":
+					root.call("cancel", obj{"task": second["task"]})
+				case "blocked":
+					if got := root.call("read", obj{"ref": second["task"]}); got["state"] != "blocked" {
+						t.Fatal(got)
+					}
+				case "offered":
+					worker.call("next", nil)
+				case "taken":
+					worker.take()
+				case "held":
+					root.call("hold", obj{"agent": l.Member})
+				case "takeover":
+					worker.call("event", obj{"kind": "start", "session": "s", "turn": "human"})
+					worker.call("event", obj{"kind": "stop", "session": "s", "turn": "human"})
+				case "note":
+					root.call("send", obj{"kind": "note", "to": l.Member, "text": "wait"})
+				}
+				time.Sleep(5 * time.Second)
+				root.tick()
+				root.tick()
+				if variant == "cancelled" {
+					if len(h.closed) != 1 || len(h.launches) != 1 {
+						t.Fatal("cancelling an unoffered successor stranded the worker")
+					}
+					return
+				}
+				if variant != "queued" && variant != "cancel first" {
+					if len(h.closed) != 0 || len(h.launches) != 1 {
+						t.Fatal("protected worker was replaced")
+					}
+					return
+				}
+				if len(h.closed) != 1 || len(h.launches) != 2 {
+					t.Fatalf("manual inbox stalled: closed=%v launches=%d", h.closed, len(h.launches))
+				}
+				worker.bad("receive", nil)
+				next := root.worker(h.launches[1])
+				if got := next.take(); got["task"] != second["task"] || got["text"] != "second" {
+					t.Fatal("wrong assignment", got)
+				}
+				next.call("complete", obj{"summary": "second result"})
+				want := 2
+				if variant == "cancel first" {
+					want = 1
+				}
+				if got := events(root.call("receive", nil)); len(got) != want || got[want-1].(obj)["text"] != "second result" {
+					t.Fatal("duplicate or missing results", got)
+				}
+			})
+		})
+	}
+}
+
 func TestAutoExitClosesOnlyFinishedWorkerAndReopensQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root, a, b, host := pair(t)
@@ -419,6 +522,39 @@ func TestAutoExitWaitsForReviewHoldAndQueuedWork(t *testing.T) {
 			t.Fatalf("worker stayed open after final task: %v", h.closed)
 		}
 	})
+}
+
+func TestCancelledWorkerRetiresOnlyAfterMatchingEnd(t *testing.T) {
+	for _, end := range []string{"stop", "interrupt"} {
+		t.Run(end, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root, fake, _ := setup(t)
+				h := &exitHost{fakeHost: fake}
+				root.b.host = h
+				root.call("delegate", obj{"agent": "agy", "task": "check"})
+				root.tick()
+				l := h.launches[0]
+				w := root.worker(l)
+				w.call("event", obj{"kind": "start", "text": l.Prompt, "turn": "running"})
+				w.take()
+				root.call("cancel", obj{"task": l.Task})
+				w.call("event", obj{"kind": end, "turn": "old"})
+				root.tick()
+				time.Sleep(5 * time.Second)
+				root.tick()
+				if len(h.closed) != 0 {
+					t.Fatal("stopped a running worker")
+				}
+				w.call("event", obj{"kind": end, "turn": "running", "text": "obsolete"})
+				root.tick()
+				time.Sleep(5 * time.Second)
+				root.tick()
+				if len(h.closed) != 1 || len(events(root.call("receive", nil))) != 0 {
+					t.Fatal("cancelled turn leaked a result or retained its pane")
+				}
+			})
+		})
+	}
 }
 
 func TestAutoExitHonorsTakeoverOnlyForMatchingTurn(t *testing.T) {

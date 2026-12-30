@@ -24,13 +24,19 @@ func (a *member) cancelExit() {
 	a.ExitTask, a.ExitAfter, a.ExitInboxSeq = "", 0, 0
 }
 
+func (a *member) manualInbox() bool {
+	switch a.Provider {
+	case "agy", "antigravity", "claude", "opencode":
+		return true
+	}
+	return false
+}
+
 // A manual inbox will never drain itself after the worker's last turn.
 // Only the owner's still-queued questions from this assignment can expire,
 // and only after the owner explicitly acknowledges the submitted result.
 func (tx *transaction) exitQuestions(a *member, j *task) ([]string, error) {
-	switch a.Provider {
-	case "agy", "antigravity", "claude", "opencode":
-	default:
+	if !a.manualInbox() {
 		return nil, nil
 	}
 	if j.State != "done" || j.Result.Ref == "" || j.AckedRef != j.Result.Ref || j.Worker != a.ID {
@@ -39,10 +45,10 @@ func (tx *transaction) exitQuestions(a *member, j *task) ([]string, error) {
 	through := a.ExitInboxSeq
 	if j.Mode == "read" {
 		// Read results are announced in the submission transaction. The
-		// persisted sequence also works for workers left open across upgrades.
+		// first notice still marks that boundary after the owner revises it.
 		if err := tx.db.QueryRow(`SELECT coalesce(min(seq)-1,0) FROM messages
-			WHERE team=? AND task=? AND execution=? AND kind='task.result' AND body=?`,
-			tx.ID, j.ID, j.Execution, j.Result.Ref).Scan(&through); err != nil {
+			WHERE team=? AND task=? AND execution=? AND kind='task.result'`,
+			tx.ID, j.ID, j.Execution).Scan(&through); err != nil {
 			return nil, err
 		}
 	}
@@ -73,12 +79,15 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	}
 	j := tx.task(a.ExitTask)
 	if j == nil || (j.State != "done" && j.State != "cancelled") || j.Hold || a.Parent == "" || !a.Online ||
-		a.Busy || a.Held || a.Starting || a.Current != "" || a.Active != "" ||
+		a.Busy || a.Held || a.Starting || a.Current != "" ||
 		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
 		return nil
 	}
 	// A completed native turn needs a confirmed end. A launch cancelled
 	// before its first receipt has no active turn to wait for.
+	if j.State == "cancelled" && a.TurnDelivery == j.Message && a.nativeHooks() && a.Turn == "" {
+		return nil
+	}
 	if j.State == "done" && a.nativeHooks() && a.Turn == "" && (a.TurnDelivery == "" || a.isFollowUp(a.TurnDelivery)) {
 		return nil
 	}
@@ -87,12 +96,28 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 			return nil
 		}
 	}
+	// A manual provider cannot start another turn on its own. Allow the
+	// user to claim the successor in place before recycling the idle pane.
+	var successor *task
+	if a.Active != "" {
+		successor = tx.task(a.Active)
+		if !a.manualInbox() || successor == nil || successor.Worker != a.ID ||
+			successor.State != "assigned" || successor.Hold {
+			return nil
+		}
+		if queued, err := tx.queuedAssignment(a, successor); err != nil || !queued {
+			return err
+		}
+	}
 	var unread int
 	if err := tx.db.QueryRow(`SELECT count(*) FROM deliveries
 		WHERE actor=? AND state IN (`+unreadStates+`)`, a.ID).Scan(&unread); err != nil {
 		return err
 	}
 	var questions []string
+	if successor != nil {
+		unread--
+	}
 	if unread > 0 {
 		var err error
 		questions, err = tx.exitQuestions(a, j)
@@ -100,7 +125,7 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 			return err
 		}
 	}
-	if j.State == "done" && a.ExitAfter == 0 {
+	if (successor != nil || j.State == "done" || a.TurnDelivery == j.Message) && a.ExitAfter == 0 {
 		a.ExitAfter = time.Now().Add(3 * time.Second).UnixMilli()
 		tx.dirty = true
 	}
@@ -112,6 +137,16 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		if err := tx.setState(id, "cancelled"); err != nil {
 			return err
 		}
+	}
+	if successor != nil {
+		// Revalidate the checkout and dependency snapshot on fresh launch.
+		// Revocation and withdrawal commit together, fencing late receipts.
+		if err := tx.setState(successor.Message, "cancelled"); err != nil {
+			return err
+		}
+		successor.State, successor.Worker, successor.Message = "waiting", "", ""
+		successor.Snapshot = nil
+		a.Active = ""
 	}
 	// Persist the exact pane with the offline transition. A later assignment
 	// can safely start a new process even if Rex is temporarily unavailable.

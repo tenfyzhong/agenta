@@ -119,15 +119,20 @@ func (b *Broker) updateWorkerPane(ctx context.Context, r Request, block, proofHa
 	}
 	a.Block, a.LaunchUncertain = block, false
 	tx.RexSession, tx.Anchor, tx.SessionCleanupAt = target.session, block, 0
-	tx.task(a.Active).confirmLaunch()
+	if err := tx.confirmLaunch(tx.task(a.Active)); err != nil {
+		return "", err
+	}
 	tx.dirty = true
 	return "registered", tx.commit(b)
 }
 
-func (j *task) confirmLaunch() {
-	if j != nil && j.Reason == launchUncertainReason {
-		j.Reason = ""
+func (tx *transaction) confirmLaunch(j *task) error {
+	if j == nil || j.Reason != launchUncertainReason {
+		return nil
 	}
+	j.Reason = ""
+	tx.dirty = true
+	return tx.updateQueuedNotice(j, j.Owner, "task.blocked", launchUncertainReason, "cancelled")
 }
 
 func (a *member) hasUnconfirmedLaunch(j *task) bool {

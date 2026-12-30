@@ -567,7 +567,8 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 		if p.Wait < 0 || p.Wait > 30000 {
 			return nil, errors.New("wait_ms must be between 0 and 30000")
 		}
-		if p.Wait > 0 && r.Token == "" {
+		// Filtered readers cannot take responsibility for the whole inbox.
+		if p.Wait > 0 && r.Token == "" && p.Reply == "" && p.Task == "" && p.Type == "" && p.From == "" && p.After == 0 {
 			if teamID := b.lookupRootTeam(ctx, r.Root, r.Directory); teamID != "" {
 				release := b.WatchTeam(teamID)
 				defer func() {

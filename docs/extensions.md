@@ -19,6 +19,9 @@ merges its plugin and mode permissions into the exported
 `OPENCODE_CLI_CONFIG_CONTENT` and `OPENCODE_CONFIG_CONTENT` settings for
 that worker. The OpenCode worker waits for an explicit follow-up command
 because its TUI plugin API has no draft check.
+To keep an idle session open for manual pickup, use `hold`. Otherwise
+an [unclaimed next assignment](usage.md#operations-and-boundaries) can
+start in a fresh session after three seconds.
 [OpenCode CLI plugins](https://opencode.ai/docs/build/plugins/cli/)
 
 Extension files use owner-only permissions under `extensions/` in the
