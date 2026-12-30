@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -782,7 +783,7 @@ func TestDocumentBrowser(t *testing.T) {
 	m := fixtureModel(t)
 	m.send(tea.WindowSizeMsg{Width: 100, Height: 22})
 	m.snapshot.Documents = []board.Document{{Kind: "section", Ref: "f1", Name: "sections/api.md", State: "approved", Version: 2, Path: "api.md"}, {Kind: "result", Ref: "r1", Name: "result.md", Path: "result.md"}}
-	m.key('P')
+	m.key('p')
 	if got := m.View(); !strings.Contains(got, "sections/api.md") || !strings.Contains(got, "approved") || strings.Contains(got, "body of") {
 		t.Fatal(got)
 	}
@@ -795,7 +796,7 @@ func TestDocumentBrowser(t *testing.T) {
 		t.Fatal(m.View())
 	}
 	m.key('q')
-	m.key('R')
+	m.key('r')
 	if !strings.Contains(m.View(), "result.md") || strings.Contains(m.View(), "api.md") {
 		t.Fatal(m.View())
 	}
@@ -821,6 +822,9 @@ func TestLowercaseDocumentShortcuts(t *testing.T) {
 				{Kind: "plan", Ref: "p1", Name: "plan.md", Path: "plan.md"},
 				{Kind: "result", Ref: "r1", Name: "result.md", Path: "t1/result.md"},
 				tc.want,
+			}
+			if cmd := m.key(unicode.ToUpper(tc.key)); cmd != nil || m.panel != tasksPanel {
+				t.Fatalf("only lowercase %c should open %s", tc.key, tc.title)
 			}
 			if cmd := m.key(tc.key); cmd != nil || m.panel != tc.list || !strings.Contains(m.View(), tc.title) {
 				t.Fatalf("%c should show %s without opening the editor", tc.key, tc.title)

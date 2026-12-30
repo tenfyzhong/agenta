@@ -373,12 +373,12 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		return m.handlePicker(k)
 	}
 	switch k {
-	case "p", "r", "P", "R":
+	case "p", "r":
 		if k == "p" && m.panel == previewPanel {
 			return m.openPlan(m.previewDoc.Path)
 		}
 		target := plansPanel
-		if k == "r" || k == "R" {
+		if k == "r" {
 			target = resultsPanel
 		}
 		if target != m.panel {

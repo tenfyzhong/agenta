@@ -196,8 +196,7 @@ Rex's tab switcher to return to the dashboard.
 
 Press `p` for Documents, including implementation plans, task instructions,
 sections, drafts and historical approvals. Press `r` for Results. Published
-reports remain available after workers exit. Uppercase `P` and `R` also
-open these lists.
+reports remain available after workers exit.
 Use `/` to filter by title, filename, reference, batch or status. Select
 a file with `j` and `k`, then press Enter or click the file to preview it.
 Press `Esc` or `q` to return to the same selection.
