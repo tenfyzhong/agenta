@@ -306,7 +306,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil {
 			m.openingPlan = false
-			m.notice = "Cannot open plan · " + msg.err.Error()
+			m.notice = "Cannot open document · " + msg.err.Error()
 			break
 		}
 		if msg.cmd == nil {
@@ -323,7 +323,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case planClosedMsg:
 		m.openingPlan = false
 		if msg.generation == m.generation && msg.err != nil {
-			m.notice = "Cannot open plan · " + msg.err.Error()
+			m.notice = "Cannot open document · " + msg.err.Error()
 		}
 	}
 	return m, nil
@@ -373,12 +373,17 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		return m.handlePicker(k)
 	}
 	switch k {
-	case "P", "R":
-		m.fileIndex, m.fileQuery = 0, nil
-		if k == "P" {
-			m.switchView(plansPanel)
-		} else {
-			m.switchView(resultsPanel)
+	case "p", "r", "P", "R":
+		if k == "p" && m.panel == previewPanel {
+			return m.openPlan(m.previewDoc.Path)
+		}
+		target := plansPanel
+		if k == "r" || k == "R" {
+			target = resultsPanel
+		}
+		if target != m.panel {
+			m.fileIndex, m.fileQuery = 0, nil
+			m.switchView(target)
 		}
 	case "a", "q", "h":
 		if k != "a" && m.panel == previewPanel {
@@ -415,23 +420,6 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		m.editing = true
 		if !m.browsing() {
 			m.switchView(m.list)
-		}
-	case "p":
-		if m.panel == previewPanel {
-			return m.openPlan(m.previewDoc.Path)
-		}
-		if m.browsing() {
-			if docs := m.documents(); len(docs) > 0 {
-				return m.openPlan(docs[min(m.fileIndex, len(docs)-1)].Path)
-			}
-		}
-		if m.panel == tasksPanel || m.panel == workersPanel || m.panel == detailsPanel {
-			task := m.selectedTask()
-			if m.list == workersPanel {
-				task = m.findTask(m.selectedWorker().Active)
-			}
-			_, path := m.taskDocument(task)
-			return m.openPlan(path)
 		}
 	case "enter":
 		if m.browsing() {
@@ -664,7 +652,7 @@ func (m *model) openPlan(path string) tea.Cmd {
 		return nil
 	}
 	if path == "" {
-		m.notice = "No implementation plan or assignment is attached to this item"
+		m.notice = "No file is available for this document"
 		return nil
 	}
 	m.openingPlan = true

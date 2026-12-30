@@ -18,7 +18,7 @@ type docLine struct {
 func panelName(p panel) string {
 	switch p {
 	case plansPanel:
-		return "PLANS"
+		return "DOCUMENTS"
 	case resultsPanel:
 		return "RESULTS"
 	case previewPanel:
@@ -82,7 +82,7 @@ func (m *model) appendTaskDocument(rows []docLine, task board.Task) []docLine {
 	if path == "" {
 		return rows
 	}
-	text := muted.Render(label+"  ") + link.Render(CleanText(planDisplayLabel(task.PlanVersion, path))) + muted.Render("  [click / p]")
+	text := muted.Render(label+"  ") + link.Render(CleanText(planDisplayLabel(task.PlanVersion, path))) + muted.Render("  [click to open]")
 	return append(rows, docLine{text: text, planPath: path})
 }
 
@@ -351,8 +351,8 @@ func helpRows() []string {
 		detail("h", "Go back inside a team. Toggle history in the team list"),
 		detail("Tab", "Switch between Tasks and Workers"),
 		detail("Enter", "Open the selected worker terminal"),
-		detail("P / R", "Browse plans and results. Search with / and preview with Enter or a click."),
-		detail("p / click link", "Open the plan or assignment read-only in your default editor"),
+		detail("p / r", "Browse documents or results. Press Enter or click a file to preview it"),
+		detail("p in preview", "Open the current file read-only in your default editor"),
 		detail("d", "Show details"),
 		detail("g", "Press once to show task dependencies"),
 		detail("e", "Show recent activity"),

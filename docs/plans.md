@@ -186,7 +186,7 @@ agenta plan show <plan-ref> sources/reference/full-audit.md
 ```
 
 Replace angle-bracket placeholders in commands with the returned IDs.
-Use `P` in the team dashboard to review the snapshot, including all task
+Use `p` in the team dashboard to review the snapshot, including all task
 files and sections. The dashboard can display a plan before any worker
 starts. Show the user the exact revision and obtain explicit agreement
 before the root records approval for writes.
@@ -324,7 +324,7 @@ This clears its queued result notice and leaves review decisions separate.
 Acknowledged results keep only their reference in batch lists. Use
 `collect` with `view: "full"` to retrieve the report again.
 A replacement publication has a new reference. Use `read` to inspect a
-historical reference and `R` in the dashboard to browse saved reports.
+historical reference and `r` in the dashboard to browse saved reports.
 Worker exit is independent of collection and acknowledgment.
 
 ## Revision and storage

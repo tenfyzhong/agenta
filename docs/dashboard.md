@@ -166,9 +166,9 @@ or the first `g` of a command.
 | `h` | Go back one level inside a team. In the team list, toggle history. |
 | `Tab` | Switch between tasks and workers. Wide terminals show both lists. |
 | `Enter` | Open the selected team or focus the selected worker's Rex pane |
-| `P` or `R` | Browse plans, task files and sections or published results |
+| `p` / `r` | Browse team documents / published results |
 | `Enter` or click in the file list | Preview the selected Markdown file. Press `q` to return to the list |
-| `p` or click `Plan` or `Assignment` | Open the implementation plan or task instructions read-only in your default editor |
+| `p` in a preview | Open the previewed document or result read-only in your default editor |
 | `d` | Inspect a task or worker, including reasons, plan link, timestamps and available results |
 | `g` | Show task dependencies after a short pause for a possible second `g` |
 | `e` | Show the latest 200 events, newest first |
@@ -194,21 +194,22 @@ stays open. Switching to a worker in another Rex tab or session requires
 **Remote Control** to be enabled in Rex under **Settings > General**. Use
 Rex's tab switcher to return to the dashboard.
 
-Press `p` to open the selected task's implementation plan. For a worker,
-this opens the plan for its active task. If the task has no plan, as in a
-standalone code review, `p` opens its saved instructions (`task.md`) when
-available. You can also click `Plan` or `Assignment` in the details.
-Both actions open a read-only copy of the Markdown snapshot in your default editor
-(`$VISUAL` or `$EDITOR`, falling back to your login shell's editor or a
-standard terminal viewer). The original file is never modified.
+Press `p` for Documents, including implementation plans, task instructions,
+sections, drafts and historical approvals. Press `r` for Results. Published
+reports remain available after workers exit. Uppercase `P` and `R` also
+open these lists.
+Use `/` to filter by title, filename, reference, batch or status. Select
+a file with `j` and `k`, then press Enter or click the file to preview it.
+Press `Esc` or `q` to return to the same selection.
 
-The Plans view includes drafts before delegation and historical approvals.
-The Results view keeps reports after worker exit. Use `/` to filter by
-title, filename, reference, batch or status, then `j` and `k` to select.
-Press `p` in either view to open a private read-only copy. Dashboard updates
-carry document metadata. A preview reads and checks the selected local file
-only when opened. Viewing it does not confirm a worker read or acknowledge
-a result on behalf of the parent.
+In either preview, press `p` to open a read-only copy in your default editor
+(`$VISUAL` or `$EDITOR`, falling back to your login shell's editor or a
+standard terminal viewer). Clicking a `Plan` or `Assignment` link in task
+or worker details opens the editor directly. The original file is never modified.
+
+Dashboard updates carry document metadata. A preview reads and checks the
+selected local file only when opened. Viewing it does not confirm a worker
+read or acknowledge a result on behalf of the parent.
 
 ### Open the dashboard with a shortcut
 

@@ -81,8 +81,9 @@ or press `g` to see what it is waiting for. Run `agenta dashboard` to find an
 active team. In the team picker, press `h` to show or hide past teams,
 `/` to search and `l`, `o` or Enter to open the selected team. Use `j` and
 `k` to move, `gg` to jump to the top and `G` to jump to the bottom.
-Press `P` to browse implementation plans and `R` to browse published
-results. Press Enter to preview a document or `p` for a read-only editor.
+Press `p` to browse team documents or `r` to browse published results.
+Select a file and press Enter to preview it. In the preview, press `p`
+to open a read-only copy in your editor.
 See the [dashboard guide](docs/dashboard.md) for shortcuts and JSON output.
 
 After a task reaches `done`, an idle worker exits automatically. Rex closes
