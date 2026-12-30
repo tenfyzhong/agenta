@@ -144,23 +144,81 @@ func TestWorkerWaitIncludesDecisionsAndCancellation(t *testing.T) {
 
 func TestDelegateNextGuidanceByMainAgent(t *testing.T) {
 	for _, tc := range []struct {
-		agent string
-		want  string
+		name     string
+		agent    string
+		session  string
+		canPush  *bool
+		wantMode string
+		want     []string
 	}{
-		{"Antigravity", "background"},
-		{"Claude Code", "Monitor"},
-		{"Codex", "automatically wake"},
-		{"OpenCode", "automatically wake"},
-		{"Pi", "agenta install"},
-		{"OMP", "agenta install"},
+		{
+			name: "Antigravity", agent: "Antigravity", session: "9e1d606c-700b-4845-a935-748ad55dfff8",
+			wantMode: "background_wait", want: []string{"watch_command", "background", "end your turn", "do not poll", "agenta call receive"},
+		},
+		{
+			name: "Claude Code", agent: "Claude Code", session: "9e1d606c-700b-4845-a935-748ad55dfff8",
+			wantMode: "background_wait", want: []string{"Monitor", "background", "without polling", "agenta call receive"},
+		},
+		{
+			name: "Codex push available", agent: "Codex", session: "019a1111-1111-7111-8111-111111111111",
+			wantMode: "push", want: []string{"automatically wake", "End your turn without polling", "agenta call receive"},
+		},
+		{
+			name: "Codex push unavailable", agent: "Codex", session: "019a1111-1111-7111-8111-111111111111",
+			canPush:  boolPtr(false),
+			wantMode: "wait", want: []string{"unavailable", "watch_command", "agenta call receive"},
+		},
+		{
+			name: "Codex missing session", agent: "Codex", session: "",
+			wantMode: "wait", want: []string{"unavailable", "watch_command", "agenta call receive"},
+		},
+		{
+			name: "OpenCode push available", agent: "OpenCode", session: "ses_abc123",
+			wantMode: "push", want: []string{"automatically wake", "End your turn without polling", "agenta call receive"},
+		},
+		{
+			name: "OpenCode push unavailable", agent: "OpenCode", session: "ses_abc123",
+			canPush:  boolPtr(false),
+			wantMode: "wait", want: []string{"unavailable", "watch_command", "agenta call receive"},
+		},
+		{
+			name: "Pi", agent: "Pi", session: "pi-1",
+			wantMode: "plugin_watch", want: []string{"agenta install", "without polling", "watch_command", "agenta call receive"},
+		},
+		{
+			name: "OMP", agent: "OMP", session: "omp-1",
+			wantMode: "plugin_watch", want: []string{"agenta install", "without polling", "watch_command", "agenta call receive"},
+		},
+		{
+			name: "Unknown host", agent: "", session: "",
+			wantMode: "wait", want: []string{"watch_command", "without polling", "agenta call receive"},
+		},
 	} {
-		t.Run(tc.agent, func(t *testing.T) {
-			root, _ := setupRootWake(t, tc.agent, "session-"+strings.ToLower(strings.ReplaceAll(tc.agent, " ", "-")))
+		t.Run(tc.name, func(t *testing.T) {
+			root, h := setupRootWake(t, tc.agent, tc.session)
+			if tc.canPush != nil {
+				h.canWake = tc.canPush
+			}
 			resp := root.call("delegate", obj{"agent": "agy", "title": "Check Host", "task": "Check"})
+			if gotMode, _ := resp["wake_mode"].(string); gotMode != tc.wantMode {
+				t.Fatalf("wake_mode for %s = %q, want %q (resp=%#v)", tc.name, gotMode, tc.wantMode, resp)
+			}
+			watchCmd, _ := resp["watch_command"].(string)
+			teamID, _ := resp["team"].(string)
+			if watchCmd != "agenta wait --team "+teamID+" --after 0" {
+				t.Fatalf("watch_command = %q, want exact team wait command", watchCmd)
+			}
 			next, _ := resp["next"].(string)
-			if !strings.Contains(next, tc.want) {
-				t.Fatalf("next for %s = %q, want substring %q", tc.agent, next, tc.want)
+			for _, sub := range tc.want {
+				if !strings.Contains(next, sub) {
+					t.Errorf("next for %s = %q, want substring %q", tc.name, next, sub)
+				}
+			}
+			if len(next) > 300 {
+				t.Errorf("next for %s is too long (%d bytes): %q", tc.name, len(next), next)
 			}
 		})
 	}
 }
+
+func boolPtr(v bool) *bool { return &v }

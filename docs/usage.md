@@ -74,8 +74,10 @@ identity and directory.
 
 Agenta scopes each team to the workspace and conversation. For manual CLI
 work in multiple sessions in the same checkout, set `AGENTA_SESSION` to a
-stable name per session. Codex can supply `CODEX_THREAD_ID`. A host plugin
-can supply `AGENTA_MAIN_AGENT` and `AGENTA_MAIN_SESSION`. When no session ID
+stable name per session. Codex supplies `CODEX_THREAD_ID`, Claude Code
+supplies `CLAUDE_CODE_SESSION_ID`, and Antigravity supplies
+`ANTIGRAVITY_CONVERSATION_ID`. A host plugin can also supply
+`AGENTA_MAIN_AGENT` and `AGENTA_MAIN_SESSION`. When no session ID
 is available, Agenta uses the Rex block and falls back to the workspace.
 
 When the first worker starts, Agenta tries to place it in the caller's Rex
@@ -109,24 +111,35 @@ terminal navigation.
 
 ### Resume the main agent
 
-Follow the `next` field returned by `delegate`. Keep the returned `team`
-and `batch` IDs. When the main agent wakes, run `agenta call receive` until
-the inbox is empty. Use `agenta call collect '{"batch":"<batch-id>"}'` for
-the results and `ack` for each result it has processed. If you acknowledged
-a write during review, you can acknowledge the same ref again to clear
-its final integration notice. Acceptance, retry, cancellation and revision
-withdraw superseded notices from the queue and preserve their history.
+Follow the `wake_mode` and `next` fields returned by `delegate`. Avoid polling
+`agenta status`, `agenta call collect`, or short `--timeout` waits in a loop.
+Keep the returned `team` and `batch` IDs. When the main agent wakes, run
+`agenta call receive` until the inbox is empty. Use
+`agenta call collect '{"batch":"<batch-id>"}'` for the results and `ack` for
+each result it has processed. If you acknowledged a write during review, you
+can acknowledge the same ref again to clear its final integration notice.
+Acceptance, retry, cancellation and revision withdraw superseded notices from
+the queue and preserve their history.
 
-- **Codex App and CLI** and **OpenCode server** can receive wake prompts
-  through their native session APIs when the conversation ID is known.
-- **Pi**, **OMP** and **OpenCode standalone** use their root plugins to
-  watch qualifying CLI delegation receipts and resume an idle session.
-  While the session is busy, the plugin keeps a pending update for each
-  team. If the listener exits unexpectedly, check the inbox with `receive`.
-- **Claude Code**, **Antigravity** and other sessions can follow the
-  returned `watch_command` to receive a background notification where the
-  host supports it. For a synchronous shell, run the same wait in the
-  foreground, then use `receive`.
+- **`wake_mode: "push"`** (**Codex Desktop / CLI** and **OpenCode server**):
+  Returned when the main session ID is known and the daemon can resolve the
+  host CLI (`codex` or `opencode`, including from `$HOME/.local/bin` and the
+  login shell `PATH`). End your turn without polling; Agenta queues a wake
+  prompt directly into the session (including live Codex Desktop threads with
+  an active writer) when events are ready.
+- **`wake_mode: "plugin_watch"`** (**Pi**, **OMP** and **OpenCode standalone**):
+  Their root plugins watch qualifying CLI delegation receipts and resume an
+  idle session. While the session is busy, the plugin keeps a pending update
+  for each team. If the listener exits unexpectedly, check the inbox with
+  `receive`.
+- **`wake_mode: "background_wait"`** (**Antigravity App / CLI** and **Claude Code**):
+  Run the returned `watch_command` once in the background (or with `--stream`
+  in Claude Code Monitor) and end your turn so the host's completion
+  notification wakes the session without polling.
+- **`wake_mode: "wait"`** (other synchronous shells or hosts where push is
+  unavailable): Run `watch_command` once in the background if the shell can
+  notify this session, or once in the foreground without short-timeout polling
+  loops, then run `receive`.
 
 An active watcher or unfiltered blocking `receive` suppresses duplicate
 daemon notifications. Filtered reads leave other events eligible to wake

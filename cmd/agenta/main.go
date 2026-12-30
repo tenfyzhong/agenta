@@ -322,6 +322,9 @@ func hostSession() (string, string) {
 	if id := os.Getenv("CLAUDE_CODE_SESSION_ID"); origin.IsNativeID(id) {
 		return "Claude Code", id
 	}
+	if id := os.Getenv("ANTIGRAVITY_CONVERSATION_ID"); origin.IsNativeID(id) {
+		return "Antigravity", id
+	}
 	if id := os.Getenv("CODEX_THREAD_ID"); origin.IsNativeID(id) {
 		return "Codex", id
 	}
@@ -473,6 +476,7 @@ func daemonEnvironment(env []string, home string) []string {
 		key, _, _ := strings.Cut(variable, "=")
 		switch key {
 		case "AGENTA_HOME", "AGENTA_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE", "CODEX_THREAD_ID", "PI_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_CALL_ID", "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+			"ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
 			"AGENTA_MAIN_AGENT", "AGENTA_MAIN_SESSION", "AGENTA_SESSION_TITLE",
 			"REX_BLOCK", "REX_CLIENT", "REX_SERVER":
 		default:

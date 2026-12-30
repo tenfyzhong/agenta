@@ -21,7 +21,15 @@ type wakeFakeHost struct {
 	mu          sync.Mutex
 	rootWakes   []rootWakeCall
 	rootWakeErr error
+	canWake     *bool
 	integrateFn func(context.Context, string, string, string, []string) (workspace.Integration, error)
+}
+
+func (f *wakeFakeHost) CanWakeRoot(_ context.Context, agent, session string) bool {
+	if f.canWake != nil {
+		return *f.canWake
+	}
+	return supportsRootPush(agent) && strings.TrimSpace(session) != ""
 }
 
 func (f *wakeFakeHost) WakeRoot(_ context.Context, agent, session, prompt string) error {

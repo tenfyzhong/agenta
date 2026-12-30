@@ -55,6 +55,182 @@ func TestWakeRootCodexUsesResumeAndChecksWarnings(t *testing.T) {
 	}
 }
 
+func TestWakeRootCodexActiveWriterWarningMatrix(t *testing.T) {
+	const session = "019a1111-1111-7111-8111-111111111111"
+	const prompt = "Agenta update for team g1. Call receive."
+	cases := []struct {
+		name    string
+		output  string
+		wantErr bool
+	}{
+		{
+			name:    "codex desktop active writer queued",
+			output:  "Warning: message was queued, but could not resume thread " + session + ": thread/resume failed: thread " + session + " already has an active writer (code -32600)",
+			wantErr: false,
+		},
+		{
+			name:    "resume failed thread not found",
+			output:  "Warning: message was queued, but could not resume thread " + session + ": thread not found",
+			wantErr: true,
+		},
+		{
+			name:    "active writer without queued confirmation",
+			output:  "Warning: could not resume thread " + session + ": already has an active writer",
+			wantErr: true,
+		},
+		{
+			name:    "generic resume warning",
+			output:  "warning: failed to resume thread",
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			writeFakeCLI(t, binDir, "codex", "printf '%s\\n' "+strconvQuoteForShell(tc.output)+" >&2\nexit 0\n")
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			err := WakeRoot(context.Background(), "Codex", session, prompt)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("WakeRoot err = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func strconvQuoteForShell(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func TestResolveExecutableAndWakeUnderStrippedPATH(t *testing.T) {
+	const codexSession = "019a1111-1111-7111-8111-111111111111"
+	const openCodeSession = "ses_abc123XYZ"
+	const prompt = "Agenta update for team g1. Call receive."
+
+	t.Run("home local bin codex when PATH stripped", func(t *testing.T) {
+		home := t.TempDir()
+		localBin := filepath.Join(home, ".local", "bin")
+		if err := os.MkdirAll(localBin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		argsFile := filepath.Join(home, "codex.args")
+		writeFakeCLI(t, localBin, "codex", `printf '%s\n' "$@" > "`+argsFile+`"`+"\n")
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", home)
+		t.Setenv("PATH", "/usr/bin:/bin")
+		t.Setenv("AGENTA_LOGIN_SHELL", "/bin/sh")
+
+		if !CanWakeRoot(context.Background(), "Codex", codexSession) {
+			t.Fatal("CanWakeRoot(Codex) = false, want true via $HOME/.local/bin")
+		}
+		if err := WakeRoot(context.Background(), "Codex", codexSession, prompt); err != nil {
+			t.Fatalf("WakeRoot(Codex) under stripped PATH: %v", err)
+		}
+		if err := Wake(context.Background(), "codex", codexSession, prompt); err != nil {
+			t.Fatalf("Wake(codex) under stripped PATH: %v", err)
+		}
+	})
+
+	t.Run("home opencode bin when PATH stripped", func(t *testing.T) {
+		home := t.TempDir()
+		ocBin := filepath.Join(home, ".opencode", "bin")
+		if err := os.MkdirAll(ocBin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFakeCLI(t, ocBin, "opencode", "exit 0\n")
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", home)
+		t.Setenv("PATH", "/usr/bin:/bin")
+		t.Setenv("AGENTA_LOGIN_SHELL", "/bin/sh")
+
+		if !CanWakeRoot(context.Background(), "OpenCode", openCodeSession) {
+			t.Fatal("CanWakeRoot(OpenCode) = false, want true via $HOME/.opencode/bin")
+		}
+		if err := WakeRoot(context.Background(), "OpenCode", openCodeSession, prompt); err != nil {
+			t.Fatalf("WakeRoot(OpenCode) under stripped PATH: %v", err)
+		}
+	})
+
+	t.Run("login shell PATH fallback", func(t *testing.T) {
+		home := t.TempDir()
+		customBin := filepath.Join(home, "custom-tools")
+		if err := os.MkdirAll(customBin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFakeCLI(t, customBin, "codex", "exit 0\n")
+		if err := os.WriteFile(filepath.Join(home, ".profile"), []byte("export PATH=\""+customBin+":$PATH\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", home)
+		t.Setenv("PATH", "/usr/bin:/bin")
+		t.Setenv("AGENTA_LOGIN_SHELL", "/bin/sh")
+
+		got, err := ResolveExecutable(context.Background(), "codex")
+		if err != nil {
+			t.Fatalf("ResolveExecutable(codex) via login shell: %v", err)
+		}
+		if got != filepath.Join(customBin, "codex") {
+			t.Fatalf("ResolveExecutable(codex) = %q, want %q", got, filepath.Join(customBin, "codex"))
+		}
+	})
+
+	t.Run("rejects relative PATH entry", func(t *testing.T) {
+		home := t.TempDir()
+		work := t.TempDir()
+		fakeShell := writeFakeCLI(t, t.TempDir(), "sh", "printf '%s\\n' '/usr/bin:/bin'\n")
+		writeFakeCLI(t, work, "codex", "exit 0\n")
+		t.Chdir(work)
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", home)
+		t.Setenv("PATH", ".:/usr/bin:/bin")
+		t.Setenv("AGENTA_LOGIN_SHELL", fakeShell)
+
+		if got, err := ResolveExecutable(context.Background(), "codex"); err == nil {
+			t.Fatalf("expected relative codex to be rejected, got %q", got)
+		}
+		if CanWakeRoot(context.Background(), "Codex", codexSession) {
+			t.Fatal("CanWakeRoot accepted relative PATH executable")
+		}
+	})
+
+	t.Run("CanWakeRoot matrix", func(t *testing.T) {
+		home := t.TempDir()
+		binDir := t.TempDir()
+		fakeShell := writeFakeCLI(t, t.TempDir(), "sh", "printf '%s\\n' '/usr/bin:/bin'\n")
+		writeFakeCLI(t, binDir, "codex", "exit 0\n")
+		writeFakeCLI(t, binDir, "opencode", "exit 0\n")
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", home)
+		t.Setenv("AGENTA_LOGIN_SHELL", fakeShell)
+
+		for _, tc := range []struct {
+			name    string
+			agent   string
+			session string
+			path    string
+			want    bool
+		}{
+			{"codex ready", "Codex", codexSession, binDir + ":/usr/bin:/bin", true},
+			{"codex missing session", "Codex", "", binDir + ":/usr/bin:/bin", false},
+			{"codex invalid session", "Codex", "-flag", binDir + ":/usr/bin:/bin", false},
+			{"codex missing binary", "Codex", codexSession, "/usr/bin:/bin", false},
+			{"opencode ready", "OpenCode", openCodeSession, binDir + ":/usr/bin:/bin", true},
+			{"opencode invalid session", "OpenCode", "bad-id", binDir + ":/usr/bin:/bin", false},
+			{"opencode missing binary", "OpenCode", openCodeSession, "/usr/bin:/bin", false},
+			{"antigravity unsupported push", "Antigravity", codexSession, binDir + ":/usr/bin:/bin", false},
+			{"claude unsupported push", "Claude Code", codexSession, binDir + ":/usr/bin:/bin", false},
+			{"pi unsupported push", "Pi", "pi-1", binDir + ":/usr/bin:/bin", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("PATH", tc.path)
+				if got := CanWakeRoot(context.Background(), tc.agent, tc.session); got != tc.want {
+					t.Fatalf("CanWakeRoot(%q, %q) = %v, want %v", tc.agent, tc.session, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
 func TestWakeRootOpenCodeCallsSessionPromptAPI(t *testing.T) {
 	binDir := t.TempDir()
 	argsFile := filepath.Join(binDir, "opencode.args")
