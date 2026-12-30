@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -19,8 +20,9 @@ type fixtureClient struct {
 		team    string
 		version int64
 	}
-	focused    [2]string
-	openedPlan string
+	focused      [2]string
+	openedPlan   string
+	openedDigest string
 }
 
 func fixtureTeams() []board.Summary {
@@ -97,6 +99,7 @@ func (*fixtureClient) Terminals(context.Context, string, []string) (map[string]s
 
 func (f *fixtureClient) OpenPlan(path, digest string) (*exec.Cmd, func(), error) {
 	f.openedPlan = path
+	f.openedDigest = digest
 	return nil, nil, nil
 }
 
@@ -623,10 +626,56 @@ func TestTerminalPollingSkipsHistoricalWorkers(t *testing.T) {
 	}
 }
 
-func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
+func TestOpenAssignmentWithoutImplementationPlan(t *testing.T) {
+	m := fixtureModel(t)
+	m.send(tea.WindowSizeMsg{Width: 120, Height: 26})
+	task := board.Document{Kind: "assignment", Task: "t1", Path: "/assignments/g1/t1/task.md", Digest: "first"}
+	active := board.Document{Kind: "assignment", Task: "t2", Path: "/assignments/g1/t2/task.md", Digest: "second"}
+	m.snapshot.Documents = []board.Document{
+		{Kind: "result", Task: "t1", Path: "/results/g1/t1/result.md"},
+		active, task,
+	}
+	client := m.client.(*fixtureClient)
+	checkOpen := func(cmd tea.Cmd, want board.Document) {
+		t.Helper()
+		if cmd == nil {
+			t.Fatalf("no editor command for %s: %s", want.Task, m.notice)
+		}
+		m.send(cmd())
+		if client.openedPlan != want.Path || client.openedDigest != want.Digest {
+			t.Fatalf("opened %q (%s), want %q (%s)", client.openedPlan, client.openedDigest, want.Path, want.Digest)
+		}
+	}
+	for _, want := range []board.Document{task, active} {
+		m.key('d')
+		view := ansi.Strip(m.View())
+		clicked := false
+		for y, line := range strings.Split(view, "\n") {
+			if strings.Contains(line, "Assignment") && strings.Contains(line, want.Path) {
+				checkOpen(m.send(tea.MouseMsg{X: 12, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}), want)
+				clicked = true
+				break
+			}
+		}
+		if !clicked {
+			t.Fatalf("missing assignment link in details:\n%s", view)
+		}
+		m.key('h')
+		m.send(tea.KeyMsg{Type: tea.KeyTab})
+	}
+	m.key('j')
+	m.key('j')
+	m.key('d')
+	if strings.Contains(ansi.Strip(m.View()), "task.md") {
+		t.Fatal("task without documents shows another task's assignment")
+	}
+}
+
+func TestDetailsClickOpensPlanReadOnly(t *testing.T) {
 	const planPath = "/tmp/agenta/plans/g1/pplan1/v1/plan.md"
 	m := fixtureModel(t)
 	snap := fixtureSnapshot()
+	snap.Documents = []board.Document{{Kind: "assignment", Task: "t1", Path: "/assignments/g1/t1/task.md"}}
 	snap.Tasks[0].PlanRef = "pplan1"
 	snap.Tasks[0].PlanVersion = 1
 	snap.Tasks[0].PlanPath = planPath
@@ -687,46 +736,24 @@ func TestDetailsClickAndShortcutOpenPlanReadOnly(t *testing.T) {
 	}
 	fc.openedPlan = ""
 
-	// Pressing p in details opens the plan.
-	cmd = m.key('p')
-	if cmd == nil {
-		t.Fatal("pressing p in details did not trigger OpenPlan")
+	// Even with a plan attached, p browses the team's documents.
+	if cmd := m.key('p'); cmd != nil || m.panel != plansPanel {
+		t.Fatal("p in details should browse documents")
 	}
-	m.send(cmd())
-	if fc.openedPlan != planPath {
-		t.Fatalf("shortcut p openedPlan = %q, want %q", fc.openedPlan, planPath)
-	}
-	fc.openedPlan = ""
 
-	// Pressing p on worker details opens the worker's active task plan.
 	m.key('h')
 	m.send(tea.KeyMsg{Type: tea.KeyTab})
 	m.key('d')
 	if got := ansi.Strip(m.View()); !strings.Contains(got, "plan.md") {
 		t.Fatalf("worker details missing active task plan:\n%s", got)
 	}
-	cmd = m.key('p')
-	if cmd == nil {
-		t.Fatal("pressing p in worker details did not trigger OpenPlan")
-	}
-	m.send(cmd())
-	if fc.openedPlan != planPath {
-		t.Fatalf("worker shortcut p openedPlan = %q, want %q", fc.openedPlan, planPath)
-	}
-	fc.openedPlan = ""
-
-	// Pressing p on a task without a plan reports a notice and does not open.
-	m.key('h')
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
-	m.key('j')
-	m.key('j')
-	if cmd := m.key('p'); cmd != nil || !strings.Contains(m.notice, "No implementation plan") {
-		t.Fatalf("expected notice for task without plan, got cmd=%v notice=%q", cmd, m.notice)
+	if cmd := m.key('r'); cmd != nil || m.panel != resultsPanel {
+		t.Fatal("r in worker details should browse results")
 	}
 
 	// Narrow wrapped and scrolled details keep click hit-testing aligned.
-	m.key('k')
-	m.key('k')
+	m.key('h')
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
 	m.key('d')
 	m.send(tea.WindowSizeMsg{Width: 36, Height: 14})
 	m.key('j')
@@ -756,7 +783,7 @@ func TestDocumentBrowser(t *testing.T) {
 	m := fixtureModel(t)
 	m.send(tea.WindowSizeMsg{Width: 100, Height: 22})
 	m.snapshot.Documents = []board.Document{{Kind: "section", Ref: "f1", Name: "sections/api.md", State: "approved", Version: 2, Path: "api.md"}, {Kind: "result", Ref: "r1", Name: "result.md", Path: "result.md"}}
-	m.key('P')
+	m.key('p')
 	if got := m.View(); !strings.Contains(got, "sections/api.md") || !strings.Contains(got, "approved") || strings.Contains(got, "body of") {
 		t.Fatal(got)
 	}
@@ -769,13 +796,68 @@ func TestDocumentBrowser(t *testing.T) {
 		t.Fatal(m.View())
 	}
 	m.key('q')
-	m.key('R')
+	m.key('r')
 	if !strings.Contains(m.View(), "result.md") || strings.Contains(m.View(), "api.md") {
 		t.Fatal(m.View())
 	}
-	m.send(m.key('p')())
-	if m.client.(*fixtureClient).openedPlan != "result.md" {
-		t.Fatal("wrong document")
+	if cmd := m.key('p'); cmd != nil || m.panel != plansPanel {
+		t.Fatal("p in the results list should switch to documents")
+	}
+}
+
+func TestLowercaseDocumentShortcuts(t *testing.T) {
+	for _, tc := range []struct {
+		key   rune
+		list  panel
+		title string
+		want  board.Document
+	}{
+		{'p', plansPanel, "DOCUMENTS", board.Document{Kind: "assignment", Ref: "a2", Name: "task.md", Path: "t2/task.md", Digest: "assignment"}},
+		{'r', resultsPanel, "RESULTS", board.Document{Kind: "result", Ref: "r2", Name: "result.md", Path: "t2/result.md", Digest: "report"}},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			m := fixtureModel(t)
+			m.send(tea.WindowSizeMsg{Width: 120, Height: 26})
+			m.snapshot.Documents = []board.Document{
+				{Kind: "plan", Ref: "p1", Name: "plan.md", Path: "plan.md"},
+				{Kind: "result", Ref: "r1", Name: "result.md", Path: "t1/result.md"},
+				tc.want,
+			}
+			if cmd := m.key(unicode.ToUpper(tc.key)); cmd != nil || m.panel != tasksPanel {
+				t.Fatalf("only lowercase %c should open %s", tc.key, tc.title)
+			}
+			if cmd := m.key(tc.key); cmd != nil || m.panel != tc.list || !strings.Contains(m.View(), tc.title) {
+				t.Fatalf("%c should show %s without opening the editor", tc.key, tc.title)
+			}
+			m.key('j')
+			cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter})
+			if cmd == nil || m.panel != previewPanel {
+				t.Fatal("Enter did not preview the selected file")
+			}
+			m.send(cmd())
+			if !strings.Contains(m.View(), "body of "+tc.want.Ref) {
+				t.Fatal(m.View())
+			}
+			cmd = m.key('p')
+			if cmd == nil {
+				t.Fatal("p in preview did not open the editor")
+			}
+			m.send(cmd())
+			client := m.client.(*fixtureClient)
+			if client.openedPlan != tc.want.Path || client.openedDigest != tc.want.Digest {
+				t.Fatalf("wrong editor file: %q (%s)", client.openedPlan, client.openedDigest)
+			}
+			m.send(tea.KeyMsg{Type: tea.KeyEsc})
+			if m.panel != tc.list || m.fileIndex != 1 {
+				t.Fatal("Esc did not restore the selection")
+			}
+			m.key('/')
+			m.key('p')
+			m.key('r')
+			if m.panel != tc.list || string(m.fileQuery) != "pr" {
+				t.Fatal("shortcuts interrupted file search")
+			}
+		})
 	}
 }
 

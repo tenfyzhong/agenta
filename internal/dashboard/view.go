@@ -223,13 +223,13 @@ func (m *model) controls() string {
 		hints = []string{search, "gg/G Top/End", "Ctrl+F/B Page", "? Help"}
 	case m.panel == m.list:
 		keys = "h/Esc/q Back   j/k Move   l Details   Tab Switch"
-		hints = []string{"P Plans", "R Results", "Enter Focus", "p Plan", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+		hints = []string{"p Docs", "r Results", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
 	case m.browsing():
-		keys = "q Back   j/k Move   Enter Preview   p Editor   / Search   P Plans   R Results"
+		keys = "q Back   j/k Move   Enter Preview   / Search   p Docs   r Results"
 	case m.panel == previewPanel:
 		keys = "q Back   j/k Scroll   p Editor   Ctrl+F/B Page"
 	case m.panel == detailsPanel:
-		keys = "h/Esc/q Back   j/k Scroll   p Plan   Enter Focus"
+		keys = "h/Esc/q Back   j/k Scroll   p Docs   r Results   Enter Focus"
 		hints = []string{"gg/G Top/End", "Ctrl+F/B Page", "? Help", "a Teams", "g Graph", "e Events"}
 	default:
 		keys = "h/Esc/q Back   j/k Scroll   gg/G Top/End"
