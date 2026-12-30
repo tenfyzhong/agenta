@@ -95,6 +95,26 @@ func TestWakeRootCodexActiveWriterWarningMatrix(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unrelated stderr warning with resume on stdout succeeds", func(t *testing.T) {
+		binDir := t.TempDir()
+		writeFakeCLI(t, binDir, "codex", "echo 'warning: deprecated config key' >&2\necho 'queued: Fix resume bug'\nexit 0\n")
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		if err := WakeRoot(context.Background(), "Codex", session, prompt); err != nil {
+			t.Fatalf("false-positive resume warning across stdout/stderr: %v", err)
+		}
+	})
+
+	t.Run("Wake rejects malformed codex session", func(t *testing.T) {
+		binDir := t.TempDir()
+		writeFakeCLI(t, binDir, "codex", "exit 0\n")
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		for _, bad := range []string{"", "-flag", "bad\nid"} {
+			if err := Wake(context.Background(), "codex", bad, prompt); err == nil {
+				t.Errorf("Wake accepted invalid Codex session %q", bad)
+			}
+		}
+	})
 }
 
 func strconvQuoteForShell(s string) string {
@@ -171,6 +191,48 @@ func TestResolveExecutableAndWakeUnderStrippedPATH(t *testing.T) {
 		}
 		if got != filepath.Join(customBin, "codex") {
 			t.Fatalf("ResolveExecutable(codex) = %q, want %q", got, filepath.Join(customBin, "codex"))
+		}
+	})
+
+	t.Run("propagates resolved login shell PATH to env-based shims", func(t *testing.T) {
+		home := t.TempDir()
+		runtimeBin := filepath.Join(home, "runtime-bin")
+		toolBin := filepath.Join(home, "tool-bin")
+		if err := os.MkdirAll(runtimeBin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(toolBin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFakeCLI(t, runtimeBin, "fake-node", "exit 0\n")
+		writeFakeCLI(t, toolBin, "codex", "exec /usr/bin/env fake-node \"$@\"\n")
+		writeFakeCLI(t, toolBin, "opencode", "exec /usr/bin/env fake-node \"$@\"\n")
+		// Noisy startup output without trailing newline and logout noise.
+		profile := "printf 'banner-without-newline'\nexport PATH=\"" + toolBin + ":" + runtimeBin + ":$PATH\"\ntrap 'echo logout-noise' EXIT\n"
+		if err := os.WriteFile(filepath.Join(home, ".profile"), []byte(profile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", home)
+		t.Setenv("PATH", "/usr/bin:/bin")
+		t.Setenv("AGENTA_LOGIN_SHELL", "/bin/sh")
+
+		if err := WakeRoot(context.Background(), "Codex", codexSession, prompt); err != nil {
+			t.Fatalf("WakeRoot(Codex) did not propagate resolved PATH to shim: %v", err)
+		}
+		if err := Wake(context.Background(), "codex", codexSession, prompt); err != nil {
+			t.Fatalf("Wake(codex) did not propagate resolved PATH to shim: %v", err)
+		}
+		if err := WakeRoot(context.Background(), "OpenCode", openCodeSession, prompt); err != nil {
+			t.Fatalf("WakeRoot(OpenCode) did not propagate resolved PATH to shim: %v", err)
+		}
+	})
+
+	t.Run("rejects dot executable names", func(t *testing.T) {
+		for _, bad := range []string{".", ".."} {
+			if got, err := ResolveExecutable(context.Background(), bad); err == nil {
+				t.Fatalf("ResolveExecutable(%q) = %q, want error", bad, got)
+			}
 		}
 	})
 

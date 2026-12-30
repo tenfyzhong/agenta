@@ -2,6 +2,7 @@ package bus
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -38,12 +39,52 @@ func supportsRootPush(agent string) bool {
 	}
 }
 
-func (tx *transaction) rootWakeMode(ctx context.Context) string {
+func (b *Broker) probeRootPush(ctx context.Context, r Request) bool {
+	agent := strings.TrimSpace(r.MainAgent)
+	session := strings.TrimSpace(r.MainSession)
+	if agent == "" || session == "" {
+		if savedAgent, savedSession := b.lookupRootIdentity(ctx, r.Root, r.Directory); savedAgent != "" || savedSession != "" {
+			if agent == "" {
+				agent = savedAgent
+			}
+			if session == "" {
+				session = savedSession
+			}
+		}
+	}
+	if !supportsRootPush(agent) || session == "" {
+		return false
+	}
+	if probe, ok := b.host.(rootWakeProbe); ok {
+		return probe.CanWakeRoot(ctx, agent, session)
+	}
+	_, ok := b.host.(rootWaker)
+	return ok
+}
+
+func (b *Broker) lookupRootIdentity(ctx context.Context, root, directory string) (string, string) {
+	teamID := b.lookupRootTeam(ctx, root, directory)
+	if teamID == "" {
+		return "", ""
+	}
+	db, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", ""
+	}
+	defer func() { _ = db.Rollback() }()
+	tx := &transaction{db: db}
+	if err := tx.loadTeam(teamID); err != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(tx.MainAgent), strings.TrimSpace(tx.MainSession)
+}
+
+func (tx *transaction) rootWakeMode() string {
 	agent := strings.ToLower(strings.TrimSpace(tx.MainAgent))
 	session := strings.TrimSpace(tx.MainSession)
 	switch agent {
 	case "codex", "opencode", "open code":
-		if tx.canPushRoot(ctx, session) {
+		if tx.pushReady && session != "" {
 			return wakeModePush
 		}
 		return wakeModeWait
@@ -54,17 +95,6 @@ func (tx *transaction) rootWakeMode(ctx context.Context) string {
 	default:
 		return wakeModeWait
 	}
-}
-
-func (tx *transaction) canPushRoot(ctx context.Context, session string) bool {
-	if !supportsRootPush(tx.MainAgent) || session == "" {
-		return false
-	}
-	if probe, ok := tx.host.(rootWakeProbe); ok {
-		return probe.CanWakeRoot(ctx, tx.MainAgent, session)
-	}
-	_, ok := tx.host.(rootWaker)
-	return ok
 }
 
 func (tx *transaction) rootMember() *member {

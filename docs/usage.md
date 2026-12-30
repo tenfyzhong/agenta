@@ -121,13 +121,15 @@ can acknowledge the same ref again to clear its final integration notice.
 Acceptance, retry, cancellation and revision withdraw superseded notices from
 the queue and preserve their history.
 
-- **`wake_mode: "push"`** (**Codex Desktop / CLI** and **OpenCode server**):
+- **`wake_mode: "push"`** (**Codex Desktop / CLI** and **OpenCode**):
   Returned when the main session ID is known and the daemon can resolve the
   host CLI (`codex` or `opencode`, including from `$HOME/.local/bin` and the
   login shell `PATH`). End your turn without polling; Agenta queues a wake
   prompt directly into the session (including live Codex Desktop threads with
-  an active writer) when events are ready.
-- **`wake_mode: "plugin_watch"`** (**Pi**, **OMP** and **OpenCode standalone**):
+  an active writer) when events are ready. When OpenCode's root plugin is
+  installed, its active `agenta wait --stream` watcher automatically suppresses
+  duplicate server-side pushes.
+- **`wake_mode: "plugin_watch"`** (**Pi** and **OMP**):
   Their root plugins watch qualifying CLI delegation receipts and resume an
   idle session. While the session is busy, the plugin keeps a pending update
   for each team. If the listener exits unexpectedly, check the inbox with

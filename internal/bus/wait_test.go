@@ -222,3 +222,26 @@ func TestDelegateNextGuidanceByMainAgent(t *testing.T) {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func TestDelegateProbesCanWakeRootOutsideDBTransaction(t *testing.T) {
+	root, h := setupRootWake(t, "Codex", "019a1111-1111-7111-8111-111111111111")
+	probed := false
+	h.canWakeFn = func(ctx context.Context, agent, session string) bool {
+		probed = true
+		probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		var n int
+		if err := root.b.db.QueryRowContext(probeCtx, "SELECT 1").Scan(&n); err != nil {
+			t.Errorf("SQLite connection blocked during CanWakeRoot probe: %v", err)
+			return false
+		}
+		return true
+	}
+	resp := root.call("delegate", obj{"agent": "agy", "title": "Check Probe Lock", "task": "Work"})
+	if !probed {
+		t.Fatal("expected CanWakeRoot probe to run")
+	}
+	if resp["wake_mode"] != "push" {
+		t.Fatalf("wake_mode = %v, want push", resp["wake_mode"])
+	}
+}
