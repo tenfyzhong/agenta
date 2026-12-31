@@ -10,7 +10,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/tenfyzhong/agenta/internal/board"
 )
 
@@ -1052,67 +1051,11 @@ func (m *model) streamLines(width int) []docLine {
 	} else if m.streamHasMore {
 		rows = append(rows, docLine{text: muted.Render("↑ Older history available (scroll to top or press O to load more)")}, docLine{text: ""})
 	}
-	appendWrapped := func(anchor, prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
-		bodyWidth := max(12, width-ansi.StringWidth(prefix)-1)
-		rest := strings.TrimRight(body, "\n")
-		emitted := 0
-		for {
-			var rawLine string
-			hasMore := false
-			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-				rawLine = rest[:nl]
-				rest = rest[nl+1:]
-				hasMore = true
-			} else {
-				rawLine = rest
-				rest = ""
-			}
-			cleaned := CleanText(rawLine)
-			if cleaned == "" {
-				if maxLines > 0 && emitted >= maxLines {
-					truncated = true
-					break
-				}
-				rows = append(rows, docLine{text: style.Render(prefix), anchor: anchor})
-				emitted++
-			} else {
-				wrapped := ansi.Hardwrap(cleaned, bodyWidth, true)
-				for {
-					var part string
-					moreParts := false
-					if nl := strings.IndexByte(wrapped, '\n'); nl >= 0 {
-						part = wrapped[:nl]
-						wrapped = wrapped[nl+1:]
-						moreParts = true
-					} else {
-						part = wrapped
-						wrapped = ""
-					}
-					if maxLines > 0 && emitted >= maxLines {
-						truncated = true
-						break
-					}
-					rows = append(rows, docLine{text: style.Render(prefix) + part, anchor: anchor})
-					emitted++
-					if !moreParts {
-						break
-					}
-				}
-				if maxLines > 0 && emitted >= maxLines && (hasMore || wrapped != "") {
-					truncated = true
-					break
-				}
-			}
-			if !hasMore {
-				break
-			}
-		}
-		if truncated && fullHint != "" {
-			wrappedHint := ansi.Hardwrap("… ("+fullHint+")", bodyWidth, true)
-			for part := range strings.SplitSeq(wrappedHint, "\n") {
-				rows = append(rows, docLine{text: style.Render(prefix) + muted.Render(part), anchor: anchor})
-			}
-		}
+	appendMarkdown := func(anchor, prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
+		appendRenderedMarkdown(&rows, anchor, prefix, body, style, width, maxLines, truncated, fullHint)
+	}
+	appendNotice := func(anchor, prefix, text string, style lipgloss.Style, maxLines int) {
+		appendPlainBlock(&rows, anchor, prefix, text, style, width, maxLines)
 	}
 
 	divider := muted.Render(strings.Repeat("─", max(12, width-1)))
@@ -1171,7 +1114,7 @@ func (m *model) streamLines(width int) []docLine {
 			}
 			rows = append(rows, docLine{text: header, anchor: msg.ID})
 			if !collapsed && msg.Summary != "" {
-				appendWrapped(msg.ID, prefix, msg.Summary, borderStyle, 16, false, "")
+				appendMarkdown(msg.ID, prefix, msg.Summary, borderStyle, 16, false, "")
 			}
 			continue
 		}
@@ -1282,13 +1225,13 @@ func (m *model) streamLines(width int) []docLine {
 			if m.streamCompact {
 				maxLines = 4
 			}
-			appendWrapped(msg.ID, prefix, body, borderStyle, maxLines, bodyTruncated, hint)
+			appendMarkdown(msg.ID, prefix, body, borderStyle, maxLines, bodyTruncated, hint)
 		}
 		if deferredNotice {
-			appendWrapped(msg.ID, prefix, "Full body deferred by cache budget (press Enter to read full)", muted, 3, false, "")
+			appendNotice(msg.ID, prefix, "Full body deferred by cache budget (press Enter to read full)", muted, 3)
 		}
 		if errMsg != "" {
-			appendWrapped(msg.ID, prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 4, false, "")
+			appendNotice(msg.ID, prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 4)
 		}
 	}
 

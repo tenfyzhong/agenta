@@ -843,67 +843,15 @@ func (m *model) chatLines() []docLine {
 	addText := func(line string) {
 		rows = append(rows, docLine{text: line, anchor: currentAnchor})
 	}
-	addWrappedBlock := func(prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
-		bodyWidth := max(12, width-ansi.StringWidth(prefix)-1)
-		rest := strings.TrimRight(body, "\n")
-		emitted := 0
-		for {
-			var rawLine string
-			hasMore := false
-			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-				rawLine = rest[:nl]
-				rest = rest[nl+1:]
-				hasMore = true
-			} else {
-				rawLine = rest
-				rest = ""
-			}
-			cleaned := CleanText(rawLine)
-			if cleaned == "" {
-				if maxLines > 0 && emitted >= maxLines {
-					truncated = true
-					break
-				}
-				addText(style.Render(prefix))
-				emitted++
-			} else {
-				wrapped := ansi.Hardwrap(cleaned, bodyWidth, true)
-				for {
-					var part string
-					moreParts := false
-					if nl := strings.IndexByte(wrapped, '\n'); nl >= 0 {
-						part = wrapped[:nl]
-						wrapped = wrapped[nl+1:]
-						moreParts = true
-					} else {
-						part = wrapped
-						wrapped = ""
-					}
-					if maxLines > 0 && emitted >= maxLines {
-						truncated = true
-						break
-					}
-					addText(style.Render(prefix) + part)
-					emitted++
-					if !moreParts {
-						break
-					}
-				}
-				if maxLines > 0 && emitted >= maxLines && (hasMore || wrapped != "") {
-					truncated = true
-					break
-				}
-			}
-			if !hasMore {
-				break
-			}
+	addMarkdownBlock := func(prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
+		hint := ""
+		if fullHint != "" {
+			hint = fullHint + "; preview truncated in chatroom"
 		}
-		if truncated && fullHint != "" {
-			wrappedHint := ansi.Hardwrap("… ("+fullHint+"; preview truncated in chatroom)", bodyWidth, true)
-			for part := range strings.SplitSeq(wrappedHint, "\n") {
-				addText(style.Render(prefix) + muted.Render(part))
-			}
-		}
+		appendRenderedMarkdown(&rows, currentAnchor, prefix, body, style, width, maxLines, truncated, hint)
+	}
+	addNoticeBlock := func(prefix, text string, style lipgloss.Style, maxLines int) {
+		appendPlainBlock(&rows, currentAnchor, prefix, text, style, width, maxLines)
 	}
 
 	// Header & Topic card.
@@ -967,16 +915,16 @@ func (m *model) chatLines() []docLine {
 			if topicBody, ok := m.chatBodies[d.TopicRef]; ok {
 				topic := extractMarkdownSection(topicBody, "Topic")
 				if topic != "" {
-					addWrappedBlock(prefix, topic, style, maxChatCardLines, m.chatTruncated[d.TopicRef], "q then p Docs")
+					addMarkdownBlock(prefix, topic, style, maxChatCardLines, m.chatTruncated[d.TopicRef], "q then p Docs")
 				} else if m.chatTruncated[d.TopicRef] {
-					addWrappedBlock(prefix, "(leading whitespace truncated)", style, maxChatCardLines, true, "q then p Docs")
+					addMarkdownBlock(prefix, "(leading whitespace truncated)", style, maxChatCardLines, true, "q then p Docs")
 				}
 			} else if errMsg := m.chatErrors[d.TopicRef]; errMsg != "" {
-				addWrappedBlock(prefix, "Topic preview error: "+errMsg+" (press R to retry)", notice, 4, false, "")
+				addNoticeBlock(prefix, "Topic preview error: "+errMsg+" (press R to retry)", notice, 4)
 			} else if m.isChatRefLoading(d.TopicRef) {
 				addText(style.Render(prefix) + muted.Render("Loading topic…"))
 			} else {
-				addWrappedBlock(prefix, "Topic deferred by cache budget (q then p Docs)", style, 4, false, "")
+				addNoticeBlock(prefix, "Topic deferred by cache budget (q then p Docs)", style, 4)
 			}
 		}
 	}
@@ -1008,16 +956,16 @@ func (m *model) chatLines() []docLine {
 				if gBody, ok := m.chatBodies[g.Ref]; ok {
 					text := extractMarkdownSection(gBody, "Guidance")
 					if text != "" {
-						addWrappedBlock(prefix, text, style, maxChatCardLines, m.chatTruncated[g.Ref], "q then p Docs")
+						addMarkdownBlock(prefix, text, style, maxChatCardLines, m.chatTruncated[g.Ref], "q then p Docs")
 					} else if m.chatTruncated[g.Ref] {
-						addWrappedBlock(prefix, "(leading whitespace truncated)", style, maxChatCardLines, true, "q then p Docs")
+						addMarkdownBlock(prefix, "(leading whitespace truncated)", style, maxChatCardLines, true, "q then p Docs")
 					}
 				} else if errMsg := m.chatErrors[g.Ref]; errMsg != "" {
-					addWrappedBlock(prefix, "Guidance preview error: "+errMsg+" (press R to retry)", notice, 4, false, "")
+					addNoticeBlock(prefix, "Guidance preview error: "+errMsg+" (press R to retry)", notice, 4)
 				} else if m.isChatRefLoading(g.Ref) {
 					addText(style.Render(prefix) + muted.Render("Loading guidance…"))
 				} else if g.Ref != "" {
-					addWrappedBlock(prefix, "Guidance deferred by cache budget (q then p Docs)", style, 4, false, "")
+					addNoticeBlock(prefix, "Guidance deferred by cache budget (q then p Docs)", style, 4)
 				}
 			}
 		}
@@ -1094,13 +1042,13 @@ func (m *model) chatLines() []docLine {
 					body = "(empty response)"
 				}
 				if body != "" {
-					addWrappedBlock(prefix, body, style, maxChatCardLines, bodyTruncated, "r Results")
+					addMarkdownBlock(prefix, body, style, maxChatCardLines, bodyTruncated, "r Results")
 				}
 				if deferredNotice {
-					addWrappedBlock(prefix, "Full body deferred by cache budget (r Results)", style, 4, false, "")
+					addNoticeBlock(prefix, "Full body deferred by cache budget (r Results)", style, 4)
 				}
 				if errMsg != "" {
-					addWrappedBlock(prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 8, false, "")
+					addNoticeBlock(prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 8)
 				}
 				continue
 			}
@@ -1129,7 +1077,7 @@ func (m *model) chatLines() []docLine {
 			}
 			addText(header)
 			if !collapsed && turn.Reason != "" {
-				addWrappedBlock(prefix, turn.Reason, notice, 16, false, "")
+				addNoticeBlock(prefix, turn.Reason, notice, 16)
 			}
 		}
 	}

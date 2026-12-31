@@ -141,10 +141,13 @@ agenta call discuss.continue '{
 Opening any team in `agenta dashboard` lands directly in the unified **Chat**
 IM stream, which shows every topic, root steering note, participant turn,
 1v1 `delegate` exchange, and live `Working…` / `Awaiting Reply` status bubble
-separated by clear horizontal dividers in chronological order—press `J`/`K` to
-jump between messages, `Space`/`z` or left-click a message card to collapse or
-expand its body, and `Enter` to open any message's full Markdown document
-immediately.
+separated by clear horizontal dividers in chronological order—with rich
+terminal Markdown rendering (headings, inline formatting, lists, checklists,
+tables, blockquotes, code blocks) and embedded ```` ```mermaid ```` diagram
+rendering (`flowchart`, `sequenceDiagram`, `stateDiagram`, `classDiagram`,
+`erDiagram`). Press `J`/`K` to jump between messages, `Space`/`z` or left-click
+a message card to collapse or expand its body, and `Enter` to open any
+message's full Markdown document immediately.
 
 You can also press `c` inside a team view to open **Discussions** for a
 round-by-round stance matrix, and press `Enter` on a specific discussion for
