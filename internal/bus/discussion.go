@@ -665,6 +665,29 @@ func (tx *transaction) listDiscussions(raw json.RawMessage) (object, error) {
 	return out, nil
 }
 
+func (tx *transaction) visibleDiscussionReason(d *discussion, viewer *task) string {
+	if d.Reason == "" {
+		return ""
+	}
+	if viewer == nil || d.State != discussionStateBlocked {
+		return d.Reason
+	}
+	if rd := d.roundEntry(d.CurrentRound); rd != nil {
+		for _, turn := range rd.Turns {
+			if !d.turnVisibleTo(rd.Round, turn, viewer) {
+				continue
+			}
+			state, reason := tx.liveTurnState(turn)
+			j := tx.task(turn.Task)
+			unconfirmed := j != nil && tx.member(j.Worker).hasUnconfirmedLaunch(j)
+			if isBlockingTurnState(state) || unconfirmed {
+				return short(fmt.Sprintf("participant %s (%s) %s: %s", turn.Participant, turn.Task, state, reason), 640)
+			}
+		}
+	}
+	return ""
+}
+
 func (tx *transaction) discussionSummaryItem(d *discussion) object {
 	out := object{
 		"id": d.ID, "title": d.Title, "state": d.State, "mode": d.Mode,
@@ -677,8 +700,8 @@ func (tx *transaction) discussionSummaryItem(d *discussion) object {
 	if d.SummaryRef != "" {
 		out["summary_ref"] = d.SummaryRef
 	}
-	if d.Reason != "" {
-		out["reason"] = d.Reason
+	if reason := tx.visibleDiscussionReason(d, tx.callerDiscussionTask(d)); reason != "" {
+		out["reason"] = reason
 	}
 	if d.FinishedAt != 0 {
 		out["finished_at"] = d.FinishedAt

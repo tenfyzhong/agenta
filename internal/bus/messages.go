@@ -556,6 +556,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		column := "thread"
 		if p.View == "threads" {
 			column = "task"
+			if t := tx.task(p.Ref); t != nil && !tx.canReadDiscussionTask(t) {
+				return nil, errors.New("unknown reference")
+			}
 		}
 		rows, err := tx.db.Query(selectMsg+"AND m."+column+"=? AND m.seq>? AND (m.sender=? OR m.recipient=? OR (m.task!='' AND m.kind LIKE 'message.%')) ORDER BY m.seq LIMIT 20", tx.ID, p.Ref, p.After, tx.me.ID, tx.me.ID)
 		if err != nil {
@@ -570,6 +573,11 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 				return nil, e
 			}
 			last = m.Seq
+			if m.From != tx.me.ID && m.To != tx.me.ID && m.Task != "" {
+				if t := tx.task(m.Task); t != nil && !tx.canReadDiscussionTask(t) {
+					continue
+				}
+			}
 			m.Text = short(m.Text, 240)
 			records = append(records, m)
 		}
@@ -598,7 +606,13 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		return out, err
 	}
 	m, err := tx.message(p.Ref)
-	allowed := m.From == tx.me.ID || m.To == tx.me.ID || m.Task != "" && strings.HasPrefix(m.Kind, "message.")
+	thirdPartyTaskMsg := m.Task != "" && strings.HasPrefix(m.Kind, "message.")
+	if thirdPartyTaskMsg {
+		if t := tx.task(m.Task); t != nil && !tx.canReadDiscussionTask(t) {
+			thirdPartyTaskMsg = false
+		}
+	}
+	allowed := m.From == tx.me.ID || m.To == tx.me.ID || thirdPartyTaskMsg
 	if err != nil || !allowed {
 		return nil, errors.New("unknown reference")
 	}

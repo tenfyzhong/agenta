@@ -573,6 +573,7 @@ func TestMermaidOversizedCartesianDiagramBoundedInAllModes(t *testing.T) {
 	}
 
 	// Compact sequence diagram with 30KB participant alias and 256 messages must stay fast & bounded.
+	// Use width=30 (inner=26, colW=13 < 14) so renderSequenceCompact is strictly exercised!
 	var seqLong strings.Builder
 	seqLong.WriteString("```mermaid\nsequenceDiagram\n  participant A as ")
 	seqLong.WriteString(strings.Repeat("A", 30000))
@@ -583,14 +584,41 @@ func TestMermaidOversizedCartesianDiagramBoundedInAllModes(t *testing.T) {
 	seqLong.WriteString("```")
 	for _, maxLines := range []int{50, 0} {
 		start := time.Now()
-		lines, _ := renderMarkdownLines(seqLong.String(), 32, maxLines)
+		lines, _ := renderMarkdownLines(seqLong.String(), 30, maxLines)
 		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 			t.Fatalf("maxLines=%d: compact sequence with 30KB alias took %v", maxLines, elapsed)
 		}
 		if maxLines > 0 && len(lines) > maxLines {
 			t.Fatalf("maxLines=%d: exceeded cap with %d lines", maxLines, len(lines))
 		}
-		assertWidthAndSafety(t, fmt.Sprintf("compact-seq-long-alias-%d", maxLines), lines, 32)
+		if maxLines > 0 && !strings.Contains(stripLines(lines), "Participants:") {
+			t.Fatalf("width=30 capped compact sequence did not exercise compact layout:\n%s", stripLines(lines))
+		}
+		assertWidthAndSafety(t, fmt.Sprintf("compact-seq-long-alias-%d", maxLines), lines, 30)
+	}
+
+	// H6: Malformed flowchart line with repeated "-- x " (no closing arrow) must parse in O(N).
+	malformed := "```mermaid\nflowchart LR\n  A " + strings.Repeat("-- x ", 20000) + "\n```"
+	startMal := time.Now()
+	malLines, _ := renderMarkdownLines(malformed, 80, 0)
+	if elapsed := time.Since(startMal); elapsed > 500*time.Millisecond {
+		t.Fatalf("malformed repeated '-- x ' flowchart took %v (quadratic rescan)", elapsed)
+	}
+	assertWidthAndSafety(t, "malformed-edge-prefix", malLines, 80)
+
+	// H6: Unlimited fallback (>512 source lines) must emit an explicit truncation marker instead of silently dropping rows.
+	var manyNodes strings.Builder
+	manyNodes.WriteString("```mermaid\nflowchart TD\n")
+	for i := 0; i < 520; i++ {
+		manyNodes.WriteString(fmt.Sprintf("  N%d[Node%d]\n", i, i))
+	}
+	manyNodes.WriteString("```")
+	fbLines, _ := renderMarkdownLines(manyNodes.String(), 80, 0)
+	if len(fbLines) > maxMermaidRenderedLines+2 {
+		t.Fatalf("unlimited fallback exceeded budget: got %d lines", len(fbLines))
+	}
+	if !strings.Contains(stripLines(fbLines), "truncated") {
+		t.Fatalf("unlimited fallback silently dropped rows without truncation marker")
 	}
 
 	// Oversized sequence diagram (>256 events) must also bound cleanly.
@@ -649,10 +677,8 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 	srcParallel := "```mermaid\nflowchart LR\n  A[Alpha] --> B[Beta]\n  C[Gamma] --> D[Delta]\n```"
 	pLines, _ := renderMarkdownLines(srcParallel, 80, 0)
 	pPlain := stripLines(pLines)
-	for _, line := range strings.Split(pPlain, "\n") {
-		if strings.Contains(line, "─▶") && !strings.Contains(line, "──▶") {
-			t.Fatalf("parallel LR graph drew phantom inline midpoint arrow:\n%s", pPlain)
-		}
+	if got := strings.Count(pPlain, "▶"); got != 2 {
+		t.Fatalf("parallel LR graph should have exactly 2 arrowheads (for the 2 summaries), got %d:\n%s", got, pPlain)
 	}
 	if !strings.Contains(pPlain, "Alpha ──▶ Beta") || !strings.Contains(pPlain, "Gamma ──▶ Delta") {
 		t.Fatalf("parallel LR graph missing edge summaries:\n%s", pPlain)
@@ -675,6 +701,29 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 	rlDirPlain := stripLines(rlDirLines)
 	if !strings.Contains(rlDirPlain, "◀") {
 		t.Fatalf("RL directed edge missing inline ◀ arrow:\n%s", rlDirPlain)
+	}
+
+	// 7. Vertical undirected multi-branch (A --- B and C --- D) must NOT emit a standalone ▼!
+	srcTDUndir := "```mermaid\nflowchart TD\n  A --- B\n  C --- D\n```"
+	tdUndirLines, _ := renderMarkdownLines(srcTDUndir, 24, 0)
+	tdUndirPlain := stripLines(tdUndirLines)
+	for _, badArrow := range []string{"▼", "▲", "▶", "◀"} {
+		if strings.Contains(tdUndirPlain, badArrow) {
+			t.Fatalf("undirected TD multi-branch invented direction %q:\n%s", badArrow, tdUndirPlain)
+		}
+	}
+
+	// 8. Exact-fit labeled LR and RL connectors must never clip nodes due to off-by-one width measurement!
+	for _, dir := range []string{"LR", "RL"} {
+		srcExact := fmt.Sprintf("```mermaid\nflowchart %s\n  A -->|x| B\n```", dir)
+		for _, w := range []int{20, 21, 22, 23, 24} {
+			lines, _ := renderMarkdownLines(srcExact, w, 0)
+			assertWidthAndSafety(t, fmt.Sprintf("exact-%s-w%d", dir, w), lines, w)
+			plain := stripLines(lines)
+			if strings.Contains(plain, "…") {
+				t.Fatalf("dir=%s width=%d clipped node/label due to connector width mismatch:\n%s", dir, w, plain)
+			}
+		}
 	}
 }
 

@@ -136,7 +136,20 @@ func (m *model) chatCollapsibleAnchors() []string {
 	return anchors
 }
 
+// chatBodyRoom returns the exact number of body lines rendered by View() for
+// discussionChatPanel (0 when only the frame, heading, and controls fit).
+func (m *model) chatBodyRoom() int {
+	width, height := max(1, m.width), max(1, m.height)
+	header, footer, _ := m.frame(width, height)
+	room := max(0, height-len(header)-len(footer))
+	return max(0, room-1)
+}
+
 func (m *model) chatTargetAnchor() string {
+	bodyRoom := m.chatBodyRoom()
+	if bodyRoom <= 0 {
+		return ""
+	}
 	visible, _, _ := m.chatVisibleAnchors()
 	if isCollapsibleChatAnchor(m.chatSelected) && visible[m.chatSelected] {
 		return m.chatSelected
@@ -145,12 +158,11 @@ func (m *model) chatTargetAnchor() string {
 	if len(lines) == 0 {
 		return ""
 	}
-	page := max(1, m.pageSize())
 	visStart := max(0, min(m.scroll, len(lines)-1))
 	if m.chatFollow {
-		visStart = max(0, len(lines)-page)
+		visStart = max(0, len(lines)-bodyRoom)
 	}
-	visEnd := min(len(lines), visStart+page)
+	visEnd := min(len(lines), visStart+bodyRoom)
 	if m.chatFollow {
 		for i := visEnd - 1; i >= visStart; i-- {
 			if isCollapsibleChatAnchor(lines[i].anchor) {
@@ -323,16 +335,16 @@ func orderedTurns(rd board.DiscussionRound) []board.DiscussionTurn {
 func (m *model) chatVisibleAnchors() (visible map[string]bool, visStart, totalLines int) {
 	lines := m.chatLines()
 	totalLines = len(lines)
-	if totalLines == 0 {
-		return nil, 0, 0
+	bodyRoom := m.chatBodyRoom()
+	if totalLines == 0 || bodyRoom <= 0 {
+		return nil, 0, totalLines
 	}
-	page := max(1, m.pageSize())
 	if m.chatFollow {
-		visStart = max(0, totalLines-page)
+		visStart = max(0, totalLines-bodyRoom)
 	} else {
 		visStart = max(0, min(m.scroll, totalLines-1))
 	}
-	visEnd := min(totalLines, visStart+page)
+	visEnd := min(totalLines, visStart+bodyRoom)
 	visible = make(map[string]bool)
 	for _, line := range lines[visStart:visEnd] {
 		if line.anchor != "" {

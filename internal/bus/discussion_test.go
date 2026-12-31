@@ -3253,6 +3253,67 @@ func TestDiscussionParallelRoundNeverLeaksSameRoundPeerOnStaggeredReceiveOrRetry
 	}
 }
 
+func TestDiscussionParallelRoundHidesPeerBlockReasonAndTaskThreads(t *testing.T) {
+	for _, mode := range []string{"parallel", "debate"} {
+		t.Run(mode, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			started := r.call("discuss.start", obj{
+				"title":      "Hidden Block Reason And Thread " + mode,
+				"topic":      "Parallel peer must not see peer block reason or task-linked questions.",
+				"mode":       mode,
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "a", "agent": "pi"},
+					{"key": "b", "agent": "pi"},
+				},
+			})
+			discID := started["discussion"].(string)
+			r.tick()
+			wA, wB := r.worker(h.launches[0]), r.worker(h.launches[1])
+			evA, evB := wA.take(), wB.take()
+			aTaskID := evA["task"].(string)
+			_ = evB
+
+			// A asks root a question linked to A's R1 task, then blocks with a distinct secret marker.
+			rootID := r.call("read", obj{"ref": "self"})["self"].(string)
+			asked := wA.call("send", obj{"to": rootID, "kind": "question", "task": aTaskID, "text": "SECRET_QUESTION_PROPOSAL"})
+			msgID := asked["id"].(string)
+			threadID := asked["thread"].(string)
+			wA.call("block", obj{"delivery": evA["id"], "text": "SECRET_BLOCK_PROPOSAL"})
+
+			// 1. B calling read(discID), discuss.list, and read("team") MUST NOT see SECRET_BLOCK_PROPOSAL!
+			for name, resp := range map[string]obj{
+				"read(disc)":   wB.call("read", obj{"ref": discID}),
+				"discuss.list": wB.call("discuss.list", nil),
+				"read(team)":   wB.call("read", obj{"ref": "team"}),
+			} {
+				raw, _ := json.Marshal(resp)
+				if strings.Contains(string(raw), "SECRET_BLOCK_PROPOSAL") {
+					t.Fatalf("%s as peer B leaked peer A block reason: %s", name, raw)
+				}
+			}
+
+			// 2. B calling read on A's task threads, thread ID, or direct message MUST NOT see SECRET_QUESTION_PROPOSAL!
+			wB.bad("read", obj{"ref": aTaskID, "view": "threads"})
+			thResp := wB.call("read", obj{"ref": threadID})
+			if rawTh, _ := json.Marshal(thResp); strings.Contains(string(rawTh), "SECRET_QUESTION_PROPOSAL") {
+				t.Fatalf("peer B read(threadID) leaked peer A task question: %s", rawTh)
+			}
+			wB.bad("read", obj{"ref": msgID})
+
+			// 3. Root STILL sees full block reason and A's question!
+			rootDisc := r.call("read", obj{"ref": discID})
+			if rawR, _ := json.Marshal(rootDisc); !strings.Contains(string(rawR), "SECRET_BLOCK_PROPOSAL") {
+				t.Fatalf("root lost block reason visibility: %s", rawR)
+			}
+			rootThreads := r.call("read", obj{"ref": aTaskID, "view": "threads"})
+			if rawRT, _ := json.Marshal(rootThreads); !strings.Contains(string(rawRT), "SECRET_QUESTION_PROPOSAL") {
+				t.Fatalf("root lost task thread visibility: %s", rawRT)
+			}
+		})
+	}
+}
+
 func TestDiscussionSynthesizerLaunchAndWakePromptsOmitStance(t *testing.T) {
 	// 1. Independent synthesizer launch prompt must NOT request stance.
 	r, h, _ := setupDiscussion(t)

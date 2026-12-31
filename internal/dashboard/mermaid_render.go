@@ -370,24 +370,45 @@ func renderMermaidFallback(kind string, lines []string, width, maxLines int) []s
 		bodyLimit = maxLines + 1
 	}
 	var body []string
-	for _, l := range lines {
-		rem := bodyLimit - len(body)
-		if rem <= 0 {
-			break
-		}
+	dropped := false
+	for idx, l := range lines {
 		if strings.TrimSpace(l) == "" && len(body) == 0 {
 			continue
 		}
-		parts, _ := wrapMermaidBounded(l, inner, rem)
+		rem := bodyLimit - len(body)
+		if rem <= 0 {
+			// Check if any remaining non-empty source rows exist.
+			for _, tail := range lines[idx:] {
+				if strings.TrimSpace(tail) != "" {
+					dropped = true
+					break
+				}
+			}
+			break
+		}
+		parts, cut := wrapMermaidBounded(l, inner, rem)
+		if cut {
+			dropped = true
+		}
 		for _, part := range parts {
 			body = append(body, mdCodeTextStyle.Render(part))
 			if len(body) >= bodyLimit {
 				break
 			}
 		}
+		if cut {
+			break
+		}
 	}
 	if len(body) == 0 {
 		body = []string{muted.Render("(empty diagram)")}
+	} else if maxLines <= 0 && dropped {
+		noticeLine := muted.Render(clampRenderedLine("… (diagram source truncated at render limit)", inner))
+		if len(body) >= bodyLimit {
+			body[len(body)-1] = noticeLine
+		} else {
+			body = append(body, noticeLine)
+		}
 	}
 	return frameMermaidDiagram(kind, body, width, maxLines)
 }
@@ -629,12 +650,23 @@ type parsedEdgeOp struct {
 	bidir      bool
 }
 
+// edgeScanState memoizes missing inline-edge terminators for a single
+// flowchart statement so malformed lines (e.g. repeated "-- x ") stay O(N).
+type edgeScanState struct {
+	noSolidArrow  bool
+	noSolidLine   bool
+	noDashedArrow bool
+	noThickArrow  bool
+	noPipe        bool
+}
+
 func parseFlowStatement(g *mermaidGraph, stmt, curSub string) {
 	var segments []string
 	var ops []parsedEdgeOp
+	var st edgeScanState
 	pos := 0
 	for pos < len(stmt) {
-		op, ok := findNextEdgeOp(stmt, pos)
+		op, ok := findNextEdgeOp(stmt, pos, &st)
 		if !ok {
 			segments = append(segments, strings.TrimSpace(stmt[pos:]))
 			break
@@ -727,7 +759,7 @@ func splitAmpersand(seg string) []string {
 	return out
 }
 
-func findNextEdgeOp(s string, from int) (parsedEdgeOp, bool) {
+func findNextEdgeOp(s string, from int, st *edgeScanState) (parsedEdgeOp, bool) {
 	inQuote := byte(0)
 	depth := 0
 	n := len(s)
@@ -756,33 +788,41 @@ func findNextEdgeOp(s string, from int) (parsedEdgeOp, bool) {
 		if depth > 0 {
 			continue
 		}
-		if op, ok := matchEdgeAt(s, i); ok {
+		if op, ok := matchEdgeAt(s, i, st); ok {
 			return op, true
 		}
 	}
 	return parsedEdgeOp{}, false
 }
 
-func matchEdgeAt(s string, i int) (parsedEdgeOp, bool) {
+func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 	rest := s[i:]
 	// Check inline labeled forms: -- label -->, -. label .->, == label ==>
 	if strings.HasPrefix(rest, "-- ") {
-		if idx := strings.Index(rest[3:], " -->"); idx >= 0 {
-			return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeSolid}, true
+		if !st.noSolidArrow {
+			if idx := strings.Index(rest[3:], " -->"); idx >= 0 {
+				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeSolid}, true
+			}
+			st.noSolidArrow = true
 		}
-		if idx := strings.Index(rest[3:], " ---"); idx >= 0 {
-			return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeUndirected}, true
+		if !st.noSolidLine {
+			if idx := strings.Index(rest[3:], " ---"); idx >= 0 {
+				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeUndirected}, true
+			}
+			st.noSolidLine = true
 		}
 	}
-	if strings.HasPrefix(rest, "-. ") {
+	if strings.HasPrefix(rest, "-. ") && !st.noDashedArrow {
 		if idx := strings.Index(rest[3:], " .->"); idx >= 0 {
 			return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeDashed}, true
 		}
+		st.noDashedArrow = true
 	}
-	if strings.HasPrefix(rest, "== ") {
+	if strings.HasPrefix(rest, "== ") && !st.noThickArrow {
 		if idx := strings.Index(rest[3:], " ==>"); idx >= 0 {
 			return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeThick}, true
 		}
+		st.noThickArrow = true
 	}
 
 	type opSpec struct {
@@ -812,12 +852,16 @@ func matchEdgeAt(s string, i int) (parsedEdgeOp, bool) {
 			}
 			label := ""
 			// Support trailing |label|
-			after := strings.TrimLeft(s[end:], " ")
-			if strings.HasPrefix(after, "|") {
-				if closePipe := strings.IndexByte(after[1:], '|'); closePipe >= 0 {
-					label = unquoteLabel(strings.TrimSpace(after[1 : 1+closePipe]))
-					ws := len(s[end:]) - len(after)
-					end += ws + closePipe + 2
+			if !st.noPipe {
+				after := strings.TrimLeft(s[end:], " ")
+				if strings.HasPrefix(after, "|") {
+					if closePipe := strings.IndexByte(after[1:], '|'); closePipe >= 0 {
+						label = unquoteLabel(strings.TrimSpace(after[1 : 1+closePipe]))
+						ws := len(s[end:]) - len(after)
+						end += ws + closePipe + 2
+					} else {
+						st.noPipe = true
+					}
 				}
 			}
 			return parsedEdgeOp{start: i, end: end, label: label, style: sp.style, bidir: sp.bidir}, true
@@ -1107,23 +1151,23 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 		}
 	}
 
+	// Render each horizontal gap connector once and measure its exact width
+	// so layout budget and rendered columns share a Single Source of Truth.
+	gapArrows := make([]string, len(layers)-1)
 	totalW := 0
 	for li, w := range colWidths {
 		totalW += w
 		if li < len(gapWidths) {
-			gw := 3
 			if gapHasInline[li] {
-				gw = 5
+				minW := 5
 				if gapBidir[li] {
-					gw = 6
+					minW = 6
 				}
-				if gapLabels[li] != "" {
-					gw = ansi.StringWidth(gapLabels[li]) + 6
-					if gapBidir[li] {
-						gw += 2
-					}
-				}
+				gapArrows[li] = renderHorizArrow(gapLabels[li], gapStyles[li], gapBidir[li], minW, reverse)
+			} else {
+				gapArrows[li] = "   "
 			}
+			gw := ansi.StringWidth(gapArrows[li])
 			gapWidths[li] = gw
 			totalW += gw
 		}
@@ -1172,11 +1216,10 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 		for li := range layers {
 			row.WriteString(colLines[li][r])
 			if li < len(gapWidths) {
-				gw := gapWidths[li]
 				if r == midRow && gapHasInline[li] {
-					row.WriteString(renderHorizArrow(gapLabels[li], gapStyles[li], gapBidir[li], gw, reverse))
+					row.WriteString(gapArrows[li])
 				} else {
-					row.WriteString(strings.Repeat(" ", gw))
+					row.WriteString(strings.Repeat(" ", gapWidths[li]))
 				}
 			}
 		}
@@ -1470,12 +1513,6 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 				}
 				if ov {
 					out.overflow = true
-					return out.lines, true
-				}
-			}
-			if li+1 < len(layers) {
-				cx := min(layerCenter[li], max(0, connAvail-1))
-				if !out.add(wrapInSub(strings.Repeat(" ", cx) + mdDiagramEdge.Render("▼"))) {
 					return out.lines, true
 				}
 			}

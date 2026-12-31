@@ -2843,6 +2843,25 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 		t.Fatalf("Space folded an invisible card when only header metadata was visible: %v", mTiny.chatCollapsed)
 	}
 
+	// M10: At 100x5 on a running discussion (0 actual body rows fit — only frame,
+	// heading, and controls), Space and z must NOT fold any hidden card!
+	snapZero := discussionSnapshot()
+	mZero := newModel(t.Context(), &chatClient{snap: snapZero, bodies: client.bodies}, "g1", false)
+	t.Cleanup(mZero.cancel)
+	mZero.width, mZero.height = 100, 5
+	mZero.send(snapshotMsg{team: "g1", generation: mZero.generation, snapshot: snapZero})
+	mZero.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	drainAllChatWaves(t, mZero, mZero.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
+	if mZero.chatBodyRoom() != 0 {
+		t.Fatalf("expected 0 body rows at 100x5, got %d", mZero.chatBodyRoom())
+	}
+	mZero.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	mZero.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	mZero.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	if len(mZero.chatCollapsed) != 0 {
+		t.Fatalf("Space/z folded a hidden card with 0 body rows at 100x5: %v", mZero.chatCollapsed)
+	}
+
 	// 2. chatPanel: clicking an earlier visible card in live-tail mode must keep it selected for Space/Enter!
 	snap2 := board.Snapshot{
 		Team: board.Summary{ID: "g1", Title: "Click Live Tail", Version: 1, Total: 2, Done: 2},
