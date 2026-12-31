@@ -98,7 +98,8 @@ func (m *model) cancelStreamPageLoad() {
 
 func (m *model) reattachStreamToLiveTail() {
 	m.cancelStreamPageLoad()
-	if !m.streamDetached && !m.streamHasNewer {
+	staleAttached := len(m.streamOlder) > 0 && m.streamBufferVersion != m.snapshot.Team.Version
+	if !m.streamDetached && !m.streamHasNewer && !staleAttached {
 		return
 	}
 	m.streamDetached = false
@@ -120,7 +121,17 @@ func firstHistoryID(msgs []board.ChatMessage) string {
 	return ""
 }
 
-func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage, effAnchor chatAnchor, effFollow bool) {
+func countHistory(msgs []board.ChatMessage) int {
+	n := 0
+	for _, msg := range msgs {
+		if msg.Kind != "status" {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *model) reconcileStreamPagination(prevSnap board.Snapshot, effAnchor chatAnchor, effFollow bool) {
 	if m.streamDetached {
 		return
 	}
@@ -129,20 +140,25 @@ func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage, effAncho
 		m.streamOlderCursor = m.snapshot.ChatCursor
 		return
 	}
-	if len(prevChat) == 0 {
+	if len(prevSnap.Chat) == 0 {
 		return
 	}
-	// If the oldest historical row of the live snapshot did not change, the
-	// boundary between streamOlder and snapshot.Chat is intact (any interior
-	// cancelled assignment vanishes automatically from snapshot.Chat).
-	if firstHistoryID(prevChat) == firstHistoryID(m.snapshot.Chat) {
+	prevPrefix := prevSnap.ChatTotal - countHistory(prevSnap.Chat)
+	newPrefix := m.snapshot.ChatTotal - countHistory(m.snapshot.Chat)
+	// The historical prefix before snapshot.Chat is intact only when the first
+	// live row ID, prefix row count, truncation flag, and older cursor are all
+	// unchanged. Interior cancellations inside snapshot.Chat keep all four
+	// identical and vanish automatically without disturbing streamOlder.
+	if firstHistoryID(prevSnap.Chat) == firstHistoryID(m.snapshot.Chat) &&
+		prevPrefix == newPrefix &&
+		prevSnap.ChatTruncated == m.snapshot.ChatTruncated &&
+		prevSnap.ChatCursor == m.snapshot.ChatCursor {
 		return
 	}
-	// The oldest live row changed (either rolled off or was itself cancelled).
-	// Never guess locally whether that boundary row still exists on the server:
-	// if the user is reading inside streamOlder (including while temporarily
-	// previewing or tabbed away), detach streamOlder cleanly at its own newest
-	// cursor; otherwise reset to the authoritative snapshot boundary.
+	// The historical prefix changed (either rolled forward, shrank because an
+	// older unread assignment was cancelled, or became non-truncated). Fence
+	// any in-flight page load immediately.
+	m.cancelStreamPageLoad()
 	inOlder := false
 	if !effFollow && effAnchor.id != "" {
 		for _, msg := range m.streamOlder {
@@ -152,8 +168,10 @@ func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage, effAncho
 			}
 		}
 	}
-	m.cancelStreamPageLoad()
-	if inOlder && len(m.streamOlder) > 0 && m.streamOlder[len(m.streamOlder)-1].Cursor != "" {
+	// Detach streamOlder only when the prefix did NOT shrink (no older item was
+	// withdrawn), older history still exists, and the user is reading inside it.
+	if m.snapshot.ChatTruncated && newPrefix >= prevPrefix && inOlder &&
+		len(m.streamOlder) > 0 && m.streamOlder[len(m.streamOlder)-1].Cursor != "" {
 		m.streamDetached = true
 		m.streamHasNewer = true
 		m.streamNewerCursor = m.streamOlder[len(m.streamOlder)-1].Cursor
@@ -240,7 +258,7 @@ func (m *model) prependOlderChatPage(page board.ChatPage, reqSnapVersion int64) 
 	}
 	m.streamHasMore = page.HasMore
 	m.streamOlderCursor = page.Cursor
-	if page.Total > m.snapshot.ChatTotal {
+	if effectivePageVersion(page, reqSnapVersion) == m.snapshot.Team.Version && page.Total > m.snapshot.ChatTotal {
 		m.snapshot.ChatTotal = page.Total
 	}
 	m.streamOlderVersion++
@@ -310,7 +328,7 @@ func (m *model) appendNewerChatPage(page board.ChatPage, reqSnapVersion int64) {
 		m.streamHasNewer = page.HasNewer
 		m.streamNewerCursor = page.NextCursor
 	}
-	if page.Total > m.snapshot.ChatTotal {
+	if effectivePageVersion(page, reqSnapVersion) == m.snapshot.Team.Version && page.Total > m.snapshot.ChatTotal {
 		m.snapshot.ChatTotal = page.Total
 	}
 	m.streamOlderVersion++

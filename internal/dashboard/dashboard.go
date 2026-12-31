@@ -357,13 +357,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if preserveStreamAnchor {
 			anchor = m.currentStreamAnchor()
 		}
-		prevChat := m.snapshot.Chat
+		prevSnap := m.snapshot
 		m.snapshot, m.version = msg.snapshot, msg.snapshot.Team.Version
 		effAnchor, effFollow := anchor, m.streamFollow
 		if m.panel != chatPanel && m.streamHasSaved {
 			effAnchor, effFollow = m.streamSavedAnchor, m.streamSavedFollow
 		}
-		m.reconcileStreamPagination(prevChat, effAnchor, effFollow)
+		m.reconcileStreamPagination(prevSnap, effAnchor, effFollow)
 		m.indexLabels()
 		m.connected()
 		m.syncSelection()

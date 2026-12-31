@@ -2204,61 +2204,62 @@ func TestChatStreamRound5PaginationInvariants(t *testing.T) {
 
 	t.Run("two_page_stale_nonfinal_reply_does_not_resurrect_cancelled_assignment", func(t *testing.T) {
 		all := makeMsgs(15)
-		all[5].Kind = "assign"
-		all[5].ID = "m-06-cancelled"
-		// Initial live snapshot V1: m-06-cancelled..m-11 (6 rows).
+		all[8].Kind = "assign"
+		all[8].ID = "m-09-cancelled"
+		// Initial live snapshot V1: m-09-cancelled..m-14 (6 rows, ChatTotal=14).
 		snap1 := board.Snapshot{
 			Team:          board.Summary{ID: "g1", Title: "Two Page Cancel", Version: 1},
-			Chat:          append([]board.ChatMessage(nil), all[5:11]...),
-			ChatTotal:     11,
+			Chat:          append([]board.ChatMessage(nil), all[8:14]...),
+			ChatTotal:     14,
 			ChatTruncated: true,
-			ChatCursor:    all[5].Cursor,
+			ChatCursor:    all[8].Cursor,
 		}
 		client := &chatClient{snap: snap1}
 		client.pageFn = func(before, after string, _ int) board.ChatPage {
-			if before == all[5].Cursor {
-				// Detached window m-01..m-05 at V1.
-				return board.ChatPage{Messages: all[0:5], Total: 11, HasMore: false, Version: 1}
+			if before == all[8].Cursor {
+				// Detached window m-01..m-08 (8 rows = cap) at V1.
+				return board.ChatPage{Messages: all[0:8], Total: 14, HasMore: false, Version: 1}
 			}
-			if after == all[4].Cursor {
-				// Stale nonfinal page computed at V1: m-06-cancelled..m-09 (HasNewer=true).
-				return board.ChatPage{Messages: all[5:9], Total: 11, HasMore: true, Cursor: all[5].Cursor, HasNewer: true, NextCursor: all[8].Cursor, Version: 1}
+			if after == all[7].Cursor {
+				// Stale nonfinal page computed at V1: m-09-cancelled..m-12 (HasNewer=true).
+				return board.ChatPage{Messages: all[8:12], Total: 14, HasMore: true, Cursor: all[8].Cursor, HasNewer: true, NextCursor: all[11].Cursor, Version: 1}
 			}
-			if after == all[8].Cursor {
-				// Final page computed at V2: m-10..m-12 (HasNewer=false).
-				return board.ChatPage{Messages: all[9:12], Total: 11, HasMore: true, Cursor: all[9].Cursor, HasNewer: false, Version: 2}
+			if after == all[11].Cursor {
+				// Final page computed at V2: m-13..m-15 (HasNewer=false).
+				return board.ChatPage{Messages: all[12:15], Total: 14, HasMore: true, Cursor: all[12].Cursor, HasNewer: false, Version: 2}
 			}
 			return board.ChatPage{}
 		}
 		m := newModel(t.Context(), client, "g1", false)
 		t.Cleanup(m.cancel)
-		m.streamMaxBuffer = 5
+		m.streamMaxBuffer = 8
 		m.width, m.height = 100, 14
 		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
 
-		// 1. Detach to m-01..m-05 at V1.
+		// 1. Detach to m-01..m-08 at V1.
 		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
 		if !m.streamDetached {
-			t.Fatal("expected detached m-01..m-05")
+			t.Fatal("expected detached m-01..m-08")
 		}
 
-		// 2. Start nonfinal newer fetch (m-06-cancelled..m-09 at V1), do not deliver yet.
+		// 2. Start nonfinal newer fetch (m-09-cancelled..m-12 at V1), do not deliver yet.
 		nonFinalCmd := m.loadNewerChatPage()
 		if nonFinalCmd == nil {
 			t.Fatal("expected nonfinal newer cmd")
 		}
 		nonFinalMsg := nonFinalCmd()
 
-		// 3. Before nonfinal arrives, V2 snapshot cancels m-06-cancelled and appends m-12 (live: m-07..m-12).
+		// 3. Before nonfinal arrives, V2 snapshot cancels m-09-cancelled and appends m-15 (live: m-10..m-15).
 		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: board.Snapshot{
 			Team:          board.Summary{ID: "g1", Title: "Two Page Cancel", Version: 2},
-			Chat:          append([]board.ChatMessage(nil), all[6:12]...),
-			ChatTotal:     11,
+			Chat:          append([]board.ChatMessage(nil), all[9:15]...),
+			ChatTotal:     14,
 			ChatTruncated: true,
-			ChatCursor:    all[6].Cursor,
+			ChatCursor:    all[9].Cursor,
 		}})
 
-		// 4. Deliver stale nonfinal reply (V1), then fetch and deliver final reply (V2).
+		// 4. Deliver stale nonfinal reply (V1 -> keeps m-05..m-12 including m-09-cancelled & m-10),
+		//    then fetch and deliver final reply (V2 -> m-13..m-15; combined retains m-08, m-09-cancelled, m-10..m-15).
 		m.send(nonFinalMsg)
 		finalCmd := m.loadNewerChatPage()
 		if finalCmd == nil {
@@ -2266,11 +2267,84 @@ func TestChatStreamRound5PaginationInvariants(t *testing.T) {
 		}
 		m.send(finalCmd())
 
-		// 5. After reattachment, m-06-cancelled MUST NOT be present!
+		// 5. Must reattach cleanly to live m-10..m-15 with exact IDs (zero m-09-cancelled).
+		if m.streamDetached || m.streamHasNewer {
+			t.Fatalf("expected clean reattachment, got detached=%v hasNewer=%v", m.streamDetached, m.streamHasNewer)
+		}
+		var gotIDs []string
 		for _, msg := range m.visibleStreamMessages() {
-			if msg.ID == "m-06-cancelled" {
-				t.Fatalf("stale nonfinal page resurrected cancelled m-06-cancelled after two-page reattach: %+v", m.visibleStreamMessages())
-			}
+			gotIDs = append(gotIDs, msg.ID)
+		}
+		want := "m-10,m-11,m-12,m-13,m-14,m-15"
+		if strings.Join(gotIDs, ",") != want {
+			t.Fatalf("after two-page reattach got IDs %v, want [%s]", gotIDs, want)
+		}
+	})
+
+	t.Run("cancelling_older_prefix_assignment_invalidates_cached_prefix_and_fences_in_flight_O", func(t *testing.T) {
+		for _, arrivalOrder := range []string{"v1_before_v2", "v1_after_v2"} {
+			t.Run(arrivalOrder, func(t *testing.T) {
+				all := makeMsgs(6)
+				all[0].Kind = "assign"
+				all[0].ID = "m-01-withdrawn"
+				// V1: 6 total rows; live window shows #2..#6 (5 rows), #1 sits in older prefix.
+				snap1 := board.Snapshot{
+					Team:          board.Summary{ID: "g1", Title: "Prefix Cancel", Version: 1},
+					Chat:          append([]board.ChatMessage(nil), all[1:6]...),
+					ChatTotal:     6,
+					ChatTruncated: true,
+					ChatCursor:    all[1].Cursor,
+				}
+				client := &chatClient{
+					snap: snap1,
+					pages: map[string]board.ChatPage{
+						all[1].Cursor: {Messages: all[0:1], Total: 6, HasMore: false, Version: 1},
+					},
+				}
+				m := newModel(t.Context(), client, "g1", false)
+				t.Cleanup(m.cancel)
+				m.width, m.height = 100, 14
+				m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
+
+				// V2 cancels unread assignment #1 in the prefix: first live ID is STILL m-02,
+				// but ChatTotal drops from 6 to 5 and ChatTruncated flips to false!
+				snap2 := board.Snapshot{
+					Team:          board.Summary{ID: "g1", Title: "Prefix Cancel", Version: 2},
+					Chat:          append([]board.ChatMessage(nil), all[1:6]...),
+					ChatTotal:     5,
+					ChatTruncated: false,
+					ChatCursor:    "",
+				}
+
+				oCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+				if oCmd == nil {
+					t.Fatal("expected O command at V1")
+				}
+				oMsg := oCmd()
+
+				if arrivalOrder == "v1_before_v2" {
+					m.send(oMsg)
+					m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap2})
+				} else {
+					m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap2})
+					m.send(oMsg)
+				}
+
+				if m.snapshot.ChatTotal != 5 {
+					t.Fatalf("%s: ChatTotal = %d, want 5", arrivalOrder, m.snapshot.ChatTotal)
+				}
+				if m.streamHasMore {
+					t.Fatalf("%s: expected streamHasMore=false after prefix emptied", arrivalOrder)
+				}
+				var gotIDs []string
+				for _, msg := range m.visibleStreamMessages() {
+					gotIDs = append(gotIDs, msg.ID)
+				}
+				want := "m-02,m-03,m-04,m-05,m-06"
+				if strings.Join(gotIDs, ",") != want {
+					t.Fatalf("%s: withdrawn prefix assignment remained visible: got %v, want [%s]", arrivalOrder, gotIDs, want)
+				}
+			})
 		}
 	})
 
