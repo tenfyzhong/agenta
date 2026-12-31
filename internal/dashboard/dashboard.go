@@ -63,13 +63,12 @@ type model struct {
 	streamOlder         []board.ChatMessage
 	streamOlderCursor   string
 	streamHasMore       bool
-	streamLoadingOlder  bool
 	streamDetached      bool
 	streamHasNewer      bool
 	streamNewerCursor   string
-	streamLoadingNewer  bool
+	streamPageReqID     int64
+	streamPageLoading   int8 // 0=idle, -1=loading older, +1=loading newer
 	streamMaxBuffer     int
-	streamWindowGen     int64
 	streamOlderVersion  int64
 	streamCacheKey      streamLayoutKey
 	streamCachedLines   []docLine
@@ -147,13 +146,13 @@ type snapshotMsg struct {
 }
 
 type chatPageMsg struct {
-	team       string
-	generation int
-	windowGen  int64
-	cursor     string
-	newer      bool
-	page       board.ChatPage
-	err        error
+	team        string
+	generation  int
+	reqID       int64
+	snapVersion int64
+	newer       bool
+	page        board.ChatPage
+	err         error
 }
 
 type listMsg struct {
@@ -210,9 +209,10 @@ func (m *model) setTeam(team string) {
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, chatPanel
 	m.streamQuery, m.streamSelected, m.streamCompact, m.streamFollow = nil, "", false, true
 	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamHasSaved = 0, false, chatAnchor{}, "", false
-	m.streamOlder, m.streamOlderCursor, m.streamHasMore, m.streamLoadingOlder, m.streamOlderVersion = nil, "", false, false, 0
-	m.streamDetached, m.streamHasNewer, m.streamNewerCursor, m.streamLoadingNewer = false, false, "", false
-	m.streamWindowGen++
+	m.streamOlder, m.streamOlderCursor, m.streamHasMore, m.streamOlderVersion = nil, "", false, 0
+	m.streamDetached, m.streamHasNewer, m.streamNewerCursor = false, false, ""
+	m.streamPageReqID++
+	m.streamPageLoading = 0
 	m.streamCacheKey, m.streamCachedLines = streamLayoutKey{}, nil
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
 	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
@@ -354,7 +354,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		prevChat := m.snapshot.Chat
 		m.snapshot, m.version = msg.snapshot, msg.snapshot.Team.Version
-		m.reconcileStreamPagination(prevChat, anchor)
+		effAnchor, effFollow := anchor, m.streamFollow
+		if m.panel != chatPanel && m.streamHasSaved {
+			effAnchor, effFollow = m.streamSavedAnchor, m.streamSavedFollow
+		}
+		m.reconcileStreamPagination(prevChat, effAnchor, effFollow)
 		m.indexLabels()
 		m.connected()
 		m.syncSelection()
@@ -426,21 +430,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case chatPageMsg:
-		if msg.generation != m.generation || msg.team != m.team || msg.windowGen != m.streamWindowGen {
+		if msg.generation != m.generation || msg.team != m.team || msg.reqID != m.streamPageReqID {
 			break
 		}
-		expectedCursor := m.streamOlderCursor
-		if msg.newer {
-			expectedCursor = m.streamNewerCursor
-		}
-		if msg.cursor != expectedCursor {
-			break
-		}
-		if msg.newer {
-			m.streamLoadingNewer = false
-		} else {
-			m.streamLoadingOlder = false
-		}
+		m.streamPageLoading = 0
 		if msg.err != nil {
 			m.notice = "Cannot load chat history · " + msg.err.Error()
 			break
@@ -452,7 +445,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			anchor = m.currentStreamAnchor()
 		}
 		if msg.newer {
-			m.appendNewerChatPage(msg.page)
+			m.appendNewerChatPage(msg.page, msg.snapVersion)
 		} else {
 			m.prependOlderChatPage(msg.page)
 		}
@@ -460,7 +453,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.restoreStreamAnchor(anchor, prevScroll)
 			m.ensureStreamSelectionVisible()
 		} else if m.inTeamChat() {
-			if m.streamDetached {
+			if !msg.newer && m.streamDetached {
 				// Detached from live tail after explicit older-history load:
 				// pause follow and show the newly loaded older range cleanly.
 				m.streamFollow = false

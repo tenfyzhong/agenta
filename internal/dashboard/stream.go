@@ -32,9 +32,8 @@ type streamLayoutKey struct {
 	compact      bool
 	follow       bool
 	hasMore      bool
-	loadingOlder bool
 	hasNewer     bool
-	loadingNewer bool
+	pageLoading  int8
 	detached     bool
 }
 
@@ -84,19 +83,25 @@ func (m *model) allStreamMessages() []board.ChatMessage {
 	return out
 }
 
+func (m *model) cancelStreamPageLoad() {
+	m.streamPageReqID++
+	if m.streamPageLoading != 0 {
+		m.streamPageLoading = 0
+		m.streamOlderVersion++
+	}
+}
+
 func (m *model) reattachStreamToLiveTail() {
-	if !m.streamDetached && !m.streamHasNewer && !m.streamLoadingOlder && !m.streamLoadingNewer {
+	m.cancelStreamPageLoad()
+	if !m.streamDetached && !m.streamHasNewer {
 		return
 	}
 	m.streamDetached = false
 	m.streamHasNewer = false
 	m.streamNewerCursor = ""
-	m.streamLoadingOlder = false
-	m.streamLoadingNewer = false
 	m.streamOlder = nil
 	m.streamHasMore = m.snapshot.ChatTruncated
 	m.streamOlderCursor = m.snapshot.ChatCursor
-	m.streamWindowGen++
 	m.streamOlderVersion++
 }
 
@@ -109,11 +114,11 @@ func firstHistoryID(msgs []board.ChatMessage) string {
 	return ""
 }
 
-func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage, prevAnchor chatAnchor) {
+func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage, effAnchor chatAnchor, effFollow bool) {
 	if m.streamDetached {
 		return
 	}
-	if len(m.streamOlder) == 0 && !m.streamLoadingOlder {
+	if len(m.streamOlder) == 0 && m.streamPageLoading == 0 {
 		m.streamHasMore = m.snapshot.ChatTruncated
 		m.streamOlderCursor = m.snapshot.ChatCursor
 		return
@@ -129,20 +134,19 @@ func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage, prevAnch
 	}
 	// The oldest live row changed (either rolled off or was itself cancelled).
 	// Never guess locally whether that boundary row still exists on the server:
-	// if the user is reading inside streamOlder, detach streamOlder cleanly at
-	// its own newest cursor; otherwise reset to the authoritative snapshot boundary.
+	// if the user is reading inside streamOlder (including while temporarily
+	// previewing or tabbed away), detach streamOlder cleanly at its own newest
+	// cursor; otherwise reset to the authoritative snapshot boundary.
 	inOlder := false
-	if !m.streamFollow && prevAnchor.id != "" {
+	if !effFollow && effAnchor.id != "" {
 		for _, msg := range m.streamOlder {
-			if msg.ID == prevAnchor.id {
+			if msg.ID == effAnchor.id {
 				inOlder = true
 				break
 			}
 		}
 	}
-	m.streamWindowGen++
-	m.streamLoadingOlder = false
-	m.streamLoadingNewer = false
+	m.cancelStreamPageLoad()
 	if inOlder && len(m.streamOlder) > 0 && m.streamOlder[len(m.streamOlder)-1].Cursor != "" {
 		m.streamDetached = true
 		m.streamHasNewer = true
@@ -187,6 +191,7 @@ func (m *model) prependOlderChatPage(page board.ChatPage) {
 		m.streamOlder = kept
 		m.streamDetached = true
 		m.streamFollow = false
+		m.streamSavedFollow = false
 		m.streamHasNewer = true
 		if len(kept) > 0 {
 			m.streamNewerCursor = kept[len(kept)-1].Cursor
@@ -214,7 +219,7 @@ func (m *model) prependOlderChatPage(page board.ChatPage) {
 	m.streamOlderVersion++
 }
 
-func (m *model) appendNewerChatPage(page board.ChatPage) {
+func (m *model) appendNewerChatPage(page board.ChatPage, reqSnapVersion int64) {
 	existing := make(map[string]bool, len(m.streamOlder))
 	for _, msg := range m.streamOlder {
 		existing[msg.ID] = true
@@ -239,21 +244,29 @@ func (m *model) appendNewerChatPage(page board.ChatPage) {
 	} else {
 		m.streamOlder = combined
 	}
-	snapIDs := make(map[string]bool, len(m.snapshot.Chat))
-	for _, msg := range m.snapshot.Chat {
-		if msg.Kind != "status" {
-			snapIDs[msg.ID] = true
-		}
-	}
 	if !page.HasNewer {
 		// Reached the newest end of history: reattach cleanly to live snapshot.Chat.
-		var olderOnly []board.ChatMessage
-		for _, msg := range m.streamOlder {
-			if !snapIDs[msg.ID] {
-				olderOnly = append(olderOnly, msg)
+		// Only keep rows strictly before the first live snapshot row when the
+		// snapshot revision did not advance while this page was in flight; if
+		// the snapshot changed mid-flight, reset cleanly to snapshot.Chat so no
+		// cancelled interior or boundary assignment can ever be resurrected.
+		if reqSnapVersion == m.snapshot.Team.Version {
+			firstLive := firstHistoryID(m.snapshot.Chat)
+			overlap := -1
+			for i, msg := range m.streamOlder {
+				if msg.ID == firstLive && firstLive != "" {
+					overlap = i
+					break
+				}
 			}
+			if overlap > 0 {
+				m.streamOlder = m.streamOlder[:overlap]
+			} else {
+				m.streamOlder = nil
+			}
+		} else {
+			m.streamOlder = nil
 		}
-		m.streamOlder = olderOnly
 		if len(m.streamOlder) == 0 {
 			m.streamHasMore = m.snapshot.ChatTruncated
 			m.streamOlderCursor = m.snapshot.ChatCursor
@@ -274,32 +287,34 @@ func (m *model) appendNewerChatPage(page board.ChatPage) {
 }
 
 func (m *model) loadOlderChatPage() tea.Cmd {
-	if !m.inTeamChat() || !m.streamHasMore || m.streamLoadingOlder || m.streamOlderCursor == "" || m.problem != nil {
+	if !m.inTeamChat() || !m.streamHasMore || m.streamPageLoading != 0 || m.streamOlderCursor == "" || m.problem != nil {
 		return nil
 	}
-	m.streamLoadingOlder = true
+	m.streamPageReqID++
+	m.streamPageLoading = -1
 	m.streamOlderVersion++
-	ctx, client, team, generation, windowGen, cursor := m.request, m.client, m.team, m.generation, m.streamWindowGen, m.streamOlderCursor
+	ctx, client, team, generation, reqID, snapVersion, cursor := m.request, m.client, m.team, m.generation, m.streamPageReqID, m.snapshot.Team.Version, m.streamOlderCursor
 	return func() tea.Msg {
 		reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		page, err := client.ChatPage(reqCtx, team, cursor, "", streamPageSize)
-		return chatPageMsg{team: team, generation: generation, windowGen: windowGen, cursor: cursor, newer: false, page: page, err: err}
+		return chatPageMsg{team: team, generation: generation, reqID: reqID, snapVersion: snapVersion, newer: false, page: page, err: err}
 	}
 }
 
 func (m *model) loadNewerChatPage() tea.Cmd {
-	if !m.inTeamChat() || !m.streamHasNewer || m.streamLoadingNewer || m.streamNewerCursor == "" || m.problem != nil {
+	if !m.inTeamChat() || !m.streamHasNewer || m.streamPageLoading != 0 || m.streamNewerCursor == "" || m.problem != nil {
 		return nil
 	}
-	m.streamLoadingNewer = true
+	m.streamPageReqID++
+	m.streamPageLoading = 1
 	m.streamOlderVersion++
-	ctx, client, team, generation, windowGen, cursor := m.request, m.client, m.team, m.generation, m.streamWindowGen, m.streamNewerCursor
+	ctx, client, team, generation, reqID, snapVersion, cursor := m.request, m.client, m.team, m.generation, m.streamPageReqID, m.snapshot.Team.Version, m.streamNewerCursor
 	return func() tea.Msg {
 		reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		page, err := client.ChatPage(reqCtx, team, "", cursor, streamPageSize)
-		return chatPageMsg{team: team, generation: generation, windowGen: windowGen, cursor: cursor, newer: true, page: page, err: err}
+		return chatPageMsg{team: team, generation: generation, reqID: reqID, snapVersion: snapVersion, newer: true, page: page, err: err}
 	}
 }
 
@@ -551,7 +566,7 @@ func (m *model) jumpStreamMessage(delta int) tea.Cmd {
 		if line.anchor == m.streamSelected {
 			last := max(0, len(lines)-m.pageSize())
 			m.scroll = max(0, min(i, last))
-			if cur == len(msgs)-1 && m.scroll >= last {
+			if !m.streamDetached && !m.streamHasNewer && cur == len(msgs)-1 && m.scroll >= last {
 				m.streamFollow = true
 			}
 			break
@@ -766,9 +781,8 @@ func (m *model) streamLines(width int) []docLine {
 		compact:      m.streamCompact,
 		follow:       m.streamFollow,
 		hasMore:      m.streamHasMore,
-		loadingOlder: m.streamLoadingOlder,
 		hasNewer:     m.streamHasNewer,
-		loadingNewer: m.streamLoadingNewer,
+		pageLoading:  m.streamPageLoading,
 		detached:     m.streamDetached,
 	}
 	if m.streamCachedLines != nil && m.streamCacheKey == key {
@@ -788,7 +802,7 @@ func (m *model) streamLines(width int) []docLine {
 	}
 
 	var rows []docLine
-	if m.streamLoadingOlder {
+	if m.streamPageLoading < 0 {
 		rows = append(rows, docLine{text: muted.Render("Loading older history…")}, docLine{text: ""})
 	} else if m.streamHasMore {
 		rows = append(rows, docLine{text: muted.Render("↑ Older history available (scroll to top or press O to load more)")}, docLine{text: ""})
@@ -1024,7 +1038,7 @@ func (m *model) streamLines(width int) []docLine {
 		}
 	}
 
-	if m.streamLoadingNewer {
+	if m.streamPageLoading > 0 {
 		rows = append(rows, docLine{text: ""}, docLine{text: muted.Render("Loading newer history…")})
 	} else if m.streamHasNewer {
 		rows = append(rows, docLine{text: ""}, docLine{text: muted.Render("↓ Newer history available (scroll down or press G for live tail)")})

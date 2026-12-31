@@ -1914,3 +1914,287 @@ func TestChatStreamPressingOAtLiveTailPausesFollowWhenDetaching(t *testing.T) {
 		t.Fatalf("detached older window must NOT display Live tail:\n%s", view)
 	}
 }
+
+func TestChatStreamRound5PaginationInvariants(t *testing.T) {
+	makeMsgs := func(n int) []board.ChatMessage {
+		out := make([]board.ChatMessage, n)
+		for i := 0; i < n; i++ {
+			out[i] = board.ChatMessage{
+				ID:         fmt.Sprintf("m-%02d", i+1),
+				Seq:        int64(i + 1),
+				Kind:       "message",
+				Sender:     "root",
+				SenderName: "Main",
+				Summary:    fmt.Sprintf("row %02d", i+1),
+				Cursor:     fmt.Sprintf("c-%02d", i+1),
+			}
+		}
+		return out
+	}
+
+	t.Run("single_flight_prevents_wedged_direction_in_detached_window", func(t *testing.T) {
+		all := makeMsgs(20)
+		snap := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Single Flight", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[16:]...), // m-17..m-20
+			ChatTotal:     20,
+			ChatTruncated: true,
+			ChatCursor:    all[16].Cursor,
+		}
+		client := &chatClient{snap: snap}
+		client.pageFn = func(before, after string, _ int) board.ChatPage {
+			if before == all[16].Cursor {
+				return board.ChatPage{Messages: all[12:16], Total: 20, HasMore: true, Cursor: all[12].Cursor}
+			}
+			if before == all[12].Cursor {
+				return board.ChatPage{Messages: all[8:12], Total: 20, HasMore: true, Cursor: all[8].Cursor}
+			}
+			if before == all[8].Cursor {
+				return board.ChatPage{Messages: all[4:8], Total: 20, HasMore: true, Cursor: all[4].Cursor}
+			}
+			if after == all[15].Cursor {
+				return board.ChatPage{Messages: all[16:20], Total: 20, HasMore: true, Cursor: all[16].Cursor, HasNewer: false}
+			}
+			return board.ChatPage{}
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.streamMaxBuffer = 8
+		m.width, m.height = 100, 14
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		// Walk back into detached middle window m-09..m-16 (HasMore=true AND HasNewer=true).
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		if !m.streamDetached || !m.streamHasMore || !m.streamHasNewer {
+			t.Fatalf("expected detached middle window, got detached=%v hasMore=%v hasNewer=%v", m.streamDetached, m.streamHasMore, m.streamHasNewer)
+		}
+
+		// Start newer request, then press O before newer returns.
+		newerCmd := m.loadNewerChatPage()
+		if newerCmd == nil {
+			t.Fatal("expected newer page command")
+		}
+		olderCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+		// Deliver newer first, then older if any was issued.
+		m.send(newerCmd())
+		if olderCmd != nil {
+			m.send(olderCmd())
+		}
+
+		// Neither direction may remain wedged!
+		if m.streamHasMore {
+			nextOlder := m.loadOlderChatPage()
+			if nextOlder == nil {
+				t.Fatal("older direction remained permanently wedged after opposite-direction race")
+			}
+			m.send(nextOlder())
+		}
+	})
+
+	t.Run("pressing_O_then_G_while_attached_fences_in_flight_older_response", func(t *testing.T) {
+		all := makeMsgs(14)
+		snap := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "O then G", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[6:]...), // 8 rows = buffer cap
+			ChatTotal:     14,
+			ChatTruncated: true,
+			ChatCursor:    all[6].Cursor,
+		}
+		client := &chatClient{
+			snap: snap,
+			pages: map[string]board.ChatPage{
+				all[6].Cursor: {Messages: all[0:6], Total: 14, HasMore: false},
+			},
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.streamMaxBuffer = 8
+		m.width, m.height = 100, 14
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		// While attached at full buffer, press O (in-flight), then press G before O completes.
+		staleO := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+		if staleO == nil {
+			t.Fatal("expected in-flight O command")
+		}
+		staleMsg := staleO()
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+		m.send(staleMsg)
+
+		if m.streamDetached || !m.streamFollow {
+			t.Fatalf("stale O response after G must NOT detach live tail: detached=%v follow=%v", m.streamDetached, m.streamFollow)
+		}
+		msgs := m.visibleStreamMessages()
+		if msgs[len(msgs)-1].ID != "m-14" {
+			t.Fatalf("expected live tail m-14 after G, got %s", msgs[len(msgs)-1].ID)
+		}
+	})
+
+	t.Run("final_newer_reply_does_not_resurrect_cancelled_assignment", func(t *testing.T) {
+		all := makeMsgs(12)
+		all[7].Kind = "assign"
+		all[7].ID = "m-08-cancelled"
+		snap1 := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Reattach Cancel", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[6:]...), // m-07..m-12
+			ChatTotal:     12,
+			ChatTruncated: true,
+			ChatCursor:    all[6].Cursor,
+		}
+		client := &chatClient{snap: snap1}
+		client.pageFn = func(before, after string, _ int) board.ChatPage {
+			if before == all[6].Cursor {
+				return board.ChatPage{Messages: all[0:6], Total: 12, HasMore: false}
+			}
+			if after == all[5].Cursor {
+				// Stale server page computed before m-08-cancelled was cancelled!
+				return board.ChatPage{Messages: all[6:12], Total: 12, HasMore: true, Cursor: all[6].Cursor, HasNewer: false}
+			}
+			return board.ChatPage{}
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.streamMaxBuffer = 6
+		m.width, m.height = 100, 14
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
+
+		// Detach to m-01..m-06.
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		if !m.streamDetached {
+			t.Fatal("expected detached window m-01..m-06")
+		}
+
+		// Start final newer fetch (which still contains m-08-cancelled).
+		newerCmd := m.loadNewerChatPage()
+		if newerCmd == nil {
+			t.Fatal("expected newer page cmd")
+		}
+		newerMsg := newerCmd()
+
+		// Before newerMsg arrives, version 2 snapshot cancels both boundary row m-07 and interior m-08-cancelled, and adds m-13!
+		var snap2Chat []board.ChatMessage
+		for _, msg := range all[6:] {
+			if msg.ID != "m-07" && msg.ID != "m-08-cancelled" {
+				snap2Chat = append(snap2Chat, msg)
+			}
+		}
+		snap2Chat = append(snap2Chat, board.ChatMessage{
+			ID: "m-13", Seq: 13, Kind: "message", Sender: "root", SenderName: "Main", Summary: "row 13", Cursor: "c-13",
+		})
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Reattach Cancel", Version: 2},
+			Chat:          snap2Chat,
+			ChatTotal:     11,
+			ChatTruncated: true,
+			ChatCursor:    snap2Chat[0].Cursor,
+		}})
+
+		// Deliver the final newer reply: neither m-07 nor m-08-cancelled may be resurrected!
+		m.send(newerMsg)
+		for _, msg := range m.visibleStreamMessages() {
+			if msg.ID == "m-07" || msg.ID == "m-08-cancelled" {
+				t.Fatalf("final newer reply resurrected cancelled assignment %s: %+v", msg.ID, m.visibleStreamMessages())
+			}
+		}
+	})
+
+	t.Run("previewing_older_card_preserves_streamOlder_across_boundary_shift", func(t *testing.T) {
+		all := makeMsgs(10)
+		snap1 := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Preview Older", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[4:9]...), // m-05..m-09
+			ChatTotal:     9,
+			ChatTruncated: true,
+			ChatCursor:    all[4].Cursor,
+		}
+		client := &chatClient{
+			snap: snap1,
+			pages: map[string]board.ChatPage{
+				all[4].Cursor: {Messages: all[0:4], Total: 9, HasMore: false},
+			},
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.width, m.height = 100, 14
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+
+		// Scroll up to older card m-02 and open its Preview (Enter).
+		lines := m.streamLines(m.streamViewportWidth())
+		for i, l := range lines {
+			if l.anchor == "m-02" {
+				m.streamFollow = false
+				m.scroll = i
+				m.streamSelected = "m-02"
+				break
+			}
+		}
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+		if m.panel != previewPanel {
+			t.Fatalf("expected previewPanel, got %v", m.panel)
+		}
+
+		// While previewing m-02, a new message m-10 shifts snapshot boundary from m-05 to m-06.
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Preview Older", Version: 2},
+			Chat:          append([]board.ChatMessage(nil), all[5:10]...), // m-06..m-10
+			ChatTotal:     10,
+			ChatTruncated: true,
+			ChatCursor:    all[5].Cursor,
+		}})
+
+		// Press q to return to Chat -> m-02 must STILL be loaded and selected!
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}}))
+		if m.panel != chatPanel || m.streamSelected != "m-02" {
+			t.Fatalf("returning from preview lost older card m-02: panel=%v selected=%q", m.panel, m.streamSelected)
+		}
+	})
+
+	t.Run("jumping_with_J_to_last_card_in_detached_window_keeps_follow_false", func(t *testing.T) {
+		all := makeMsgs(20)
+		snap := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Detached J", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[14:]...), // m-15..m-20
+			ChatTotal:     20,
+			ChatTruncated: true,
+			ChatCursor:    all[14].Cursor,
+		}
+		client := &chatClient{snap: snap}
+		client.pageFn = func(before, after string, _ int) board.ChatPage {
+			if before == all[14].Cursor {
+				return board.ChatPage{Messages: all[8:14], Total: 20, HasMore: true, Cursor: all[8].Cursor}
+			}
+			if before == all[8].Cursor {
+				return board.ChatPage{Messages: all[0:8], Total: 20, HasMore: false}
+			}
+			if after == all[7].Cursor {
+				return board.ChatPage{Messages: all[8:12], Total: 20, HasMore: true, Cursor: all[8].Cursor, HasNewer: true, NextCursor: all[11].Cursor}
+			}
+			return board.ChatPage{}
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.streamMaxBuffer = 8
+		m.width, m.height = 100, 14
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		// Walk back to detached m-01..m-08 (with multiple pages ahead: HasNewer=true).
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		if !m.streamDetached || !m.streamHasNewer {
+			t.Fatalf("expected detached window with HasNewer=true")
+		}
+
+		// Jump with J to the last card m-08 in the detached window.
+		cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}})
+		_ = cmd
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}}))
+		if m.streamFollow {
+			t.Fatal("J to last card of detached window must NOT set streamFollow=true")
+		}
+		if m.scroll == 0 {
+			t.Fatal("loading newer page after J at detached bottom must NOT jump viewport to scroll=0")
+		}
+	})
+}

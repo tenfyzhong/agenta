@@ -82,7 +82,7 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 
 // Row numbers start at one. An uncounted G goes to the last row.
 func (m *model) goToRow(row int) {
-	if m.inTeamChat() && row == 0 && (m.streamDetached || m.streamHasNewer) {
+	if m.inTeamChat() && row == 0 {
 		m.reattachStreamToLiveTail()
 	}
 	m.moveSelection(func(_, length int) int {
