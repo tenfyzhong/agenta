@@ -377,6 +377,32 @@ func (b *Broker) flushPendingCloses(ctx context.Context, team string) error {
 }
 
 func (b *Broker) closeRetired(ctx context.Context, team string, pane workerClose) error {
+	// Write-ahead single-use close claim: persist CleanupOnly=true BEFORE
+	// invoking Rex so even if CloseWorker and the post-close DB update both
+	// fail (e.g. context cancellation or transient SQLite write error), a
+	// subsequent Tick in the same broker can NEVER re-enable ResumeSession.
+	var exists, canRelease bool
+	if err := b.update(ctx, team, func(tx *transaction) error {
+		current, ok := tx.PendingCloses[pane.Block]
+		if !ok {
+			return nil
+		}
+		exists = true
+		canRelease = !current.CleanupOnly
+		if !current.CleanupOnly {
+			current.CleanupOnly = true
+			tx.PendingCloses[pane.Block] = current
+			tx.dirty = true
+		}
+		pane = current
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 	err := b.host.CloseWorker(bounded, pane.Session, pane.Block)
 	cancel()
@@ -411,7 +437,7 @@ func (b *Broker) closeRetired(ctx context.Context, team string, pane workerClose
 			tx.PendingCloses[pane.Block] = pane
 		} else {
 			delete(tx.PendingCloses, pane.Block)
-			releaseResume(!pane.CleanupOnly)
+			releaseResume(canRelease)
 		}
 		tx.dirty = true
 		return nil

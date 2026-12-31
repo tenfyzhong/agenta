@@ -69,6 +69,7 @@ type model struct {
 	streamNewerCursor   string
 	streamLoadingNewer  bool
 	streamMaxBuffer     int
+	streamWindowGen     int64
 	streamOlderVersion  int64
 	streamCacheKey      streamLayoutKey
 	streamCachedLines   []docLine
@@ -148,6 +149,8 @@ type snapshotMsg struct {
 type chatPageMsg struct {
 	team       string
 	generation int
+	windowGen  int64
+	cursor     string
 	newer      bool
 	page       board.ChatPage
 	err        error
@@ -209,6 +212,7 @@ func (m *model) setTeam(team string) {
 	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamHasSaved = 0, false, chatAnchor{}, "", false
 	m.streamOlder, m.streamOlderCursor, m.streamHasMore, m.streamLoadingOlder, m.streamOlderVersion = nil, "", false, false, 0
 	m.streamDetached, m.streamHasNewer, m.streamNewerCursor, m.streamLoadingNewer = false, false, "", false
+	m.streamWindowGen++
 	m.streamCacheKey, m.streamCachedLines = streamLayoutKey{}, nil
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
 	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
@@ -350,7 +354,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		prevChat := m.snapshot.Chat
 		m.snapshot, m.version = msg.snapshot, msg.snapshot.Team.Version
-		m.reconcileStreamPagination(prevChat)
+		m.reconcileStreamPagination(prevChat, anchor)
 		m.indexLabels()
 		m.connected()
 		m.syncSelection()
@@ -368,6 +372,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if m.panel == chatPanel {
 			if preserveStreamAnchor {
 				m.restoreStreamAnchor(anchor, prevScroll)
+				m.ensureStreamSelectionVisible()
 			} else {
 				m.snapStreamScroll()
 			}
@@ -421,7 +426,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case chatPageMsg:
-		if msg.generation != m.generation || msg.team != m.team {
+		if msg.generation != m.generation || msg.team != m.team || msg.windowGen != m.streamWindowGen {
+			break
+		}
+		expectedCursor := m.streamOlderCursor
+		if msg.newer {
+			expectedCursor = m.streamNewerCursor
+		}
+		if msg.cursor != expectedCursor {
 			break
 		}
 		if msg.newer {
@@ -446,12 +458,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if preserve {
 			m.restoreStreamAnchor(anchor, prevScroll)
-			visible, _, _ := m.streamVisibleAnchors()
-			if m.streamSelected == "" || !visible[m.streamSelected] {
-				m.syncStreamSelectionToViewport()
-			}
+			m.ensureStreamSelectionVisible()
 		} else if m.inTeamChat() {
-			m.clampOrSnapStreamScroll()
+			if m.streamDetached {
+				// Detached from live tail after explicit older-history load:
+				// pause follow and show the newly loaded older range cleanly.
+				m.streamFollow = false
+				m.clampStreamScroll(0)
+				m.ensureStreamSelectionVisible()
+			} else {
+				m.clampOrSnapStreamScroll()
+			}
 		}
 		if m.inTeamChat() {
 			return m, m.loadChatDocs()

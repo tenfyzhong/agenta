@@ -85,20 +85,31 @@ func (m *model) allStreamMessages() []board.ChatMessage {
 }
 
 func (m *model) reattachStreamToLiveTail() {
-	if !m.streamDetached && !m.streamHasNewer {
+	if !m.streamDetached && !m.streamHasNewer && !m.streamLoadingOlder && !m.streamLoadingNewer {
 		return
 	}
 	m.streamDetached = false
 	m.streamHasNewer = false
 	m.streamNewerCursor = ""
+	m.streamLoadingOlder = false
 	m.streamLoadingNewer = false
 	m.streamOlder = nil
 	m.streamHasMore = m.snapshot.ChatTruncated
 	m.streamOlderCursor = m.snapshot.ChatCursor
+	m.streamWindowGen++
 	m.streamOlderVersion++
 }
 
-func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage) {
+func firstHistoryID(msgs []board.ChatMessage) string {
+	for _, msg := range msgs {
+		if msg.Kind != "status" {
+			return msg.ID
+		}
+	}
+	return ""
+}
+
+func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage, prevAnchor chatAnchor) {
 	if m.streamDetached {
 		return
 	}
@@ -110,58 +121,39 @@ func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage) {
 	if len(prevChat) == 0 {
 		return
 	}
-	inNew := make(map[string]bool, len(m.snapshot.Chat))
-	for _, msg := range m.snapshot.Chat {
-		if msg.Kind != "status" {
-			inNew[msg.ID] = true
+	// If the oldest historical row of the live snapshot did not change, the
+	// boundary between streamOlder and snapshot.Chat is intact (any interior
+	// cancelled assignment vanishes automatically from snapshot.Chat).
+	if firstHistoryID(prevChat) == firstHistoryID(m.snapshot.Chat) {
+		return
+	}
+	// The oldest live row changed (either rolled off or was itself cancelled).
+	// Never guess locally whether that boundary row still exists on the server:
+	// if the user is reading inside streamOlder, detach streamOlder cleanly at
+	// its own newest cursor; otherwise reset to the authoritative snapshot boundary.
+	inOlder := false
+	if !m.streamFollow && prevAnchor.id != "" {
+		for _, msg := range m.streamOlder {
+			if msg.ID == prevAnchor.id {
+				inOlder = true
+				break
+			}
 		}
 	}
-	// Find the first historical message in prevChat that still exists in the
-	// new snapshot. Only historical entries strictly BEFORE that overlap point
-	// actually rolled off the front of the snapshot window; any entry after it
-	// that vanished was withdrawn/cancelled by the server and must NOT be
-	// copied into streamOlder.
-	cut := -1
-	for i, msg := range prevChat {
-		if msg.Kind != "status" && inNew[msg.ID] {
-			cut = i
-			break
-		}
-	}
-	if cut < 0 {
-		// No overlap (snapshot jumped past the entire previous page): discard
-		// disconnected older history so there is never a hidden gap.
-		m.streamOlder = nil
-		m.streamHasMore = m.snapshot.ChatTruncated
-		m.streamOlderCursor = m.snapshot.ChatCursor
+	m.streamWindowGen++
+	m.streamLoadingOlder = false
+	m.streamLoadingNewer = false
+	if inOlder && len(m.streamOlder) > 0 && m.streamOlder[len(m.streamOlder)-1].Cursor != "" {
+		m.streamDetached = true
+		m.streamHasNewer = true
+		m.streamNewerCursor = m.streamOlder[len(m.streamOlder)-1].Cursor
 		m.streamOlderVersion++
 		return
 	}
-	inOlder := make(map[string]bool, len(m.streamOlder))
-	for _, msg := range m.streamOlder {
-		inOlder[msg.ID] = true
-	}
-	appended := false
-	for _, msg := range prevChat[:cut] {
-		if msg.Kind == "status" || inNew[msg.ID] || inOlder[msg.ID] {
-			continue
-		}
-		m.streamOlder = append(m.streamOlder, msg)
-		inOlder[msg.ID] = true
-		appended = true
-	}
-	capLimit := m.streamBufferCap()
-	if len(m.streamOlder) > capLimit {
-		m.streamOlder = m.streamOlder[len(m.streamOlder)-capLimit:]
-		if len(m.streamOlder) > 0 && m.streamOlder[0].Cursor != "" {
-			m.streamHasMore = true
-			m.streamOlderCursor = m.streamOlder[0].Cursor
-		}
-		appended = true
-	}
-	if appended {
-		m.streamOlderVersion++
-	}
+	m.streamOlder = nil
+	m.streamHasMore = m.snapshot.ChatTruncated
+	m.streamOlderCursor = m.snapshot.ChatCursor
+	m.streamOlderVersion++
 }
 
 func (m *model) prependOlderChatPage(page board.ChatPage) {
@@ -194,6 +186,7 @@ func (m *model) prependOlderChatPage(page board.ChatPage) {
 		kept := combined[:capLimit]
 		m.streamOlder = kept
 		m.streamDetached = true
+		m.streamFollow = false
 		m.streamHasNewer = true
 		if len(kept) > 0 {
 			m.streamNewerCursor = kept[len(kept)-1].Cursor
@@ -286,12 +279,12 @@ func (m *model) loadOlderChatPage() tea.Cmd {
 	}
 	m.streamLoadingOlder = true
 	m.streamOlderVersion++
-	ctx, client, team, generation, cursor := m.request, m.client, m.team, m.generation, m.streamOlderCursor
+	ctx, client, team, generation, windowGen, cursor := m.request, m.client, m.team, m.generation, m.streamWindowGen, m.streamOlderCursor
 	return func() tea.Msg {
 		reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		page, err := client.ChatPage(reqCtx, team, cursor, "", streamPageSize)
-		return chatPageMsg{team: team, generation: generation, newer: false, page: page, err: err}
+		return chatPageMsg{team: team, generation: generation, windowGen: windowGen, cursor: cursor, newer: false, page: page, err: err}
 	}
 }
 
@@ -301,12 +294,12 @@ func (m *model) loadNewerChatPage() tea.Cmd {
 	}
 	m.streamLoadingNewer = true
 	m.streamOlderVersion++
-	ctx, client, team, generation, cursor := m.request, m.client, m.team, m.generation, m.streamNewerCursor
+	ctx, client, team, generation, windowGen, cursor := m.request, m.client, m.team, m.generation, m.streamWindowGen, m.streamNewerCursor
 	return func() tea.Msg {
 		reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		page, err := client.ChatPage(reqCtx, team, "", cursor, streamPageSize)
-		return chatPageMsg{team: team, generation: generation, newer: true, page: page, err: err}
+		return chatPageMsg{team: team, generation: generation, windowGen: windowGen, cursor: cursor, newer: true, page: page, err: err}
 	}
 }
 
@@ -485,6 +478,20 @@ func (m *model) saveStreamViewport() {
 	m.streamHasSaved = true
 }
 
+func (m *model) ensureStreamSelectionVisible() {
+	if !m.inTeamChat() || m.streamFollow {
+		return
+	}
+	visible, _, _ := m.streamVisibleAnchors()
+	if len(visible) == 0 {
+		m.syncStreamSelection()
+		return
+	}
+	if m.streamSelected == "" || !visible[m.streamSelected] {
+		m.syncStreamSelectionToViewport()
+	}
+}
+
 func (m *model) restoreStreamViewport() {
 	if !m.inTeamChat() {
 		return
@@ -500,16 +507,7 @@ func (m *model) restoreStreamViewport() {
 			return
 		}
 		m.restoreStreamAnchor(anchor, savedScroll)
-		found := false
-		for _, msg := range m.visibleStreamMessages() {
-			if msg.ID == m.streamSelected {
-				found = true
-				break
-			}
-		}
-		if !found {
-			m.syncStreamSelectionToViewport()
-		}
+		m.ensureStreamSelectionVisible()
 		return
 	}
 	m.syncStreamSelection()
@@ -1061,7 +1059,7 @@ func (m *model) streamView(width, room int) []string {
 		modeLabel = "Compact"
 	}
 	followLabel := "History"
-	if m.streamFollow {
+	if m.streamFollow && !m.streamDetached && !m.streamHasNewer {
 		followLabel = "Live tail"
 	}
 	countLabel := fmt.Sprintf("%d messages", historyCount)

@@ -855,9 +855,60 @@ func TestCancelledCloseDuringDaemonShutdownNeverRestoresResumeAfterRestart(t *te
 	}
 
 	// Simulate daemon shutdown cancelling ctx while CloseWorker is in flight.
+	// First verify retrying Tick in the SAME broker (without reopening!) cannot
+	// re-enable the session even when the post-close DB update was cancelled.
 	tickCtx, cancelTick := context.WithCancel(context.Background())
 	h.cancelClose = cancelTick
 	_ = b.Tick(tickCtx)
+
+	// Same broker recovers with a live context and CloseWorker now succeeds!
+	h.cancelClose = nil
+	h.closeErr = nil
+	// Force RetryAfter ready if persisted, then Tick in the SAME broker.
+	if err := b.update(context.Background(), teamID, func(tx *transaction) error {
+		for k, p := range tx.PendingCloses {
+			p.RetryAfter = time.Now().Add(-5 * time.Second).Unix()
+			tx.PendingCloses[k] = p
+		}
+		tx.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.tick()
+
+	// Delegate Turn 2 in the SAME broker: must NOT resume after the failed/cancelled close!
+	r.call("delegate", obj{"queue": d1["queue"], "plan_ref": planRef, "title": "Turn 2 Same Broker", "task": "Next step same broker"})
+	r.tick()
+	if len(baseHost.launches) != 2 {
+		t.Fatalf("expected 2 launches in same broker, got %d", len(baseHost.launches))
+	}
+	if baseHost.launches[1].ResumeSession != "" {
+		t.Fatalf("same-broker cleanup retry must NOT re-enable resume after cancelled close, got %q", baseHost.launches[1].ResumeSession)
+	}
+	wSame := r.worker(baseHost.launches[1])
+	wSame.call("event", obj{"kind": "start", "session": "conv_same_broker_fresh", "turn": "t2", "text": baseHost.launches[1].Prompt})
+	evSame := wSame.take()
+	if evSame["plan_read_required"] != true {
+		t.Fatalf("fresh launch in same broker must require plan read again, got %+v", evSame)
+	}
+	confirmAllRequired(wSame, evSame)
+	wSame.call("complete", obj{"delivery": evSame["id"], "summary": "Turn 2 done"})
+	wSame.call("event", obj{"kind": "stop", "session": "conv_same_broker_fresh", "turn": "t2"})
+
+	// Now also test the daemon-restart path: expire idle timer, cancel during CloseWorker, reopen DB.
+	r.tick()
+	if err := b.update(context.Background(), teamID, func(tx *transaction) error {
+		m := tx.member(l1.Member)
+		m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+		tx.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tickCtx2, cancelTick2 := context.WithCancel(context.Background())
+	h.cancelClose = cancelTick2
+	_ = b.Tick(tickCtx2)
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -1696,3 +1696,221 @@ func TestChatStreamLiveRefreshDoesNotResurrectCancelledUnreadAssignment(t *testi
 		t.Fatalf("cancelled unread assignment resurrected or misordered: got %v, want [%s]", gotIDs, want)
 	}
 }
+
+func TestChatStreamFencesStalePageResponseAfterLiveTailReset(t *testing.T) {
+	all := make([]board.ChatMessage, 18)
+	for i := 0; i < 18; i++ {
+		all[i] = board.ChatMessage{
+			ID:         fmt.Sprintf("m-%02d", i+1),
+			Seq:        int64(i + 1),
+			Kind:       "message",
+			Sender:     "root",
+			SenderName: "Main",
+			Summary:    fmt.Sprintf("item %02d", i+1),
+			Cursor:     fmt.Sprintf("c-%02d", i+1),
+		}
+	}
+	snap := board.Snapshot{
+		Team:          board.Summary{ID: "g1", Title: "Fence Reset", Version: 1},
+		Chat:          append([]board.ChatMessage(nil), all[14:]...), // m-15..m-18
+		ChatTotal:     18,
+		ChatTruncated: true,
+		ChatCursor:    all[14].Cursor,
+	}
+	client := &chatClient{
+		snap: snap,
+		pages: map[string]board.ChatPage{
+			all[14].Cursor: {Messages: all[10:14], Total: 18, HasMore: true, Cursor: all[10].Cursor},
+			all[10].Cursor: {Messages: all[6:10], Total: 18, HasMore: true, Cursor: all[6].Cursor},
+			all[6].Cursor:  {Messages: all[0:6], Total: 18, HasMore: false, Cursor: ""},
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.streamMaxBuffer = 8
+	m.width, m.height = 100, 16
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	// Walk back until detached on m-07..m-14.
+	drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+	drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+	if !m.streamDetached {
+		t.Fatal("expected detached window before starting in-flight page request")
+	}
+
+	// Start an older page request (do NOT deliver its msg yet!).
+	staleCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+	if staleCmd == nil {
+		t.Fatal("expected older page tea.Cmd")
+	}
+	staleMsg := staleCmd()
+
+	// Before staleMsg arrives, user presses G to jump back to live tail!
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	if m.streamDetached || !m.streamFollow {
+		t.Fatalf("expected live tail after G, got detached=%v follow=%v", m.streamDetached, m.streamFollow)
+	}
+
+	// Now deliver the stale in-flight page response: it MUST be ignored!
+	m.send(staleMsg)
+	if !m.streamHasMore || m.streamOlderCursor != all[14].Cursor {
+		t.Fatalf("stale page response corrupted live window cursor/hasMore: hasMore=%v cursor=%q", m.streamHasMore, m.streamOlderCursor)
+	}
+	for _, msg := range m.visibleStreamMessages() {
+		if msg.ID == "m-01" {
+			t.Fatal("stale page response spliced m-01 onto live tail m-15..m-18, hiding m-07..m-14")
+		}
+	}
+}
+
+func TestChatStreamDoesNotResurrectCancelledFirstLiveAssignment(t *testing.T) {
+	older := []board.ChatMessage{
+		{ID: "m0", Seq: 1, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Old 0", Cursor: "c0"},
+	}
+	snap1 := board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Boundary Cancel", Version: 1},
+		Chat: []board.ChatMessage{
+			{ID: "A_cancelled", Seq: 2, Kind: "assign", Sender: "root", SenderName: "Main", Summary: "First live assign", Cursor: "cA"},
+			{ID: "B", Seq: 3, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Msg B", Cursor: "cB"},
+			{ID: "C", Seq: 4, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Msg C", Cursor: "cC"},
+		},
+		ChatTotal:     4,
+		ChatTruncated: true,
+		ChatCursor:    "cA",
+	}
+	client := &chatClient{
+		snap: snap1,
+		pages: map[string]board.ChatPage{
+			"cA": {Messages: older, Total: 4, HasMore: false},
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 20
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
+	drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+
+	// Server cancels FIRST live assignment A_cancelled and appends new tail row D.
+	snap2 := board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Boundary Cancel", Version: 2},
+		Chat: []board.ChatMessage{
+			{ID: "B", Seq: 3, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Msg B", Cursor: "cB"},
+			{ID: "C", Seq: 4, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Msg C", Cursor: "cC"},
+			{ID: "D", Seq: 5, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Msg D", Cursor: "cD"},
+		},
+		ChatTotal:     4,
+		ChatTruncated: true,
+		ChatCursor:    "cB",
+	}
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap2})
+
+	for _, msg := range m.visibleStreamMessages() {
+		if msg.ID == "A_cancelled" {
+			t.Fatalf("cancelled first live assignment A_cancelled was resurrected into streamOlder: %+v", m.visibleStreamMessages())
+		}
+	}
+}
+
+func TestChatStreamResyncsSelectionWhenMidwaySelectedMessageCancelled(t *testing.T) {
+	chat1 := make([]board.ChatMessage, 0, 20)
+	for i := 1; i <= 20; i++ {
+		id := fmt.Sprintf("m-%02d", i)
+		if i == 10 {
+			id = "m-10-cancel"
+		}
+		chat1 = append(chat1, board.ChatMessage{
+			ID:         id,
+			Seq:        int64(i),
+			Kind:       "assign",
+			Sender:     "root",
+			SenderName: "Main",
+			Summary:    fmt.Sprintf("midway body %02d", i),
+		})
+	}
+	snap1 := board.Snapshot{Team: board.Summary{ID: "g1", Title: "Midway Cancel", Version: 1}, Chat: chat1}
+	client := &chatClient{snap: snap1}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 14
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
+
+	// Scroll midway so m-10-cancel is visible and selected (m-01 is off-screen above).
+	lines := m.streamLines(m.streamViewportWidth())
+	for i, l := range lines {
+		if l.anchor == "m-10-cancel" {
+			m.streamFollow = false
+			m.scroll = i
+			m.streamSelected = "m-10-cancel"
+			break
+		}
+	}
+	// Cancel m-10-cancel in version 2 snapshot.
+	chat2 := make([]board.ChatMessage, 0, 19)
+	for _, msg := range chat1 {
+		if msg.ID != "m-10-cancel" {
+			chat2 = append(chat2, msg)
+		}
+	}
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Midway Cancel", Version: 2},
+		Chat: chat2,
+	}})
+
+	if m.streamSelected == "m-01" {
+		t.Fatalf("cancelling midway selected message fell back to off-screen first message m-01 (scroll=%d)", m.scroll)
+	}
+	view := ansi.Strip(strings.Join(m.streamView(100, 10), "\n"))
+	drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+	if m.panel != previewPanel || !strings.Contains(view, m.previewBody) {
+		t.Fatalf("Enter after midway cancellation opened off-screen %q while viewport showed:\n%s", m.previewBody, view)
+	}
+}
+
+func TestChatStreamPressingOAtLiveTailPausesFollowWhenDetaching(t *testing.T) {
+	all := make([]board.ChatMessage, 14)
+	for i := 0; i < 14; i++ {
+		all[i] = board.ChatMessage{
+			ID:         fmt.Sprintf("m-%02d", i+1),
+			Seq:        int64(i + 1),
+			Kind:       "message",
+			Sender:     "root",
+			SenderName: "Main",
+			Summary:    fmt.Sprintf("row %02d", i+1),
+			Cursor:     fmt.Sprintf("c-%02d", i+1),
+		}
+	}
+	snap := board.Snapshot{
+		Team:          board.Summary{ID: "g1", Title: "Tail Detach", Version: 1},
+		Chat:          append([]board.ChatMessage(nil), all[6:]...), // 8 rows = buffer cap
+		ChatTotal:     14,
+		ChatTruncated: true,
+		ChatCursor:    all[6].Cursor,
+	}
+	client := &chatClient{
+		snap: snap,
+		pages: map[string]board.ChatPage{
+			all[6].Cursor: {Messages: all[0:6], Total: 14, HasMore: false},
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.streamMaxBuffer = 8
+	m.width, m.height = 100, 16
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+	if !m.streamFollow {
+		t.Fatal("expected streamFollow=true at initial live tail")
+	}
+
+	// Press O while at live tail with buffer full -> detaches live tail and MUST pause streamFollow!
+	drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+	if !m.streamDetached {
+		t.Fatal("expected streamDetached=true after exceeding buffer cap")
+	}
+	if m.streamFollow {
+		t.Fatal("streamFollow must be false once live tail is detached")
+	}
+	view := ansi.Strip(strings.Join(m.streamView(100, 12), "\n"))
+	if strings.Contains(view, "Live tail") {
+		t.Fatalf("detached older window must NOT display Live tail:\n%s", view)
+	}
+}
