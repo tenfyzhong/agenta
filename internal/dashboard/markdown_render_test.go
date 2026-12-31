@@ -795,6 +795,104 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 			}
 		}
 	}
+
+	// 11. Unified inline-labeled links: earliest terminator, variable-length strokes,
+	// and bidirectional left-head inline links must parse exact endpoints, counts,
+	// labels, and directions without swallowing chained nodes.
+	type wantEdge struct {
+		from, to, label string
+		style           edgeStyle
+		arrow           edgeArrow
+	}
+	inlineCases := []struct {
+		name  string
+		line  string
+		edges []wantEdge
+	}{
+		{
+			name: "chained_long_solid_before_short",
+			line: "A -- yes ----> B --> C",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "yes", style: edgeSolid, arrow: arrowForward},
+				{from: "B", to: "C", label: "", style: edgeSolid, arrow: arrowForward},
+			},
+		},
+		{
+			name: "chained_undir_solid_before_short",
+			line: "A -- yes --- B --> C",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "yes", style: edgeSolid, arrow: arrowNone},
+				{from: "B", to: "C", label: "", style: edgeSolid, arrow: arrowForward},
+			},
+		},
+		{
+			name: "chained_long_thick_before_short",
+			line: "A == yes ===> B ==> C",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "yes", style: edgeThick, arrow: arrowForward},
+				{from: "B", to: "C", label: "", style: edgeThick, arrow: arrowForward},
+			},
+		},
+		{
+			name: "inline_varlen_dashed_arrow",
+			line: "A -. busy ..-> B",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "busy", style: edgeDashed, arrow: arrowForward},
+			},
+		},
+		{
+			name: "inline_varlen_dashed_undir",
+			line: "A -. idle ..- B",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "idle", style: edgeDashed, arrow: arrowNone},
+			},
+		},
+		{
+			name: "inline_bidir_solid",
+			line: "A <-- yes --> B",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "yes", style: edgeSolid, arrow: arrowBidir},
+			},
+		},
+		{
+			name: "inline_bidir_dashed_varlen",
+			line: "A <-. sync ..-> B",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "sync", style: edgeDashed, arrow: arrowBidir},
+			},
+		},
+		{
+			name: "inline_bidir_thick_varlen",
+			line: "A <== fast ===> B",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "fast", style: edgeThick, arrow: arrowBidir},
+			},
+		},
+	}
+	for _, tc := range inlineCases {
+		g := parseFlowchart([]string{tc.line}, "LR")
+		if len(g.edges) != len(tc.edges) {
+			t.Fatalf("%s: got %d edges, want %d (%+v)", tc.name, len(g.edges), len(tc.edges), g.edges)
+		}
+		for i, want := range tc.edges {
+			got := g.edges[i]
+			if got.from != want.from || got.to != want.to || got.label != want.label || got.style != want.style || got.arrow != want.arrow {
+				t.Fatalf("%s edge[%d] = %+v, want %+v", tc.name, i, *got, want)
+			}
+		}
+		// Also verify rendered diagram preserves every endpoint & label safely.
+		rendered, _ := renderMarkdownLines("```mermaid\nflowchart LR\n  "+tc.line+"\n```", 80, 0)
+		assertWidthAndSafety(t, tc.name, rendered, 80)
+		plain := stripLines(rendered)
+		for _, want := range tc.edges {
+			if want.label != "" && !strings.Contains(plain, want.label) {
+				t.Fatalf("%s: rendered output missing label %q:\n%s", tc.name, want.label, plain)
+			}
+			if want.arrow == arrowBidir && (!strings.Contains(plain, "◀") || !strings.Contains(plain, "▶")) {
+				t.Fatalf("%s: rendered bidir inline edge missing ◀/▶:\n%s", tc.name, plain)
+			}
+		}
+	}
 }
 
 func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {

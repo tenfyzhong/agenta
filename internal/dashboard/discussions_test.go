@@ -2959,6 +2959,43 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 	if len(mStreamDiv.streamCollapsed) != 0 || mStreamDiv.streamCollapseVer != 0 {
 		t.Fatalf("z folded off-screen message on divider-only viewport: collapsed=%v ver=%d", mStreamDiv.streamCollapsed, mStreamDiv.streamCollapseVer)
 	}
+
+	// 4. Notice banner occupying the last body row at 100x6 (chatBodyRoom()==0):
+	// Space and z must dismiss the notice WITHOUT folding a previously invisible card!
+	for _, key := range []tea.KeyMsg{
+		{Type: tea.KeySpace},
+		{Type: tea.KeyRunes, Runes: []rune{'z'}},
+	} {
+		// 4a. Unified Chat (chatPanel)
+		mNoticeChat := newModel(t.Context(), client2, "g1", false)
+		t.Cleanup(mNoticeChat.cancel)
+		mNoticeChat.width, mNoticeChat.height = 100, 6
+		mNoticeChat.send(snapshotMsg{team: "g1", generation: mNoticeChat.generation, snapshot: snap2})
+		mNoticeChat.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+		if mNoticeChat.notice == "" || mNoticeChat.chatBodyRoom() != 0 {
+			t.Fatalf("expected active notice reducing chatPanel bodyRoom to 0, got notice=%q room=%d", mNoticeChat.notice, mNoticeChat.chatBodyRoom())
+		}
+		mNoticeChat.handleKey(key)
+		if len(mNoticeChat.streamCollapsed) != 0 || mNoticeChat.streamCollapseVer != 0 {
+			t.Fatalf("key %q folded hidden message after dismissing notice in chatPanel: collapsed=%v ver=%d", key.String(), mNoticeChat.streamCollapsed, mNoticeChat.streamCollapseVer)
+		}
+
+		// 4b. Discussion Chatroom (discussionChatPanel)
+		mNoticeRoom := newModel(t.Context(), &chatClient{snap: snapZero, bodies: client.bodies}, "g1", false)
+		t.Cleanup(mNoticeRoom.cancel)
+		mNoticeRoom.width, mNoticeRoom.height = 100, 6
+		mNoticeRoom.send(snapshotMsg{team: "g1", generation: mNoticeRoom.generation, snapshot: snapZero})
+		mNoticeRoom.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		drainAllChatWaves(t, mNoticeRoom, mNoticeRoom.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
+		mNoticeRoom.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+		if mNoticeRoom.notice == "" || mNoticeRoom.chatBodyRoom() != 0 {
+			t.Fatalf("expected active notice reducing discussionChatPanel bodyRoom to 0, got notice=%q room=%d", mNoticeRoom.notice, mNoticeRoom.chatBodyRoom())
+		}
+		mNoticeRoom.handleKey(key)
+		if len(mNoticeRoom.chatCollapsed) != 0 || mNoticeRoom.chatCollapseVer != 0 {
+			t.Fatalf("key %q folded hidden card after dismissing notice in discussionChatPanel: collapsed=%v ver=%d", key.String(), mNoticeRoom.chatCollapsed, mNoticeRoom.chatCollapseVer)
+		}
+	}
 }
 
 func TestCollapsingTallCardSchedulesNewlyRevealedDeferredDocs(t *testing.T) {

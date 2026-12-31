@@ -664,13 +664,9 @@ type parsedEdgeOp struct {
 // edgeScanState memoizes missing inline-edge terminators for a single
 // flowchart statement so malformed lines (e.g. repeated "-- x ") stay O(N).
 type edgeScanState struct {
-	noSolidArrow  bool
-	noSolidLine   bool
-	noDashedArrow bool
-	noDashedLine  bool
-	noThickArrow  bool
-	noThickLine   bool
-	noPipe        bool
+	noInlineTerm      [3]bool
+	noInlineBidirTerm [3]bool
+	noPipe            bool
 }
 
 func parseFlowStatement(g *mermaidGraph, stmt, curSub string) {
@@ -808,94 +804,29 @@ func findNextEdgeOp(s string, from int, st *edgeScanState) (parsedEdgeOp, bool) 
 	return parsedEdgeOp{}, false
 }
 
-func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
-	rest := s[i:]
-	// Check inline labeled forms: -- label --> / ---, -. label .-> / .-, == label ==> / ===
-	if strings.HasPrefix(rest, "-- ") {
-		if !st.noSolidArrow {
-			if idx := strings.Index(rest[3:], " -->"); idx >= 0 {
-				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeSolid, arrow: arrowForward}, true
-			}
-			st.noSolidArrow = true
-		}
-		if !st.noSolidLine {
-			if idx := strings.Index(rest[3:], " ---"); idx >= 0 {
-				end := i + 3 + idx + 4
-				for end < len(s) && s[end] == '-' {
-					end++
-				}
-				arrow := arrowNone
-				if end < len(s) && s[end] == '>' {
-					end++
-					arrow = arrowForward
-				}
-				return parsedEdgeOp{start: i, end: end, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeSolid, arrow: arrow}, true
-			}
-			st.noSolidLine = true
-		}
+// matchLinkStrokeHead parses a single stroke + optional '>' arrowhead starting
+// at s[pos] for the requested style (or any style when anyStyle is true).
+// When inlineTerm is true, dashed terminators begin with '.' (e.g. ".->", "..->", ".-")
+// rather than "-." because the opening "-. " already consumed the leading '-'.
+func matchLinkStrokeHead(s string, pos int, leftHead, inlineTerm bool, reqStyle edgeStyle, anyStyle bool) (end int, style edgeStyle, arrow edgeArrow, ok bool) {
+	if pos >= len(s) {
+		return 0, 0, 0, false
 	}
-	if strings.HasPrefix(rest, "-. ") {
-		if !st.noDashedArrow {
-			if idx := strings.Index(rest[3:], " .->"); idx >= 0 {
-				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeDashed, arrow: arrowForward}, true
-			}
-			st.noDashedArrow = true
-		}
-		if !st.noDashedLine {
-			if idx := strings.Index(rest[3:], " .-"); idx >= 0 {
-				end := i + 3 + idx + 3
-				arrow := arrowNone
-				if end < len(s) && s[end] == '>' {
-					end++
-					arrow = arrowForward
-				}
-				return parsedEdgeOp{start: i, end: end, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeDashed, arrow: arrow}, true
-			}
-			st.noDashedLine = true
-		}
-	}
-	if strings.HasPrefix(rest, "== ") {
-		if !st.noThickArrow {
-			if idx := strings.Index(rest[3:], " ==>"); idx >= 0 {
-				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeThick, arrow: arrowForward}, true
-			}
-			st.noThickArrow = true
-		}
-		if !st.noThickLine {
-			if idx := strings.Index(rest[3:], " ==="); idx >= 0 {
-				end := i + 3 + idx + 4
-				for end < len(s) && s[end] == '=' {
-					end++
-				}
-				arrow := arrowNone
-				if end < len(s) && s[end] == '>' {
-					end++
-					arrow = arrowForward
-				}
-				return parsedEdgeOp{start: i, end: end, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeThick, arrow: arrow}, true
-			}
-			st.noThickLine = true
-		}
-	}
-
-	// Parse variable-length Mermaid link operators as a complete token before
-	// deciding stroke style and direction (supports lengths 1..N with/without heads):
-	//   solid:  -->, --->, ---->, ---, ----, <--> , <--->
-	//   dashed: -.->, -..->, -.-, -..-, <-.->, <-..->
-	//   thick:  ==>, ===>, ====>, ===, ====, <==>, <===>
-	pos := i
-	leftHead := false
-	if pos < len(s) && s[pos] == '<' {
-		leftHead = true
-		pos++
-	}
-	var (
-		style   edgeStyle
-		matched bool
-	)
+	var matched bool
 	switch {
-	case pos+2 <= len(s) && s[pos] == '-' && s[pos+1] == '.':
-		// Dashed: - followed by >=1 dots followed by -
+	case (anyStyle || reqStyle == edgeDashed) && inlineTerm && s[pos] == '.':
+		p := pos
+		dots := 0
+		for p < len(s) && s[p] == '.' {
+			p++
+			dots++
+		}
+		if dots >= 1 && p < len(s) && s[p] == '-' {
+			pos = p + 1
+			style = edgeDashed
+			matched = true
+		}
+	case (anyStyle || reqStyle == edgeDashed) && !inlineTerm && pos+2 <= len(s) && s[pos] == '-' && s[pos+1] == '.':
 		p := pos + 1
 		dots := 0
 		for p < len(s) && s[p] == '.' {
@@ -907,8 +838,7 @@ func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 			style = edgeDashed
 			matched = true
 		}
-	case pos+2 <= len(s) && s[pos] == '-' && s[pos+1] == '-':
-		// Solid: >=2 dashes (if directed/bidir) or >=3 dashes (if undirected)
+	case (anyStyle || reqStyle == edgeSolid) && pos+2 <= len(s) && s[pos] == '-' && s[pos+1] == '-':
 		startDash := pos
 		for pos < len(s) && s[pos] == '-' {
 			pos++
@@ -919,8 +849,7 @@ func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 			style = edgeSolid
 			matched = true
 		}
-	case pos+2 <= len(s) && s[pos] == '=' && s[pos+1] == '=':
-		// Thick: >=2 equals (if directed/bidir) or >=3 equals (if undirected)
+	case (anyStyle || reqStyle == edgeThick) && pos+2 <= len(s) && s[pos] == '=' && s[pos+1] == '=':
 		startEq := pos
 		for pos < len(s) && s[pos] == '=' {
 			pos++
@@ -933,7 +862,7 @@ func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 		}
 	}
 	if !matched {
-		return parsedEdgeOp{}, false
+		return 0, 0, 0, false
 	}
 
 	rightHead := false
@@ -941,7 +870,6 @@ func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 		rightHead = true
 		pos++
 	}
-	var arrow edgeArrow
 	switch {
 	case leftHead && rightHead:
 		arrow = arrowBidir
@@ -951,10 +879,69 @@ func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 		arrow = arrowNone
 	default:
 		// Left '<' without matching '>' is not a valid flowchart link operator.
+		return 0, 0, 0, false
+	}
+	return pos, style, arrow, true
+}
+
+func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
+	pos := i
+	leftHead := false
+	if pos < len(s) && s[pos] == '<' {
+		leftHead = true
+		pos++
+	}
+
+	// 1. Unified inline-labeled links:
+	//    -- label --> / ----> / ---, <-- label --> / ---->
+	//    -. label .-> / ..-> / .-,  <-. label .-> / ..->
+	//    == label ==> / ===> / ===, <== label ==> / ===>
+	// Scan forward to the EARLIEST valid stroke+head terminator of the same
+	// style so chained links never swallow intermediate nodes.
+	if pos+3 <= len(s) && s[pos+2] == ' ' {
+		var (
+			inlineStyle edgeStyle
+			isInline    bool
+		)
+		switch s[pos : pos+2] {
+		case "--":
+			inlineStyle, isInline = edgeSolid, true
+		case "-.":
+			inlineStyle, isInline = edgeDashed, true
+		case "==":
+			inlineStyle, isInline = edgeThick, true
+		}
+		if isInline {
+			alreadyExhausted := st.noInlineTerm[inlineStyle] || (leftHead && st.noInlineBidirTerm[inlineStyle])
+			if !alreadyExhausted {
+				labelStart := pos + 3
+				for k := labelStart; k < len(s); k++ {
+					if s[k] != ' ' {
+						continue
+					}
+					end, style, arrow, ok := matchLinkStrokeHead(s, k+1, leftHead, true, inlineStyle, false)
+					if ok {
+						label := strings.TrimSpace(s[labelStart:k])
+						if label != "" {
+							return parsedEdgeOp{start: i, end: end, label: label, style: style, arrow: arrow}, true
+						}
+					}
+				}
+				if leftHead {
+					st.noInlineBidirTerm[inlineStyle] = true
+				} else {
+					st.noInlineTerm[inlineStyle] = true
+				}
+			}
+		}
+	}
+
+	// 2. Variable-length bare links using the same stroke/head scanner.
+	end, style, arrow, ok := matchLinkStrokeHead(s, pos, leftHead, false, 0, true)
+	if !ok {
 		return parsedEdgeOp{}, false
 	}
 
-	end := pos
 	label := ""
 	// Support trailing |label|
 	if !st.noPipe {

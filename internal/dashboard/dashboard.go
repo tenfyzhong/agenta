@@ -612,6 +612,17 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 	k := key.String()
+	// Capture the currently visible fold target BEFORE dismissing any transient
+	// notice banner (which expands viewport body room and would otherwise
+	// expose a previously hidden card to Space/z on the same keypress).
+	var foldTarget string
+	if k == " " || k == "z" {
+		if m.panel == chatPanel {
+			foldTarget = m.streamTargetAnchor()
+		} else if m.panel == discussionChatPanel {
+			foldTarget = m.chatTargetAnchor()
+		}
+	}
 	if m.notice != "" {
 		m.notice = ""
 		if m.inTeamChat() && k != "enter" {
@@ -684,10 +695,10 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		}
 	case " ", "z":
 		if m.panel == chatPanel {
-			return m.toggleStreamMessageFold(m.streamTargetAnchor())
+			return m.toggleStreamMessageFold(foldTarget)
 		}
 		if m.panel == discussionChatPanel {
-			return m.toggleChatCardFold(m.chatTargetAnchor())
+			return m.toggleChatCardFold(foldTarget)
 		}
 	case "R":
 		if m.panel == discussionChatPanel || m.panel == chatPanel {
