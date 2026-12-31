@@ -1484,45 +1484,16 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 		}
 	}
 
-	layerCenter := make([]int, len(layers))
-	for li, layer := range layers {
-		if out.full() {
-			out.overflow = true
-			return out.lines, true
-		}
-		// Determine whether entire layer belongs to one subgraph.
-		layerSub := ""
-		if len(layer) > 0 && layer[0].subgraph != "" {
-			same := true
-			for _, n := range layer[1:] {
-				if n.subgraph != layer[0].subgraph {
-					same = false
-					break
-				}
-			}
-			if same {
-				layerSub = layer[0].subgraph
-			}
-		}
-		if !openSub(layerSub) {
-			return out.lines, true
-		}
-
-		avail := width
-		if activeSub != "" && width >= 8 {
-			avail = width - 4
-		}
-
-		// Render all nodes in this layer side-by-side when they fit; otherwise stack them cleanly.
+	renderNodeGroup := func(nodes []*mermaidNode, avail int) (center int, ok bool) {
 		gap := 2
 		perNodeMax := avail
-		if len(layer) > 1 {
-			perNodeMax = max(10, (avail-gap*(len(layer)-1))/len(layer))
+		if len(nodes) > 1 {
+			perNodeMax = max(10, (avail-gap*(len(nodes)-1))/len(nodes))
 		}
-		boxes := make([][]string, len(layer))
+		boxes := make([][]string, len(nodes))
 		totalW := 0
 		boxOverflow := false
-		for ni, node := range layer {
+		for ni, node := range nodes {
 			var ov bool
 			boxes[ni], ov = renderNodeBox(node, perNodeMax, out.remaining())
 			if ov {
@@ -1533,14 +1504,13 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 			}
 			totalW += ansi.StringWidth(boxes[ni][0])
 		}
-
 		if totalW <= avail {
 			maxH := 0
 			for _, b := range boxes {
 				maxH = max(maxH, len(b))
 			}
 			leftMargin := max(0, (avail-totalW)/2)
-			layerCenter[li] = leftMargin + totalW/2
+			center = leftMargin + totalW/2
 			for r := 0; r < maxH; r++ {
 				var row strings.Builder
 				row.WriteString(strings.Repeat(" ", leftMargin))
@@ -1556,31 +1526,93 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 					}
 				}
 				if !out.add(wrapInSub(row.String())) {
-					return out.lines, true
+					return center, false
 				}
 			}
 			if boxOverflow {
 				out.overflow = true
+				return center, false
+			}
+			return center, true
+		}
+		center = min(4, avail/2)
+		for ni, node := range nodes {
+			if ni > 0 {
+				if !out.add(wrapInSub("")) {
+					return center, false
+				}
+			}
+			nodeBox, ov := renderNodeBox(node, avail, out.remaining())
+			for _, line := range nodeBox {
+				if !out.add(wrapInSub(line)) {
+					return center, false
+				}
+			}
+			if ov {
+				out.overflow = true
+				return center, false
+			}
+		}
+		return center, true
+	}
+
+	layerCenter := make([]int, len(layers))
+	for li, layer := range layers {
+		if out.full() {
+			out.overflow = true
+			return out.lines, true
+		}
+		// Partition this layer into subgraph groups so subgraph banners are
+		// preserved even when a layer mixes inner and outer nodes.
+		type subGroup struct {
+			sub   string
+			nodes []*mermaidNode
+		}
+		var groups []subGroup
+		groupIdx := make(map[string]int)
+		for _, n := range layer {
+			if idx, ok := groupIdx[n.subgraph]; ok {
+				groups[idx].nodes = append(groups[idx].nodes, n)
+			} else {
+				groupIdx[n.subgraph] = len(groups)
+				groups = append(groups, subGroup{sub: n.subgraph, nodes: []*mermaidNode{n}})
+			}
+		}
+		if len(groups) > 1 {
+			// Keep currently active subgraph first to avoid closing/reopening,
+			// and place any subgraph continuing into the next layer last so its
+			// banner can stay open across layers.
+			if idx, ok := groupIdx[activeSub]; ok && idx > 0 {
+				groups[0], groups[idx] = groups[idx], groups[0]
+			}
+			if li+1 < len(layers) {
+				nextSubs := make(map[string]bool)
+				for _, n := range layers[li+1] {
+					if n.subgraph != "" {
+						nextSubs[n.subgraph] = true
+					}
+				}
+				for i := len(groups) - 2; i >= 0; i-- {
+					if nextSubs[groups[i].sub] && !nextSubs[groups[len(groups)-1].sub] {
+						groups[i], groups[len(groups)-1] = groups[len(groups)-1], groups[i]
+						break
+					}
+				}
+			}
+		}
+
+		for _, grp := range groups {
+			if !openSub(grp.sub) {
 				return out.lines, true
 			}
-		} else {
-			layerCenter[li] = min(4, avail/2)
-			for ni, node := range layer {
-				if ni > 0 {
-					if !out.add(wrapInSub("")) {
-						return out.lines, true
-					}
-				}
-				nodeBox, ov := renderNodeBox(node, avail, out.remaining())
-				for _, line := range nodeBox {
-					if !out.add(wrapInSub(line)) {
-						return out.lines, true
-					}
-				}
-				if ov {
-					out.overflow = true
-					return out.lines, true
-				}
+			avail := width
+			if activeSub != "" && width >= 8 {
+				avail = width - 4
+			}
+			center, ok := renderNodeGroup(grp.nodes, avail)
+			layerCenter[li] = center
+			if !ok {
+				return out.lines, true
 			}
 		}
 
@@ -1588,18 +1620,27 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 		directEdges := directByLayer[li]
 		sideEdges := sideByLayer[li]
 
-		// Close subgraph before drawing connectors if next layer leaves this subgraph.
-		if li+1 < len(layers) && activeSub != "" {
-			nextSame := len(layers[li+1]) > 0 && layers[li+1][0].subgraph == activeSub
-			if nextSame {
-				for _, n := range layers[li+1][1:] {
-					if n.subgraph != activeSub {
-						nextSame = false
+		// Close subgraph before drawing connectors if the next layer has no
+		// nodes in activeSub (or if edges leave activeSub).
+		if activeSub != "" {
+			nextHasActive := false
+			if li+1 < len(layers) {
+				for _, n := range layers[li+1] {
+					if n.subgraph == activeSub {
+						nextHasActive = true
 						break
 					}
 				}
 			}
-			if !nextSame {
+			hasOuterEdge := false
+			for _, e := range directEdges {
+				fn, tn := g.nodeMap[e.from], g.nodeMap[e.to]
+				if (fn != nil && fn.subgraph != activeSub) || (tn != nil && tn.subgraph != activeSub) {
+					hasOuterEdge = true
+					break
+				}
+			}
+			if !nextHasActive || hasOuterEdge {
 				if !closeSub() {
 					return out.lines, true
 				}
@@ -2319,6 +2360,13 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 			g.ensureNode(header, header+": "+afterColon, shapeRound, true, curSub)
 		}
 	}
+	// Resolve any transition endpoint referencing a composite state ID against
+	// its declared composite alias regardless of declaration order.
+	for _, sg := range g.subgraphs {
+		if n := g.nodeMap[sg.id]; n != nil && sg.title != "" && n.label == sg.id {
+			n.label = sg.title
+		}
+	}
 	return g
 }
 
@@ -2498,6 +2546,36 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 	return d
 }
 
+// splitQuotedFields splits s on ASCII whitespace outside double-quoted spans
+// and unquotes each token, preserving spaces and colons inside quoted names.
+func splitQuotedFields(s string) []string {
+	var fields []string
+	inQuote := byte(0)
+	start := -1
+	for i := 0; i < len(s); i++ {
+		if advanceMermaidQuote(s, i, &inQuote) {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if s[i] == ' ' || s[i] == '\t' {
+			if start >= 0 {
+				fields = append(fields, unquoteLabel(s[start:i]))
+				start = -1
+			}
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		fields = append(fields, unquoteLabel(s[start:]))
+	}
+	return fields
+}
+
 func parseERDiagram(lines []string) *boxRelationDiagram {
 	d := newBoxRelationDiagram()
 	var activeEntity *boxRecord
@@ -2518,18 +2596,18 @@ func parseERDiagram(lines []string) *boxRelationDiagram {
 			continue
 		}
 		if strings.HasSuffix(t, "{") {
-			name := strings.TrimSpace(strings.TrimSuffix(t, "{"))
+			name := unquoteLabel(strings.TrimSpace(strings.TrimSuffix(t, "{")))
 			activeEntity = d.ensureBox(name)
 			continue
 		}
-		// ER relation: ENTITY1 ||--o{ ENTITY2 : label (also ENTITY2: label)
+		// ER relation: ENTITY1 ||--o{ ENTITY2 : label (including quoted entity names)
 		header, label := t, ""
 		if colon := indexUnquoted(t, ":"); colon >= 0 {
 			header = strings.TrimSpace(t[:colon])
 			label = unquoteLabel(strings.TrimSpace(t[colon+1:]))
 		}
-		fields := strings.Fields(header)
-		if len(fields) >= 3 && (strings.Contains(fields[1], "--") || strings.Contains(fields[1], "..")) {
+		fields := splitQuotedFields(header)
+		if len(fields) == 3 && (strings.Contains(fields[1], "--") || strings.Contains(fields[1], "..")) {
 			left, op, right := fields[0], fields[1], fields[2]
 			d.ensureBox(left)
 			d.ensureBox(right)

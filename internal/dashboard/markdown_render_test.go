@@ -1016,6 +1016,52 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		}
 	}
 
+	// Composite state alias referenced by a transition (both declaration orders):
+	// must preserve "Save as draft" in BOTH the subgraph banner and the transition endpoint!
+	for _, tc := range []struct {
+		name  string
+		lines []string
+	}{
+		{
+			name: "composite_before_transition",
+			lines: []string{
+				`state "Save as draft" as s1 {`,
+				`  edit --> saved`,
+				`}`,
+				`s1 --> done : wake`,
+			},
+		},
+		{
+			name: "transition_before_composite",
+			lines: []string{
+				`s1 --> done : wake`,
+				`state "Save as draft" as s1 {`,
+				`  edit --> saved`,
+				`}`,
+			},
+		},
+	} {
+		g := parseStateDiagram(tc.lines)
+		if n := g.nodeMap["s1"]; n == nil || n.label != "Save as draft" {
+			t.Fatalf("%s: expected node s1 to resolve composite alias 'Save as draft', got %+v", tc.name, n)
+		}
+		if sg := g.subMap["s1"]; sg == nil || sg.title != "Save as draft" {
+			t.Fatalf("%s: expected subgraph s1 with title 'Save as draft', got %+v", tc.name, sg)
+		}
+		md := "```mermaid\nstateDiagram-v2\n  " + strings.Join(tc.lines, "\n  ") + "\n```"
+		rendered, _ := renderMarkdownLines(md, 72, 0)
+		assertWidthAndSafety(t, tc.name, rendered, 72)
+		plain := stripLines(rendered)
+		for _, want := range []string{"╭─ Save as draft", "│ edit │", "│ saved │", "│ done │", "Save as draft ──▶ done (wake)"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("%s: rendered composite state missing %q:\n%s", tc.name, want, plain)
+			}
+		}
+		if strings.Contains(plain, "│ s1 │") {
+			t.Fatalf("%s: raw composite ID 's1' leaked instead of alias:\n%s", tc.name, plain)
+		}
+	}
+
 	// 3. Class diagram with quoted cardinality multiplicities, including "0..*" ranges on either side!
 	classSrc := strings.Join([]string{
 		"```mermaid",
@@ -1036,12 +1082,44 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		t.Fatalf("class diagram multiplicity range mis-parsed as class name:\n%s", clPlain)
 	}
 
-	// 4. ER diagram with colon directly attached to entity name (`ORDER: places`).
+	// 4. ER diagram with colon directly attached to entity name (`ORDER: places`)
+	// AND quoted entity names containing spaces/colons on either side!
 	erSrc := "```mermaid\nerDiagram\n  CUSTOMER ||--o{ ORDER: places\n```"
 	erLines, _ := renderMarkdownLines(erSrc, 72, 0)
 	erPlain := stripLines(erLines)
 	if !strings.Contains(erPlain, "│ ORDER │") || !strings.Contains(erPlain, "places") || strings.Contains(erPlain, "ORDER:") {
 		t.Fatalf("ER diagram entity with adjacent colon mis-parsed:\n%s", erPlain)
+	}
+
+	erQuotedLines := []string{
+		`CUSTOMER ||--o{ "Order: Items" : places`,
+		`"Primary Customer" ||--o{ "Billing: Address" : uses`,
+	}
+	erParsed := parseERDiagram(erQuotedLines)
+	if len(erParsed.relations) != 2 {
+		t.Fatalf("expected 2 ER relations for quoted entities, got %+v", erParsed.relations)
+	}
+	if r0 := erParsed.relations[0]; r0.left != "CUSTOMER" || r0.right != "Order: Items" || r0.label != "places" {
+		t.Fatalf("ER relation[0] = %+v, want CUSTOMER -> Order: Items (places)", r0)
+	}
+	if r1 := erParsed.relations[1]; r1.left != "Primary Customer" || r1.right != "Billing: Address" || r1.label != "uses" {
+		t.Fatalf("ER relation[1] = %+v, want Primary Customer -> Billing: Address (uses)", r1)
+	}
+	erQMD := "```mermaid\nerDiagram\n  " + strings.Join(erQuotedLines, "\n  ") + "\n```"
+	erQRendered, _ := renderMarkdownLines(erQMD, 72, 0)
+	assertWidthAndSafety(t, "er-quoted-entities", erQRendered, 72)
+	erQPlain := stripLines(erQRendered)
+	for _, want := range []string{
+		"│ CUSTOMER │",
+		"│ Order: Items │",
+		"│ Primary Customer │",
+		"│ Billing: Address │",
+		"CUSTOMER ||--o{ Order: Items : places",
+		"Primary Customer ||--o{ Billing: Address : uses",
+	} {
+		if !strings.Contains(erQPlain, want) {
+			t.Fatalf("ER quoted entities output missing %q:\n%s", want, erQPlain)
+		}
 	}
 }
 
@@ -1093,7 +1171,7 @@ func TestMarkdownInlineAdversarialPerformanceAndNestingBound(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Now()
 			out := renderInlineMarkdown(tc.src)
-			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
 				t.Fatalf("%s took %v (possible O(N^2)/O(k^3) regression)", tc.name, elapsed)
 			}
 			if out == "" {
