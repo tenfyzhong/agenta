@@ -47,58 +47,59 @@ const (
 )
 
 type model struct {
-	fileIndex           int
-	fileQuery           []rune
-	discIndex           int
-	discQuery           []rune
-	streamQuery         []rune
-	streamSelected      string
-	streamCompact       bool
-	streamFollow        bool
-	streamSavedScroll   int
-	streamSavedFollow   bool
-	streamSavedAnchor   chatAnchor
-	streamSavedSelected string
-	streamHasSaved      bool
-	streamOlder         []board.ChatMessage
-	streamOlderCursor   string
-	streamHasMore       bool
-	streamDetached      bool
-	streamHasNewer      bool
-	streamNewerCursor   string
-	streamBufferVersion int64
-	streamPageReqID     int64
-	streamPageLoading   int8 // 0=idle, -1=loading older, +1=loading newer
-	streamPageBusy      bool
-	streamPagePending   int8 // queued direction (-1 or +1) waiting for cancelled RPC to exit
-	streamPageCancel    context.CancelFunc
-	streamMaxBuffer     int
-	streamOlderVersion  int64
-	streamCacheKey      streamLayoutKey
-	streamCachedLines   []docLine
-	chatDiscID          string
-	chatCompact         bool
-	chatFollow          bool
-	chatSavedScroll     int
-	chatSavedFollow     bool
-	chatSavedAnchor     chatAnchor
-	chatHasSaved        bool
-	chatBodies          map[string]string
-	chatTruncated       map[string]bool
-	chatBodyOrder       []string
-	chatBodyBytes       int
-	chatWorkSet         map[string]bool
-	chatDeferred        map[string]bool
-	chatErrors          map[string]string
-	chatPending         map[string]bool
-	chatBodyVersion     int64
-	chatCacheKey        chatLayoutKey
-	chatCachedLines     []docLine
-	previewFrom         panel
-	previewDoc          board.Document
-	previewBody         string
-	previewRows         []docLine
-	previewWidth        int
+	fileIndex                  int
+	fileQuery                  []rune
+	discIndex                  int
+	discQuery                  []rune
+	streamQuery                []rune
+	streamSelected             string
+	streamCompact              bool
+	streamFollow               bool
+	streamSavedScroll          int
+	streamSavedFollow          bool
+	streamSavedAnchor          chatAnchor
+	streamSavedSelected        string
+	streamSavedSelectedVisible bool
+	streamHasSaved             bool
+	streamOlder                []board.ChatMessage
+	streamOlderCursor          string
+	streamHasMore              bool
+	streamDetached             bool
+	streamHasNewer             bool
+	streamNewerCursor          string
+	streamBufferVersion        int64
+	streamPageReqID            int64
+	streamPageLoading          int8 // 0=idle, -1=loading older, +1=loading newer
+	streamPageBusy             bool
+	streamPagePending          int8 // queued direction (-1 or +1) waiting for cancelled RPC to exit
+	streamPageCancel           context.CancelFunc
+	streamMaxBuffer            int
+	streamOlderVersion         int64
+	streamCacheKey             streamLayoutKey
+	streamCachedLines          []docLine
+	chatDiscID                 string
+	chatCompact                bool
+	chatFollow                 bool
+	chatSavedScroll            int
+	chatSavedFollow            bool
+	chatSavedAnchor            chatAnchor
+	chatHasSaved               bool
+	chatBodies                 map[string]string
+	chatTruncated              map[string]bool
+	chatBodyOrder              []string
+	chatBodyBytes              int
+	chatWorkSet                map[string]bool
+	chatDeferred               map[string]bool
+	chatErrors                 map[string]string
+	chatPending                map[string]bool
+	chatBodyVersion            int64
+	chatCacheKey               chatLayoutKey
+	chatCachedLines            []docLine
+	previewFrom                panel
+	previewDoc                 board.Document
+	previewBody                string
+	previewRows                []docLine
+	previewWidth               int
 
 	ctx       context.Context
 	request   context.Context
@@ -212,7 +213,7 @@ func (m *model) setTeam(team string) {
 	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, chatPanel
 	m.streamQuery, m.streamSelected, m.streamCompact, m.streamFollow = nil, "", false, true
-	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamHasSaved = 0, false, chatAnchor{}, "", false
+	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamSavedSelectedVisible, m.streamHasSaved = 0, false, chatAnchor{}, "", false, false
 	m.cancelStreamPageLoad()
 	m.streamOlder, m.streamOlderCursor, m.streamHasMore, m.streamOlderVersion = nil, "", false, 0
 	m.streamDetached, m.streamHasNewer, m.streamNewerCursor = false, false, ""

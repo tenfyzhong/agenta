@@ -570,6 +570,7 @@ func (m *model) saveStreamViewport() {
 	m.streamSavedScroll = m.scroll
 	m.streamSavedFollow = m.streamFollow
 	m.streamSavedSelected = m.streamSelected
+	m.streamSavedSelectedVisible = m.streamSelectionVisible()
 	m.streamHasSaved = true
 }
 
@@ -595,11 +596,13 @@ func (m *model) reconcileSavedStreamViewport(newer bool) {
 		m.streamSavedAnchor = chatAnchor{id: firstID, offset: 0}
 		m.streamSavedScroll = 0
 		m.streamSavedSelected = firstID
+		m.streamSavedSelectedVisible = firstID != ""
 	} else if !newer && m.streamDetached {
 		m.streamSavedFollow = false
 		m.streamSavedAnchor = chatAnchor{}
 		m.streamSavedScroll = 0
 		m.streamSavedSelected = ""
+		m.streamSavedSelectedVisible = false
 	}
 }
 
@@ -665,6 +668,7 @@ func (m *model) restoreStreamViewport() {
 	if m.streamHasSaved {
 		m.streamFollow = m.streamSavedFollow
 		m.streamSelected = m.streamSavedSelected
+		wasVisible := m.streamSavedSelectedVisible
 		anchor := m.streamSavedAnchor
 		savedScroll := m.streamSavedScroll
 		m.streamHasSaved = false
@@ -673,7 +677,7 @@ func (m *model) restoreStreamViewport() {
 			return
 		}
 		m.restoreStreamAnchor(anchor, savedScroll)
-		m.ensureStreamSelectionVisible()
+		m.keepStreamSelectionVisible(wasVisible)
 		return
 	}
 	m.syncStreamSelection()
