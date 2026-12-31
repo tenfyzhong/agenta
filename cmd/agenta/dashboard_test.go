@@ -474,7 +474,7 @@ func TestDashboardMessage64KiBUTF8AndChatPaginationOverSocket(t *testing.T) {
 	if body != fullText {
 		t.Fatalf("Preview body len=%d, want 65536 exact match", len(body))
 	}
-	page, err := c.ChatPage(ctx, teamID, "", 1)
+	page, err := c.ChatPage(ctx, teamID, "", "", 1)
 	if err != nil {
 		t.Fatalf("ChatPage over socket failed: %v", err)
 	}

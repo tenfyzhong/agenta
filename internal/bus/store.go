@@ -761,6 +761,13 @@ func (b *Broker) recover() error {
 					if e := tx.revokeWorker(a); e != nil {
 						return e
 					}
+					// Any pending pane close interrupted by daemon shutdown or crash
+					// made takeover during downtime unobservable. Revoke its resume
+					// candidate and read ledger unconditionally on recovery.
+					if a.ResumeBlock != "" {
+						a.clearResume(true)
+						tx.dirty = true
+					}
 				} else if a.Current != "" && !a.LaunchUncertain {
 					// Open() marks in-flight 'delivering' rows as 'uncertain'. Move
 					// any assigned task stuck on an uncertain delivery to
@@ -777,6 +784,13 @@ func (b *Broker) recover() error {
 							tx.dirty = true
 						}
 					}
+				}
+			}
+			for block, pane := range tx.PendingCloses {
+				if !pane.CleanupOnly {
+					pane.CleanupOnly = true
+					tx.PendingCloses[block] = pane
+					tx.dirty = true
 				}
 			}
 			return nil

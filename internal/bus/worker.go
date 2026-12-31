@@ -343,6 +343,11 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 				staleCancelled = true
 			}
 		}
+		if staleCancelled && (a.Current != "" || a.Busy) {
+			// Fence a delayed cancelled delivery so it can never clobber an
+			// already-claimed or running replacement turn.
+			return ignored, nil
+		}
 		if id != "" && a.Current == "" && a.ExitTask != "" {
 			if j := tx.task(a.ExitTask); j != nil && j.State == "cancelled" && j.Message == id {
 				// A late launch hook is not a manual takeover.

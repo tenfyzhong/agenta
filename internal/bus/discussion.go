@@ -259,6 +259,12 @@ func allowedStances(round int) []string {
 }
 
 func (d *discussion) isRoundConverged(round int) bool {
+	// Strict Round Unanimity applies only to multi-agent discussions (2..6).
+	// Single-participant (1v1) discussions pause in awaiting_reply while
+	// round < max_rounds and terminate in max_rounds at the limit.
+	if len(d.Participants) < 2 {
+		return false
+	}
 	rd := d.roundEntry(round)
 	if rd == nil || len(rd.Turns) != len(d.Participants) {
 		return false

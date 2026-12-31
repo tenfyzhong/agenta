@@ -45,6 +45,7 @@ type dashboardQuery struct {
 	Version int64  `json:"version"`
 	Ref     string `json:"ref,omitempty"`
 	Before  string `json:"before,omitempty"`
+	After   string `json:"after,omitempty"`
 	Limit   int    `json:"limit,omitempty"`
 }
 
@@ -90,7 +91,7 @@ func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (
 		if err := json.Unmarshal(q.Params, &p); err != nil {
 			return nil, err
 		}
-		page, err := b.ReadDashboardChatPage(ctx, p.Team, p.Before, p.Limit)
+		page, err := b.ReadDashboardChatPage(ctx, p.Team, p.Before, p.After, p.Limit)
 		return transport.SnapshotResult{Value: page}, err
 	default:
 		return nil, errUnknownDashboardOperation
@@ -146,9 +147,9 @@ func (c dashboardClient) Watch(ctx context.Context, team string, version int64) 
 	return snap, err
 }
 
-func (c dashboardClient) ChatPage(ctx context.Context, team, before string, limit int) (board.ChatPage, error) {
+func (c dashboardClient) ChatPage(ctx context.Context, team, before, after string, limit int) (board.ChatPage, error) {
 	var page board.ChatPage
-	err := c.read(ctx, dashboardChat, dashboardQuery{Team: team, Before: before, Limit: limit}, &page)
+	err := c.read(ctx, dashboardChat, dashboardQuery{Team: team, Before: before, After: after, Limit: limit}, &page)
 	return page, err
 }
 

@@ -898,11 +898,11 @@ func TestDashboardSnapshotProjectsUnifiedChatStream(t *testing.T) {
 			t.Fatalf("expected ChatTotal >= 531, got %d", snap.ChatTotal)
 		}
 
-		// Walk every page via ReadDashboardChatPage(limit=120) and verify zero gaps and zero duplicates.
+		// Walk every page backwards via ReadDashboardChatPage(before) and verify zero gaps and zero duplicates.
 		var all []board.ChatMessage
 		cursor := ""
 		for pageNum := 0; pageNum < 20; pageNum++ {
-			page, err := root.b.ReadDashboardChatPage(context.Background(), teamID, cursor, 120)
+			page, err := root.b.ReadDashboardChatPage(context.Background(), teamID, cursor, "", 120)
 			if err != nil {
 				t.Fatalf("page %d: %v", pageNum, err)
 			}
@@ -920,6 +920,32 @@ func TestDashboardSnapshotProjectsUnifiedChatStream(t *testing.T) {
 		}
 		if len(all) != snap.ChatTotal {
 			t.Fatalf("paginated count = %d, want ChatTotal = %d", len(all), snap.ChatTotal)
+		}
+		// Walk forward from oldest message using after cursor and verify exact match!
+		var forward []board.ChatMessage
+		forward = append(forward, all[0])
+		afterCur := all[0].Cursor
+		for pageNum := 0; pageNum < 20; pageNum++ {
+			page, err := root.b.ReadDashboardChatPage(context.Background(), teamID, "", afterCur, 120)
+			if err != nil {
+				t.Fatalf("forward page %d: %v", pageNum, err)
+			}
+			forward = append(forward, page.Messages...)
+			if !page.HasNewer {
+				break
+			}
+			if page.NextCursor == "" || page.NextCursor == afterCur {
+				t.Fatalf("forward page %d did not advance NextCursor: %q", pageNum, page.NextCursor)
+			}
+			afterCur = page.NextCursor
+		}
+		if len(forward) != len(all) {
+			t.Fatalf("forward count = %d, want %d", len(forward), len(all))
+		}
+		for i := range all {
+			if forward[i].ID != all[i].ID {
+				t.Fatalf("forward mismatch at %d: %q vs %q", i, forward[i].ID, all[i].ID)
+			}
 		}
 		seen := make(map[string]bool, len(all))
 		for _, m := range all {

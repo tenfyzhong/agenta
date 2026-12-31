@@ -21,13 +21,17 @@ type chatClient struct {
 	bodies       map[string]string
 	errs         map[string]error
 	pages        map[string]board.ChatPage
+	pageFn       func(before, after string, limit int) board.ChatPage
 	pageCalls    []string
 	previewCalls []string
 	openedPaths  []string
 }
 
-func (c *chatClient) ChatPage(_ context.Context, _, before string, _ int) (board.ChatPage, error) {
+func (c *chatClient) ChatPage(_ context.Context, _, before, after string, limit int) (board.ChatPage, error) {
 	c.pageCalls = append(c.pageCalls, before)
+	if c.pageFn != nil {
+		return c.pageFn(before, after, limit), nil
+	}
 	if p, ok := c.pages[before]; ok {
 		return p, nil
 	}
@@ -1478,5 +1482,217 @@ func TestChatStreamSeparatesStatusCountAndLoadsOlderPagesWithoutDuplicates(t *te
 	m.streamQuery = []rune("history entry 001")
 	if got := m.visibleStreamMessages(); len(got) != 1 || got[0].ID != "h-001" {
 		t.Fatalf("search did not reach older history page: %+v", got)
+	}
+}
+
+func TestChatStreamTopPaginationPreservesViewportAndEnterTarget(t *testing.T) {
+	chat := make([]board.ChatMessage, 0, 20)
+	for i := 11; i <= 30; i++ {
+		chat = append(chat, board.ChatMessage{
+			ID:         fmt.Sprintf("h-%03d", i),
+			Seq:        int64(i),
+			Kind:       "message",
+			Sender:     "root",
+			SenderName: "Main",
+			Summary:    fmt.Sprintf("body line for %03d", i),
+		})
+	}
+	older := make([]board.ChatMessage, 0, 10)
+	for i := 1; i <= 10; i++ {
+		older = append(older, board.ChatMessage{
+			ID:         fmt.Sprintf("h-%03d", i),
+			Seq:        int64(i),
+			Kind:       "message",
+			Sender:     "root",
+			SenderName: "Main",
+			Summary:    fmt.Sprintf("body line for %03d", i),
+		})
+	}
+	snap := board.Snapshot{
+		Team:          board.Summary{ID: "g1", Title: "Viewport Anchor", Version: 1},
+		Chat:          chat,
+		ChatTotal:     30,
+		ChatTruncated: true,
+		ChatCursor:    "cur-1",
+	}
+	// Test both Home key and mouse WheelUp hitting top banner (scroll == 0) on a full page.
+	for _, trigger := range []string{"home", "wheel_up"} {
+		t.Run(trigger, func(t *testing.T) {
+			client := &chatClient{
+				snap: snap,
+				pages: map[string]board.ChatPage{
+					"cur-1": {Messages: older, Total: 30, HasMore: false, Cursor: ""},
+				},
+			}
+			m := newModel(t.Context(), client, "g1", false)
+			t.Cleanup(m.cancel)
+			m.width, m.height = 100, 16
+			m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+			if trigger == "home" {
+				drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyHome}))
+			} else {
+				m.streamFollow = false
+				m.scroll = 2
+				m.syncStreamSelectionToViewport()
+				drainCmd(m, m.handleMouse(tea.MouseMsg{Button: tea.MouseButtonWheelUp}))
+			}
+			if m.scroll == 0 {
+				t.Fatalf("%s: prepending older page jumped viewport to scroll=0 instead of anchoring h-011", trigger)
+			}
+			view := ansi.Strip(strings.Join(m.streamView(100, 12), "\n"))
+			if !strings.Contains(view, "body line for 011") {
+				t.Fatalf("%s: expected h-011 to remain visible after top-triggered prepend:\n%s", trigger, view)
+			}
+			// Enter must open a message that is actually visible on screen (not off-screen).
+			drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+			if m.panel != previewPanel || !strings.Contains(view, m.previewBody) {
+				t.Fatalf("%s: Enter opened off-screen message %q while viewport showed:\n%s", trigger, m.previewBody, view)
+			}
+		})
+	}
+}
+
+func TestChatStreamWalksPastBufferLimitAndBackWithoutDroppingOldestOrNewest(t *testing.T) {
+	// Simulate 18 total messages with a tiny client buffer cap of 8 and page size of 4.
+	all := make([]board.ChatMessage, 18)
+	for i := 0; i < 18; i++ {
+		all[i] = board.ChatMessage{
+			ID:         fmt.Sprintf("m-%02d", i+1),
+			Seq:        int64(i + 1),
+			Kind:       "message",
+			Sender:     "root",
+			SenderName: "Main",
+			Summary:    fmt.Sprintf("item %02d", i+1),
+			Cursor:     fmt.Sprintf("c-%02d", i+1),
+		}
+	}
+	indexByCursor := func(cur string) int {
+		for i, msg := range all {
+			if msg.Cursor == cur {
+				return i
+			}
+		}
+		return -1
+	}
+	snap := board.Snapshot{
+		Team:          board.Summary{ID: "g1", Title: "Sliding Window", Version: 1},
+		Chat:          append([]board.ChatMessage(nil), all[14:]...), // m-15..m-18
+		ChatTotal:     18,
+		ChatTruncated: true,
+		ChatCursor:    all[14].Cursor,
+	}
+	client := &chatClient{snap: snap}
+	client.pageFn = func(before, after string, limit int) board.ChatPage {
+		if before != "" {
+			end := indexByCursor(before)
+			start := max(0, end-4)
+			msgs := append([]board.ChatMessage(nil), all[start:end]...)
+			p := board.ChatPage{Messages: msgs, Total: len(all), HasMore: start > 0, HasNewer: end < len(all)}
+			if p.HasMore {
+				p.Cursor = msgs[0].Cursor
+			}
+			if p.HasNewer && len(msgs) > 0 {
+				p.NextCursor = msgs[len(msgs)-1].Cursor
+			}
+			return p
+		}
+		if after != "" {
+			start := indexByCursor(after) + 1
+			end := min(len(all), start+4)
+			msgs := append([]board.ChatMessage(nil), all[start:end]...)
+			p := board.ChatPage{Messages: msgs, Total: len(all), HasMore: start > 0, HasNewer: end < len(all)}
+			if p.HasMore && len(msgs) > 0 {
+				p.Cursor = msgs[0].Cursor
+			}
+			if p.HasNewer && len(msgs) > 0 {
+				p.NextCursor = msgs[len(msgs)-1].Cursor
+			}
+			return p
+		}
+		return board.ChatPage{}
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.streamMaxBuffer = 8
+	m.width, m.height = 100, 16
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	// Walk all the way back past the 8-message buffer cap to m-01!
+	for step := 0; step < 6 && m.streamHasMore; step++ {
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+	}
+	if m.streamHasMore {
+		t.Fatal("expected to reach oldest message m-01")
+	}
+	msgs := m.visibleStreamMessages()
+	if len(msgs) == 0 || msgs[0].ID != "m-01" {
+		t.Fatalf("oldest message m-01 dropped past buffer cap; first=%+v len=%d", msgs[0], len(msgs))
+	}
+	if !m.streamHasNewer {
+		t.Fatal("expected streamHasNewer=true after tail eviction")
+	}
+
+	// Now walk forward all the way back to newest m-18 and reattach to live tail!
+	for step := 0; step < 6 && m.streamHasNewer; step++ {
+		drainCmd(m, m.loadNewerChatPage())
+	}
+	if m.streamHasNewer || m.streamDetached {
+		t.Fatalf("expected reattached live tail, got hasNewer=%v detached=%v", m.streamHasNewer, m.streamDetached)
+	}
+	msgs = m.visibleStreamMessages()
+	if msgs[len(msgs)-1].ID != "m-18" {
+		t.Fatalf("expected newest message m-18 after walking back, got %s", msgs[len(msgs)-1].ID)
+	}
+}
+
+func TestChatStreamLiveRefreshDoesNotResurrectCancelledUnreadAssignment(t *testing.T) {
+	older := []board.ChatMessage{
+		{ID: "m1", Seq: 1, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Old 1"},
+	}
+	snap1 := board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Cancel Sync", Version: 1},
+		Chat: []board.ChatMessage{
+			{ID: "m2", Seq: 2, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Msg 2"},
+			{ID: "m3_cancelled", Seq: 3, Kind: "assign", Sender: "root", SenderName: "Main", Summary: "Unread cancelled assign"},
+			{ID: "m4", Seq: 4, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Msg 4"},
+		},
+		ChatTotal:     4,
+		ChatTruncated: true,
+		ChatCursor:    "cur-1",
+	}
+	client := &chatClient{
+		snap: snap1,
+		pages: map[string]board.ChatPage{
+			"cur-1": {Messages: older, Total: 4, HasMore: false},
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 20
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
+	// Load older history so streamOlder is active.
+	drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+
+	// Server cancels m3_cancelled and pushes version 2 (overlapping on m2 and m4).
+	snap2 := board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Cancel Sync", Version: 2},
+		Chat: []board.ChatMessage{
+			{ID: "m2", Seq: 2, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Msg 2"},
+			{ID: "m4", Seq: 4, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Msg 4"},
+		},
+		ChatTotal:     3,
+		ChatTruncated: true,
+		ChatCursor:    "cur-1",
+	}
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap2})
+
+	var gotIDs []string
+	for _, msg := range m.visibleStreamMessages() {
+		gotIDs = append(gotIDs, msg.ID)
+	}
+	want := "m1,m2,m4"
+	if strings.Join(gotIDs, ",") != want {
+		t.Fatalf("cancelled unread assignment resurrected or misordered: got %v, want [%s]", gotIDs, want)
 	}
 }

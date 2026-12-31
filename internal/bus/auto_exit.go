@@ -15,6 +15,7 @@ type workerClose struct {
 	Session, Block string
 	Member         string `json:",omitempty"`
 	RetryAfter     int64
+	CleanupOnly    bool `json:",omitempty"`
 }
 
 type cleanupDelay struct {
@@ -405,11 +406,12 @@ func (b *Broker) closeRetired(ctx context.Context, team string, pane workerClose
 			// solely for eventual pane cleanup.
 			releaseResume(false)
 			// Retry on the regular liveness probe, without spinning on notifications.
+			pane.CleanupOnly = true
 			pane.RetryAfter = time.Now().Add(15 * time.Second).Unix()
 			tx.PendingCloses[pane.Block] = pane
 		} else {
 			delete(tx.PendingCloses, pane.Block)
-			releaseResume(true)
+			releaseResume(!pane.CleanupOnly)
 		}
 		tx.dirty = true
 		return nil

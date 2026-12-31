@@ -688,6 +688,128 @@ test('OpenCode retries transient unavailable message.get on inbox.delivered befo
     await close();
 });
 
+test('OpenCode ignores delayed timed-out delivery A after replacement B is active', async () => {
+    const events = new Map();
+    const reported = [];
+    const messages = new Map([
+        ['msg1', { type: 'user', text: 'Agenta delivery first1. Read the task.' }],
+    ]);
+    let nextCalls = 0;
+    const context = {
+        ui: {
+            router: { current: () => ({ type: 'session', sessionID: 'ses_oc_stale' }) },
+            toast: { show() {} },
+        },
+        data: {
+            on(name, handler) { events.set(name, handler); return () => events.delete(name); },
+            session: {
+                status: () => 'idle',
+                message: { get: (_sid, id) => messages.get(id) },
+            },
+        },
+        client: { session: { async prompt() {} } },
+    };
+    let command;
+    context.keymap = { layer(factory) { [command] = factory().commands; } };
+    const close = openCodeLifecycle(context, async (args, params) => {
+        if (args[0] === 'hook') reported.push(params);
+        if (args[0] === 'call' && args[1] === 'next') {
+            nextCalls++;
+            if (nextCalls === 1) return { prompt: 'Attempt A\nAgenta delivery delA. Read the task.' };
+            if (nextCalls === 2) return { prompt: 'Attempt B\nAgenta delivery delB. Read the task.' };
+            return { prompt: '' };
+        }
+        return {};
+    }, { managed: true, polling: false, promptTimeoutMs: 20, confirmTimeoutMs: 20 });
+
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc_stale', inboxID: 'msg1' } });
+    await events.get('session.execution.succeeded')({ data: { sessionID: 'ses_oc_stale' } });
+
+    // Attempt A times out without confirmation.
+    await command.run();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.ok(reported.some(ev => ev.kind === 'delivery_failed' && ev.turn === 'delA'));
+
+    // Owner retries -> Attempt B is claimed and starts.
+    await command.run();
+    messages.set('msgB', { type: 'user', text: 'Attempt B\nAgenta delivery delB. Read the task.' });
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc_stale', inboxID: 'msgB' } });
+    assert.ok(reported.some(ev => ev.kind === 'start' && ev.turn === 'msgB'));
+
+    // Delayed inbox.delivered for timed-out A arrives while B is active -> must NOT interrupt B!
+    messages.set('msgA', { type: 'user', text: 'Attempt A\nAgenta delivery delA. Read the task.' });
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc_stale', inboxID: 'msgA' } });
+    assert.equal(
+        reported.filter(ev => ev.kind === 'interrupt' && ev.turn === 'msgB').length,
+        0,
+        'delayed timed-out delivery A must NOT interrupt active replacement B',
+    );
+
+    // B finishes cleanly and reports stop for msgB.
+    await events.get('session.execution.succeeded')({ data: { sessionID: 'ses_oc_stale' } });
+    assert.ok(reported.some(ev => ev.kind === 'stop' && ev.turn === 'msgB'));
+    await close();
+});
+
+test('OpenCode preserves event order when execution interrupts during message.get retry', async () => {
+    const events = new Map();
+    const reported = [];
+    let reads = 0;
+    let nextCalls = 0;
+    const context = {
+        ui: {
+            router: { current: () => ({ type: 'session', sessionID: 'ses_oc_order' }) },
+            toast: { show() {} },
+        },
+        data: {
+            on(name, handler) { events.set(name, handler); return () => events.delete(name); },
+            session: {
+                status: () => 'idle',
+                message: {
+                    get(_sid, id) {
+                        if (id === 'msg1') return { type: 'user', text: 'Agenta delivery first1. Read the task.' };
+                        if (id === 'msg3') return { type: 'user', text: 'Next turn\nAgenta delivery next2. Read the task.' };
+                        reads++;
+                        if (reads < 3) return undefined;
+                        return { type: 'user', text: 'Interrupted turn\nAgenta delivery next1. Read the task.' };
+                    },
+                },
+            },
+        },
+        client: { session: { async prompt() {} } },
+    };
+    let command;
+    context.keymap = { layer(factory) { [command] = factory().commands; } };
+    const close = openCodeLifecycle(context, async (args, params) => {
+        if (args[0] === 'hook') reported.push(params);
+        if (args[0] === 'call' && args[1] === 'next') {
+            nextCalls++;
+            if (nextCalls === 1) return { prompt: 'Interrupted turn\nAgenta delivery next1. Read the task.' };
+            if (nextCalls === 2) return { prompt: 'Next turn\nAgenta delivery next2. Read the task.' };
+            return { prompt: '' };
+        }
+        return {};
+    }, { managed: true, polling: false, confirmTimeoutMs: 200, messageRetryMs: 15, messageRetries: 5 });
+
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc_order', inboxID: 'msg1' } });
+    await events.get('session.execution.succeeded')({ data: { sessionID: 'ses_oc_order' } });
+
+    await command.run();
+    // Fire inbox.delivered (which will miss message.get twice) AND immediately fire execution.interrupted before read resolves!
+    const deliveredP = events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc_order', inboxID: 'msg2' } });
+    const interruptedP = events.get('session.execution.interrupted')({ data: { sessionID: 'ses_oc_order' } });
+    await Promise.all([deliveredP, interruptedP]);
+
+    const kinds = reported.filter(ev => ev.turn === 'msg2').map(ev => ev.kind);
+    assert.deepEqual(kinds, ['start', 'interrupt'], 'execution.interrupted must run after delayed inbox.delivered read');
+    assert.equal(command.enabled(), true, 'active turn must not be stranded after interrupt during lookup');
+
+    // Next delivery must be claimable immediately.
+    await command.run();
+    assert.equal(nextCalls, 2);
+    await close();
+});
+
 test('Pi and OMP root extensions watch delegated teams and wake only when idle and editor is empty', async () => {
     for (const provider of ['pi', 'omp']) {
         const events = new Map();

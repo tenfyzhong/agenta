@@ -15,7 +15,7 @@ import (
 type Client interface {
 	WatchList(ctx context.Context, version int64) ([]board.Summary, int64, error)
 	Watch(ctx context.Context, team string, version int64) (board.Snapshot, error)
-	ChatPage(ctx context.Context, team, before string, limit int) (board.ChatPage, error)
+	ChatPage(ctx context.Context, team, before, after string, limit int) (board.ChatPage, error)
 	Focus(ctx context.Context, session, block string) error
 	Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error)
 	Preview(board.Document) (string, error)
@@ -64,6 +64,11 @@ type model struct {
 	streamOlderCursor   string
 	streamHasMore       bool
 	streamLoadingOlder  bool
+	streamDetached      bool
+	streamHasNewer      bool
+	streamNewerCursor   string
+	streamLoadingNewer  bool
+	streamMaxBuffer     int
 	streamOlderVersion  int64
 	streamCacheKey      streamLayoutKey
 	streamCachedLines   []docLine
@@ -143,6 +148,7 @@ type snapshotMsg struct {
 type chatPageMsg struct {
 	team       string
 	generation int
+	newer      bool
 	page       board.ChatPage
 	err        error
 }
@@ -202,6 +208,7 @@ func (m *model) setTeam(team string) {
 	m.streamQuery, m.streamSelected, m.streamCompact, m.streamFollow = nil, "", false, true
 	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamHasSaved = 0, false, chatAnchor{}, "", false
 	m.streamOlder, m.streamOlderCursor, m.streamHasMore, m.streamLoadingOlder, m.streamOlderVersion = nil, "", false, false, 0
+	m.streamDetached, m.streamHasNewer, m.streamNewerCursor, m.streamLoadingNewer = false, false, "", false
 	m.streamCacheKey, m.streamCachedLines = streamLayoutKey{}, nil
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
 	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
@@ -417,9 +424,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.generation != m.generation || msg.team != m.team {
 			break
 		}
-		m.streamLoadingOlder = false
+		if msg.newer {
+			m.streamLoadingNewer = false
+		} else {
+			m.streamLoadingOlder = false
+		}
 		if msg.err != nil {
-			m.notice = "Cannot load older history · " + msg.err.Error()
+			m.notice = "Cannot load chat history · " + msg.err.Error()
 			break
 		}
 		var anchor chatAnchor
@@ -428,9 +439,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if preserve {
 			anchor = m.currentStreamAnchor()
 		}
-		m.prependOlderChatPage(msg.page)
+		if msg.newer {
+			m.appendNewerChatPage(msg.page)
+		} else {
+			m.prependOlderChatPage(msg.page)
+		}
 		if preserve {
 			m.restoreStreamAnchor(anchor, prevScroll)
+			visible, _, _ := m.streamVisibleAnchors()
+			if m.streamSelected == "" || !visible[m.streamSelected] {
+				m.syncStreamSelectionToViewport()
+			}
 		} else if m.inTeamChat() {
 			m.clampOrSnapStreamScroll()
 		}

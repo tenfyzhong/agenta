@@ -108,19 +108,39 @@ type bodyPreviewRow struct {
 	trimmedBytes int
 }
 
-func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string, limit int, includeStatus bool) ([]board.ChatMessage, int, bool, string, error) {
+type chatPageResult struct {
+	messages   []board.ChatMessage
+	total      int
+	hasMore    bool
+	cursor     string
+	hasNewer   bool
+	nextCursor string
+}
+
+func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after string, limit int, includeStatus bool) (chatPageResult, error) {
+	if before != "" && after != "" {
+		return chatPageResult{}, errors.New("specify either before or after cursor, not both")
+	}
 	if limit <= 0 || limit > dashboardChatLimit {
 		limit = dashboardChatLimit
 	}
-	var hasBefore bool
-	var beforeKey chatSortKey
+	var hasBefore, hasAfter bool
+	var beforeKey, afterKey chatSortKey
 	if before != "" {
 		k, err := decodeChatCursor(before)
 		if err != nil {
-			return nil, 0, false, "", err
+			return chatPageResult{}, err
 		}
 		hasBefore = true
 		beforeKey = k
+	}
+	if after != "" {
+		k, err := decodeChatCursor(after)
+		if err != nil {
+			return chatPageResult{}, err
+		}
+		hasAfter = true
+		afterKey = k
 	}
 
 	members := make(map[string]*member, len(t.Members))
@@ -169,7 +189,7 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string
 		  AND NOT (m.kind='task.assign' AND d.state='cancelled')
 		ORDER BY m.seq ASC`, t.ID)
 	if err != nil {
-		return nil, 0, false, "", err
+		return chatPageResult{}, err
 	}
 	type msgMeta struct {
 		seq                                            int64
@@ -187,7 +207,7 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string
 		var rm msgMeta
 		if err := msgRows.Scan(&rm.seq, &rm.id, &rm.sender, &rm.recipient, &rm.taskID, &rm.kind, &rm.resultRef, &rm.created); err != nil {
 			_ = msgRows.Close()
-			return nil, 0, false, "", err
+			return chatPageResult{}, err
 		}
 		rawMsgs = append(rawMsgs, rm)
 		if rm.created > maxCreated {
@@ -197,10 +217,10 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string
 	}
 	if err := msgRows.Err(); err != nil {
 		_ = msgRows.Close()
-		return nil, 0, false, "", err
+		return chatPageResult{}, err
 	}
 	if err := msgRows.Close(); err != nil {
-		return nil, 0, false, "", err
+		return chatPageResult{}, err
 	}
 
 	anchorLegacySeq := func(ts int64) int64 {
@@ -436,22 +456,37 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string
 	})
 
 	totalHistory := len(entries)
-	window := entries
-	if hasBefore {
-		end, _ := slices.BinarySearchFunc(window, beforeKey, func(e chatSortEntry, target chatSortKey) int {
+	var window []chatSortEntry
+	var hasMore, hasNewer bool
+	if hasAfter {
+		start, found := slices.BinarySearchFunc(entries, afterKey, func(e chatSortEntry, target chatSortKey) int {
 			return compareChatSortKey(e.key, target)
 		})
-		window = window[:end]
+		if found {
+			start++
+		}
+		end := min(len(entries), start+limit)
+		window = entries[start:end]
+		hasMore = start > 0
+		hasNewer = end < len(entries)
+	} else {
+		end := len(entries)
+		if hasBefore {
+			end, _ = slices.BinarySearchFunc(entries, beforeKey, func(e chatSortEntry, target chatSortKey) int {
+				return compareChatSortKey(e.key, target)
+			})
+		}
+		start := max(0, end-limit)
+		window = entries[start:end]
+		hasMore = start > 0
+		hasNewer = end < len(entries)
 	}
-
-	hasMore := false
-	if len(window) > limit {
-		window = window[len(window)-limit:]
-		hasMore = true
-	}
-	var oldestCursor string
+	var oldestCursor, nextCursor string
 	if hasMore && len(window) > 0 {
 		oldestCursor = encodeChatCursor(window[0].key)
+	}
+	if hasNewer && len(window) > 0 {
+		nextCursor = encodeChatCursor(window[len(window)-1].key)
 	}
 
 	// Phase 2: Fetch bounded message previews and result summaries ONLY for
@@ -459,7 +494,9 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string
 	var needSeqs []int64
 	var needRefs []string
 	seenRef := make(map[string]bool)
-	for _, entry := range window {
+	for i := range window {
+		window[i].msg.Cursor = encodeChatCursor(window[i].key)
+		entry := window[i]
 		if entry.needsBody && entry.messageSeq > 0 {
 			needSeqs = append(needSeqs, entry.messageSeq)
 		}
@@ -471,7 +508,7 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string
 	if len(needSeqs) > 0 {
 		previews, err := queryMessageBodyPreviews(ctx, db, t.ID, needSeqs)
 		if err != nil {
-			return nil, 0, false, "", err
+			return chatPageResult{}, err
 		}
 		for i := range window {
 			if !window[i].needsBody {
@@ -487,7 +524,7 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string
 	if len(needRefs) > 0 {
 		results, err := queryResultSummaries(ctx, db, t.ID, needRefs)
 		if err != nil {
-			return nil, 0, false, "", err
+			return chatPageResult{}, err
 		}
 		for i := range window {
 			msg := &window[i].msg
@@ -567,7 +604,14 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string
 		}
 		chat = append(chat, statuses...)
 	}
-	return chat, totalHistory, hasMore, oldestCursor, nil
+	return chatPageResult{
+		messages:   chat,
+		total:      totalHistory,
+		hasMore:    hasMore,
+		cursor:     oldestCursor,
+		hasNewer:   hasNewer,
+		nextCursor: nextCursor,
+	}, nil
 }
 
 func queryMessageBodyPreviews(ctx context.Context, db *sql.Tx, teamID string, seqs []int64) (map[int64]bodyPreviewRow, error) {

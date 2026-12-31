@@ -32,12 +32,14 @@ type Snapshot struct {
 }
 
 // ChatPage returns one chronological slice of historical team chat messages
-// ordered oldest-to-newest before an optional cursor.
+// ordered oldest-to-newest before or after an optional cursor.
 type ChatPage struct {
-	Messages []ChatMessage `json:"messages"`
-	Total    int           `json:"total"`
-	HasMore  bool          `json:"has_more"`
-	Cursor   string        `json:"cursor,omitempty"`
+	Messages   []ChatMessage `json:"messages"`
+	Total      int           `json:"total"`
+	HasMore    bool          `json:"has_more"`
+	Cursor     string        `json:"cursor,omitempty"`
+	HasNewer   bool          `json:"has_newer,omitempty"`
+	NextCursor string        `json:"next_cursor,omitempty"`
 }
 
 // ChatMessage represents one chronological message or live activity bubble in
@@ -63,6 +65,7 @@ type ChatMessage struct {
 	Summary        string `json:"summary,omitempty"`
 	DocRef         string `json:"doc_ref,omitempty"`
 	Truncated      bool   `json:"truncated,omitempty"`
+	Cursor         string `json:"cursor,omitempty"`
 }
 
 type Discussion struct {

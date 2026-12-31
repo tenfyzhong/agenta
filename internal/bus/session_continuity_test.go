@@ -3,6 +3,7 @@ package bus
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -799,5 +800,194 @@ func TestOpenCodeLateStartAfterRetryDoesNotTriggerFalseTakeover(t *testing.T) {
 	w.call("complete", obj{"delivery": ev2["id"], "summary": "Recovered 2"})
 	if got := r.call("read", obj{"ref": d2["task"]})["state"]; got != "done" {
 		t.Fatalf("expected task done after interleaved retry, got %v", got)
+	}
+}
+
+type cancellingCloseHost struct {
+	*discussionHost
+	cancelClose func()
+	closeErr    error
+}
+
+func (h *cancellingCloseHost) CloseWorker(ctx context.Context, session, block string) error {
+	if h.cancelClose != nil {
+		h.cancelClose()
+		h.cancelClose = nil
+	}
+	if h.closeErr != nil {
+		return h.closeErr
+	}
+	return ctx.Err()
+}
+
+func TestCancelledCloseDuringDaemonShutdownNeverRestoresResumeAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bus.sqlite")
+	baseHost := &discussionHost{}
+	h := &cancellingCloseHost{discussionHost: baseHost}
+	b, err := Open(dbPath, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &client{t: t, b: b, r: Request{Directory: dir, Root: "root-shutdown"}}
+
+	planRef := r.draftPlanOnly()
+	d1 := r.call("delegate", obj{"agent": "agy", "plan_ref": planRef, "title": "Turn 1", "task": "Inspect plan"})
+	teamID := d1["team"].(string)
+	r.tick()
+	l1 := baseHost.launches[0]
+	w1 := r.worker(l1)
+	w1.call("event", obj{"kind": "start", "session": "conv_shutdown_close", "turn": "t1", "text": l1.Prompt})
+	ev1 := w1.take()
+	confirmAllRequired(w1, ev1)
+	w1.call("complete", obj{"delivery": ev1["id"], "summary": "Turn 1 done"})
+	w1.call("event", obj{"kind": "stop", "session": "conv_shutdown_close", "turn": "t1"})
+
+	// Expire idle timer so Tick retires worker and calls CloseWorker.
+	r.tick()
+	if err := b.update(context.Background(), teamID, func(tx *transaction) error {
+		m := tx.member(l1.Member)
+		m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+		tx.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate daemon shutdown cancelling ctx while CloseWorker is in flight.
+	tickCtx, cancelTick := context.WithCancel(context.Background())
+	h.cancelClose = cancelTick
+	_ = b.Tick(tickCtx)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart daemon on the same SQLite DB with a healthy host whose CloseWorker succeeds.
+	restartedHost := &discussionHost{}
+	b2, err := Open(dbPath, restartedHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b2.Close()
+	r2 := &client{t: t, b: b2, r: Request{Directory: dir, Root: "root-shutdown"}}
+
+	// Cleanup succeeds on the first Tick after restart.
+	r2.tick()
+
+	// Delegate Turn 2 on the same queue: restarted cleanup must NEVER restore the pre-shutdown session or PlanReads.
+	r2.call("delegate", obj{"queue": d1["queue"], "plan_ref": planRef, "title": "Turn 2", "task": "Next step"})
+	r2.tick()
+	if len(restartedHost.launches) != 1 {
+		t.Fatalf("expected 1 launch after restart, got %d", len(restartedHost.launches))
+	}
+	if restartedHost.launches[0].ResumeSession != "" {
+		t.Fatalf("daemon restart cleanup must NOT re-enable resume after cancelled close, got %q", restartedHost.launches[0].ResumeSession)
+	}
+	w2 := r2.worker(restartedHost.launches[0])
+	w2.call("event", obj{"kind": "start", "session": "conv_fresh_restart", "turn": "t2", "text": restartedHost.launches[0].Prompt})
+	ev2 := w2.take()
+	if ev2["plan_read_required"] != true {
+		t.Fatalf("fresh launch after restart must require plan read again, got %+v", ev2)
+	}
+}
+
+func TestOpenCodeLateCancelledStartAfterReplacementStartedIsFenced(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	d1 := r.call("delegate", obj{"agent": "opencode", "title": "Turn 1", "task": "First check"})
+	r.tick()
+	l := h.launches[0]
+	w := r.worker(l)
+	w.call("event", obj{"kind": "start", "session": "ses_oc_fence", "turn": "t1", "text": l.Prompt})
+	ev1 := w.take()
+	w.call("complete", obj{"delivery": ev1["id"], "summary": "Done 1"})
+	w.call("event", obj{"kind": "stop", "session": "ses_oc_fence", "turn": "t1"})
+	r.take()
+
+	// Task 2 attempt A times out -> owner retries -> attempt B is claimed and started.
+	d2 := r.call("delegate", obj{"queue": d1["queue"], "title": "Turn 2", "task": "Second check"})
+	r.tick()
+	promptA := w.call("next", nil)["prompt"].(string)
+	taskInfo := r.call("read", obj{"ref": d2["task"]})
+	w.call("event", obj{"kind": "delivery_failed", "session": "ses_oc_fence", "turn": taskInfo["message"], "text": "timed out"})
+	r.take()
+
+	r.call("retry", obj{"task": d2["task"]})
+	r.tick()
+	promptB := w.call("next", nil)["prompt"].(string)
+	w.call("event", obj{"kind": "start", "session": "ses_oc_fence", "turn": "turn_B", "text": promptB})
+
+	// Stale cancelled delivery A arrives AFTER replacement B is already active!
+	res := w.call("event", obj{"kind": "start", "session": "ses_oc_fence", "turn": "turn_A_stale", "text": promptA})
+	if res["status"] != "ignored" {
+		t.Fatalf("expected stale cancelled start after B started to be ignored, got %+v", res)
+	}
+
+	// B must still complete and accept its matching stop hook cleanly without being blocked.
+	evB := w.take()
+	w.call("complete", obj{"delivery": evB["id"], "summary": "B finished cleanly"})
+	stopRes := w.call("event", obj{"kind": "stop", "session": "ses_oc_fence", "turn": "turn_B"})
+	if stopRes["status"] != "ok" {
+		t.Fatalf("expected B stop hook to be accepted (status=ok), got %+v", stopRes)
+	}
+	if got := r.call("read", obj{"ref": d2["task"]})["state"]; got != "done" {
+		t.Fatalf("expected task done after B finished, got %v", got)
+	}
+}
+
+func TestSingleParticipantFinalRoundAgreeEntersMaxRoundsNotConverged(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		maxRounds int
+		withPlan  bool
+	}{
+		{"max_rounds_1_with_plan_agree", 1, true},
+		{"max_rounds_2_open_topic_agree", 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			params := obj{
+				"title":      "1v1 Terminal Event",
+				"topic":      "Verify 1v1 terminal round emits discussion.max_rounds even on agree.",
+				"max_rounds": tc.maxRounds,
+				"participants": []obj{
+					{"key": "partner", "agent": "codex"},
+				},
+			}
+			if tc.withPlan {
+				params["plan_ref"] = r.draftPlanOnly()
+			}
+			started := r.call("discuss.start", params)
+			discID := started["discussion"].(string)
+			r.tick()
+			l := h.launches[0]
+			w := r.worker(l)
+			w.call("event", obj{"kind": "start", "session": "s_1v1_term", "turn": "t1", "text": l.Prompt})
+			ev1 := w.take()
+			confirmAllRequired(w, ev1)
+			w.call("complete", obj{"delivery": ev1["id"], "summary": "Round 1 agree", "stance": "agree"})
+			w.call("event", obj{"kind": "stop", "session": "s_1v1_term", "turn": "t1"})
+
+			if tc.maxRounds == 2 {
+				r1Ev := r.take()
+				if r1Ev["type"] != "discussion.turn_ready" {
+					t.Fatalf("expected discussion.turn_ready after R1, got %+v", r1Ev)
+				}
+				r.call("discuss.continue", obj{"discussion": discID, "guidance": "Final check"})
+				r.tick()
+				ev2 := w.take()
+				confirmAllRequired(w, ev2)
+				w.call("complete", obj{"delivery": ev2["id"], "summary": "Round 2 agree", "stance": "agree"})
+				w.call("event", obj{"kind": "stop", "session": "s_1v1_term", "turn": "t2"})
+			}
+
+			termEv := r.take()
+			if termEv["type"] != "discussion.max_rounds" {
+				t.Fatalf("%s: expected discussion.max_rounds terminal event, got %+v", tc.name, termEv)
+			}
+			info := r.call("read", obj{"ref": discID})
+			if info["state"] != "max_rounds" {
+				t.Fatalf("%s: expected discussion state max_rounds, got %+v", tc.name, info)
+			}
+		})
 	}
 }

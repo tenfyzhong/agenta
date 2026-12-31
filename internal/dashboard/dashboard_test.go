@@ -128,7 +128,7 @@ func (f *fixtureClient) OpenPlan(path, digest string) (*exec.Cmd, func(), error)
 	return nil, nil, nil
 }
 
-func (*fixtureClient) ChatPage(context.Context, string, string, int) (board.ChatPage, error) {
+func (*fixtureClient) ChatPage(context.Context, string, string, string, int) (board.ChatPage, error) {
 	return board.ChatPage{}, nil
 }
 

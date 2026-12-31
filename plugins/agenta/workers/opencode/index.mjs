@@ -18,18 +18,28 @@ export function openCodeLifecycle(context, invoke = run, {
     let offered;
     let pending;
     let timer;
+    let eventQueue = Promise.resolve();
     const acknowledged = new Set();
-    const processingInbox = new Set();
+    const timedOutDeliveries = new Set();
     const disposers = [];
     const notify = (error) => context.ui.toast?.show({
         title: 'Agenta', message: error.message, variant: 'warning',
     });
     const report = lifecycleReport(invoke, notify);
+    const enqueue = (fn) => {
+        const next = eventQueue.then(fn, fn);
+        eventQueue = next.catch(() => {});
+        return next;
+    };
     const on = (type, handler) => {
         disposers.push(context.data.on(type, ({ data }) => {
             if (closed || !data?.sessionID) return;
             if (session && data.sessionID !== session) return;
-            return handler(data);
+            return enqueue(() => {
+                if (closed) return;
+                if (session && data.sessionID !== session) return;
+                return handler(data);
+            });
         }));
     };
 
@@ -59,6 +69,10 @@ export function openCodeLifecycle(context, invoke = run, {
     async function failDelivery(entry, reason) {
         if (!entry || entry.confirmed || entry.failed || closed) return;
         entry.failed = true;
+        timedOutDeliveries.add(entry.id);
+        if (timedOutDeliveries.size > 64) {
+            timedOutDeliveries.delete(timedOutDeliveries.values().next().value);
+        }
         clearPending(entry);
         releaseAttempt(entry.attempt);
         await report('delivery_failed', session, entry.id, reason);
@@ -83,23 +97,24 @@ export function openCodeLifecycle(context, invoke = run, {
         const route = context.ui.router.current();
         if (typeof inboxID !== 'string') return;
         if (!session && (route.type !== 'session' || route.sessionID !== sessionID)) return;
-        if (acknowledged.has(inboxID) || processingInbox.has(inboxID)) return;
-        processingInbox.add(inboxID);
-        let user;
-        try {
-            user = await readUserMessage(sessionID, inboxID);
-        } finally {
-            processingInbox.delete(inboxID);
-        }
+        if (acknowledged.has(inboxID)) return;
+        const user = await readUserMessage(sessionID, inboxID);
         if (closed || user?.type !== 'user' || acknowledged.has(inboxID)) return;
         const text = user.text || '';
+        const assignment = parseDelivery(text);
+        if (assignment && active && timedOutDeliveries.has(assignment.id)) {
+            // A delayed delivery that already timed out must never interrupt
+            // a newer active replacement turn.
+            acknowledged.add(inboxID);
+            if (acknowledged.size > 128) acknowledged.delete(acknowledged.values().next().value);
+            return;
+        }
         if (active) {
             const previous = active;
             last = previous;
             active = undefined;
             await report('interrupt', session, previous.turn);
         }
-        const assignment = parseDelivery(text);
         if (!assignment) {
             takenOver = true;
             stopPolling();
@@ -114,7 +129,7 @@ export function openCodeLifecycle(context, invoke = run, {
             releaseAttempt(entry.attempt);
         }
         session = sessionID;
-        active = { turn: inboxID, assistants: new Set(), parts: new Map(), remaining: 60000 };
+        active = { turn: inboxID, deliveryID: assignment.id, assistants: new Set(), parts: new Map(), remaining: 60000 };
         acknowledged.add(inboxID);
         if (acknowledged.size > 128) acknowledged.delete(acknowledged.values().next().value);
         startPolling();

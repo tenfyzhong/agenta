@@ -219,14 +219,14 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := rows.Err(); err != nil {
 		return board.Snapshot{}, err
 	}
-	chat, total, truncated, cursor, err := projectTeamChatPage(ctx, db, &t, "", dashboardChatLimit, true)
+	page, err := projectTeamChatPage(ctx, db, &t, "", "", dashboardChatLimit, true)
 	if err != nil {
 		return board.Snapshot{}, err
 	}
-	snapshot.Chat = chat
-	snapshot.ChatTotal = total
-	snapshot.ChatTruncated = truncated
-	snapshot.ChatCursor = cursor
+	snapshot.Chat = page.messages
+	snapshot.ChatTotal = page.total
+	snapshot.ChatTruncated = page.hasMore
+	snapshot.ChatCursor = page.cursor
 	if err := db.Commit(); err != nil {
 		return board.Snapshot{}, err
 	}
@@ -257,9 +257,10 @@ func (b *Broker) ReadDashboardMessage(ctx context.Context, teamID, messageID str
 }
 
 // ReadDashboardChatPage returns one bounded chronological page of historical
-// team chat messages strictly older than before (or the latest page when before
-// is empty), using the exact same projection and ordering as WatchDashboard.
-func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before string, limit int) (board.ChatPage, error) {
+// team chat messages strictly older than before or strictly newer than after
+// (or the latest page when both are empty), using the exact same projection
+// and ordering as WatchDashboard.
+func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before, after string, limit int) (board.ChatPage, error) {
 	if teamID == "" {
 		return board.ChatPage{}, errors.New("specify team")
 	}
@@ -280,14 +281,21 @@ func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before strin
 	if err := json.Unmarshal(raw, &t); err != nil {
 		return board.ChatPage{}, err
 	}
-	msgs, total, hasMore, cursor, err := projectTeamChatPage(ctx, db, &t, before, limit, false)
+	page, err := projectTeamChatPage(ctx, db, &t, before, after, limit, false)
 	if err != nil {
 		return board.ChatPage{}, err
 	}
 	if err := db.Commit(); err != nil {
 		return board.ChatPage{}, err
 	}
-	return board.ChatPage{Messages: msgs, Total: total, HasMore: hasMore, Cursor: cursor}, nil
+	return board.ChatPage{
+		Messages:   page.messages,
+		Total:      page.total,
+		HasMore:    page.hasMore,
+		Cursor:     page.cursor,
+		HasNewer:   page.hasNewer,
+		NextCursor: page.nextCursor,
+	}, nil
 }
 
 func (t *team) dashboardSnapshot(home string) board.Snapshot {
