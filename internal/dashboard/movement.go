@@ -53,10 +53,16 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 		if m.inTeamChat() {
 			return m.jumpStreamMessage(step), true
 		}
+		if m.panel == discussionChatPanel {
+			return m.jumpChatCard(step), true
+		}
 		return nil, false
 	case "K", "[":
 		if m.inTeamChat() {
 			return m.jumpStreamMessage(-step), true
+		}
+		if m.panel == discussionChatPanel {
+			return m.jumpChatCard(-step), true
 		}
 		return nil, false
 	case "ctrl+f", "pgdown":

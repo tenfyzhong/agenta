@@ -21,17 +21,23 @@ immutable Markdown document store:
      against the compiled outputs of Round `1..R-1`.
    - `sequential`: participants speak in declared order within each round;
      later turns immediately read earlier turns from the same round.
-3. **Same-session continuity across all 6 providers**:
-   - Live-session providers (`codex`, `pi`, `omp`, `opencode`) stay online across
-     rounds of an active discussion (including 1v1 `awaiting_reply`) so each
-     round runs as a new turn in the same live session without restarting the
-     pane. An ordinary idle worker with no queued work or active discussion
-     still auto-exits after the 3-second idle grace period.
-   - Resume-based providers (`agy`, `claude`) persist their bound conversation /
-     session ID (`--resume`) across turns and `delegate(queue=...)` follow-ups,
-     preserving full conversation context and session-scoped read ledgers while
-     falling back cleanly to a fresh session if a resumed launch fails, the old
-     pane was not confirmed closed, or the pane was manually taken over.
+3. **Same-session continuity & persistent team tab across all 6 providers**:
+   - All discussion participants stay online while the discussion remains open
+     (`running`, `blocked`, `awaiting_reply`, `converged`, or `max_rounds`) and
+     only retire after `discuss.conclude` or `discuss.cancel`.
+   - Live-session providers (`codex`, `pi`, `omp`, `opencode`) handle every
+     follow-up round as a new turn inside the same live pane and conversation
+     session without closing or reopening.
+   - Resume-based providers (`agy`, `claude`) stay open while idle between
+     rounds, recycle only when a follow-up turn is assigned, and immediately
+     resume their bound conversation / session ID (`--resume`) inside the same
+     Rex team tab while preserving full conversation context and session-scoped
+     read ledgers (falling back cleanly to a fresh session if a resumed launch
+     fails, the old pane was not confirmed closed, or the pane was manually
+     taken over).
+   - For teams with discussions, Agenta never auto-closes the team dashboard or
+     destroys the Rex team session so users can keep reading the conversation
+     history and steer follow-up rounds in place.
 4. **1v1 continuous discussions & multi-agent convergence**:
    - **1 participant (1v1 Main ↔ Sub-Agent)**: After the sub-agent finishes a
      round while `round < max_rounds`, Agenta compiles `round-R.md`, pauses in
@@ -135,10 +141,13 @@ agenta call discuss.continue '{
 Opening any team in `agenta dashboard` lands directly in the unified **Chat**
 IM stream, which shows every topic, root steering note, participant turn,
 1v1 `delegate` exchange, and live `Working…` / `Awaiting Reply` status bubble
-in chronological order—press `J`/`K` to jump between messages and `Enter` to
-open any message's full Markdown document immediately.
+separated by clear horizontal dividers in chronological order—press `J`/`K` to
+jump between messages, `Space`/`z` or left-click a message card to collapse or
+expand its body, and `Enter` to open any message's full Markdown document
+immediately.
 
 You can also press `c` inside a team view to open **Discussions** for a
 round-by-round stance matrix, and press `Enter` on a specific discussion for
-its focused **Discussion Chatroom** (`f` Full/Compact, `s` compiled summary,
-`p` editor, `G` live tail, `R` retry).
+its focused **Discussion Chatroom** (`Space`/`z`/click to fold individual
+cards, `J`/`K` card navigation, `f` Full/Compact, `s` compiled summary, `p`
+editor, `G` live tail, `R` retry).

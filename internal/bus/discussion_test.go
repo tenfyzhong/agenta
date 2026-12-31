@@ -579,7 +579,23 @@ func TestDiscussionMixedProvidersManualInboxRecyclingAndCapacity(t *testing.T) {
 		t.Fatalf("expected converged, got %+v", info)
 	}
 
-	// Now that discussion is finished, codex SHOULD retire after 3s grace!
+	// While the discussion is still open (converged, not yet concluded), codex
+	// stays online so any discuss.continue follow-up reuses the live session.
+	r.tick()
+	if err := r.b.update(context.Background(), started["team"].(string), func(tx *transaction) error {
+		tx.member(codexL.Member).ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+		tx.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.tick()
+	if len(h.closed) != 1 {
+		t.Fatalf("codex must stay online while converged discussion is still open, closed=%v", h.closed)
+	}
+
+	// Once the discussion is explicitly concluded, codex retires after 3s grace.
+	r.call("discuss.conclude", obj{"discussion": discID})
 	r.tick()
 	if err := r.b.update(context.Background(), started["team"].(string), func(tx *transaction) error {
 		tx.member(codexL.Member).ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
@@ -590,7 +606,7 @@ func TestDiscussionMixedProvidersManualInboxRecyclingAndCapacity(t *testing.T) {
 	}
 	r.tick()
 	if len(h.closed) < 2 {
-		t.Fatalf("expected codex to retire after discussion converged, closed=%v", h.closed)
+		t.Fatalf("expected codex to retire after discussion concluded, closed=%v", h.closed)
 	}
 }
 

@@ -569,7 +569,11 @@ func (tx *transaction) failLaunch(a *member, reason string) error {
 func (tx *transaction) markOffline(a *member) error {
 	a.cancelExit()
 	a.Online = false
-	tx.SessionCleanupAt = time.Now().UnixMilli()
+	if len(tx.Discussions) == 0 {
+		tx.SessionCleanupAt = time.Now().UnixMilli()
+	} else {
+		tx.SessionCleanupAt = 0
+	}
 	if a.Block != "" && tx.Anchor == a.Block {
 		tx.Anchor = ""
 		for _, peer := range tx.Members {

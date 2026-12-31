@@ -232,7 +232,7 @@ func (m *model) controls() string {
 		if m.streamCompact {
 			mode = "Full"
 		}
-		keys = "q Teams   j/k Scroll   J/K Msg   Enter Open"
+		keys = "q Teams   j/k Scroll   J/K Msg   Space/z Fold   Enter Open"
 		hints = []string{"Tab Tasks", search, "f " + mode, "G Tail", "p Docs", "r Results", "c Discuss", "? Help"}
 		if m.streamHasMore {
 			hints = append([]string{"O Older"}, hints...)
@@ -251,7 +251,7 @@ func (m *model) controls() string {
 			mode = "Full"
 		}
 		keys = "q Back   r Results   p Doc   s Summary"
-		hints = []string{"f " + mode, "j/k Scroll", "G Tail"}
+		hints = []string{"Space/z Fold", "J/K Card", "f " + mode, "j/k Scroll", "G Tail"}
 		if len(m.chatErrors) > 0 || len(m.chatDeferred) > 0 {
 			hints = append([]string{"R Retry"}, hints...)
 		}

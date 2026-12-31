@@ -12,8 +12,11 @@ Press `Esc` or `q` to go back one level. From the team list, either key
 closes the dashboard. Press Ctrl+D or Ctrl+C to exit immediately from any
 view. Workers continue running, and you can reopen the dashboard at any time.
 
-When the last worker exits, Agenta briefly waits for Rex to remove exited
-panes and then closes the team's automatic dashboard. The Rex desktop
+When the last worker exits in a standard task team, Agenta briefly waits for
+Rex to remove exited panes and then closes the team's automatic dashboard.
+Teams that include proposal discussions (`discuss.*`) skip automatic dashboard
+and session cleanup so the dashboard and team tab remain open for inspecting
+conversation history and continuing follow-up rounds. The Rex desktop
 app can close the selected session when its last tab exits. Background
 sessions and sessions without a desktop client can stay open. After one
 second, Agenta checks the session again and removes it only if no tabs or
@@ -176,7 +179,8 @@ or the first `g` of a command.
 | Key | Action |
 | --- | --- |
 | `j` / `k`, down / up | Move the selection or scroll down / up (pauses live tail in Chat) |
-| `J` / `K` or `]` / `[` | Jump to the next / previous message card in Chat |
+| `J` / `K` or `]` / `[` | Jump to the next / previous message card in Chat or Discussion Chatroom |
+| `Space` / `z` / Click | Collapse or expand the selected (or clicked) message card in Chat or Discussion Chatroom |
 | `gg` / `G`, Home / End | Jump to the first / last row (`G` snaps back to live tail in Chat) |
 | `Ctrl+F` / `Ctrl+B`, Page Down / Page Up | Move forward / backward one visible page |
 | `l` or `o` | Open a team or inspect the selected task or worker |
@@ -216,10 +220,12 @@ Press `p` for Documents, including implementation plans, discussion transcripts,
 task instructions, sections, drafts and historical approvals. Press `r` for Results.
 Press `c` for Discussions to inspect multi-agent proposal debates, round progress,
 and participant stance matrices; press Enter on a discussion to open its live
-**Discussion Chatroom** timeline (press `f` to toggle full/compact bodies, `s`
-for the compiled summary preview, `p` to open the latest compiled discussion
-document—summary, latest round transcript, or topic—in your editor, `r` for
-Results, `G` for live tail, and `R` to retry failed or deferred previews). Long
+**Discussion Chatroom** timeline (with horizontal dividers between turns; press
+`Space`, `z`, or click a card to fold/unfold it, `J`/`K` to jump cards, `f` to
+toggle full/compact bodies, `s` for the compiled summary preview, `p` to open
+the latest compiled discussion document—summary, latest round transcript, or
+topic—in your editor, `r` for Results, `G` for live tail, and `R` to retry
+failed or deferred previews). Long
 messages in the timeline show a bounded inline excerpt; switch to `r` (Results)
 to inspect any participant turn's full untruncated output, or press `q` then
 `p` (Documents) to inspect full topic, steering guidance, and transcript files.

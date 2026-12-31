@@ -173,6 +173,10 @@ func (d *discussion) live() bool {
 	return discussionStateLive(d.State)
 }
 
+func (d *discussion) open() bool {
+	return d.State != discussionStateConcluded && d.State != discussionStateCancelled
+}
+
 func (t *team) liveTurnState(turn discussionTurn) (state, reason string) {
 	if j := t.task(turn.Task); j != nil {
 		return j.State, j.Reason
@@ -289,9 +293,9 @@ func (t *team) discussion(id string) *discussion {
 	return nil
 }
 
-func (t *team) memberInActiveDiscussion(memberID string) bool {
+func (t *team) memberInOpenDiscussion(memberID string) bool {
 	for _, d := range t.Discussions {
-		if !d.live() {
+		if !d.open() {
 			continue
 		}
 		for _, p := range d.Participants {
@@ -578,6 +582,7 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 	}
 
 	tx.Discussions = append(tx.Discussions, d)
+	tx.SessionCleanupAt = 0
 	if err := tx.queueDiscussionRound(d, 1); err != nil {
 		return nil, err
 	}
@@ -832,7 +837,7 @@ func rootDiscussionNext(mode, mainAgent, discID string) string {
 	default:
 		wait = "Run watch_command once in the background if the shell notifies this session, otherwise once in the foreground without polling."
 	}
-	return fmt.Sprintf("%s On wake run agenta call receive, then inspect the summary with agenta call read '{\"ref\":\"%s\",\"view\":\"full\"}'.", wait, discID)
+	return fmt.Sprintf("%s On wake run agenta call receive, then inspect the summary with agenta call read '{\"ref\":\"%s\",\"view\":\"full\"}'. Reply via discuss.continue on this same discussion ID to keep the same session and team tab; call discuss.conclude only when finished.", wait, discID)
 }
 
 func (tx *transaction) queueDiscussionRound(d *discussion, round int) error {

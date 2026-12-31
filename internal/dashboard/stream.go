@@ -25,6 +25,7 @@ type streamLayoutKey struct {
 	snapVersion  int64
 	olderVersion int64
 	bodyVersion  int64
+	collapseVer  int64
 	width        int
 	pendingCount int
 	query        string
@@ -745,6 +746,74 @@ func (m *model) jumpStreamMessageMode(delta int, wrap bool) tea.Cmd {
 	return m.onStreamScrolled(prevFocus, dir)
 }
 
+func (m *model) toggleStreamMessageFold(id string) tea.Cmd {
+	if !m.inTeamChat() || id == "" {
+		return nil
+	}
+	if m.streamCollapsed == nil {
+		m.streamCollapsed = make(map[string]bool)
+	}
+	anchor := m.currentStreamAnchor()
+	prevScroll := m.scroll
+	wasFollowing := m.streamFollow
+	selectedVisible := !wasFollowing && m.streamSelectionVisible()
+	nextCollapsed := !m.streamCollapsed[id]
+	if nextCollapsed {
+		m.streamCollapsed[id] = true
+	} else {
+		delete(m.streamCollapsed, id)
+	}
+	m.streamCollapseVer++
+	if wasFollowing {
+		m.snapStreamScroll()
+	} else {
+		m.restoreStreamAnchor(anchor, prevScroll)
+		m.keepStreamSelectionVisible(selectedVisible)
+	}
+	if !nextCollapsed {
+		clear(m.chatDeferred)
+		return m.loadChatDocs()
+	}
+	return nil
+}
+
+func (m *model) handleStreamClick(x, y int) tea.Cmd {
+	if !m.inTeamChat() {
+		return nil
+	}
+	width, height := max(1, m.width), max(1, m.height)
+	header, footer, _ := m.frame(width, height)
+	room := max(0, height-len(header)-len(footer))
+	if room <= 1 || x < 0 || x >= width {
+		return nil
+	}
+	split := m.streamIsSplit(width, max(m.height, room))
+	streamWidth := width
+	if split {
+		if x < streamSidebarWidth+streamDividerWidth {
+			return nil
+		}
+		streamWidth = max(24, width-streamSidebarWidth-streamDividerWidth)
+	}
+	row := y - len(header) - 1
+	bodyRoom := room - 1
+	if row < 0 || row >= bodyRoom {
+		return nil
+	}
+	lines := m.streamLines(streamWidth)
+	start := min(m.scroll, max(0, len(lines)-bodyRoom))
+	idx := start + row
+	if idx < 0 || idx >= len(lines) {
+		return nil
+	}
+	anchor := lines[idx].anchor
+	if anchor == "" {
+		return nil
+	}
+	m.streamSelected = anchor
+	return m.toggleStreamMessageFold(anchor)
+}
+
 func (m *model) openStreamMessagePreview() tea.Cmd {
 	msg := m.selectedStreamMessage()
 	if msg.ID == "" {
@@ -876,7 +945,7 @@ func (m *model) streamPriorityRefs() []string {
 	visible, visStart, totalLines := m.streamVisibleAnchors()
 	if m.streamSelected != "" {
 		for _, msg := range msgs {
-			if msg.ID == m.streamSelected && msg.DocRef != "" {
+			if msg.ID == m.streamSelected && msg.DocRef != "" && !m.streamCollapsed[msg.ID] {
 				add(msg.DocRef)
 				break
 			}
@@ -884,12 +953,12 @@ func (m *model) streamPriorityRefs() []string {
 	}
 	if m.streamFollow {
 		for i := len(msgs) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
-			if msgs[i].DocRef != "" && visible[msgs[i].ID] {
+			if msgs[i].DocRef != "" && !m.streamCollapsed[msgs[i].ID] && visible[msgs[i].ID] {
 				add(msgs[i].DocRef)
 			}
 		}
 		for i := len(msgs) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
-			if msgs[i].DocRef != "" {
+			if msgs[i].DocRef != "" && !m.streamCollapsed[msgs[i].ID] {
 				add(msgs[i].DocRef)
 			}
 		}
@@ -897,7 +966,7 @@ func (m *model) streamPriorityRefs() []string {
 	}
 	firstVis, lastVis := -1, -1
 	for i, msg := range msgs {
-		if msg.DocRef != "" && visible[msg.ID] {
+		if msg.DocRef != "" && !m.streamCollapsed[msg.ID] && visible[msg.ID] {
 			if firstVis < 0 {
 				firstVis = i
 			}
@@ -908,19 +977,23 @@ func (m *model) streamPriorityRefs() []string {
 	if firstVis >= 0 {
 		focusStart, focusEnd = firstVis, lastVis
 		for i := focusStart; i <= focusEnd && len(desired) < maxChatCacheDocs; i++ {
-			add(msgs[i].DocRef)
+			if !m.streamCollapsed[msgs[i].ID] {
+				add(msgs[i].DocRef)
+			}
 		}
 	} else {
 		if visStart < totalLines/2 {
 			focusStart, focusEnd = 0, 0
 		}
-		add(msgs[focusStart].DocRef)
+		if !m.streamCollapsed[msgs[focusStart].ID] {
+			add(msgs[focusStart].DocRef)
+		}
 	}
 	for dist := 1; len(desired) < maxChatCacheDocs && (focusStart-dist >= 0 || focusEnd+dist < len(msgs)); dist++ {
-		if focusEnd+dist < len(msgs) {
+		if focusEnd+dist < len(msgs) && !m.streamCollapsed[msgs[focusEnd+dist].ID] {
 			add(msgs[focusEnd+dist].DocRef)
 		}
-		if focusStart-dist >= 0 {
+		if focusStart-dist >= 0 && !m.streamCollapsed[msgs[focusStart-dist].ID] {
 			add(msgs[focusStart-dist].DocRef)
 		}
 	}
@@ -945,6 +1018,7 @@ func (m *model) streamLines(width int) []docLine {
 		snapVersion:  m.snapshot.Team.Version,
 		olderVersion: m.streamOlderVersion,
 		bodyVersion:  m.chatBodyVersion,
+		collapseVer:  m.streamCollapseVer,
 		width:        width,
 		pendingCount: len(m.chatPending),
 		query:        query,
@@ -1041,16 +1115,22 @@ func (m *model) streamLines(width int) []docLine {
 		}
 	}
 
+	divider := muted.Render(strings.Repeat("─", max(12, width-1)))
 	for i, msg := range msgs {
 		if i > 0 {
-			rows = append(rows, docLine{text: ""})
+			rows = append(rows, docLine{text: divider})
 		}
 		selected := msg.ID == m.streamSelected
+		collapsed := m.streamCollapsed[msg.ID]
 		borderStyle := muted
 		prefix := "│ "
 		if selected {
 			borderStyle = accent
 			prefix = "┃ "
+		}
+		chevron := muted.Render("▾")
+		if collapsed {
+			chevron = accent.Render("▸")
 		}
 
 		if msg.Kind == "status" {
@@ -1082,15 +1162,15 @@ func (m *model) streamLines(width int) []docLine {
 				icon = muted.Render("○")
 				statusText = muted.Render(stateLabel(msg.State))
 			}
-			header := icon + " " + primary.Render(speaker) + "  " + statusText
+			header := borderStyle.Render(prefix) + chevron + " " + icon + " " + primary.Render(speaker) + "  " + statusText
 			if msg.Title != "" {
 				header += muted.Render("  ·  " + CleanText(msg.Title))
 			}
-			if selected {
-				header = accent.Render("▸ ") + header
+			if collapsed {
+				header += muted.Render("  (collapsed)")
 			}
 			rows = append(rows, docLine{text: header, anchor: msg.ID})
-			if msg.Summary != "" {
+			if !collapsed && msg.Summary != "" {
 				appendWrapped(msg.ID, prefix, msg.Summary, borderStyle, 16, false, "")
 			}
 			continue
@@ -1134,7 +1214,7 @@ func (m *model) streamLines(width int) []docLine {
 			dirBadge = good.Render("◀")
 		}
 
-		header := dirBadge + " " + primary.Render(sender)
+		header := borderStyle.Render(prefix) + chevron + " " + dirBadge + " " + primary.Render(sender)
 		if recipient != "" {
 			header += muted.Render(" → ") + primary.Render(recipient)
 		}
@@ -1154,10 +1234,13 @@ func (m *model) streamLines(width int) []docLine {
 		if at := unixTime(msg.Time); !at.IsZero() {
 			header += muted.Render("  " + at.Format("15:04:05"))
 		}
-		if selected {
-			header = accent.Render("▸ ") + header
+		if collapsed {
+			header += muted.Render("  (collapsed)")
 		}
 		rows = append(rows, docLine{text: header, anchor: msg.ID})
+		if collapsed {
+			continue
+		}
 		if msg.Title != "" && (msg.Kind == "assign" || msg.Kind == "topic" || msg.Kind == "guidance") {
 			rows = append(rows, docLine{text: borderStyle.Render(prefix) + muted.Render(CleanText(msg.Title)), anchor: msg.ID})
 		}
