@@ -575,6 +575,36 @@ func (m *model) saveStreamViewport() {
 	m.streamHasSaved = true
 }
 
+func (m *model) reconcileSavedStreamViewport(newer bool) {
+	if !m.streamHasSaved {
+		return
+	}
+	msgs := m.allStreamMessages()
+	anchorPresent := false
+	if m.streamSavedAnchor.id != "" {
+		for _, msg := range msgs {
+			if msg.ID == m.streamSavedAnchor.id {
+				anchorPresent = true
+				break
+			}
+		}
+	}
+	if anchorPresent {
+		return
+	}
+	if newer && !m.streamSavedFollow {
+		firstID := firstHistoryID(msgs)
+		m.streamSavedAnchor = chatAnchor{id: firstID, offset: 0}
+		m.streamSavedScroll = 0
+		m.streamSavedSelected = firstID
+	} else if !newer && m.streamDetached {
+		m.streamSavedFollow = false
+		m.streamSavedAnchor = chatAnchor{}
+		m.streamSavedScroll = 0
+		m.streamSavedSelected = ""
+	}
+}
+
 func (m *model) ensureStreamSelectionVisible() {
 	if !m.inTeamChat() || m.streamFollow {
 		return
@@ -614,9 +644,11 @@ func (m *model) restoreStreamViewport() {
 	}
 	if m.streamSelected != "" {
 		m.restoreStreamAnchor(chatAnchor{id: m.streamSelected, offset: 0}, m.scroll)
+		m.ensureStreamSelectionVisible()
 		return
 	}
 	m.clampStreamScroll(m.scroll)
+	m.ensureStreamSelectionVisible()
 }
 
 func (m *model) jumpStreamMessage(delta int) tea.Cmd {

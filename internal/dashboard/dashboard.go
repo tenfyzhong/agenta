@@ -320,6 +320,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if m.inTeamChat() {
 			if preserveStreamAnchor {
 				m.restoreStreamAnchor(anchor, prevScroll)
+				m.ensureStreamSelectionVisible()
 			} else {
 				m.clampOrSnapStreamScroll()
 			}
@@ -494,6 +495,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.clampOrSnapStreamScroll()
 			}
+		} else {
+			m.reconcileSavedStreamViewport(msg.newer)
 		}
 		if m.inTeamChat() {
 			return m, m.loadChatDocs()
@@ -531,6 +534,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.panel == chatPanel {
 				if preserveStreamAnchor {
 					m.restoreStreamAnchor(anchor, prevScroll)
+					m.ensureStreamSelectionVisible()
 				} else {
 					m.clampOrSnapStreamScroll()
 				}
@@ -656,6 +660,7 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 				m.snapStreamScroll()
 			} else {
 				m.restoreStreamAnchor(anchor, prevScroll)
+				m.ensureStreamSelectionVisible()
 			}
 			return m.loadChatDocs()
 		}

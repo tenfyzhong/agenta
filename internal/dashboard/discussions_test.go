@@ -2606,4 +2606,111 @@ func TestChatStreamRound5PaginationInvariants(t *testing.T) {
 			t.Fatalf("Enter on short live-tail viewport opened off-screen %q instead of visible status", m.previewBody)
 		}
 	})
+
+	t.Run("off_panel_forward_reattach_updates_saved_viewport_to_first_surviving_row", func(t *testing.T) {
+		all := makeMsgs(20)
+		snap1 := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Off Panel Forward", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[14:20]...),
+			ChatTotal:     20,
+			ChatTruncated: true,
+			ChatCursor:    all[14].Cursor,
+		}
+		client := &chatClient{snap: snap1}
+		client.pageFn = func(before, after string, _ int) board.ChatPage {
+			if before == all[14].Cursor {
+				return board.ChatPage{Messages: all[0:14], Total: 20, HasMore: false, Version: 1}
+			}
+			if after == all[13].Cursor {
+				return board.ChatPage{Messages: all[14:20], Total: 20, HasMore: true, Cursor: all[14].Cursor, HasNewer: false, Version: 2}
+			}
+			return board.ChatPage{}
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.streamMaxBuffer = 14
+		m.width, m.height = 100, 14
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
+
+		// 1. Detach back to #1..14 at V1, bump Team.Version -> 2 while detached.
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Off Panel Forward", Version: 2},
+			Chat:          append([]board.ChatMessage(nil), all[14:20]...),
+			ChatTotal:     20,
+			ChatTruncated: true,
+			ChatCursor:    all[14].Cursor,
+		}})
+
+		// 2. Scroll to bottom of detached #1..14, press Down (defer reply!), then Tab away!
+		lines := m.streamLines(m.streamViewportWidth())
+		m.streamFollow = false
+		m.scroll = max(0, len(lines)-m.pageSize())
+		m.syncStreamSelectionToViewport()
+		downCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyDown})
+		if downCmd == nil {
+			t.Fatal("expected Down to start newer page cmd")
+		}
+		m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+		if m.panel != tasksPanel {
+			t.Fatalf("expected tasksPanel after Tab, got %v", m.panel)
+		}
+
+		// 3. Deliver the deferred newer page reply while OFF-panel, then Shift+Tab back to Chat.
+		drainCmd(m, downCmd)
+		m.handleKey(tea.KeyMsg{Type: tea.KeyShiftTab})
+		if m.panel != chatPanel {
+			t.Fatalf("expected chatPanel after Shift+Tab, got %v", m.panel)
+		}
+		view := ansi.Strip(strings.Join(m.streamView(100, 10), "\n"))
+		if !strings.Contains(view, "row 15") {
+			t.Fatalf("returning via Shift+Tab after off-panel forward reattach skipped row 15:\n%s", view)
+		}
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+		if m.panel != previewPanel || m.previewBody != "row 15" {
+			t.Fatalf("Enter after off-panel forward reattach opened %q, want row 15", m.previewBody)
+		}
+	})
+
+	t.Run("non_follow_resize_reconciles_offscreen_selection_before_enter", func(t *testing.T) {
+		chat := []board.ChatMessage{
+			{ID: "res-1", Seq: 1, Kind: "result", Sender: "w1", SenderName: "Worker", Summary: "Top historical result"},
+		}
+		for i := 1; i <= 6; i++ {
+			chat = append(chat, board.ChatMessage{
+				ID:      fmt.Sprintf("status:t%d", i),
+				Kind:    "status",
+				State:   "running",
+				Title:   fmt.Sprintf("Active Task %d", i),
+				Summary: fmt.Sprintf("Working status %d", i),
+			})
+		}
+		snap := board.Snapshot{
+			Team: board.Summary{ID: "g1", Title: "NonFollow Resize", Version: 1, Total: 6, Running: 6},
+			Chat: chat,
+		}
+		client := &chatClient{snap: snap}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.width, m.height = 100, 30
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		// At 100x30 all cards fit: press 5J to select status:t5 (scroll stays at top, follow=false).
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}})
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
+		if m.streamFollow || m.streamSelected != "status:t5" {
+			t.Fatalf("setup expected follow=false selected=status:t5, got follow=%v selected=%q", m.streamFollow, m.streamSelected)
+		}
+
+		// Shrink viewport to 100x12 -> top anchor stays on res-1, pushing status:t5 off-screen!
+		m.send(tea.WindowSizeMsg{Width: 100, Height: 12})
+		view := ansi.Strip(strings.Join(m.streamView(100, 8), "\n"))
+		if strings.Contains(view, "Working status 5") {
+			t.Fatalf("test setup expected status:t5 to be off-screen after shrink:\n%s", view)
+		}
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+		if m.panel != previewPanel || !strings.Contains(view, m.previewBody) {
+			t.Fatalf("Enter after non-follow shrink opened off-screen %q while viewport showed:\n%s", m.previewBody, view)
+		}
+	})
 }
