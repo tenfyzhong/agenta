@@ -73,9 +73,8 @@ func (m *model) openDiscussionChat() tea.Cmd {
 	clear(m.chatDeferred)
 	m.chatBodyVersion++
 	m.switchView(discussionChatPanel)
-	cmd := m.loadChatDocs()
 	m.snapChatScroll()
-	return cmd
+	return m.loadChatDocs()
 }
 
 func (m *model) currentChatAnchor() chatAnchor {
@@ -136,8 +135,20 @@ func (m *model) chatCollapsibleAnchors() []string {
 	return anchors
 }
 
+// renderedDocRange is the Single Source of Truth for the exact [start, end)
+// line slice rendered by View(), hit-tested by mouse clicks, and targeted by
+// Space/z folding in both chatPanel and discussionChatPanel.
+func renderedDocRange(totalLines, scroll, bodyRoom int) (start, end int) {
+	if totalLines <= 0 || bodyRoom <= 0 {
+		return 0, 0
+	}
+	start = max(0, min(scroll, max(0, totalLines-bodyRoom)))
+	end = min(totalLines, start+bodyRoom)
+	return start, end
+}
+
 // chatBodyRoom returns the exact number of body lines rendered by View() for
-// discussionChatPanel (0 when only the frame, heading, and controls fit).
+// chatPanel and discussionChatPanel (0 when only frame, heading, and controls fit).
 func (m *model) chatBodyRoom() int {
 	width, height := max(1, m.width), max(1, m.height)
 	header, footer, _ := m.frame(width, height)
@@ -146,23 +157,15 @@ func (m *model) chatBodyRoom() int {
 }
 
 func (m *model) chatTargetAnchor() string {
-	bodyRoom := m.chatBodyRoom()
-	if bodyRoom <= 0 {
+	lines := m.chatLines()
+	visStart, visEnd := renderedDocRange(len(lines), m.scroll, m.chatBodyRoom())
+	if visStart >= visEnd {
 		return ""
 	}
 	visible, _, _ := m.chatVisibleAnchors()
 	if isCollapsibleChatAnchor(m.chatSelected) && visible[m.chatSelected] {
 		return m.chatSelected
 	}
-	lines := m.chatLines()
-	if len(lines) == 0 {
-		return ""
-	}
-	visStart := max(0, min(m.scroll, len(lines)-1))
-	if m.chatFollow {
-		visStart = max(0, len(lines)-bodyRoom)
-	}
-	visEnd := min(len(lines), visStart+bodyRoom)
 	if m.chatFollow {
 		for i := visEnd - 1; i >= visStart; i-- {
 			if isCollapsibleChatAnchor(lines[i].anchor) {
@@ -272,9 +275,9 @@ func (m *model) handleChatroomClick(x, y int) tea.Cmd {
 		return nil
 	}
 	lines := m.chatLines()
-	start := min(m.scroll, max(0, len(lines)-bodyRoom))
+	start, end := renderedDocRange(len(lines), m.scroll, bodyRoom)
 	idx := start + row
-	if idx < 0 || idx >= len(lines) {
+	if idx < start || idx >= end {
 		return nil
 	}
 	anchor := lines[idx].anchor
@@ -335,16 +338,10 @@ func orderedTurns(rd board.DiscussionRound) []board.DiscussionTurn {
 func (m *model) chatVisibleAnchors() (visible map[string]bool, visStart, totalLines int) {
 	lines := m.chatLines()
 	totalLines = len(lines)
-	bodyRoom := m.chatBodyRoom()
-	if totalLines == 0 || bodyRoom <= 0 {
+	visStart, visEnd := renderedDocRange(totalLines, m.scroll, m.chatBodyRoom())
+	if visStart >= visEnd {
 		return nil, 0, totalLines
 	}
-	if m.chatFollow {
-		visStart = max(0, totalLines-bodyRoom)
-	} else {
-		visStart = max(0, min(m.scroll, max(0, totalLines-bodyRoom)))
-	}
-	visEnd := min(totalLines, visStart+bodyRoom)
 	visible = make(map[string]bool)
 	for _, line := range lines[visStart:visEnd] {
 		if line.anchor != "" {
@@ -654,6 +651,9 @@ func (m *model) retryChatDocs() tea.Cmd {
 		if m.inTeamChat() {
 			m.clampOrSnapStreamScroll()
 			m.ensureStreamSelectionVisible()
+		} else if m.panel == discussionChatPanel {
+			m.clampOrSnapChatScroll()
+			m.ensureChatSelectionVisible()
 		}
 		return nil
 	}

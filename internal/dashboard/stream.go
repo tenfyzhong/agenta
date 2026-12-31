@@ -746,19 +746,18 @@ func (m *model) jumpStreamMessageMode(delta int, wrap bool) tea.Cmd {
 }
 
 func (m *model) streamTargetAnchor() string {
-	bodyRoom := m.chatBodyRoom()
-	if bodyRoom <= 0 {
+	lines := m.streamLines(m.streamViewportWidth())
+	visStart, visEnd := renderedDocRange(len(lines), m.scroll, m.chatBodyRoom())
+	if visStart >= visEnd {
 		return ""
 	}
-	visible, visStart, totalLines := m.streamVisibleAnchors()
+	visible, _, _ := m.streamVisibleAnchors()
 	if len(visible) == 0 {
 		return ""
 	}
 	if m.streamSelected != "" && visible[m.streamSelected] {
 		return m.streamSelected
 	}
-	lines := m.streamLines(m.streamViewportWidth())
-	visEnd := min(totalLines, visStart+bodyRoom)
 	if m.streamFollow {
 		for i := visEnd - 1; i >= visStart; i-- {
 			if lines[i].anchor != "" {
@@ -840,9 +839,9 @@ func (m *model) handleStreamClick(x, y int) tea.Cmd {
 		return nil
 	}
 	lines := m.streamLines(streamWidth)
-	start := min(m.scroll, max(0, len(lines)-bodyRoom))
+	start, end := renderedDocRange(len(lines), m.scroll, bodyRoom)
 	idx := start + row
-	if idx < 0 || idx >= len(lines) {
+	if idx < start || idx >= end {
 		return nil
 	}
 	anchor := lines[idx].anchor
@@ -894,16 +893,10 @@ func (m *model) returnToStreamChat() tea.Cmd {
 func (m *model) streamVisibleAnchors() (visible map[string]bool, visStart, totalLines int) {
 	lines := m.streamLines(m.streamViewportWidth())
 	totalLines = len(lines)
-	bodyRoom := m.chatBodyRoom()
-	if totalLines == 0 || bodyRoom <= 0 {
+	visStart, visEnd := renderedDocRange(totalLines, m.scroll, m.chatBodyRoom())
+	if visStart >= visEnd {
 		return nil, 0, totalLines
 	}
-	if m.streamFollow {
-		visStart = max(0, totalLines-bodyRoom)
-	} else {
-		visStart = max(0, min(m.scroll, max(0, totalLines-bodyRoom)))
-	}
-	visEnd := min(totalLines, visStart+bodyRoom)
 	visible = make(map[string]bool)
 	for _, line := range lines[visStart:visEnd] {
 		if line.anchor != "" {
@@ -1347,10 +1340,10 @@ func (m *model) streamView(width, room int) []string {
 
 	lines := m.streamLines(streamWidth)
 	bodyRoom := max(0, room-1)
-	start := min(m.scroll, max(0, len(lines)-bodyRoom))
+	start, end := renderedDocRange(len(lines), m.scroll, bodyRoom)
 	right := make([]string, 0, room)
 	right = append(right, heading)
-	for _, line := range lines[start:min(len(lines), start+bodyRoom)] {
+	for _, line := range lines[start:end] {
 		right = append(right, line.text)
 	}
 	if !split {

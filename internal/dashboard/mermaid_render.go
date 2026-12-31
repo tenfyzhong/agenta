@@ -915,13 +915,25 @@ func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 			alreadyExhausted := st.noInlineTerm[inlineStyle] || (leftHead && st.noInlineBidirTerm[inlineStyle])
 			if !alreadyExhausted {
 				labelStart := pos + 3
+				inQuote := byte(0)
 				for k := labelStart; k < len(s); k++ {
-					if s[k] != ' ' {
+					ch := s[k]
+					if inQuote != 0 {
+						if ch == inQuote {
+							inQuote = 0
+						}
+						continue
+					}
+					if ch == '"' || ch == '\'' {
+						inQuote = ch
+						continue
+					}
+					if ch != ' ' {
 						continue
 					}
 					end, style, arrow, ok := matchLinkStrokeHead(s, k+1, leftHead, true, inlineStyle, false)
 					if ok {
-						label := strings.TrimSpace(s[labelStart:k])
+						label := unquoteLabel(strings.TrimSpace(s[labelStart:k]))
 						if label != "" {
 							return parsedEdgeOp{start: i, end: end, label: label, style: style, arrow: arrow}, true
 						}

@@ -128,8 +128,8 @@ func (m *model) View() string {
 		default:
 			doc := m.documentLines()
 			body = append(body, accent.Render(panelName(m.panel)))
-			start := min(m.scroll, max(0, len(doc)-room+1))
-			for _, line := range doc[start:min(len(doc), start+room-1)] {
+			start, end := renderedDocRange(len(doc), m.scroll, max(0, room-1))
+			for _, line := range doc[start:end] {
 				body = append(body, line.text)
 			}
 		}

@@ -868,6 +868,14 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 				{from: "A", to: "B", label: "fast", style: edgeThick, arrow: arrowBidir},
 			},
 		},
+		{
+			name: "quoted_inline_label_with_stroke_inside",
+			line: `A -- "cost --- tax" --> B --> C`,
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "cost --- tax", style: edgeSolid, arrow: arrowForward},
+				{from: "B", to: "C", label: "", style: edgeSolid, arrow: arrowForward},
+			},
+		},
 	}
 	for _, tc := range inlineCases {
 		g := parseFlowchart([]string{tc.line}, "LR")

@@ -2995,6 +2995,44 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 		if len(mNoticeRoom.chatCollapsed) != 0 || mNoticeRoom.chatCollapseVer != 0 {
 			t.Fatalf("key %q folded hidden card after dismissing notice in discussionChatPanel: collapsed=%v ver=%d", key.String(), mNoticeRoom.chatCollapsed, mNoticeRoom.chatCollapseVer)
 		}
+
+		// 4c. Discussion Chatroom at 100x10 with R notice: resnaps live tail cleanly so
+		// rendered View() matches chatTargetAnchor(); and when parked on a 1-row divider-only
+		// slice, Space and z must NEVER fold an off-screen turn!
+		mRoomNoticeTail := newModel(t.Context(), &chatClient{snap: snapZero, bodies: client.bodies}, "g1", false)
+		t.Cleanup(mRoomNoticeTail.cancel)
+		mRoomNoticeTail.width, mRoomNoticeTail.height = 100, 10
+		mRoomNoticeTail.send(snapshotMsg{team: "g1", generation: mRoomNoticeTail.generation, snapshot: snapZero})
+		mRoomNoticeTail.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		drainAllChatWaves(t, mRoomNoticeTail, mRoomNoticeTail.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
+		mRoomNoticeTail.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+		if mRoomNoticeTail.notice == "" {
+			t.Fatalf("expected notice from R with nothing to retry")
+		}
+		// Live tail resnapped: turn:t4 is visibly rendered in View().
+		if !strings.Contains(ansi.Strip(mRoomNoticeTail.View()), "backend") {
+			t.Fatalf("R notice in live tail discussionChatPanel left turn:t4 scrolled off-screen:\n%s", ansi.Strip(mRoomNoticeTail.View()))
+		}
+		// Now park scroll on the 1-row divider right above turn:t4 (bodyRoom == 1).
+		rLines := mRoomNoticeTail.chatLines()
+		rDivRow := -1
+		for i := len(rLines) - 1; i >= 0; i-- {
+			if rLines[i].anchor == "" && strings.Contains(ansi.Strip(rLines[i].text), "────") {
+				rDivRow = i
+				break
+			}
+		}
+		if rDivRow < 0 {
+			t.Fatalf("expected divider row before tail turn in discussionChatPanel")
+		}
+		mRoomNoticeTail.scroll = rDivRow
+		if mRoomNoticeTail.chatBodyRoom() != 1 {
+			t.Fatalf("expected 1 body row at 100x10 with active notice, got %d", mRoomNoticeTail.chatBodyRoom())
+		}
+		mRoomNoticeTail.handleKey(key)
+		if len(mRoomNoticeTail.chatCollapsed) != 0 || mRoomNoticeTail.chatCollapseVer != 0 {
+			t.Fatalf("key %q folded off-screen turn on 1-row divider-only discussionChatPanel viewport: collapsed=%v ver=%d", key.String(), mRoomNoticeTail.chatCollapsed, mRoomNoticeTail.chatCollapseVer)
+		}
 	}
 }
 
