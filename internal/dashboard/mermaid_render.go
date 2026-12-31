@@ -2574,9 +2574,12 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 		}
 	}
 	for _, sg := range g.subgraphs {
-		if n := g.nodeMap[sg.id]; n != nil && sg.title != "" && n.label == sg.id {
-			n.label = sg.title
-		} else if len(sg.nodes) == 0 && !hasChildSub[sg.id] && g.nodeMap[sg.id] == nil {
+		if n := g.nodeMap[sg.id]; n != nil {
+			// Resolve both composite alias and enclosing parent scope through
+			// the same ensureNode membership logic used for new composite nodes.
+			hasAlias := sg.title != "" && n.label == sg.id
+			g.ensureNode(sg.id, sg.title, shapeRound, hasAlias, sg.parent, true)
+		} else if len(sg.nodes) == 0 && !hasChildSub[sg.id] {
 			g.ensureNode(sg.id, sg.title, shapeRound, true, sg.parent, true)
 		}
 	}
@@ -2677,8 +2680,61 @@ func (d *boxRelationDiagram) addRelation(rel boxRelation) bool {
 	return true
 }
 
+func isClassOpBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '"' || b == '\''
+}
+
+// matchClassRelationOp parses a complete Mermaid classDiagram relation operator
+// ([<||<|*|o] (--|..) [|>|>|*|o]) at pos, enforcing token boundaries on letter
+// endpoints ('o') so identifiers ending or starting with 'o' (e.g. Foo-->Bar,
+// Order:::hero-->LineItem, Foo--order) are never split into o-- / --o.
+func matchClassRelationOp(s string, pos int) (end int, op string, ok bool) {
+	if pos <= 0 || pos >= len(s) {
+		return 0, "", false
+	}
+	leftLen := 0
+	switch {
+	case strings.HasPrefix(s[pos:], "<|"):
+		leftLen = 2
+	case s[pos] == '<' || s[pos] == '*':
+		leftLen = 1
+	case s[pos] == 'o':
+		if isClassOpBoundary(s[pos-1]) {
+			leftLen = 1
+		}
+	}
+	stemStart := pos + leftLen
+	if stemStart+2 > len(s) {
+		return 0, "", false
+	}
+	stem := s[stemStart : stemStart+2]
+	if stem != "--" && stem != ".." {
+		return 0, "", false
+	}
+	stemEnd := stemStart + 2
+	if stemEnd < len(s) && s[stemEnd] == stem[0] {
+		return 0, "", false
+	}
+	rightLen := 0
+	if stemEnd < len(s) {
+		switch {
+		case strings.HasPrefix(s[stemEnd:], "|>"):
+			rightLen = 2
+		case s[stemEnd] == '>' || s[stemEnd] == '*':
+			rightLen = 1
+		case s[stemEnd] == 'o':
+			if stemEnd+1 < len(s) && isClassOpBoundary(s[stemEnd+1]) {
+				rightLen = 1
+			}
+		}
+	}
+	opEnd := stemEnd + rightLen
+	return opEnd, s[pos:opEnd], true
+}
+
 // extractClassName strips optional quoted cardinality annotations adjacent to
-// a class relation operator (e.g. `A "1"` on the left or `"*" B` on the right).
+// a class relation operator (e.g. `A "1"` on the left or `"*" B` on the right)
+// and validates that the remaining endpoint is a single clean class name.
 func extractClassName(side string, leftOfOp bool) string {
 	s := strings.TrimSpace(side)
 	if s == "" {
@@ -2691,41 +2747,48 @@ func extractClassName(side string, leftOfOp bool) string {
 				s = strings.TrimSpace(s[:open])
 			}
 		}
-		fields := strings.Fields(s)
-		if len(fields) == 0 {
-			return ""
-		}
-		return stripNodeClassSuffix(fields[len(fields)-1])
-	}
-	if s[0] == '"' || s[0] == '\'' {
-		q := s[0]
-		if closeIdx := strings.IndexByte(s[1:], q); closeIdx >= 0 {
-			s = strings.TrimSpace(s[closeIdx+2:])
+	} else {
+		if s[0] == '"' || s[0] == '\'' {
+			q := s[0]
+			if closeIdx := strings.IndexByte(s[1:], q); closeIdx >= 0 {
+				s = strings.TrimSpace(s[closeIdx+2:])
+			}
 		}
 	}
-	return stripNodeClassSuffix(firstWord(s))
+	if s == "" || strings.ContainsAny(s, " \t") {
+		return ""
+	}
+	name := stripNodeClassSuffix(s)
+	if name == "" || strings.ContainsAny(name, "<>|*") {
+		return ""
+	}
+	return name
 }
 
 func parseClassDiagram(lines []string) *boxRelationDiagram {
 	d := newBoxRelationDiagram()
 	var activeClass *boxRecord
-	classOps := []string{"<|--", "--|>", "*--", "--*", "o--", "--o", "<..", "..>", "<--", "-->", "..|>", "<|..", "--", ".."}
 
 	for _, raw := range lines {
 		if d.overflow {
 			return d
 		}
 		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "%%") || hasPrefixFoldASCII(t, "direction ") ||
-			hasPrefixFoldASCII(t, "classdef ") || hasPrefixFoldASCII(t, "style ") || hasPrefixFoldASCII(t, "cssclass ") {
+		if t == "" || strings.HasPrefix(t, "%%") {
 			continue
 		}
+		// Handle active class bodies before top-level directive filters so
+		// members like "Style theme" or "Direction facing" are never dropped.
 		if activeClass != nil {
 			if t == "}" {
 				activeClass = nil
 				continue
 			}
 			d.addMember(activeClass, t)
+			continue
+		}
+		if hasPrefixFoldASCII(t, "direction ") || hasPrefixFoldASCII(t, "classdef ") ||
+			hasPrefixFoldASCII(t, "style ") || hasPrefixFoldASCII(t, "cssclass ") {
 			continue
 		}
 		if hasPrefixFoldASCII(t, "class ") {
@@ -2746,25 +2809,26 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 			header = strings.TrimSpace(t[:colon])
 			label = strings.TrimSpace(t[colon+1:])
 		}
-		bestIdx := -1
-		bestOp := ""
-		for _, op := range classOps {
-			if idx := indexUnquoted(header, op); idx > 0 {
-				if bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(op) > len(bestOp)) {
-					bestIdx = idx
-					bestOp = op
+		matchedRel := false
+		inQuote := byte(0)
+		for i := 0; i < len(header); i++ {
+			if advanceMermaidQuote(header, i, &inQuote) {
+				continue
+			}
+			if opEnd, op, ok := matchClassRelationOp(header, i); ok {
+				left := extractClassName(header[:i], true)
+				right := extractClassName(header[opEnd:], false)
+				if left != "" && right != "" {
+					d.ensureBox(left)
+					d.ensureBox(right)
+					d.addRelation(boxRelation{left: left, op: op, right: right, label: label})
+					matchedRel = true
+					break
 				}
 			}
 		}
-		if bestIdx > 0 {
-			left := extractClassName(header[:bestIdx], true)
-			right := extractClassName(header[bestIdx+len(bestOp):], false)
-			if left != "" && right != "" {
-				d.ensureBox(left)
-				d.ensureBox(right)
-				d.addRelation(boxRelation{left: left, op: bestOp, right: right, label: label})
-				continue
-			}
+		if matchedRel {
+			continue
 		}
 		// Inline member: ClassName : +member
 		if colon := indexMermaidColon(t); colon > 0 {

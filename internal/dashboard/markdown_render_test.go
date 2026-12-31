@@ -1409,7 +1409,8 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		}
 	}
 
-	// stateDiagram-v2 nested composite order independence: edge before nested composite.
+	// stateDiagram-v2 nested composite order independence: edge before nested composite,
+	// AND empty nested composite referenced by external transition or descriptions in any order.
 	stateEdgeBeforeInner := strings.Join([]string{
 		"```mermaid",
 		"stateDiagram-v2",
@@ -1430,25 +1431,121 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		}
 	}
 
+	for _, tc := range []struct {
+		name string
+		src  string
+		want []string
+	}{
+		{
+			name: "empty-nested-composite-alone",
+			src: strings.Join([]string{
+				"```mermaid",
+				"stateDiagram-v2",
+				`  state Outer {`,
+				`    state Inner {`,
+				`    }`,
+				`  }`,
+				"```",
+			}, "\n"),
+			want: []string{"╭─ Outer", "│ Inner │"},
+		},
+		{
+			name: "empty-nested-composite-prepended-transition",
+			src: strings.Join([]string{
+				"```mermaid",
+				"stateDiagram-v2",
+				`  [*] --> Inner`,
+				`  state Outer {`,
+				`    state Inner {`,
+				`    }`,
+				`  }`,
+				"```",
+			}, "\n"),
+			want: []string{"● Start", "╭─ Outer", "│ Inner │"},
+		},
+		{
+			name: "empty-nested-composite-appended-descs",
+			src: strings.Join([]string{
+				"```mermaid",
+				"stateDiagram-v2",
+				`  state Outer {`,
+				`    state Inner {`,
+				`    }`,
+				`  }`,
+				`  Inner : entry / open`,
+				`  Inner : exit / close`,
+				"```",
+			}, "\n"),
+			want: []string{"╭─ Outer", "Inner", "entry / open", "exit / close"},
+		},
+		{
+			name: "empty-nested-composite-prepended-descs",
+			src: strings.Join([]string{
+				"```mermaid",
+				"stateDiagram-v2",
+				`  Inner : entry / open`,
+				`  Inner : exit / close`,
+				`  state Outer {`,
+				`    state Inner {`,
+				`    }`,
+				`  }`,
+				"```",
+			}, "\n"),
+			want: []string{"╭─ Outer", "Inner", "entry / open", "exit / close"},
+		},
+	} {
+		lines, _ := renderMarkdownLines(tc.src, 72, 0)
+		assertWidthAndSafety(t, tc.name, lines, 72)
+		plain := stripLines(lines)
+		for _, want := range tc.want {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("%s missing %q:\n%s", tc.name, want, plain)
+			}
+		}
+		if strings.Contains(plain, "entry / open") && strings.Index(plain, "entry / open") > strings.Index(plain, "exit / close") {
+			t.Fatalf("%s descriptions out of order:\n%s", tc.name, plain)
+		}
+	}
+
 	// 3. Class diagram with quoted cardinality multiplicities, including "0..*" ranges on either side,
-	// plus classDef styling directives and ::: class shorthand!
+	// plus classDef styling directives, ::: class shorthand, compact relations with trailing/leading 'o',
+	// and class body members starting with directive keywords like "Style" or "Direction".
 	classSrc := strings.Join([]string{
 		"```mermaid",
 		"classDiagram",
 		"  classDef highlight fill:#f9f",
-		"  Order:::highlight \"1\" --> \"*\" LineItem : owns",
+		"  class Widget {",
+		"    Style theme",
+		"    Direction facing",
+		"    int size",
+		"  }",
+		"  class Foo",
+		"  Foo-->Bar : owns",
+		"  Order:::hero-->LineItem : owns",
+		"  Foo--order : links",
+		"  Foo o-- Bar : aggregates",
+		"  Foo --o Bar : reversed",
 		"  Order \"0..*\" --> \"1\" Customer : belongs",
 		"  Service \"1..*\" ..> \"0..*\" Repo : uses",
 		"```",
 	}, "\n")
 	clLines, _ := renderMarkdownLines(classSrc, 72, 0)
 	clPlain := stripLines(clLines)
-	for _, want := range []string{"Order", "LineItem", "Customer", "Service", "Repo", "Order --> Customer : belongs", "Service ..> Repo : uses"} {
+	for _, want := range []string{
+		"Widget", "Style theme", "Direction facing", "int size",
+		"Foo --> Bar : owns",
+		"Order --> LineItem : owns",
+		"Foo -- order : links",
+		"Foo o-- Bar : aggregates",
+		"Foo --o Bar : reversed",
+		"Order --> Customer : belongs",
+		"Service ..> Repo : uses",
+	} {
 		if !strings.Contains(clPlain, want) {
 			t.Fatalf("class diagram missing %q:\n%s", want, clPlain)
 		}
 	}
-	for _, bad := range []string{`│ "*" │`, `│ "0 │`, "classDef", "::highlight"} {
+	for _, bad := range []string{`│ "*" │`, `│ "0 │`, "classDef", "::hero", "Fo o--", ">Bar", ">LineItem", "│ rder │", "--o rder"} {
 		if strings.Contains(clPlain, bad) {
 			t.Fatalf("class diagram leaked %q:\n%s", bad, clPlain)
 		}
