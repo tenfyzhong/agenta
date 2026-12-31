@@ -650,6 +650,14 @@ func (m *model) restoreStreamViewport() {
 }
 
 func (m *model) jumpStreamMessage(delta int) tea.Cmd {
+	return m.jumpStreamMessageMode(delta, false)
+}
+
+func (m *model) jumpStreamMessageWrap(delta int) tea.Cmd {
+	return m.jumpStreamMessageMode(delta, true)
+}
+
+func (m *model) jumpStreamMessageMode(delta int, wrap bool) tea.Cmd {
 	msgs := m.visibleStreamMessages()
 	if len(msgs) == 0 {
 		return nil
@@ -668,6 +676,8 @@ func (m *model) jumpStreamMessage(delta int) tea.Cmd {
 		} else {
 			cur = len(msgs) - 1
 		}
+	} else if wrap {
+		cur = (cur + delta%len(msgs) + len(msgs)) % len(msgs)
 	} else {
 		cur = max(0, min(cur+delta, len(msgs)-1))
 	}

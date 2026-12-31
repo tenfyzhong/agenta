@@ -603,7 +603,7 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	k := key.String()
 	if m.notice != "" {
 		m.notice = ""
-		if m.inTeamChat() {
+		if m.inTeamChat() && k != "enter" {
 			m.clampOrSnapStreamScroll()
 		} else if m.team != "" && m.panel == discussionChatPanel {
 			m.clampOrSnapChatScroll()

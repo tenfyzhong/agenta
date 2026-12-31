@@ -310,6 +310,16 @@ func TestStreamSearchNextMatchReturnsLoadCmdAndPreservesSelection(t *testing.T) 
 		t.Fatalf("search should select first matching message m03, got %q", m.streamSelected)
 	}
 
+	// Press N from first match m03 -> must wrap around to last match m54!
+	drainCmd(m, m.key('N'))
+	if m.streamSelected != "m54" {
+		t.Fatalf("N from first match should wrap to m54, got %q", m.streamSelected)
+	}
+	// Press n from last match m54 -> must wrap around back to m03!
+	drainCmd(m, m.key('n'))
+	if m.streamSelected != "m03" {
+		t.Fatalf("n from last match should wrap to m03, got %q", m.streamSelected)
+	}
 	// Press n -> jumps to m54 and returns load command so chatPending drains to 0!
 	drainCmd(m, m.key('n'))
 	if m.streamSelected != "m54" {
@@ -441,6 +451,46 @@ func TestStreamRetryNoticeAtSplitThresholdPreservesGeometryAnchorAndSelection(t 
 	m.send(tea.KeyMsg{Type: tea.KeyEnter})
 	if m.panel != previewPanel || m.previewDoc.Ref != "r-07" {
 		t.Fatalf("Enter after R at 104x14 opened panel=%d doc=%+v, want preview r-07", m.panel, m.previewDoc)
+	}
+}
+
+func TestStreamEnterPreservesHighlightedStatusWhenClearingNoticeInLiveFollow(t *testing.T) {
+	chat := []board.ChatMessage{
+		{ID: "res-1", Seq: 1, Kind: "result", Sender: "w1", SenderName: "Worker", Summary: "Offscreen historical result"},
+	}
+	for i := 1; i <= 6; i++ {
+		chat = append(chat, board.ChatMessage{
+			ID:      fmt.Sprintf("status:t%d", i),
+			Kind:    "status",
+			State:   "running",
+			Title:   fmt.Sprintf("Active Task %d", i),
+			Summary: fmt.Sprintf("Working status %d", i),
+		})
+	}
+	snap := board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Notice Clear Enter", Version: 1, Total: 6, Running: 6},
+		Chat: chat,
+	}
+	client := &chatClient{snap: snap}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.send(tea.WindowSizeMsg{Width: 100, Height: 27})
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	// Press R with no failed previews -> shows 1-line notice reducing body to 18 lines,
+	// so only the 6 trailing status cards fit and status:t6 is highlighted.
+	m.key('R')
+	if m.notice == "" {
+		t.Fatal("expected notice from R with no failed previews")
+	}
+	if m.streamSelected != "status:t6" {
+		t.Fatalf("expected status:t6 highlighted while notice reduces body, got %q", m.streamSelected)
+	}
+
+	// Press Enter -> clears notice AND must open highlighted status:t6 (NOT off-screen res-1!).
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.panel != previewPanel || m.previewBody != "Working status 6" {
+		t.Fatalf("Enter clearing notice opened %q, want Working status 6", m.previewBody)
 	}
 }
 

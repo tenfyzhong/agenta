@@ -89,7 +89,7 @@ func (m *model) nextMatch(delta int) tea.Cmd {
 		return nil
 	}
 	if m.inTeamChat() {
-		return m.jumpStreamMessage(delta)
+		return m.jumpStreamMessageWrap(delta)
 	}
 	if m.team != "" && m.panel != m.list {
 		return nil
