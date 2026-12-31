@@ -12,6 +12,22 @@ import (
 	"github.com/tenfyzhong/agenta/internal/board"
 )
 
+const (
+	maxChatInFlight   = 4
+	maxChatCacheDocs  = 48
+	maxChatCacheBytes = 8 * 1024 * 1024
+)
+
+type chatLayoutKey struct {
+	discID       string
+	snapVersion  int64
+	bodyVersion  int64
+	width        int
+	pendingCount int
+	compact      bool
+	follow       bool
+}
+
 type chatDocMsg struct {
 	team, ref, body string
 	err             error
@@ -24,10 +40,61 @@ func (m *model) openDiscussionChat() tea.Cmd {
 	}
 	m.chatDiscID = d.ID
 	m.chatFollow = true
+	m.chatHasSaved = false
 	m.switchView(discussionChatPanel)
 	cmd := m.loadChatDocs()
 	m.snapChatScroll()
 	return cmd
+}
+
+func (m *model) returnToDiscussionChat() tea.Cmd {
+	m.switchView(discussionChatPanel)
+	if m.chatHasSaved {
+		m.chatFollow = m.chatSavedFollow
+		m.chatHasSaved = false
+		if m.chatFollow {
+			m.snapChatScroll()
+		} else {
+			m.clampChatScroll(m.chatSavedScroll)
+		}
+	} else {
+		m.snapChatScroll()
+	}
+	return m.loadChatDocs()
+}
+
+func (m *model) storeChatBody(ref, body string) {
+	if m.chatBodies == nil {
+		m.chatBodies = make(map[string]string)
+	}
+	if prev, ok := m.chatBodies[ref]; ok {
+		m.chatBodyBytes -= len(prev)
+		if idx := slices.Index(m.chatBodyOrder, ref); idx >= 0 {
+			m.chatBodyOrder = slices.Delete(m.chatBodyOrder, idx, idx+1)
+		}
+	}
+	m.chatBodies[ref] = body
+	m.chatBodyOrder = append(m.chatBodyOrder, ref)
+	m.chatBodyBytes += len(body)
+	for len(m.chatBodyOrder) > maxChatCacheDocs || (len(m.chatBodyOrder) > 1 && m.chatBodyBytes > maxChatCacheBytes) {
+		evict := m.chatBodyOrder[0]
+		m.chatBodyOrder = m.chatBodyOrder[1:]
+		if old, ok := m.chatBodies[evict]; ok {
+			m.chatBodyBytes -= len(old)
+			delete(m.chatBodies, evict)
+		}
+	}
+}
+
+func (m *model) retryChatDocs() tea.Cmd {
+	if len(m.chatErrors) == 0 {
+		m.notice = "No failed previews to retry"
+		return nil
+	}
+	clear(m.chatErrors)
+	m.chatBodyVersion++
+	m.notice = "Retrying failed previews"
+	return m.loadChatDocs()
 }
 
 func (m *model) activeChatDiscussion() board.Discussion {
@@ -65,28 +132,50 @@ func (m *model) loadChatDocs() tea.Cmd {
 	if m.chatPending == nil {
 		m.chatPending = make(map[string]bool)
 	}
-	var refs []string
-	add := func(ref string) {
-		if ref == "" || m.chatPending[ref] {
-			return
-		}
-		if _, loaded := m.chatBodies[ref]; loaded {
-			return
-		}
-		if !slices.Contains(refs, ref) {
-			refs = append(refs, ref)
-		}
+	slots := maxChatInFlight - len(m.chatPending)
+	if slots <= 0 {
+		return nil
 	}
-	add(d.TopicRef)
+
+	// Build a bounded working set: always include topic and guidance, and in
+	// full mode include turn results (newest first so live tail loads fastest).
+	var desired []string
+	addDesired := func(ref string) {
+		if ref == "" || len(desired) >= maxChatCacheDocs || slices.Contains(desired, ref) {
+			return
+		}
+		desired = append(desired, ref)
+	}
+	addDesired(d.TopicRef)
 	for _, g := range d.Guidance {
-		add(g.Ref)
+		addDesired(g.Ref)
 	}
-	for _, rd := range d.Rounds {
-		for _, turn := range rd.Turns {
-			if turn.ResultRef != "" {
-				add(turn.ResultRef)
+	if !m.chatCompact && m.chatBodyBytes < maxChatCacheBytes {
+		for i := len(d.Rounds) - 1; i >= 0; i-- {
+			rd := d.Rounds[i]
+			for j := len(rd.Turns) - 1; j >= 0; j-- {
+				if rd.Turns[j].ResultRef != "" {
+					addDesired(rd.Turns[j].ResultRef)
+				}
 			}
 		}
+	}
+
+	var refs []string
+	for _, ref := range desired {
+		if len(refs) >= slots {
+			break
+		}
+		if m.chatPending[ref] {
+			continue
+		}
+		if _, loaded := m.chatBodies[ref]; loaded {
+			continue
+		}
+		if _, failed := m.chatErrors[ref]; failed {
+			continue
+		}
+		refs = append(refs, ref)
 	}
 	if len(refs) == 0 {
 		return nil
@@ -111,6 +200,22 @@ func (m *model) loadChatDocs() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+func (m *model) clampChatScroll(target int) {
+	last := max(0, len(m.chatLines())-m.pageSize())
+	m.scroll = max(0, min(target, last))
+}
+
+func (m *model) clampOrSnapChatScroll() {
+	if m.panel != discussionChatPanel {
+		return
+	}
+	if m.chatFollow {
+		m.snapChatScroll()
+		return
+	}
+	m.clampChatScroll(m.scroll)
+}
+
 func (m *model) snapChatScroll() {
 	if m.panel != discussionChatPanel || !m.chatFollow {
 		return
@@ -124,6 +229,9 @@ func (m *model) openChatSummaryPreview() tea.Cmd {
 	if d.ID == "" {
 		return nil
 	}
+	m.chatSavedScroll = m.scroll
+	m.chatSavedFollow = m.chatFollow
+	m.chatHasSaved = true
 	return m.previewDiscussionDoc(d, discussionChatPanel)
 }
 
@@ -157,16 +265,15 @@ func stanceBadge(stance string) string {
 }
 
 func extractMarkdownSection(body, heading string) string {
-	marker := "## " + heading
-	_, after, ok := strings.Cut(body, marker)
-	if !ok {
-		return strings.TrimSpace(body)
+	normalized := strings.ReplaceAll(body, "\r\n", "\n")
+	target := "## " + heading
+	lines := strings.Split(normalized, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) == target {
+			return strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
+		}
 	}
-	after = strings.TrimLeft(after, "\r\n")
-	if idx := strings.Index(after, "\n## "); idx >= 0 {
-		after = after[:idx]
-	}
-	return strings.TrimSpace(after)
+	return strings.TrimSpace(normalized)
 }
 
 func (m *model) chatLines() []docLine {
@@ -175,6 +282,18 @@ func (m *model) chatLines() []docLine {
 		return []docLine{{text: muted.Render("Select a discussion to open the chatroom")}}
 	}
 	width := max(24, m.width)
+	key := chatLayoutKey{
+		discID:       d.ID,
+		snapVersion:  m.snapshot.Team.Version,
+		bodyVersion:  m.chatBodyVersion,
+		width:        width,
+		pendingCount: len(m.chatPending),
+		compact:      m.chatCompact,
+		follow:       m.chatFollow,
+	}
+	if m.chatCachedLines != nil && m.chatCacheKey == key {
+		return m.chatCachedLines
+	}
 	var rows []docLine
 	addText := func(line string) {
 		rows = append(rows, docLine{text: line})
@@ -231,6 +350,8 @@ func (m *model) chatLines() []docLine {
 			addText(accent.Render("Topic"))
 			addWrappedBlock("┃ ", topic, accent)
 		}
+	} else if errMsg := m.chatErrors[d.TopicRef]; errMsg != "" {
+		addText(notice.Render("┃ Topic preview error: " + CleanText(errMsg) + " (press R to retry)"))
 	} else if d.TopicRef != "" {
 		addText(muted.Render("┃ Loading topic…"))
 	}
@@ -254,6 +375,8 @@ func (m *model) chatLines() []docLine {
 			addText(gHeader)
 			if gBody, ok := m.chatBodies[g.Ref]; ok && strings.TrimSpace(gBody) != "" {
 				addWrappedBlock("┃ ", extractMarkdownSection(gBody, "Guidance"), notice)
+			} else if errMsg := m.chatErrors[g.Ref]; errMsg != "" {
+				addText(notice.Render("┃ Guidance preview error: " + CleanText(errMsg) + " (press R to retry)"))
 			} else {
 				addText(muted.Render("┃ Loading guidance…"))
 			}
@@ -276,6 +399,11 @@ func (m *model) chatLines() []docLine {
 				return 1
 			}
 			if aDone && bDone {
+				if a.CompletedOrder > 0 && b.CompletedOrder > 0 {
+					if c := cmp.Compare(a.CompletedOrder, b.CompletedOrder); c != 0 {
+						return c
+					}
+				}
 				return cmp.Compare(a.CompletedAt, b.CompletedAt)
 			}
 			return 0
@@ -307,17 +435,25 @@ func (m *model) chatLines() []docLine {
 				addText(header)
 
 				body := strings.TrimSpace(turn.Summary)
+				var errMsg string
 				if !m.chatCompact && turn.ResultRef != "" {
 					if loaded, ok := m.chatBodies[turn.ResultRef]; ok && strings.TrimSpace(loaded) != "" {
 						body = strings.TrimSpace(loaded)
+					} else if msg, failed := m.chatErrors[turn.ResultRef]; failed {
+						errMsg = msg
 					} else if m.chatPending[turn.ResultRef] && body == "" {
 						body = "Loading message…"
 					}
 				}
-				if body == "" {
+				if body == "" && errMsg == "" {
 					body = "(empty response)"
 				}
-				addWrappedBlock("│ ", body, muted)
+				if body != "" {
+					addWrappedBlock("│ ", body, muted)
+				}
+				if errMsg != "" {
+					addWrappedBlock("│ ", "Preview error: "+errMsg+" (press R to retry)", notice)
+				}
 				continue
 			}
 
@@ -354,5 +490,7 @@ func (m *model) chatLines() []docLine {
 		}
 		addText(footer)
 	}
+	m.chatCacheKey = key
+	m.chatCachedLines = rows
 	return rows
 }

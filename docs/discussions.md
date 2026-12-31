@@ -12,8 +12,9 @@ The Agenta broker orchestrates rounds on top of the standard task scheduler and
 immutable Markdown document store:
 
 1. **Topic & optional plan**: `discuss.start` saves `topic.md` under
-   `discussions/<team>/<disc-id>/` and optionally binds an existing draft or
-   approved `plan_ref`.
+   `discussions/<team>/<disc-id>/<ref>/` and optionally binds an existing draft
+   or approved `plan_ref` (superseded revisions are rejected on new bindings,
+   while already-running rounds remain pinned to their revision).
 2. **Turn ordering**:
    - `parallel` (default): every participant runs concurrently in Round `R`
      against the compiled outputs of Round `1..R-1`.
@@ -92,8 +93,11 @@ agenta call discuss.start '{
 
 - **Steer additional rounds (`discuss.continue`)**: Available when a discussion
   is in `max_rounds` or `converged`. Injects a durable `guidance-rN.md` note,
-  optionally attaches a revised `plan_ref`, and runs 1–3 additional rounds
-  (up to 12 rounds total).
+  optionally attaches a current draft or approved `plan_ref`, clears the
+  previous summary pointer (preserving it in `summary_history`), and schedules
+  1–3 additional rounds from the current round (`current_round + rounds`, up to
+  12 rounds total). Completed discussion turns are immutable (`publish` and
+  per-turn `plan.apply` are rejected; steer revisions via `discuss.continue`).
 
 ```sh
 agenta call discuss.continue '{
@@ -124,5 +128,5 @@ matrix, and press `Enter` to open the live **Discussion Chatroom** view:
   follows the live tail when you stay at the bottom (`G` snaps back to live
   tail after scrolling up).
 - Press `f` to toggle between full message bodies and compact summaries, `s`
-  to preview the compiled summary/transcript Markdown, or `p` to open a
-  read-only copy in your editor.
+  to preview the compiled summary/transcript Markdown, `p` to open a
+  read-only copy in your editor, or `R` to retry any failed document previews.

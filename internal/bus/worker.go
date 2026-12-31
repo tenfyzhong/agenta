@@ -405,6 +405,9 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			if j := tx.task(a.Active); j != nil && m.Kind == "task.assign" {
 				if errors.Is(e, errChildrenPending) {
 					j.State, j.Reason = "awaiting_children", e.Error()
+					if j.Discussion != "" {
+						return object{"status": "blocked", "reason": j.Reason}, tx.onDiscussionTurnFailed(j, j.State, j.Reason)
+					}
 					_, err := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: j.Reason})
 					return object{"status": "blocked", "reason": j.Reason}, err
 				}
@@ -413,6 +416,9 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 					// Preserve the acknowledged assignment and its Git base. The
 					// worker may already have committed before this stop hook.
 					j.State, j.Reason = "awaiting_plan", problem.Error()
+					if j.Discussion != "" {
+						return object{"status": "blocked", "reason": j.Reason}, tx.onDiscussionTurnFailed(j, j.State, j.Reason)
+					}
 					_, err := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: j.Reason})
 					return object{"status": "blocked", "reason": j.Reason}, err
 				}
@@ -673,6 +679,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			if j.Discussion != "" {
 				tx.onDiscussionTurnRetried(j)
 			}
+			if tx.capacityUsed() > 6 {
+				return nil, errors.New("team limit is six workers")
+			}
 			break
 		}
 		if a.hasUnconfirmedLaunch(j) {
@@ -685,6 +694,11 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if err := tx.retireFailureNotices(j); err != nil {
 			return nil, err
 		}
+		if a != nil && a.Online && a.manualInbox() && a.Active == "" && !a.Held {
+			// Hand off retried work on a manual-inbox worker by recycling its
+			// idle pane once the replacement assignment is queued.
+			a.ExitTask = j.ID
+		}
 		j.State = "waiting"
 		j.Assessment = ""
 		j.Reason = ""
@@ -694,6 +708,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		j.Snapshot = nil
 		if j.Discussion != "" {
 			tx.onDiscussionTurnRetried(j)
+		}
+		if tx.capacityUsed() > 6 {
+			return nil, errors.New("team limit is six workers")
 		}
 	case "pause":
 		if j.Loop != nil && (j.State == "review" || j.State == "running" || j.State == "assigned" || j.State == "preparing") {
@@ -809,6 +826,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, err
 		}
 	case "publish":
+		if j.Discussion != "" {
+			return nil, errors.New("discussion turns are immutable; use discuss.continue with guidance instead")
+		}
 		if j.ReviewOf != "" || j.ReviewerQueue != "" {
 			return nil, errors.New("coverage evidence is pinned to its reviewed result")
 		}

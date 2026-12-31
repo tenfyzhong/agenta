@@ -222,6 +222,9 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	if j.ReviewOf != "" {
 		return nil, errors.New("review uses the implementation plan revision")
 	}
+	if j.Discussion != "" {
+		return nil, errors.New("use discuss.continue with plan_ref to update a discussion's plan")
+	}
 	if err := tx.checkPlan(ref); err != nil {
 		return nil, err
 	}

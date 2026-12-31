@@ -708,3 +708,707 @@ func TestDiscussionRestartRecovery(t *testing.T) {
 		t.Fatalf("expected round-1.md reference preserved: %s", string(raw))
 	}
 }
+
+func TestDiscussionContinueRespectsRoundsAfterEarlyConvergenceAndRejectsSupersededPlan(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	v1Ref := r.draftPlanOnly()
+	r.call("plan.approve", obj{"plan_ref": v1Ref})
+
+	// Create v2 and approve it so v1 becomes superseded.
+	draft2 := r.call("plan.prepare", obj{"title": "Cache Invalidation v2"})
+	dir2 := draft2["directory"].(string)
+	for name, text := range map[string]string{
+		"plan.md":            "# Cache Invalidation v2\nUse leases.",
+		"sources/request.md": "Avoid stale reads after writes.",
+		"tasks/cache.md":     "---\nkey: cache\ntitle: Update Cache\nchecks:\n  - id: C1\n    source: request\n    requirement: Avoid stale reads\n    acceptance: Test read after write\n---\nImplement leases.\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir2, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v2Ref := r.call("plan.revise", obj{"draft_id": draft2["draft_id"], "plan_ref": v1Ref})["plan_ref"].(string)
+	r.call("plan.approve", obj{"plan_ref": v2Ref})
+
+	// New bindings must reject superseded plan_ref.
+	r.bad("discuss.start", obj{
+		"title":      "Superseded Start",
+		"plan_ref":   v1Ref,
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+
+	// Start with max_rounds=6, converge early at Round 2.
+	started := r.call("discuss.start", obj{
+		"title":      "Early Convergence Budget",
+		"topic":      "Agree quickly then continue 1 round.",
+		"max_rounds": 6,
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+	r.tick()
+	w1, w2 := r.worker(h.launches[0]), r.worker(h.launches[1])
+	for _, w := range []client{w1, w2} {
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "R1 proposal", "stance": "propose"})
+	}
+	r.tick()
+	for _, w := range []client{w1, w2} {
+		w.call("next", nil)
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "R2 agree", "stance": "agree"})
+	}
+	info := r.call("read", obj{"ref": discID})
+	if info["state"] != "converged" || int(info["round"].(float64)) != 2 {
+		t.Fatalf("expected converged at round 2, got %+v", info)
+	}
+	oldSummaryRef := info["summary_ref"].(string)
+
+	// Continue must reject superseded plan_ref.
+	r.bad("discuss.continue", obj{
+		"discussion": discID,
+		"guidance":   "Try old plan",
+		"rounds":     1,
+		"plan_ref":   v1Ref,
+	})
+
+	// Continue with rounds=1 must set max_rounds to CurrentRound+1 = 3 (not 6+1=7).
+	cont := r.call("discuss.continue", obj{
+		"discussion": discID,
+		"guidance":   "Re-evaluate failure mode.",
+		"rounds":     1,
+	})
+	if int(cont["max_rounds"].(float64)) != 3 || int(cont["round"].(float64)) != 3 {
+		t.Fatalf("want round=3 max_rounds=3 after early convergence continue, got %+v", cont)
+	}
+	// M3: SummaryRef must be cleared on continue so read(full) does not serve old converged summary.
+	midInfo := r.call("read", obj{"ref": discID})
+	if midInfo["summary_ref"] != nil && midInfo["summary_ref"] != "" {
+		t.Fatalf("expected summary_ref cleared on continue, got %+v", midInfo["summary_ref"])
+	}
+	fullDuringR3 := r.call("read", obj{"ref": discID, "view": "full"})
+	if fullDuringR3["ref"] == oldSummaryRef {
+		t.Fatalf("read(full) served stale converged summary %s during active round 3", oldSummaryRef)
+	}
+
+	// Round 3 ends with concerns -> must stop at max_rounds=3 (NOT advance to Round 4).
+	r.tick()
+	for _, w := range []client{w1, w2} {
+		w.call("next", nil)
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "R3 still has concerns", "stance": "concerns"})
+	}
+	afterR3 := r.call("read", obj{"ref": discID})
+	if afterR3["state"] != "max_rounds" || int(afterR3["round"].(float64)) != 3 {
+		t.Fatalf("expected max_rounds after round 3, got %+v", afterR3)
+	}
+}
+
+func TestDiscussionRejectsPlanApplyAndPublish(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	v1Ref := r.draftPlanOnly()
+	r.call("plan.approve", obj{"plan_ref": v1Ref})
+	draft2 := r.call("plan.prepare", obj{"title": "Cache Invalidation v2"})
+	dir2 := draft2["directory"].(string)
+	for name, text := range map[string]string{
+		"plan.md":            "# Cache Invalidation v2\nUse leases.",
+		"sources/request.md": "Avoid stale reads after writes.",
+		"tasks/cache.md":     "---\nkey: cache\ntitle: Update Cache\nchecks:\n  - id: C1\n    source: request\n    requirement: Avoid stale reads\n    acceptance: Test read after write\n---\nImplement leases.\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir2, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v2Ref := r.call("plan.revise", obj{"draft_id": draft2["draft_id"], "plan_ref": v1Ref})["plan_ref"].(string)
+	r.call("plan.approve", obj{"plan_ref": v2Ref})
+
+	// Start with v1 BEFORE approving v2? Wait: v1 is superseded now; create fresh v3/v4 to test cleanly.
+	v3Draft := r.call("plan.prepare", obj{"title": "Active Plan v1"})
+	v3Dir := v3Draft["directory"].(string)
+	for name, text := range map[string]string{
+		"plan.md":            "# Active Plan v1",
+		"sources/request.md": "Req",
+		"tasks/cache.md":     "---\nkey: cache\ntitle: Cache\nchecks:\n  - id: C1\n    source: request\n    requirement: Req\n    acceptance: Acc\n---\nDo it.\n",
+	} {
+		if err := os.WriteFile(filepath.Join(v3Dir, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p1 := r.call("plan.create", obj{"draft_id": v3Draft["draft_id"]})["plan_ref"].(string)
+	r.call("plan.approve", obj{"plan_ref": p1})
+
+	started := r.call("discuss.start", obj{
+		"title":      "Pinned Plan Debate",
+		"plan_ref":   p1,
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+
+	// Revise and approve p2 while discussion is on p1.
+	v4Draft := r.call("plan.prepare", obj{"title": "Active Plan v2"})
+	v4Dir := v4Draft["directory"].(string)
+	for name, text := range map[string]string{
+		"plan.md":            "# Active Plan v2",
+		"sources/request.md": "Req",
+		"tasks/cache.md":     "---\nkey: cache\ntitle: Cache\nchecks:\n  - id: C1\n    source: request\n    requirement: Req\n    acceptance: Acc\n---\nDo it v2.\n",
+	} {
+		if err := os.WriteFile(filepath.Join(v4Dir, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p2 := r.call("plan.revise", obj{"draft_id": v4Draft["draft_id"], "plan_ref": p1})["plan_ref"].(string)
+	r.call("plan.approve", obj{"plan_ref": p2})
+
+	info := r.call("read", obj{"ref": discID})
+	turns := info["rounds"].([]any)[0].(obj)["turns"].([]any)
+	taskA := turns[0].(obj)["task"].(string)
+	taskB := turns[1].(obj)["task"].(string)
+
+	// H3: Waiting discussion turn rejects plan.apply.
+	r.bad("plan.apply", obj{"task": taskB, "plan_ref": p2})
+
+	// Assigned discussion turn rejects plan.apply.
+	r.tick()
+	r.bad("plan.apply", obj{"task": taskB, "plan_ref": p2})
+
+	// Running -> blocked discussion turn rejects plan.apply.
+	w1, w2 := r.worker(h.launches[0]), r.worker(h.launches[1])
+	ev1, ev2 := w1.take(), w2.take()
+	w2.call("block", obj{"delivery": ev2["id"], "text": "temporary issue"})
+	r.bad("plan.apply", obj{"task": taskB, "plan_ref": p2})
+
+	// Complete taskA on pinned p1 (must still work even though p1 was superseded after round started).
+	confirmAllRequired(w1, ev1)
+	w1.call("complete", obj{"delivery": ev1["id"], "summary": "Agree on p1", "stance": "agree"})
+
+	// M6: publish must be rejected on completed discussion turns.
+	r.bad("publish", obj{"task": taskA, "text": "Rewritten stance"})
+}
+
+func TestDiscussionCrashOrphanFilesDoNotBlockReplay(t *testing.T) {
+	r, h, path := setupDiscussion(t)
+	home := filepath.Dir(path)
+	started := r.call("discuss.start", obj{
+		"title":      "Crash Safe Paths",
+		"topic":      "Pre-existing orphan files must not break replay.",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+	teamID := started["team"].(string)
+	r.tick()
+	w1, w2 := r.worker(h.launches[0]), r.worker(h.launches[1])
+	ev1, ev2 := w1.take(), w2.take()
+
+	// Simulate orphaned fixed-name files left on disk by an earlier crash before SQLite Commit.
+	discDir := filepath.Join(home, "discussions", teamID, discID)
+	for _, orphan := range []string{"round-1.md", "round-2.md", "summary-r2.md", "guidance-r3.md"} {
+		if err := os.WriteFile(filepath.Join(discDir, orphan), []byte("stale crash artifact\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Complete Round 1 & Round 2 -> must succeed without O_EXCL collision and without overwriting orphans.
+	confirmAllRequired(w1, ev1)
+	w1.call("complete", obj{"delivery": ev1["id"], "summary": "R1 A", "stance": "propose"})
+	confirmAllRequired(w2, ev2)
+	w2.call("complete", obj{"delivery": ev2["id"], "summary": "R1 B", "stance": "concerns"})
+
+	r.tick()
+	for _, w := range []client{w1, w2} {
+		w.call("next", nil)
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "R2", "stance": "concerns"})
+	}
+
+	cont := r.call("discuss.continue", obj{"discussion": discID, "guidance": "Focus on crash safety", "rounds": 1})
+	if cont["state"] != "running" {
+		t.Fatalf("continue failed with orphan guidance file present: %+v", cont)
+	}
+	// Verify orphan file was never overwritten.
+	data, err := os.ReadFile(filepath.Join(discDir, "round-1.md"))
+	if err != nil || string(data) != "stale crash artifact\n" {
+		t.Fatalf("unexpectedly modified pre-existing file: %q %v", string(data), err)
+	}
+}
+
+func TestDiscussionManualInboxExplicitBlockFailRetryHandoff(t *testing.T) {
+	for _, provider := range []string{"claude", "agy", "opencode"} {
+		for _, method := range []string{"block", "fail"} {
+			t.Run(provider+"/"+method, func(t *testing.T) {
+				r, h, _ := setupDiscussion(t)
+				started := r.call("discuss.start", obj{
+					"title":      "Manual Retry Handoff",
+					"topic":      "Verify manualInbox recycle after explicit " + method,
+					"max_rounds": 2,
+					"participants": []obj{
+						{"key": "manual", "agent": provider},
+						{"key": "peer", "agent": "pi"},
+					},
+				})
+				teamID := started["team"].(string)
+				discID := started["discussion"].(string)
+				r.tick()
+				if len(h.launches) != 2 {
+					t.Fatalf("expected 2 launches, got %d", len(h.launches))
+				}
+				var manualLaunch, peerLaunch Launch
+				for _, l := range h.launches {
+					if l.Provider == provider {
+						manualLaunch = l
+					} else {
+						peerLaunch = l
+					}
+				}
+				wManual := r.worker(manualLaunch)
+				wPeer := r.worker(peerLaunch)
+				if provider == "claude" || provider == "agy" {
+					wManual.call("event", obj{"kind": "start", "session": "sess-1", "turn": "t1", "text": manualLaunch.Prompt})
+				}
+				evManual := wManual.take()
+				evPeer := wPeer.take()
+
+				// Manual worker explicitly reports block or fail while remaining online.
+				wManual.call(method, obj{"delivery": evManual["id"], "text": "need retry"})
+				if provider == "claude" || provider == "agy" {
+					wManual.call("event", obj{"kind": "stop", "session": "sess-1", "turn": "t1"})
+				}
+				confirmAllRequired(wPeer, evPeer)
+				wPeer.call("complete", obj{"delivery": evPeer["id"], "summary": "Peer ready", "stance": "propose"})
+
+				// Retry the manual worker's turn.
+				r.call("retry", obj{"task": evManual["task"]})
+				r.tick()
+
+				// Expire ExitAfter so manualInbox recycles the old online pane cleanly.
+				if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+					m := tx.member(manualLaunch.Member)
+					if m.ExitAfter == 0 {
+						t.Fatalf("%s/%s: expected ExitAfter armed on retried manualInbox worker (ExitTask=%q Online=%v Active=%q)", provider, method, m.ExitTask, m.Online, m.Active)
+					}
+					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				r.tick() // retires old pane + revokes old token
+				r.tick() // launches fresh session for retried task
+
+				// Old token must be revoked.
+				wManual.bad("read", obj{"ref": "self"})
+				if len(h.launches) != 3 {
+					t.Fatalf("%s/%s: expected fresh launch after retry recycle, launches=%d", provider, method, len(h.launches))
+				}
+				wFresh := r.worker(h.launches[2])
+				evFresh := wFresh.take()
+				confirmAllRequired(wFresh, evFresh)
+				wFresh.call("complete", obj{"delivery": evFresh["id"], "summary": "Recovered on fresh session", "stance": "propose"})
+
+				info := r.call("read", obj{"ref": discID})
+				if int(info["round"].(float64)) != 2 || info["state"] != "running" {
+					t.Fatalf("expected round 2 running after manual retry, got %+v", info)
+				}
+			})
+		}
+	}
+}
+
+func TestDiscussionBlockedCapacityAndSequentialFailWatcherLiveness(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "Sequential Fail Liveness",
+		"topic":      "Verify capacity reservation and watcher liveness on sequential fail.",
+		"mode":       "sequential",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "first", "agent": "pi"},
+			{"key": "second", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+	teamID := started["team"].(string)
+	cursor := int64(started["cursor"].(float64))
+	r.tick()
+
+	w1 := r.worker(h.launches[0])
+	ev1 := w1.take()
+	w1.call("fail", obj{"delivery": ev1["id"], "text": "transient tool error"})
+	w1.call("offline", nil)
+
+	// H6: Blocked discussion must keep its 2 participant slots reserved so a 5-worker discussion cannot exceed 6.
+	r.bad("discuss.start", obj{
+		"title":      "Overflow Capacity",
+		"topic":      "Should fail because 2 + 5 > 6.",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "p1", "agent": "pi"},
+			{"key": "p2", "agent": "pi"},
+			{"key": "p3", "agent": "pi"},
+			{"key": "p4", "agent": "pi"},
+			{"key": "p5", "agent": "pi"},
+		},
+	})
+
+	// H7: WaitEvents must report AllDone == false and dashboard Summary.Active() == true while blocked!
+	waitRes, err := r.b.WaitEvents(context.Background(), WaitRequest{Team: teamID, After: cursor, Wait: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if waitRes.AllDone {
+		t.Fatalf("WaitEvents reported AllDone=true while sequential discussion is blocked: %+v", waitRes)
+	}
+	if len(waitRes.Events) == 0 || waitRes.Events[0].Kind != "discussion.blocked" {
+		t.Fatalf("expected discussion.blocked event, got %+v", waitRes.Events)
+	}
+	summaries, err := r.b.ListDashboard(context.Background())
+	if err != nil || len(summaries) != 1 {
+		t.Fatalf("ListDashboard: %v %+v", err, summaries)
+	}
+	if !summaries[0].Active() || summaries[0].ActiveDiscussions != 1 {
+		t.Fatalf("expected team active while discussion is blocked: %+v", summaries[0])
+	}
+
+	// Retry -> complete R1 & R2 -> converged -> NOW AllDone == true.
+	r.call("retry", obj{"task": ev1["task"]})
+	r.tick()
+	w1b := r.worker(h.launches[1])
+	ev1b := w1b.take()
+	confirmAllRequired(w1b, ev1b)
+	w1b.call("complete", obj{"delivery": ev1b["id"], "summary": "R1 first", "stance": "propose"})
+
+	r.tick()
+	w2 := r.worker(h.launches[2])
+	ev2 := w2.take()
+	confirmAllRequired(w2, ev2)
+	w2.call("complete", obj{"delivery": ev2["id"], "summary": "R1 second", "stance": "propose"})
+
+	r.tick()
+	w1b.call("next", nil)
+	ev3 := w1b.take()
+	confirmAllRequired(w1b, ev3)
+	w1b.call("complete", obj{"delivery": ev3["id"], "summary": "R2 first agree", "stance": "agree"})
+
+	r.tick()
+	w2.call("next", nil)
+	ev4 := w2.take()
+	confirmAllRequired(w2, ev4)
+	w2.call("complete", obj{"delivery": ev4["id"], "summary": "R2 second agree", "stance": "agree"})
+
+	info := r.call("read", obj{"ref": discID})
+	if info["state"] != "converged" {
+		t.Fatalf("expected converged, got %+v", info)
+	}
+	waitDone, err := r.b.WaitEvents(context.Background(), WaitRequest{Team: teamID, After: cursor, Wait: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !waitDone.AllDone {
+		t.Fatalf("expected AllDone=true after convergence, got %+v", waitDone)
+	}
+}
+
+func TestDiscussionUTF8BoundaryTruncationPagedRead(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "UTF8 Boundary Check",
+		"topic":      "Test multi-byte UTF-8 truncation at 512 KiB.",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+	r.tick()
+	w1, w2 := r.worker(h.launches[0]), r.worker(h.launches[1])
+	ev1, ev2 := w1.take(), w2.take()
+
+	// Write a body whose multi-byte UTF-8 runes straddle maxCompiledTurnBodyBytes (512 KiB).
+	// Use 2-byte (é), 3-byte (€), and 4-byte (🚀) characters right across the boundary.
+	draft := w1.call("result.prepare", nil)
+	bigBody := strings.Repeat("a", maxCompiledTurnBodyBytes-1) + "\u20ac\U0001f680\u00e9 trailing text\n"
+	if err := os.WriteFile(draft["path"].(string), []byte(bigBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	confirmAllRequired(w1, ev1)
+	w1.call("complete", obj{"delivery": ev1["id"], "summary": "Huge report", "result_ref": draft["result_ref"], "stance": "propose"})
+
+	confirmAllRequired(w2, ev2)
+	w2.call("complete", obj{"delivery": ev2["id"], "summary": "Short report", "stance": "concerns"})
+
+	// Round 2 participant reads the compiled round-1.md completely via paged read(view:"full").
+	r.tick()
+	w2.call("next", nil)
+	ev2r2 := w2.take()
+	info := r.call("read", obj{"ref": discID})
+	round1DocRef := info["rounds"].([]any)[0].(obj)["doc_ref"].(string)
+	var after int64
+	pages := 0
+	for {
+		pageRes := w2.call("read", obj{"ref": round1DocRef, "view": "full", "after": after})
+		pages++
+		next, ok := pageRes["cursor"]
+		if !ok || int64(next.(float64)) == 0 {
+			break
+		}
+		after = int64(next.(float64))
+		if pages > 500 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+	if pages < 2 {
+		t.Fatalf("expected multi-page read of truncated round doc, got %d pages", pages)
+	}
+	// Confirm remaining required docs (topic) and ensure w2 can complete without plan_read_required.
+	for _, item := range ev2r2["required"].([]any) {
+		doc := item.(obj)
+		if doc["ref"] != round1DocRef {
+			w2.call("plan.confirm", obj{"ref": doc["ref"], "digest": doc["digest"]})
+		}
+	}
+	w2.call("complete", obj{"delivery": ev2r2["id"], "summary": "Read round 1 fully", "stance": "agree"})
+}
+
+func TestDiscussionLiveTurnStateAwaitingPlanSyncAndImmutableEvents(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "Live State And Events",
+		"topic":      "Sync awaiting_plan and keep immutable event snapshots.",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+	r.tick()
+	w1, w2 := r.worker(h.launches[0]), r.worker(h.launches[1])
+	w1.call("event", obj{"kind": "start", "turn": "t1", "text": h.launches[0].Prompt})
+	ev1 := w1.take()
+	ev2 := w2.take()
+
+	// M2: read(dc...) must reflect live "running" state after worker receives turn.
+	info := r.call("read", obj{"ref": discID})
+	turns := info["rounds"].([]any)[0].(obj)["turns"].([]any)
+	if turns[0].(obj)["state"] != "running" {
+		t.Fatalf("expected live turn state running in read(dc...), got %+v", turns[0])
+	}
+
+	// Stop hook without stance -> task enters awaiting_plan, discussion must sync to blocked and emit discussion.blocked.
+	confirmAllRequired(w1, ev1)
+	stopRes := w1.call("event", obj{"kind": "stop", "turn": "t1", "text": "Forgot to pass stance"})
+	if stopRes["status"] != "blocked" {
+		t.Fatalf("expected blocked stop result, got %+v", stopRes)
+	}
+	info = r.call("read", obj{"ref": discID})
+	if info["state"] != "blocked" {
+		t.Fatalf("expected discussion state blocked on awaiting_plan, got %+v", info)
+	}
+	turns = info["rounds"].([]any)[0].(obj)["turns"].([]any)
+	if turns[0].(obj)["state"] != "awaiting_plan" {
+		t.Fatalf("expected live turn state awaiting_plan, got %+v", turns[0])
+	}
+
+	// M3: Even if participant resolves awaiting_plan via explicit complete BEFORE root reads inbox,
+	// stale queued discussion.blocked should be retired; and if received BEFORE recovery, it shows blocked snapshot.
+	evs := events(r.call("receive", nil))
+	if len(evs) != 1 || evs[0].(obj)["type"] != "discussion.blocked" || evs[0].(obj)["task_state"] != "blocked" {
+		t.Fatalf("want discussion.blocked snapshot, got %+v", evs)
+	}
+
+	// Worker completes explicitly with original delivery -> discussion auto-restores to running!
+	w1.call("complete", obj{"delivery": ev1["id"], "summary": "Explicit stance", "stance": "propose"})
+	info = r.call("read", obj{"ref": discID})
+	if info["state"] != "running" {
+		t.Fatalf("expected discussion auto-restored to running after explicit complete, got %+v", info)
+	}
+
+	// Complete w2 so Round 1 finishes and verify L1 (CompletedOrder) + L2 (early conclude counts 1 completed round).
+	confirmAllRequired(w2, ev2)
+	w2.call("complete", obj{"delivery": ev2["id"], "summary": "Peer R1", "stance": "concerns"})
+
+	// Check L1: CompletedOrder monotonically increases (w1 finished before w2).
+	info = r.call("read", obj{"ref": discID})
+	r1Turns := info["rounds"].([]any)[0].(obj)["turns"].([]any)
+	orderA := int(r1Turns[0].(obj)["completed_order"].(float64))
+	orderB := int(r1Turns[1].(obj)["completed_order"].(float64))
+	if orderA != 1 || orderB != 2 {
+		t.Fatalf("expected completed_order 1 and 2, got %d and %d", orderA, orderB)
+	}
+
+	// L2: Conclude during Round 2 before any Round 2 turn completes -> summary says 1/2 completed rounds (not 2/2).
+	concluded := r.call("discuss.conclude", obj{"discussion": discID})
+	summaryBody := r.call("read", obj{"ref": concluded["summary_ref"], "view": "full"})["text"].(string)
+	if !strings.Contains(summaryBody, "Rounds completed: `1/2`") {
+		t.Fatalf("expected summary to report 1/2 completed rounds, got:\n%s", summaryBody)
+	}
+}
+
+func TestDiscussionDeterministicReferencesAndImmutableBlockedEventAfterRetry(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	// Create a plan with colliding keys: tasks/cache.md AND sections/cache.md, plus unique sections/r1-arch.md.
+	draft := r.call("plan.prepare", obj{"title": "Colliding Keys Plan"})
+	dir := draft["directory"].(string)
+	for name, text := range map[string]string{
+		"plan.md":             "# Colliding Keys Plan\n",
+		"sections/cache.md":   "# Cache Section\n",
+		"sections/r1-arch.md": "# Named r1-arch\n",
+		"tasks/cache.md":      "---\nkey: cache\ntitle: Cache Task\nrequires:\n  - cache\n---\nTask body.\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	planRef := r.call("plan.create", obj{"draft_id": draft["draft_id"]})["plan_ref"].(string)
+
+	started := r.call("discuss.start", obj{
+		"title":      "Reference Namespace",
+		"plan_ref":   planRef,
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi"},
+			{"key": "ops", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+	r.tick()
+	w1, w2 := r.worker(h.launches[0]), r.worker(h.launches[1])
+	ev1, ev2 := w1.take(), w2.take()
+
+	// Check M5 on Round 1 references: both relative paths present, ambiguous "cache" alias omitted, unique "r1-arch" preserved.
+	refs1 := ev1["references"].(obj)
+	if refs1["tasks/cache.md"] == nil || refs1["sections/cache.md"] == nil {
+		t.Fatalf("expected full relative paths in references, got %+v", refs1)
+	}
+	if _, ambiguous := refs1["cache"]; ambiguous {
+		t.Fatalf("ambiguous short key 'cache' should not be set: %+v", refs1)
+	}
+	if refs1["r1-arch"] == nil || refs1["sections/r1-arch.md"] == nil {
+		t.Fatalf("expected unique plan key r1-arch preserved: %+v", refs1)
+	}
+	r1ArchPlanRef := refs1["sections/r1-arch.md"].(string)
+
+	// Finish Round 1 without consensus -> Round 2 has earlier turn refs under turn/r1/<participant>.
+	confirmAllRequired(w1, ev1)
+	w1.call("complete", obj{"delivery": ev1["id"], "summary": "R1 arch", "stance": "propose"})
+	confirmAllRequired(w2, ev2)
+	w2.call("complete", obj{"delivery": ev2["id"], "summary": "R1 ops", "stance": "concerns"})
+
+	r.tick()
+	w1.call("next", nil)
+	ev1r2 := w1.take()
+	refs2 := ev1r2["references"].(obj)
+	if refs2["turn/r1/arch"] == nil || refs2["turn/r1/ops"] == nil {
+		t.Fatalf("expected turn/r1/* namespace in Round 2 references, got %+v", refs2)
+	}
+	if refs2["r1-arch"] != r1ArchPlanRef {
+		t.Fatalf("turn reference overwrote plan file r1-arch: got %v, want %v", refs2["r1-arch"], r1ArchPlanRef)
+	}
+
+	// Also verify M3: if root does NOT drain discussion.blocked before calling retry, the queued blocked notice is retired.
+	w1.call("block", obj{"delivery": ev1r2["id"], "text": "blocked briefly"})
+	// Root reads discussion without draining inbox, then retries.
+	if r.call("read", obj{"ref": discID})["state"] != "blocked" {
+		t.Fatal("expected blocked")
+	}
+	r.call("retry", obj{"task": ev1r2["task"]})
+	if leftover := events(r.call("receive", nil)); len(leftover) != 0 {
+		t.Fatalf("expected superseded queued discussion.blocked to be retired on retry, got %+v", leftover)
+	}
+}
+
+func TestTruncateUTF8AllRuneWidths(t *testing.T) {
+	samples := []string{
+		strings.Repeat("a", 10) + "\u00e9" + "z",     // 2-byte rune
+		strings.Repeat("a", 10) + "\u20ac" + "z",     // 3-byte rune
+		strings.Repeat("a", 10) + "\U0001f680" + "z", // 4-byte rune
+	}
+	for _, s := range samples {
+		for limit := 0; limit <= len(s)+1; limit++ {
+			got := truncateUTF8(s, limit)
+			if len(got) > limit {
+				t.Fatalf("truncateUTF8(%q, %d) len=%d > limit", s, limit, len(got))
+			}
+			if !strings.HasPrefix(s, got) {
+				t.Fatalf("truncateUTF8(%q, %d) = %q is not a prefix", s, limit, got)
+			}
+			for _, r := range got {
+				if r == '\uFFFD' {
+					t.Fatalf("truncateUTF8(%q, %d) produced invalid UTF-8: %q", s, limit, got)
+				}
+			}
+		}
+	}
+}
+
+func TestDiscussionManualInboxRetryPreservesHoldAndUnreadMail(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "Manual Retry Guards",
+		"topic":      "Hold and unread mail must protect manualInbox worker on retry.",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "manual", "agent": "agy"},
+			{"key": "peer", "agent": "pi"},
+		},
+	})
+	teamID := started["team"].(string)
+	r.tick()
+	var manualLaunch Launch
+	for _, l := range h.launches {
+		if l.Provider == "agy" {
+			manualLaunch = l
+		}
+	}
+	wManual := r.worker(manualLaunch)
+	wManual.call("event", obj{"kind": "start", "session": "s1", "turn": "t1", "text": manualLaunch.Prompt})
+	evManual := wManual.take()
+	wManual.call("block", obj{"delivery": evManual["id"], "text": "blocked"})
+	wManual.call("event", obj{"kind": "stop", "session": "s1", "turn": "t1"})
+
+	// Send an unread question to manual worker before retry.
+	r.call("send", obj{"to": manualLaunch.Member, "task": evManual["task"], "text": "Are you still inspecting?"})
+	r.call("retry", obj{"task": evManual["task"]})
+	r.tick()
+	if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+		m := tx.member(manualLaunch.Member)
+		if m.ExitAfter != 0 {
+			m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+		}
+		tx.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.tick()
+	// Unread mail must keep the old worker online and NOT close it.
+	if len(h.closed) != 0 {
+		t.Fatalf("unread mail should have prevented recycle, closed=%v", h.closed)
+	}
+	// Hold must also protect the worker after unread mail is drained.
+	wManual.call("hold", nil)
+	wManual.call("next", nil)
+	q := wManual.take()
+	wManual.call("send", obj{"reply_to": q["id"], "text": "answered"})
+	r.tick()
+	if len(h.closed) != 0 {
+		t.Fatalf("hold should have prevented recycle, closed=%v", h.closed)
+	}
+}

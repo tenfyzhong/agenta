@@ -83,7 +83,7 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 		}
 		activeDiscussions := 0
 		for _, d := range t.Discussions {
-			if d.State == discussionStateRunning {
+			if discussionStateLive(d.State) {
 				activeDiscussions++
 			}
 		}
@@ -227,7 +227,7 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 func (t *team) dashboardSnapshot(home string) board.Snapshot {
 	activeDiscussions := 0
 	for _, d := range t.Discussions {
-		if d.State == discussionStateRunning {
+		if d.live() {
 			activeDiscussions++
 		}
 	}
@@ -267,15 +267,12 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 		for _, rd := range d.Rounds {
 			brd := board.DiscussionRound{Round: rd.Round, DocRef: rd.DocRef, FinishedAt: rd.FinishedAt}
 			for _, turn := range rd.Turns {
-				state, reason := turn.State, ""
-				if live := index[turn.Task]; live != nil {
-					state = live.State
-					reason = live.Reason
-				}
+				state, reason := t.liveTurnState(turn)
 				brd.Turns = append(brd.Turns, board.DiscussionTurn{
 					Participant: turn.Participant, Task: turn.Task, State: state,
 					Stance: turn.Stance, Summary: turn.Summary, Reason: reason,
 					ResultRef: turn.ResultRef, CompletedAt: turn.CompletedAt,
+					CompletedOrder: turn.CompletedOrder,
 				})
 			}
 			bd.Rounds = append(bd.Rounds, brd)

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
 	"github.com/tenfyzhong/agenta/internal/markdown"
@@ -34,24 +35,25 @@ const (
 )
 
 type discussion struct {
-	ID           string                  `json:"id"`
-	Title        string                  `json:"title"`
-	Owner        string                  `json:"owner"`
-	Batch        string                  `json:"batch"`
-	Mode         string                  `json:"mode"`
-	State        string                  `json:"state"`
-	Reason       string                  `json:"reason,omitempty"`
-	PlanRef      string                  `json:"plan_ref,omitempty"`
-	TopicRef     string                  `json:"topic_ref"`
-	SummaryRef   string                  `json:"summary_ref,omitempty"`
-	CurrentRound int                     `json:"current_round"`
-	MaxRounds    int                     `json:"max_rounds"`
-	Participants []discussionParticipant `json:"participants"`
-	Guidance     []discussionGuidance    `json:"guidance,omitempty"`
-	Rounds       []discussionRound       `json:"rounds,omitempty"`
-	CreatedAt    int64                   `json:"created_at"`
-	UpdatedAt    int64                   `json:"updated_at"`
-	FinishedAt   int64                   `json:"finished_at,omitempty"`
+	ID             string                  `json:"id"`
+	Title          string                  `json:"title"`
+	Owner          string                  `json:"owner"`
+	Batch          string                  `json:"batch"`
+	Mode           string                  `json:"mode"`
+	State          string                  `json:"state"`
+	Reason         string                  `json:"reason,omitempty"`
+	PlanRef        string                  `json:"plan_ref,omitempty"`
+	TopicRef       string                  `json:"topic_ref"`
+	SummaryRef     string                  `json:"summary_ref,omitempty"`
+	SummaryHistory []string                `json:"summary_history,omitempty"`
+	CurrentRound   int                     `json:"current_round"`
+	MaxRounds      int                     `json:"max_rounds"`
+	Participants   []discussionParticipant `json:"participants"`
+	Guidance       []discussionGuidance    `json:"guidance,omitempty"`
+	Rounds         []discussionRound       `json:"rounds,omitempty"`
+	CreatedAt      int64                   `json:"created_at"`
+	UpdatedAt      int64                   `json:"updated_at"`
+	FinishedAt     int64                   `json:"finished_at,omitempty"`
 }
 
 type discussionParticipant struct {
@@ -70,19 +72,73 @@ type discussionGuidance struct {
 
 type discussionRound struct {
 	Round      int              `json:"round"`
+	PlanRef    string           `json:"plan_ref,omitempty"`
 	DocRef     string           `json:"doc_ref,omitempty"`
 	Turns      []discussionTurn `json:"turns"`
 	FinishedAt int64            `json:"finished_at,omitempty"`
 }
 
 type discussionTurn struct {
-	Participant string `json:"participant"`
-	Task        string `json:"task"`
-	State       string `json:"state"`
-	Stance      string `json:"stance,omitempty"`
-	Summary     string `json:"summary,omitempty"`
-	ResultRef   string `json:"result_ref,omitempty"`
-	CompletedAt int64  `json:"completed_at,omitempty"`
+	Participant    string `json:"participant"`
+	Task           string `json:"task"`
+	State          string `json:"state"`
+	Stance         string `json:"stance,omitempty"`
+	Summary        string `json:"summary,omitempty"`
+	ResultRef      string `json:"result_ref,omitempty"`
+	CompletedAt    int64  `json:"completed_at,omitempty"`
+	CompletedOrder int    `json:"completed_order,omitempty"`
+}
+
+type discussionEventPayload struct {
+	Discussion string `json:"discussion"`
+	Title      string `json:"title"`
+	Batch      string `json:"batch,omitempty"`
+	State      string `json:"state"`
+	Round      int    `json:"round"`
+	MaxRounds  int    `json:"max_rounds"`
+	Ref        string `json:"ref,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+func encodeDiscussionEvent(d *discussion, ref, reason string) string {
+	payload := discussionEventPayload{
+		Discussion: d.ID,
+		Title:      d.Title,
+		Batch:      d.Batch,
+		State:      d.State,
+		Round:      d.CurrentRound,
+		MaxRounds:  d.MaxRounds,
+		Ref:        cmp.Or(ref, d.SummaryRef, d.TopicRef),
+		Reason:     reason,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return d.ID
+	}
+	return string(raw)
+}
+
+func decodeDiscussionEvent(t *team, raw string) (discussionEventPayload, bool) {
+	if strings.HasPrefix(raw, "{") {
+		var payload discussionEventPayload
+		if err := json.Unmarshal([]byte(raw), &payload); err == nil && payload.Discussion != "" {
+			return payload, true
+		}
+	}
+	d := t.discussion(raw)
+	if d == nil {
+		return discussionEventPayload{}, false
+	}
+	return discussionEventPayload{
+		Discussion: d.ID,
+		Title:      d.Title,
+		Batch:      d.Batch,
+		State:      d.State,
+		Round:      d.CurrentRound,
+		MaxRounds:  d.MaxRounds,
+		Ref:        cmp.Or(d.SummaryRef, d.TopicRef),
+		Reason:     d.Reason,
+	}, true
 }
 
 type discussionDelivery struct {
@@ -96,8 +152,40 @@ type discussionDelivery struct {
 	AllowedStances []string `json:"allowed_stances"`
 }
 
-func (d *discussion) active() bool {
-	return d.State == discussionStateRunning
+func discussionStateLive(state string) bool {
+	return state == discussionStateRunning || state == discussionStateBlocked
+}
+
+func (d *discussion) live() bool {
+	return discussionStateLive(d.State)
+}
+
+func (t *team) liveTurnState(turn discussionTurn) (state, reason string) {
+	if j := t.task(turn.Task); j != nil {
+		return j.State, j.Reason
+	}
+	return turn.State, ""
+}
+
+func isBlockingTurnState(state string) bool {
+	switch state {
+	case "blocked", "failed", "awaiting_plan", "awaiting_result", "awaiting_children", "stale":
+		return true
+	}
+	return false
+}
+
+func (t *team) hasBlockingTurn(rd *discussionRound, excludeTask string) bool {
+	for _, turn := range rd.Turns {
+		if excludeTask != "" && turn.Task == excludeTask {
+			continue
+		}
+		state, _ := t.liveTurnState(turn)
+		if isBlockingTurnState(state) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *discussion) participant(key string) *discussionParticipant {
@@ -163,7 +251,7 @@ func (t *team) discussion(id string) *discussion {
 
 func (t *team) memberInActiveDiscussion(memberID string) bool {
 	for _, d := range t.Discussions {
-		if d.State != discussionStateRunning {
+		if !d.live() {
 			continue
 		}
 		for _, p := range d.Participants {
@@ -173,6 +261,54 @@ func (t *team) memberInActiveDiscussion(memberID string) bool {
 		}
 	}
 	return false
+}
+
+func (tx *transaction) checkBindablePlan(ref string) error {
+	if err := tx.checkPlan(ref); err != nil {
+		return err
+	}
+	if v := tx.PlanVersions[ref]; v != nil && v.State == "superseded" {
+		return callError("plan_superseded", "This plan version is no longer current.",
+			"Use plan.history with plan_ref to select a current draft or approved version.")
+	}
+	return nil
+}
+
+func (tx *transaction) retireDiscussionNotices(d *discussion, kinds ...string) error {
+	if len(kinds) == 0 {
+		return nil
+	}
+	rows, err := tx.db.Query(selectMsg+` AND d.actor=? AND d.state='queued' AND m.kind LIKE 'discussion.%'`, tx.ID, d.Owner)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		m, err := scan(rows)
+		if err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !slices.Contains(kinds, m.Kind) {
+			continue
+		}
+		if ev, ok := decodeDiscussionEvent(tx.team, m.Text); ok && ev.Discussion == d.ID {
+			ids = append(ids, m.ID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, mid := range ids {
+		if err := tx.setState(mid, "cancelled"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (tx *transaction) manageDiscussion(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -284,7 +420,7 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		return nil, errors.New("mode must be parallel or sequential")
 	}
 	if p.PlanRef != "" {
-		if err := tx.checkPlan(p.PlanRef); err != nil {
+		if err := tx.checkBindablePlan(p.PlanRef); err != nil {
 			return nil, err
 		}
 	}
@@ -387,7 +523,7 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		Key:        "topic",
 		Title:      d.Title,
 		Discussion: d.ID,
-		Path:       filepath.Join("discussions", tx.ID, d.ID, "topic.md"),
+		Path:       filepath.Join("discussions", tx.ID, d.ID, topicRef, "topic.md"),
 	}, topicBody)
 
 	tx.Discussions = append(tx.Discussions, d)
@@ -425,11 +561,11 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 	if rounds == 0 {
 		rounds = 2
 	}
-	if rounds < 1 || rounds > 3 || d.MaxRounds+rounds > maxDiscussionTotalRounds {
+	if rounds < 1 || rounds > 3 || d.CurrentRound+rounds > maxDiscussionTotalRounds {
 		return nil, fmt.Errorf("rounds must be 1 to 3 and total rounds cannot exceed %d", maxDiscussionTotalRounds)
 	}
 	if p.PlanRef != "" {
-		if err := tx.checkPlan(p.PlanRef); err != nil {
+		if err := tx.checkBindablePlan(p.PlanRef); err != nil {
 			return nil, err
 		}
 		d.PlanRef = p.PlanRef
@@ -445,16 +581,23 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 		Key:        fmt.Sprintf("guidance-r%d", nextRound),
 		Title:      fmt.Sprintf("%s — Guidance before Round %d", d.Title, nextRound),
 		Discussion: d.ID,
-		Path:       filepath.Join("discussions", tx.ID, d.ID, fmt.Sprintf("guidance-r%d.md", nextRound)),
+		Path:       filepath.Join("discussions", tx.ID, d.ID, guidanceRef, fmt.Sprintf("guidance-r%d.md", nextRound)),
 	}, guidanceBody)
 
+	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds"); err != nil {
+		return nil, err
+	}
+	if d.SummaryRef != "" {
+		d.SummaryHistory = append(d.SummaryHistory, d.SummaryRef)
+		d.SummaryRef = ""
+	}
 	d.Guidance = append(d.Guidance, discussionGuidance{
 		BeforeRound: nextRound,
 		Ref:         guidanceRef,
 		PlanRef:     p.PlanRef,
 		CreatedAt:   now,
 	})
-	d.MaxRounds += rounds
+	d.MaxRounds = d.CurrentRound + rounds
 	d.CurrentRound = nextRound
 	d.State = discussionStateRunning
 	d.Reason = ""
@@ -488,14 +631,20 @@ func (tx *transaction) concludeDiscussion(raw json.RawMessage) (any, error) {
 	if err := tx.cancelDiscussionTurns(d); err != nil {
 		return nil, err
 	}
+	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.blocked"); err != nil {
+		return nil, err
+	}
 	now := time.Now().Unix()
 	d.State = discussionStateConcluded
 	d.Reason = ""
 	d.UpdatedAt = now
 	d.FinishedAt = now
-	summaryRef, err := tx.stageDiscussionSummary(d, fmt.Sprintf("summary-concluded-%s.md", id("")))
+	summaryRef, err := tx.stageDiscussionSummary(d, "summary-concluded.md")
 	if err != nil {
 		return nil, err
+	}
+	if d.SummaryRef != "" {
+		d.SummaryHistory = append(d.SummaryHistory, d.SummaryRef)
 	}
 	d.SummaryRef = summaryRef
 	if err := tx.dashboardEvent(now, "", tx.me.ID, "discussion.concluded", d.Title); err != nil {
@@ -524,6 +673,9 @@ func (tx *transaction) cancelDiscussion(raw json.RawMessage) (any, error) {
 		return nil, errors.New("discussion is already closed")
 	}
 	if err := tx.cancelDiscussionTurns(d); err != nil {
+		return nil, err
+	}
+	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.blocked"); err != nil {
 		return nil, err
 	}
 	now := time.Now().Unix()
@@ -602,7 +754,7 @@ func rootDiscussionNext(mode, mainAgent, discID string) string {
 }
 
 func (tx *transaction) queueDiscussionRound(d *discussion, round int) error {
-	rd := discussionRound{Round: round}
+	rd := discussionRound{Round: round, PlanRef: d.PlanRef}
 	d.Rounds = append(d.Rounds, rd)
 	d.CurrentRound = round
 	if d.Mode == discussionModeSequential {
@@ -626,7 +778,7 @@ func (tx *transaction) queueDiscussionTurn(d *discussion, roundIdx, participantI
 		Key:             fmt.Sprintf("%s-r%d-%s", d.ID, round, p.Key),
 		Title:           turnTitle,
 		Description:     instructions,
-		PlanRef:         d.PlanRef,
+		PlanRef:         d.Rounds[roundIdx].PlanRef,
 		Queue:           p.Queue,
 		Mode:            "read",
 		Owner:           d.Owner,
@@ -725,6 +877,13 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 	if rd == nil {
 		return nil
 	}
+	nextOrder := 0
+	for _, turn := range rd.Turns {
+		if turn.CompletedOrder > nextOrder {
+			nextOrder = turn.CompletedOrder
+		}
+	}
+	nextOrder++
 	for i := range rd.Turns {
 		if rd.Turns[i].Task == j.ID {
 			rd.Turns[i].State = "done"
@@ -732,11 +891,16 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 			rd.Turns[i].Summary = j.Result.Summary
 			rd.Turns[i].ResultRef = j.Result.Ref
 			rd.Turns[i].CompletedAt = now
+			rd.Turns[i].CompletedOrder = nextOrder
 			break
 		}
 	}
 	if err := tx.dashboardEvent(now, j.ID, j.Worker, "discussion.turn_done", fmt.Sprintf("R%d %s: %s", j.DiscussionRound, j.ParticipantKey, j.Stance)); err != nil {
 		return err
+	}
+	if d.State == discussionStateBlocked && j.DiscussionRound == d.CurrentRound && !tx.hasBlockingTurn(rd, "") {
+		d.State = discussionStateRunning
+		d.Reason = ""
 	}
 	if d.State != discussionStateRunning || j.DiscussionRound != d.CurrentRound {
 		return nil
@@ -783,11 +947,12 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 			return err
 		}
 		_, err = tx.emit(message{
-			From: d.Owner,
-			To:   d.Owner,
-			Kind: eventKind,
-			Task: j.ID,
-			Text: d.ID,
+			From:      d.Owner,
+			To:        d.Owner,
+			Kind:      eventKind,
+			Task:      j.ID,
+			Execution: j.Execution,
+			Text:      encodeDiscussionEvent(d, d.SummaryRef, ""),
 		})
 		return err
 	}
@@ -813,7 +978,7 @@ func (tx *transaction) onDiscussionTurnFailed(j *task, state, reason string) err
 			}
 		}
 	}
-	if d.State != discussionStateRunning {
+	if !d.live() || j.DiscussionRound != d.CurrentRound {
 		return nil
 	}
 	d.State = discussionStateBlocked
@@ -822,11 +987,12 @@ func (tx *transaction) onDiscussionTurnFailed(j *task, state, reason string) err
 		return err
 	}
 	_, err := tx.emit(message{
-		From: j.Worker,
-		To:   d.Owner,
-		Task: j.ID,
-		Kind: "discussion.blocked",
-		Text: d.ID,
+		From:      j.Worker,
+		To:        d.Owner,
+		Task:      j.ID,
+		Execution: j.Execution,
+		Kind:      "discussion.blocked",
+		Text:      encodeDiscussionEvent(d, d.TopicRef, d.Reason),
 	})
 	return err
 }
@@ -840,15 +1006,13 @@ func (tx *transaction) onDiscussionTurnRetried(j *task) {
 	if rd == nil {
 		return
 	}
-	stillBlocked := false
 	for i := range rd.Turns {
 		if rd.Turns[i].Task == j.ID {
-			rd.Turns[i].State = "waiting"
-		} else if rd.Turns[i].State == "blocked" || rd.Turns[i].State == "failed" {
-			stillBlocked = true
+			rd.Turns[i].State = j.State
+			break
 		}
 	}
-	if d.State == discussionStateBlocked && !stillBlocked && j.DiscussionRound == d.CurrentRound {
+	if d.State == discussionStateBlocked && !tx.hasBlockingTurn(rd, j.ID) && j.DiscussionRound == d.CurrentRound {
 		d.State = discussionStateRunning
 		d.Reason = ""
 		d.UpdatedAt = time.Now().Unix()
@@ -911,6 +1075,8 @@ func (t *team) discussionReferences(j *task) map[string]string {
 	refs := make(map[string]string)
 	if j.PlanRef != "" {
 		if v := t.PlanVersions[j.PlanRef]; v != nil {
+			names := make([]string, 0, len(v.Files))
+			keyCounts := make(map[string]int, len(v.Files))
 			for name, ref := range v.Files {
 				if ref == j.PlanRef {
 					continue
@@ -919,11 +1085,21 @@ func (t *team) discussionReferences(j *task) map[string]string {
 				if doc.Kind == "source" && v.Files[markdown.GlobalSources+"/"+doc.Key+".md"] == ref {
 					continue
 				}
-				key := doc.Key
-				if key == "" || refs[key] != "" {
-					key = name
+				names = append(names, name)
+				if doc.Key != "" {
+					keyCounts[doc.Key]++
 				}
-				refs[key] = ref
+			}
+			slices.Sort(names)
+			for _, name := range names {
+				refs[name] = v.Files[name]
+			}
+			for _, name := range names {
+				ref := v.Files[name]
+				key := t.Documents[ref].Key
+				if key != "" && keyCounts[key] == 1 && refs[key] == "" && !strings.HasPrefix(key, "turn/") {
+					refs[key] = ref
+				}
 			}
 		}
 	}
@@ -933,7 +1109,7 @@ func (t *team) discussionReferences(j *task) map[string]string {
 		}
 		for _, turn := range rd.Turns {
 			if turn.ResultRef != "" {
-				refs[fmt.Sprintf("r%d-%s", rd.Round, turn.Participant)] = turn.ResultRef
+				refs[fmt.Sprintf("turn/r%d/%s", rd.Round, turn.Participant)] = turn.ResultRef
 			}
 		}
 	}
@@ -1021,6 +1197,17 @@ func (tx *transaction) formatDiscussionGuidance(d *discussion, beforeRound int, 
 	return b.String()
 }
 
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func (tx *transaction) stageDiscussionRoundDoc(d *discussion, rd *discussionRound) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s — Round %d\n\n", d.Title, rd.Round)
@@ -1037,7 +1224,7 @@ func (tx *transaction) stageDiscussionRoundDoc(d *discussion, rd *discussionRoun
 			return "", err
 		}
 		if len(body) > maxCompiledTurnBodyBytes {
-			body = body[:maxCompiledTurnBodyBytes] + fmt.Sprintf("\n\n… (truncated; read full response via ref `%s`)", turn.ResultRef)
+			body = truncateUTF8(body, maxCompiledTurnBodyBytes) + fmt.Sprintf("\n\n… (truncated; read full response via ref `%s`)", turn.ResultRef)
 		}
 		b.WriteString(strings.TrimRight(body, "\n") + "\n")
 	}
@@ -1048,7 +1235,7 @@ func (tx *transaction) stageDiscussionRoundDoc(d *discussion, rd *discussionRoun
 		Key:        fmt.Sprintf("round-%d", rd.Round),
 		Title:      fmt.Sprintf("%s — Round %d", d.Title, rd.Round),
 		Discussion: d.ID,
-		Path:       filepath.Join("discussions", tx.ID, d.ID, fmt.Sprintf("round-%d.md", rd.Round)),
+		Path:       filepath.Join("discussions", tx.ID, d.ID, ref, fmt.Sprintf("round-%d.md", rd.Round)),
 	}, b.String())
 	return ref, nil
 }
@@ -1059,7 +1246,25 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 	fmt.Fprintf(&b, "- Discussion ID: `%s`\n", d.ID)
 	fmt.Fprintf(&b, "- Final state: `%s`\n", d.State)
 	fmt.Fprintf(&b, "- Mode: `%s`\n", d.Mode)
-	fmt.Fprintf(&b, "- Rounds completed: `%d/%d`\n", d.CurrentRound, d.MaxRounds)
+	completedRounds := 0
+	partialTurns := 0
+	partialRound := 0
+	for _, rd := range d.Rounds {
+		if rd.FinishedAt != 0 {
+			completedRounds++
+		} else {
+			for _, turn := range rd.Turns {
+				if turn.State == "done" {
+					partialTurns++
+					partialRound = rd.Round
+				}
+			}
+		}
+	}
+	fmt.Fprintf(&b, "- Rounds completed: `%d/%d`\n", completedRounds, d.MaxRounds)
+	if partialTurns > 0 {
+		fmt.Fprintf(&b, "- Partial progress: `%d/%d` turns completed in round `%d`\n", partialTurns, len(d.Participants), partialRound)
+	}
 	if d.PlanRef != "" {
 		fmt.Fprintf(&b, "- Plan reference: `%s`\n", d.PlanRef)
 	}
@@ -1128,7 +1333,7 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 		Key:        strings.TrimSuffix(filename, ".md"),
 		Title:      d.Title + " — Summary",
 		Discussion: d.ID,
-		Path:       filepath.Join("discussions", tx.ID, d.ID, filename),
+		Path:       filepath.Join("discussions", tx.ID, d.ID, ref, filename),
 	}, b.String())
 	return ref, nil
 }
@@ -1164,7 +1369,11 @@ func (tx *transaction) readDiscussion(d *discussion, view string, after int64) (
 	for _, rd := range d.Rounds {
 		turns := make([]object, 0, len(rd.Turns))
 		for _, turn := range rd.Turns {
-			tItem := object{"participant": turn.Participant, "task": turn.Task, "state": turn.State}
+			state, reason := tx.liveTurnState(turn)
+			tItem := object{"participant": turn.Participant, "task": turn.Task, "state": state}
+			if reason != "" {
+				tItem["reason"] = reason
+			}
 			if turn.Stance != "" {
 				tItem["stance"] = turn.Stance
 			}
@@ -1175,9 +1384,15 @@ func (tx *transaction) readDiscussion(d *discussion, view string, after int64) (
 				tItem["result_ref"] = turn.ResultRef
 				tItem["result_path"] = tx.describe(turn.ResultRef).Path
 			}
+			if turn.CompletedOrder != 0 {
+				tItem["completed_order"] = turn.CompletedOrder
+			}
 			turns = append(turns, tItem)
 		}
 		rItem := object{"round": rd.Round, "turns": turns}
+		if rd.PlanRef != "" {
+			rItem["plan_ref"] = rd.PlanRef
+		}
 		if rd.DocRef != "" {
 			rItem["doc_ref"] = rd.DocRef
 			rItem["doc_path"] = tx.describe(rd.DocRef).Path
@@ -1188,6 +1403,9 @@ func (tx *transaction) readDiscussion(d *discussion, view string, after int64) (
 	out["topic_path"] = tx.describe(d.TopicRef).Path
 	if d.SummaryRef != "" {
 		out["summary_path"] = tx.describe(d.SummaryRef).Path
+	}
+	if len(d.SummaryHistory) > 0 {
+		out["summary_history"] = d.SummaryHistory
 	}
 	out["participants"] = participants
 	out["rounds"] = rounds

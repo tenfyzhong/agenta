@@ -234,6 +234,9 @@ func (m *model) controls() string {
 			mode = "Full"
 		}
 		keys = "q Back   j/k Scroll   f " + mode + "   s Summary   p Editor   G Tail"
+		if len(m.chatErrors) > 0 {
+			keys += "   R Retry"
+		}
 	case m.browsing():
 		keys = "q Back   j/k Move   Enter Preview   / Search   p Docs   r Results"
 	case m.panel == previewPanel:

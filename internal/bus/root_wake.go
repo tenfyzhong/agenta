@@ -175,8 +175,8 @@ func rootWakeSummary(t *team, msgs []message) string {
 	for _, m := range msgs[:limit] {
 		label := m.Kind
 		if strings.HasPrefix(m.Kind, "discussion.") {
-			if d := t.discussion(m.Text); d != nil && d.Title != "" {
-				label += ": " + d.Title
+			if dev, ok := decodeDiscussionEvent(t, m.Text); ok && dev.Title != "" {
+				label += ": " + dev.Title
 			}
 		} else if m.Task != "" {
 			if j := t.task(m.Task); j != nil && j.Title != "" {

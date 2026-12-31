@@ -2,6 +2,8 @@ package dashboard
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -12,8 +14,10 @@ import (
 
 type chatClient struct {
 	fixtureClient
-	snap   board.Snapshot
-	bodies map[string]string
+	snap         board.Snapshot
+	bodies       map[string]string
+	errs         map[string]error
+	previewCalls []string
 }
 
 func (c *chatClient) Watch(ctx context.Context, _ string, _ int64) (board.Snapshot, error) {
@@ -24,6 +28,10 @@ func (c *chatClient) Watch(ctx context.Context, _ string, _ int64) (board.Snapsh
 }
 
 func (c *chatClient) Preview(doc board.Document) (string, error) {
+	c.previewCalls = append(c.previewCalls, doc.Ref)
+	if err, ok := c.errs[doc.Ref]; ok && err != nil {
+		return "", err
+	}
 	if body, ok := c.bodies[doc.Ref]; ok {
 		return body, nil
 	}
@@ -42,7 +50,10 @@ func drainCmd(m *model, cmd tea.Cmd) {
 		return
 	}
 	if msg != nil {
-		m.send(msg)
+		next := m.send(msg)
+		if _, isChat := msg.(chatDocMsg); isChat && next != nil {
+			drainCmd(m, next)
+		}
 	}
 }
 
@@ -260,5 +271,205 @@ func TestDashboardDiscussionPanelAndLiveChatroom(t *testing.T) {
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
 	if m.panel != tasksPanel {
 		t.Fatalf("expected 'q' in discussionsPanel to return to tasksPanel, got %d", m.panel)
+	}
+}
+
+func TestChatroomBoundedConcurrencyCompactSkipAndErrorRetry(t *testing.T) {
+	snap := discussionSnapshot()
+	bodies := map[string]string{
+		"f-topic-1": "# Debate\n\n## Topic\nMain topic\n\n## Constraints\nMust stay bounded.",
+		"f-guide-2": "# Guidance\n\n## Guidance\nStep 1\n\n## Acceptance\nNo truncation.",
+	}
+	// Create 10 completed turns across 2 rounds to verify concurrency cap (<=4).
+	snap.Discussions[0].Rounds = nil
+	for r := 1; r <= 2; r++ {
+		rd := board.DiscussionRound{Round: r}
+		for i := 1; i <= 5; i++ {
+			ref := fmt.Sprintf("r-t-%d-%d", r, i)
+			snap.Documents = append(snap.Documents, board.Document{
+				Ref: ref, Name: "result.md", Kind: "result", Path: "/tmp/" + ref + ".md",
+			})
+			bodies[ref] = fmt.Sprintf("Full body for round %d turn %d", r, i)
+			rd.Turns = append(rd.Turns, board.DiscussionTurn{
+				Participant: fmt.Sprintf("p%d", i), Task: fmt.Sprintf("t-%d-%d", r, i),
+				State: "done", Stance: "propose", Summary: fmt.Sprintf("Short summary %d-%d", r, i),
+				ResultRef: ref, CompletedAt: 1700000100, CompletedOrder: 6 - i,
+			})
+		}
+		snap.Discussions[0].Rounds = append(snap.Discussions[0].Rounds, rd)
+	}
+
+	client := &chatClient{
+		snap:   snap,
+		bodies: bodies,
+		errs:   map[string]error{"r-t-2-1": errors.New("temporary read error")},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 120, 44
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	// Enable compact mode BEFORE entering chatroom -> turn result bodies must NOT be fetched.
+	m.chatCompact = true
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	drainCmd(m, cmd)
+	for _, ref := range client.previewCalls {
+		if strings.HasPrefix(ref, "r-t-") {
+			t.Fatalf("compact mode should not fetch turn result %q (calls=%v)", ref, client.previewCalls)
+		}
+	}
+
+	// L3: Multi-section Topic and Guidance headings must NOT be truncated.
+	// Scroll to top to inspect Topic card, then verify Guidance as well.
+	m.goToRow(1)
+	topView := ansi.Strip(m.View())
+	if !strings.Contains(topView, "## Constraints") || !strings.Contains(topView, "Must stay bounded.") {
+		t.Fatalf("topic truncated at nested ## heading:\n%s", topView)
+	}
+	m.goToRow(0)
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "## Acceptance") || !strings.Contains(view, "No truncation.") {
+		t.Fatalf("guidance truncated at nested ## heading:\n%s", view)
+	}
+
+	// M4: chatLines() caches rendered layout across unchanged calls.
+	lines1 := m.chatLines()
+	lines2 := m.chatLines()
+	if len(lines1) == 0 || &lines1[0] != &lines2[0] {
+		t.Fatal("expected chatLines() to return cached slice on unchanged state")
+	}
+
+	// L1: Same-second turns sort by CompletedOrder (p5 has order 1, p1 has order 5).
+	idxP5 := strings.Index(view, "Short summary 1-5")
+	idxP1 := strings.Index(view, "Short summary 1-1")
+	if idxP5 < 0 || idxP1 < 0 || idxP5 >= idxP1 {
+		t.Fatalf("same-second turns did not sort by CompletedOrder (p5=%d p1=%d):\n%s", idxP5, idxP1, view)
+	}
+
+	// Toggle 'f' to Full mode -> must dispatch bounded batch (<= 4 pending at once).
+	fullCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	if len(m.chatPending) == 0 || len(m.chatPending) > 4 {
+		t.Fatalf("expected bounded concurrency 1..4 pending fetches, got %d", len(m.chatPending))
+	}
+	// Drain all waves (each chatDocMsg may schedule the next wave).
+	for wave := 0; wave < 20 && fullCmd != nil; wave++ {
+		next := fullCmd
+		fullCmd = nil
+		msg := next()
+		var deliver func(tea.Msg)
+		deliver = func(item tea.Msg) {
+			if batch, ok := item.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					if sub != nil {
+						deliver(sub())
+					}
+				}
+				return
+			}
+			if item != nil {
+				if c := m.send(item); c != nil {
+					if fullCmd == nil {
+						fullCmd = c
+					} else {
+						fullCmd = tea.Batch(fullCmd, c)
+					}
+				}
+			}
+		}
+		deliver(msg)
+	}
+
+	// Failed preview must NOT poison chatBodies; it must show error & retry cleanly on 'R'.
+	if _, poisoned := m.chatBodies["r-t-2-1"]; poisoned {
+		t.Fatalf("preview error poisoned chatBodies: %q", m.chatBodies["r-t-2-1"])
+	}
+	errView := ansi.Strip(m.View())
+	if !strings.Contains(errView, "temporary read error") {
+		t.Fatalf("expected preview error notice in chatroom:\n%s", errView)
+	}
+	delete(client.errs, "r-t-2-1")
+	retryCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	drainCmd(m, retryCmd)
+	retriedView := ansi.Strip(m.View())
+	if !strings.Contains(retriedView, "Full body for round 2 turn 1") {
+		t.Fatalf("pressing R did not retry failed preview:\n%s", retriedView)
+	}
+}
+
+func TestChatroomPreservesScrollAcrossPreviewResizeAndMousePreviewFrom(t *testing.T) {
+	snap := discussionSnapshot()
+	longBody := strings.Repeat("Detailed architectural reasoning line.\n", 20)
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "# Debate\n\n## Topic\nLong debate",
+			"f-guide-2": "# Guidance\n\n## Guidance\nCheck details",
+			"r-turn-1":  longBody,
+			"r-turn-2":  longBody,
+			"r-turn-3":  longBody,
+			"f-sum-1":   "# Summary\n\nFinal outcome.",
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 20
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	// Open chatroom, drain all docs so cache is warm, and verify live tail scrolls to bottom.
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	drainCmd(m, cmd)
+	bottomScroll := m.scroll
+	if bottomScroll == 0 || !m.chatFollow {
+		t.Fatalf("expected live tail at bottom (>0), got scroll=%d follow=%v", m.scroll, m.chatFollow)
+	}
+
+	// M7 case 1: While in live tail with warm cache, 's' -> 'q' must restore live tail at bottom (NOT scroll=0).
+	sumCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	drainCmd(m, sumCmd)
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	if m.panel != discussionChatPanel || !m.chatFollow || m.scroll != bottomScroll {
+		t.Fatalf("s->q lost live tail position: panel=%d follow=%v scroll=%d want=%d", m.panel, m.chatFollow, m.scroll, bottomScroll)
+	}
+
+	// M7 case 2: User scrolls up manually (pauses follow), then 's' -> 'q' must restore exact scroll & follow=false.
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	savedScroll := m.scroll
+	if m.chatFollow || savedScroll == 0 || savedScroll == bottomScroll {
+		t.Fatalf("expected paused manual scroll, got scroll=%d follow=%v", savedScroll, m.chatFollow)
+	}
+	sumCmd = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	drainCmd(m, sumCmd)
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	if m.chatFollow || m.scroll != savedScroll {
+		t.Fatalf("s->q lost manual scroll: follow=%v scroll=%d want=%d", m.chatFollow, m.scroll, savedScroll)
+	}
+
+	// M7 case 3: WindowSizeMsg resize in live-tail re-snaps to new bottom, and in manual mode clamps to valid range.
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	m.send(tea.WindowSizeMsg{Width: 60, Height: 16})
+	wantBottom := max(0, len(m.chatLines())-m.pageSize())
+	if !m.chatFollow || m.scroll != wantBottom {
+		t.Fatalf("resize in live-tail did not re-snap: scroll=%d want=%d follow=%v", m.scroll, wantBottom, m.chatFollow)
+	}
+
+	// M7 case 4: Mouse click in resultsPanel must set previewFrom=resultsPanel (not inherit discussionChatPanel).
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if m.panel != resultsPanel {
+		t.Fatalf("expected resultsPanel, got %d", m.panel)
+	}
+	header, _, _ := m.frame(m.width, m.height)
+	clickY := len(header) + 1
+	clickCmd := m.handleMouse(tea.MouseMsg{X: 2, Y: clickY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if m.panel != previewPanel {
+		t.Fatalf("mouse click in resultsPanel did not open previewPanel (got %d)", m.panel)
+	}
+	drainCmd(m, clickCmd)
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	if m.panel != resultsPanel {
+		t.Fatalf("q after mouse-opened result preview returned to panel %d instead of resultsPanel (%d)", m.panel, resultsPanel)
 	}
 }

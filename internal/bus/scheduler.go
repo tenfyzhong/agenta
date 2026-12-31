@@ -337,7 +337,7 @@ func (t *team) capacityUsed() int {
 		}
 	}
 	for _, d := range t.Discussions {
-		if d.State == discussionStateRunning {
+		if d.live() {
 			for _, p := range d.Participants {
 				queues[p.Queue] = true
 			}

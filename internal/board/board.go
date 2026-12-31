@@ -70,14 +70,15 @@ type DiscussionGuidance struct {
 }
 
 type DiscussionTurn struct {
-	Participant string `json:"participant"`
-	Task        string `json:"task"`
-	State       string `json:"state"`
-	Stance      string `json:"stance,omitempty"`
-	Summary     string `json:"summary,omitempty"`
-	Reason      string `json:"reason,omitempty"`
-	ResultRef   string `json:"result_ref,omitempty"`
-	CompletedAt int64  `json:"completed_at,omitempty"`
+	Participant    string `json:"participant"`
+	Task           string `json:"task"`
+	State          string `json:"state"`
+	Stance         string `json:"stance,omitempty"`
+	Summary        string `json:"summary,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	ResultRef      string `json:"result_ref,omitempty"`
+	CompletedAt    int64  `json:"completed_at,omitempty"`
+	CompletedOrder int    `json:"completed_order,omitempty"`
 }
 
 // Times in the protocol are Unix seconds. Zero means unknown.

@@ -45,16 +45,25 @@ const (
 )
 
 type model struct {
-	fileIndex    int
-	fileQuery    []rune
-	discIndex    int
-	discQuery    []rune
-	chatDiscID   string
-	chatCompact  bool
-	chatFollow   bool
-	chatBodies   map[string]string
-	chatPending  map[string]bool
-	previewFrom  panel
+	fileIndex       int
+	fileQuery       []rune
+	discIndex       int
+	discQuery       []rune
+	chatDiscID      string
+	chatCompact     bool
+	chatFollow      bool
+	chatSavedScroll int
+	chatSavedFollow bool
+	chatHasSaved    bool
+	chatBodies      map[string]string
+	chatBodyOrder   []string
+	chatBodyBytes   int
+	chatErrors      map[string]string
+	chatPending     map[string]bool
+	chatBodyVersion int64
+	chatCacheKey    chatLayoutKey
+	chatCachedLines []docLine
+	previewFrom     panel
 	previewDoc   board.Document
 	previewBody  string
 	previewRows  []docLine
@@ -162,7 +171,10 @@ func (m *model) setTeam(team string) {
 	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, tasksPanel
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
-	m.chatBodies, m.chatPending = nil, nil
+	m.chatSavedScroll, m.chatSavedFollow, m.chatHasSaved = 0, false, false
+	m.chatBodies, m.chatBodyOrder, m.chatBodyBytes = nil, nil, 0
+	m.chatErrors, m.chatPending = nil, nil
+	m.chatBodyVersion, m.chatCacheKey, m.chatCachedLines = 0, chatLayoutKey{}, nil
 	m.panel, m.list, m.scroll = tasksPanel, tasksPanel, 0
 	m.task, m.worker, m.notice = "", "", ""
 	m.editing, m.attention, m.query = false, false, nil
@@ -240,6 +252,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		if m.panel == discussionChatPanel {
+			m.clampOrSnapChatScroll()
+		} else if m.team != "" && m.loaded && !m.browsing() && m.panel != m.list && m.panel != discussionsPanel {
+			m.scroll = min(m.scroll, max(0, len(m.documentLines())-m.pageSize()))
+		}
 	case tea.KeyMsg:
 		return m, m.handleKey(msg)
 	case tea.MouseMsg:
@@ -320,15 +337,20 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case chatDocMsg:
 		if msg.team == m.team {
 			delete(m.chatPending, msg.ref)
-			if m.chatBodies == nil {
-				m.chatBodies = make(map[string]string)
-			}
 			if msg.err != nil {
-				m.chatBodies[msg.ref] = msg.err.Error()
+				if m.chatErrors == nil {
+					m.chatErrors = make(map[string]string)
+				}
+				m.chatErrors[msg.ref] = msg.err.Error()
 			} else {
-				m.chatBodies[msg.ref] = msg.body
+				delete(m.chatErrors, msg.ref)
+				m.storeChatBody(msg.ref, msg.body)
 			}
-			m.snapChatScroll()
+			m.chatBodyVersion++
+			m.clampOrSnapChatScroll()
+			if m.panel == discussionChatPanel {
+				return m, m.loadChatDocs()
+			}
 		}
 	case planPreparedMsg:
 		if msg.generation != m.generation {
@@ -429,7 +451,14 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	case "f":
 		if m.panel == discussionChatPanel {
 			m.chatCompact = !m.chatCompact
-			m.snapChatScroll()
+			m.clampOrSnapChatScroll()
+			if !m.chatCompact {
+				return m.loadChatDocs()
+			}
+		}
+	case "R":
+		if m.panel == discussionChatPanel {
+			return m.retryChatDocs()
 		}
 	case "s":
 		if m.panel == discussionChatPanel {
@@ -438,8 +467,7 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	case "a", "q", "h":
 		if k != "a" && m.panel == previewPanel {
 			if m.previewFrom == discussionChatPanel {
-				m.switchView(discussionChatPanel)
-				return m.loadChatDocs()
+				return m.returnToDiscussionChat()
 			}
 			if m.previewFrom == discussionsPanel {
 				m.switchView(discussionsPanel)
@@ -518,6 +546,7 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 				i := max(0, min(m.fileIndex, len(docs)-1)-room+2) + row
 				if row >= 0 && row < room-1 && i < len(docs) {
 					m.fileIndex = i
+					m.previewFrom = m.panel
 					return m.preview(docs[i])
 				}
 				return nil

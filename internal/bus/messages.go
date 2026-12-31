@@ -1,7 +1,6 @@
 package bus
 
 import (
-	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -146,7 +145,13 @@ func (tx *transaction) retireFailureNotices(j *task) error {
 	if err := tx.updateQueuedNotice(j, j.Owner, "task.blocked", "", "cancelled"); err != nil {
 		return err
 	}
-	return tx.updateQueuedNotice(j, j.Owner, "task.failed", "", "cancelled")
+	if err := tx.updateQueuedNotice(j, j.Owner, "task.failed", "", "cancelled"); err != nil {
+		return err
+	}
+	if j.Discussion != "" {
+		return tx.updateQueuedNotice(j, j.Owner, "discussion.blocked", "", "cancelled")
+	}
+	return nil
 }
 
 func (m message) replyKind() string {
@@ -346,15 +351,17 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			}
 		}
 		if strings.HasPrefix(m.Kind, "discussion.") {
-			if d := tx.discussion(m.Text); d != nil {
-				m.Title = d.Title
-				m.TaskState = d.State
-				ref := cmp.Or(d.SummaryRef, d.TopicRef)
-				m.Ref = ref
-				m.ResultPath = tx.describe(ref).Path
-				summary := fmt.Sprintf("Discussion %s (%s): %s after round %d/%d.", d.ID, d.Title, d.State, d.CurrentRound, d.MaxRounds)
-				if d.Reason != "" {
-					summary += " " + d.Reason
+			if dev, ok := decodeDiscussionEvent(tx.team, m.Text); ok {
+				if dev.Batch != "" {
+					m.Batch = dev.Batch
+				}
+				m.Title = dev.Title
+				m.TaskState = dev.State
+				m.Ref = dev.Ref
+				m.ResultPath = tx.describe(dev.Ref).Path
+				summary := fmt.Sprintf("Discussion %s (%s): %s after round %d/%d.", dev.Discussion, dev.Title, dev.State, dev.Round, dev.MaxRounds)
+				if dev.Reason != "" {
+					summary += " " + dev.Reason
 				}
 				m.Text = summary
 			}

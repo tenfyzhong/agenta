@@ -1,7 +1,6 @@
 package bus
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -166,13 +165,13 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 		}
 		text := m.Text
 		if strings.HasPrefix(m.Kind, "discussion.") {
-			if d := tx.discussion(m.Text); d != nil {
-				ev.Title = d.Title
-				ev.Batch = d.Batch
-				ev.Ref = cmp.Or(d.SummaryRef, d.TopicRef)
-				text = fmt.Sprintf("Discussion %s (%s): %s after round %d/%d", d.ID, d.Title, d.State, d.CurrentRound, d.MaxRounds)
-				if d.Reason != "" {
-					text += " — " + d.Reason
+			if dev, ok := decodeDiscussionEvent(tx.team, m.Text); ok {
+				ev.Title = dev.Title
+				ev.Batch = dev.Batch
+				ev.Ref = dev.Ref
+				text = fmt.Sprintf("Discussion %s (%s): %s after round %d/%d", dev.Discussion, dev.Title, dev.State, dev.Round, dev.MaxRounds)
+				if dev.Reason != "" {
+					text += " — " + dev.Reason
 				}
 			}
 		} else if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
@@ -202,7 +201,7 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 
 func actorTasksAllDone(t *team, actorID string) bool {
 	for _, d := range t.Discussions {
-		if d.Owner == actorID && d.State == discussionStateRunning {
+		if d.Owner == actorID && d.live() {
 			return false
 		}
 	}

@@ -185,6 +185,9 @@ func (tx *transaction) awaitResult(j *task, reason string) (object, error) {
 		return object{"status": j.State}, nil
 	}
 	j.State, j.Reason = "awaiting_result", reason
+	if j.Discussion != "" {
+		return object{"status": j.State}, tx.onDiscussionTurnFailed(j, j.State, reason)
+	}
 	_, err := tx.emit(message{From: j.Worker, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: reason})
 	return object{"status": j.State}, err
 }
