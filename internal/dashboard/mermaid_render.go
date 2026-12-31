@@ -83,8 +83,44 @@ func wrapMermaidBounded(s string, width, maxLines int) ([]string, bool) {
 	return parts, truncated
 }
 
-// indexUnquoted returns the first byte index of needle outside single- or
-// double-quoted segments in s.
+// isMermaidQuoteStart reports whether s[i] opens a quoted span in Mermaid.
+// Double quotes always open a quoted span; single quotes open a quoted span
+// only when not an apostrophe inside/trailing a word (e.g. "don't", "users'")
+// and a matching closing single quote exists later in s.
+func isMermaidQuoteStart(s string, i int) bool {
+	ch := s[i]
+	if ch == '"' {
+		return true
+	}
+	if ch != '\'' {
+		return false
+	}
+	if i > 0 && isWordByte(s[i-1]) {
+		return false
+	}
+	return strings.IndexByte(s[i+1:], '\'') >= 0
+}
+
+// advanceMermaidQuote updates *inQuote at byte index i in s and reports
+// whether s[i] is inside (or toggles) a quoted span. Single Source of Truth
+// shared by indexUnquoted, splitStatements, splitAmpersand, findNextEdgeOp,
+// and inline/pipe edge label scanning.
+func advanceMermaidQuote(s string, i int, inQuote *byte) bool {
+	ch := s[i]
+	if *inQuote != 0 {
+		if ch == *inQuote {
+			*inQuote = 0
+		}
+		return true
+	}
+	if isMermaidQuoteStart(s, i) {
+		*inQuote = ch
+		return true
+	}
+	return false
+}
+
+// indexUnquoted returns the first byte index of needle outside quoted spans in s.
 func indexUnquoted(s, needle string) int {
 	n := len(needle)
 	if n == 0 {
@@ -95,15 +131,7 @@ func indexUnquoted(s, needle string) int {
 	}
 	inQuote := byte(0)
 	for i := 0; i <= len(s)-n; i++ {
-		ch := s[i]
-		if inQuote != 0 {
-			if ch == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			inQuote = ch
+		if advanceMermaidQuote(s, i, &inQuote) {
 			continue
 		}
 		if s[i:i+n] == needle {
@@ -621,19 +649,11 @@ func splitStatements(line string) []string {
 	inQuote := byte(0)
 	bracketDepth := 0
 	for i := 0; i < len(line); i++ {
+		if advanceMermaidQuote(line, i, &inQuote) {
+			cur.WriteByte(line[i])
+			continue
+		}
 		ch := line[i]
-		if inQuote != 0 {
-			cur.WriteByte(ch)
-			if ch == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			inQuote = ch
-			cur.WriteByte(ch)
-			continue
-		}
 		switch ch {
 		case '[', '(', '{':
 			bracketDepth++
@@ -733,19 +753,11 @@ func splitAmpersand(seg string) []string {
 	inQuote := byte(0)
 	depth := 0
 	for i := 0; i < len(seg); i++ {
+		if advanceMermaidQuote(seg, i, &inQuote) {
+			cur.WriteByte(seg[i])
+			continue
+		}
 		ch := seg[i]
-		if inQuote != 0 {
-			cur.WriteByte(ch)
-			if ch == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			inQuote = ch
-			cur.WriteByte(ch)
-			continue
-		}
 		switch ch {
 		case '[', '(', '{':
 			depth++
@@ -773,17 +785,10 @@ func findNextEdgeOp(s string, from int, st *edgeScanState) (parsedEdgeOp, bool) 
 	depth := 0
 	n := len(s)
 	for i := from; i < n; i++ {
+		if advanceMermaidQuote(s, i, &inQuote) {
+			continue
+		}
 		ch := s[i]
-		if inQuote != 0 {
-			if ch == inQuote {
-				inQuote = 0
-			}
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			inQuote = ch
-			continue
-		}
 		switch ch {
 		case '[', '(', '{':
 			depth++
@@ -917,18 +922,10 @@ func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 				labelStart := pos + 3
 				inQuote := byte(0)
 				for k := labelStart; k < len(s); k++ {
-					ch := s[k]
-					if inQuote != 0 {
-						if ch == inQuote {
-							inQuote = 0
-						}
+					if advanceMermaidQuote(s, k, &inQuote) {
 						continue
 					}
-					if ch == '"' || ch == '\'' {
-						inQuote = ch
-						continue
-					}
-					if ch != ' ' {
+					if s[k] != ' ' {
 						continue
 					}
 					end, style, arrow, ok := matchLinkStrokeHead(s, k+1, leftHead, true, inlineStyle, false)
@@ -955,11 +952,12 @@ func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 	}
 
 	label := ""
-	// Support trailing |label|
+	// Support trailing |label| using quote-aware scanning so quoted pipes like
+	// A -->|"read | write"| B never split inside the quoted label.
 	if !st.noPipe {
 		after := strings.TrimLeft(s[end:], " ")
 		if strings.HasPrefix(after, "|") {
-			if closePipe := strings.IndexByte(after[1:], '|'); closePipe >= 0 {
+			if closePipe := indexUnquoted(after[1:], "|"); closePipe >= 0 {
 				label = unquoteLabel(strings.TrimSpace(after[1 : 1+closePipe]))
 				ws := len(s[end:]) - len(after)
 				end += ws + closePipe + 2

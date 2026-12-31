@@ -876,6 +876,30 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 				{from: "B", to: "C", label: "", style: edgeSolid, arrow: arrowForward},
 			},
 		},
+		{
+			name: "inline_label_with_word_apostrophe",
+			line: "A -- don't retry --> B --> C",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "don't retry", style: edgeSolid, arrow: arrowForward},
+				{from: "B", to: "C", label: "", style: edgeSolid, arrow: arrowForward},
+			},
+		},
+		{
+			name: "pipe_label_with_quoted_pipe",
+			line: `A -->|"read | write"| B --> C`,
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "read | write", style: edgeSolid, arrow: arrowForward},
+				{from: "B", to: "C", label: "", style: edgeSolid, arrow: arrowForward},
+			},
+		},
+		{
+			name: "node_label_with_apostrophe",
+			line: "A[don't stop] -->|can't fail| B[ok] --> C",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "can't fail", style: edgeSolid, arrow: arrowForward},
+				{from: "B", to: "C", label: "", style: edgeSolid, arrow: arrowForward},
+			},
+		},
 	}
 	for _, tc := range inlineCases {
 		g := parseFlowchart([]string{tc.line}, "LR")
@@ -892,6 +916,11 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 		rendered, _ := renderMarkdownLines("```mermaid\nflowchart LR\n  "+tc.line+"\n```", 80, 0)
 		assertWidthAndSafety(t, tc.name, rendered, 80)
 		plain := stripLines(rendered)
+		for _, n := range g.nodes {
+			if !strings.Contains(plain, "│ "+n.label+" │") {
+				t.Fatalf("%s: rendered output missing endpoint box %q:\n%s", tc.name, n.label, plain)
+			}
+		}
 		for _, want := range tc.edges {
 			if want.label != "" && !strings.Contains(plain, want.label) {
 				t.Fatalf("%s: rendered output missing label %q:\n%s", tc.name, want.label, plain)
