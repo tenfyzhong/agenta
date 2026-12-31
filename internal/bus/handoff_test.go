@@ -208,25 +208,42 @@ func TestUnboundManualTurnCannotClaimWorkerExit(t *testing.T) {
 }
 
 func TestNativeCompleteWithoutHookOrEnvironmentKeepsIdentity(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		root, host, _ := setup(t)
-		terminal := &exitHost{fakeHost: host}
-		root.b.host = terminal
-		root.call("delegate", obj{"agent": "codex", "task": "inspect"})
-		root.tick()
-		w := root.worker(host.launches[0])
-		w.take()
-		w.call("complete", obj{"summary": "verified"})
-		root.tick()
-		time.Sleep(4 * time.Second)
-		root.tick()
-		if len(terminal.closed) > 0 {
-			t.Fatal("retired a worker without any evidence that its turn ended")
-		}
-		w.call("event", obj{"kind": "stop", "session": "unidentified", "turn": "late", "text": "final"})
-		w.call("offline", nil)
-		w.bad("read", obj{"ref": "self"})
-	})
+	for _, provider := range []string{"codex", "claude"} {
+		t.Run(provider, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root, host, _ := setup(t)
+				terminal := &exitHost{fakeHost: host}
+				root.b.host = terminal
+				first := root.call("delegate", obj{"agent": provider, "task": "inspect"})
+				root.tick()
+				w := root.worker(host.launches[0])
+				w.take()
+				w.call("complete", obj{"summary": "verified"})
+				root.tick()
+				time.Sleep(4 * time.Second)
+				root.tick()
+				if len(terminal.closed) > 0 {
+					t.Fatal("retired a worker without any evidence that its turn ended")
+				}
+				// Queuing a follow-up task on the same queue must NOT bypass the
+				// native end guard or close/revoke the pane past the 3s grace window.
+				next := root.call("delegate", obj{"queue": first["queue"], "task": "follow up"})
+				root.tick()
+				time.Sleep(4 * time.Second)
+				root.tick()
+				if len(terminal.closed) > 0 {
+					t.Fatalf("closed %s pane with queued successor without turn-end evidence: %v", provider, terminal.closed)
+				}
+				w.call("read", obj{"ref": "self"})
+				if ev := w.take(); ev["task"] != next["task"] {
+					t.Fatalf("expected queued successor %s, got %+v", next["task"], ev)
+				}
+				w.call("event", obj{"kind": "stop", "session": "unidentified", "turn": "late", "text": "final"})
+				w.call("offline", nil)
+				w.bad("read", obj{"ref": "self"})
+			})
+		})
+	}
 }
 
 func TestCodexMissedPromptReportsInterruption(t *testing.T) {

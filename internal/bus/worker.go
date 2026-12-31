@@ -345,6 +345,9 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		tx.dirty = true
 		if a.Current != "" && id == a.Current {
 			a.TurnDelivery = a.Current
+			if a.FirstDelivery == "" || id == a.FirstDelivery {
+				a.FirstDeliveryAcked = true
+			}
 			j := tx.task(a.Active)
 			if j != nil && j.Message == id {
 				if err := tx.confirmDelivery(j); err != nil {
@@ -502,6 +505,7 @@ func (tx *transaction) markOffline(a *member) error {
 		}
 	}
 	a.Session, a.Turn, a.TurnDelivery = "", "", ""
+	a.FirstDeliveryAcked = false
 	a.LaunchUncertain, a.PaneProofHash = false, ""
 	a.TakenOver = false
 	a.TurnEndAfter = 0

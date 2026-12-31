@@ -555,6 +555,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 				a.PlanReads = nil
 				a.Current = msg.ID
 				a.FirstDelivery = msg.ID
+				a.FirstDeliveryAcked = false
 				l.Token = id(workerPrefix) + id("")
 				l.PaneProof = id("") + id("")
 				a.PaneProofHash = hash(l.PaneProof)

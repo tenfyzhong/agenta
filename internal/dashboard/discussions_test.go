@@ -1148,7 +1148,7 @@ func TestClipChatBodyIndependentStorageAndUTF8Offsets(t *testing.T) {
 	}
 }
 
-func TestChatroomEditorTargetMatchesAnchoredDocument(t *testing.T) {
+func TestChatroomRealNavigationEditorAndResultsHints(t *testing.T) {
 	openPath := func(t *testing.T, m *model, client *chatClient) string {
 		t.Helper()
 		before := len(client.openedPaths)
@@ -1161,19 +1161,7 @@ func TestChatroomEditorTargetMatchesAnchoredDocument(t *testing.T) {
 		return client.openedPaths[len(client.openedPaths)-1]
 	}
 
-	scrollToAnchor := func(t *testing.T, m *model, anchor string) {
-		t.Helper()
-		m.chatFollow = false
-		for i, l := range m.chatLines() {
-			if l.anchor == anchor {
-				m.scroll = i
-				return
-			}
-		}
-		t.Fatalf("anchor %q not found in chatLines", anchor)
-	}
-
-	// Case 1: During Round 1 (turn 1 completed, no compiled round/summary yet).
+	// Case 1: During Round 1 (turn 1 completed and truncated, no compiled round/summary yet).
 	snapR1 := discussionSnapshot()
 	snapR1.Discussions[0].State = "running"
 	snapR1.Discussions[0].Round = 1
@@ -1202,27 +1190,36 @@ func TestChatroomEditorTargetMatchesAnchoredDocument(t *testing.T) {
 	mR1.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	drainAllChatWaves(t, mR1, mR1.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
 
-	// Default live-tail view during Round 1 with truncated turn 1 must open turn 1's result file, NOT topic.md.
-	if got := openPath(t, mR1, clientR1); got != "/tmp/agenta/results/g1/t1/x1/result.md" {
-		t.Fatalf("Round 1 live tail p opened %q, want turn 1 result path", got)
+	viewR1 := ansi.Strip(mR1.View())
+	if !strings.Contains(viewR1, "open Results [r] for full result") || strings.Contains(viewR1, "press p here") {
+		t.Fatalf("Round 1 truncated turn hint must direct to Results [r], not unreachable p:\n%s", viewR1)
 	}
-	// Scrolling explicitly onto topic opens topic.md.
-	scrollToAnchor(t, mR1, "topic")
 	if got := openPath(t, mR1, clientR1); got != "/tmp/agenta/discussions/g1/dc1/topic.md" {
-		t.Fatalf("topic anchor p opened %q, want topic.md", got)
+		t.Fatalf("Round 1 p opened %q, want latest discussion doc topic.md", got)
+	}
+	// Real r key switches to Results panel where turn 1's full result.md is selectable.
+	mR1.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if mR1.panel != resultsPanel {
+		t.Fatalf("pressing r in chatroom did not switch to resultsPanel: %v", mR1.panel)
 	}
 
-	// Case 2: After convergence with guidance and compiled summary.
+	// Case 2: Converged single-page discussion with SummaryRef and >64 KiB whitespace-prefixed final turn.
 	snapDone := discussionSnapshot()
 	snapDone.Discussions[0].State = "converged"
+	snapDone.Discussions[0].Rounds = []board.DiscussionRound{
+		{
+			Round: 1, DocRef: "f-r1",
+			Turns: []board.DiscussionTurn{
+				{Participant: "arch", Task: "t1", State: "done", Stance: "agree", Summary: "Final short summary", ResultRef: "r-turn-1", CompletedAt: 1700000100, CompletedOrder: 1},
+			},
+		},
+	}
 	clientDone := &chatClient{
 		snap: snapDone,
 		bodies: map[string]string{
-			"f-topic-1": "# Debate\n\n## Topic\nConverged topic",
+			"f-topic-1": "# Debate\n\n## Topic\n" + strings.Repeat("Topic line\n", 260),
 			"f-guide-2": "# Guidance\n\n## Guidance\nFocus on latency",
-			"r-turn-1":  "Turn 1 body",
-			"r-turn-2":  "Turn 2 body",
-			"r-turn-3":  strings.Repeat("Turn 3 long body\n", 260),
+			"r-turn-1":  strings.Repeat(" \n", maxChatBodyBytes/2+8) + "REAL_FINAL_CONTENT",
 		},
 	}
 	mDone := newModel(t.Context(), clientDone, "g1", false)
@@ -1232,19 +1229,36 @@ func TestChatroomEditorTargetMatchesAnchoredDocument(t *testing.T) {
 	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	drainAllChatWaves(t, mDone, mDone.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
 
-	// Anchored on guidance opens guidance-r2.md.
-	scrollToAnchor(t, mDone, "guide:f-guide-2")
-	if got := openPath(t, mDone, clientDone); got != "/tmp/agenta/discussions/g1/dc1/guidance-r2.md" {
-		t.Fatalf("guidance anchor p opened %q, want guidance-r2.md", got)
+	// Real navigation (G to tail, j down) + p opens SummaryRef consistently.
+	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	viewTail := ansi.Strip(mDone.View())
+	if !strings.Contains(viewTail, "open Results [r] for full result") || strings.Contains(viewTail, "press p here") {
+		t.Fatalf("converged truncated final turn hint must direct to Results [r]:\n%s", viewTail)
 	}
-	// Anchored on turn 3 opens turn 3's exact result file.
-	scrollToAnchor(t, mDone, "turn:t3")
-	if got := openPath(t, mDone, clientDone); got != "/tmp/agenta/results/g1/t3/x1/result.md" {
-		t.Fatalf("turn 3 anchor p opened %q, want turn 3 result path", got)
-	}
-	// Anchored on header or footer opens compiled summary-r2.md.
-	scrollToAnchor(t, mDone, "footer")
 	if got := openPath(t, mDone, clientDone); got != "/tmp/agenta/discussions/g1/dc1/summary-r2.md" {
-		t.Fatalf("footer anchor p opened %q, want summary-r2.md", got)
+		t.Fatalf("converged tail p opened %q, want summary-r2.md", got)
+	}
+	// Real Home navigation to truncated topic shows reachable q-then-p Documents hint and p still opens summary-r2.md.
+	mDone.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+	if got := openPath(t, mDone, clientDone); got != "/tmp/agenta/discussions/g1/dc1/summary-r2.md" {
+		t.Fatalf("converged top p opened %q, want summary-r2.md", got)
+	}
+	allText := strings.Join(func() []string {
+		ls := mDone.chatLines()
+		out := make([]string, len(ls))
+		for i, l := range ls {
+			out[i] = ansi.Strip(l.text)
+		}
+		return out
+	}(), "\n")
+	if !strings.Contains(allText, "leave chat [q] then open Documents [p] for full topic") {
+		t.Fatalf("truncated topic hint must direct to q then p Documents:\n%s", allText)
+	}
+	// Pressing q then p navigates cleanly to Documents panel.
+	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	if mDone.panel != plansPanel {
+		t.Fatalf("q then p from chatroom did not open plansPanel (Documents): %v", mDone.panel)
 	}
 }

@@ -573,67 +573,12 @@ func (m *model) openChatSummaryPreview() tea.Cmd {
 	return m.previewDiscussionDoc(d, discussionChatPanel)
 }
 
-func (m *model) chatDocRefForAnchor(d board.Discussion, anchor string) string {
-	switch {
-	case anchor == "topic":
-		return d.TopicRef
-	case strings.HasPrefix(anchor, "guide:"):
-		return strings.TrimPrefix(anchor, "guide:")
-	case strings.HasPrefix(anchor, "turn:"):
-		taskID := strings.TrimPrefix(anchor, "turn:")
-		for _, rd := range d.Rounds {
-			for _, turn := range rd.Turns {
-				if turn.Task == taskID {
-					return turn.ResultRef
-				}
-			}
-		}
-	case strings.HasPrefix(anchor, "round:"):
-		var num int
-		if _, err := fmt.Sscanf(anchor, "round:%d", &num); err == nil {
-			for _, rd := range d.Rounds {
-				if rd.Round == num {
-					return rd.DocRef
-				}
-			}
-		}
-	}
-	return ""
-}
-
-func (m *model) chatTargetDocRef(d board.Discussion) string {
-	lines := m.chatLines()
-	if len(lines) > 0 {
-		idx := max(0, min(m.scroll, len(lines)-1))
-		if ref := m.chatDocRefForAnchor(d, lines[idx].anchor); ref != "" {
-			return ref
-		}
-		if d.SummaryRef != "" {
-			return d.SummaryRef
-		}
-		page := max(1, m.pageSize())
-		visStart := idx
-		if m.chatFollow {
-			visStart = max(0, len(lines)-page)
-		}
-		visEnd := min(len(lines), visStart+page)
-		for i := visEnd - 1; i >= visStart; i-- {
-			if strings.HasPrefix(lines[i].anchor, "turn:") {
-				if ref := m.chatDocRefForAnchor(d, lines[i].anchor); ref != "" {
-					return ref
-				}
-			}
-		}
-	}
-	return latestDiscussionDocRef(d)
-}
-
 func (m *model) openChatDocumentInEditor() tea.Cmd {
 	d := m.activeChatDiscussion()
 	if d.ID == "" {
 		return nil
 	}
-	targetRef := m.chatTargetDocRef(d)
+	targetRef := latestDiscussionDocRef(d)
 	if doc, ok := m.findDocument(targetRef); ok {
 		return m.openPlan(doc.Path)
 	}
@@ -789,18 +734,18 @@ func (m *model) chatLines() []docLine {
 		if topic != "" {
 			addText("")
 			addText(accent.Render("Topic"))
-			addWrappedBlock("┃ ", topic, accent, maxChatCardLines, m.chatTruncated[d.TopicRef], "press p here for full topic, or q then p for Documents")
+			addWrappedBlock("┃ ", topic, accent, maxChatCardLines, m.chatTruncated[d.TopicRef], "leave chat [q] then open Documents [p] for full topic")
 		} else if m.chatTruncated[d.TopicRef] {
 			addText("")
 			addText(accent.Render("Topic"))
-			addWrappedBlock("┃ ", "(leading whitespace truncated)", accent, maxChatCardLines, true, "press p here for full topic, or q then p for Documents")
+			addWrappedBlock("┃ ", "(leading whitespace truncated)", accent, maxChatCardLines, true, "leave chat [q] then open Documents [p] for full topic")
 		}
 	} else if errMsg := m.chatErrors[d.TopicRef]; errMsg != "" {
 		addText(notice.Render("┃ Topic preview error: " + CleanText(errMsg) + " (press R to retry)"))
 	} else if m.isChatRefLoading(d.TopicRef) {
 		addText(muted.Render("┃ Loading topic…"))
 	} else if d.TopicRef != "" {
-		addText(muted.Render("┃ Topic deferred by cache budget (scroll here, press p here, or q then p for Documents)"))
+		addText(muted.Render("┃ Topic deferred by cache budget (scroll here, or press q then p for Documents)"))
 	}
 
 	// Group steering guidance by the round it precedes.
@@ -824,16 +769,16 @@ func (m *model) chatLines() []docLine {
 			if gBody, ok := m.chatBodies[g.Ref]; ok {
 				text := extractMarkdownSection(gBody, "Guidance")
 				if text != "" {
-					addWrappedBlock("┃ ", text, notice, maxChatCardLines, m.chatTruncated[g.Ref], "press p here for full guidance, or q then p for Documents")
+					addWrappedBlock("┃ ", text, notice, maxChatCardLines, m.chatTruncated[g.Ref], "leave chat [q] then open Documents [p] for full guidance")
 				} else if m.chatTruncated[g.Ref] {
-					addWrappedBlock("┃ ", "(leading whitespace truncated)", notice, maxChatCardLines, true, "press p here for full guidance, or q then p for Documents")
+					addWrappedBlock("┃ ", "(leading whitespace truncated)", notice, maxChatCardLines, true, "leave chat [q] then open Documents [p] for full guidance")
 				}
 			} else if errMsg := m.chatErrors[g.Ref]; errMsg != "" {
 				addText(notice.Render("┃ Guidance preview error: " + CleanText(errMsg) + " (press R to retry)"))
 			} else if m.isChatRefLoading(g.Ref) {
 				addText(muted.Render("┃ Loading guidance…"))
 			} else if g.Ref != "" {
-				addText(muted.Render("┃ Guidance deferred by cache budget (scroll here, press p here, or q then p for Documents)"))
+				addText(muted.Render("┃ Guidance deferred by cache budget (scroll here, or press q then p for Documents)"))
 			}
 		}
 
@@ -899,10 +844,10 @@ func (m *model) chatLines() []docLine {
 					body = "(empty response)"
 				}
 				if body != "" {
-					addWrappedBlock("│ ", body, muted, maxChatCardLines, bodyTruncated, "press p here for full result, or r for Results")
+					addWrappedBlock("│ ", body, muted, maxChatCardLines, bodyTruncated, "open Results [r] for full result")
 				}
 				if deferredNotice {
-					addWrappedBlock("│ ", "Full body deferred by cache budget (scroll here, press p here, or r for Results)", muted, 4, false, "")
+					addWrappedBlock("│ ", "Full body deferred by cache budget (scroll closer or press r for Results)", muted, 4, false, "")
 				}
 				if errMsg != "" {
 					addWrappedBlock("│ ", "Preview error: "+errMsg+" (press R to retry)", notice, 8, false, "")

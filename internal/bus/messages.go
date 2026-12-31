@@ -310,6 +310,9 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			if err := tx.confirmDelivery(j); err != nil {
 				return nil, false, err
 			}
+			if tx.me.FirstDelivery == "" || m.ID == tx.me.FirstDelivery {
+				tx.me.FirstDeliveryAcked = true
+			}
 			tx.me.cancelExit()
 			tx.me.Current = m.ID
 			wasAwaiting := j.State == "awaiting_result" || j.State == "awaiting_plan"

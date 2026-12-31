@@ -40,10 +40,10 @@ func (a *member) needsFreshLaunchForFollowUp() bool {
 }
 
 // unconfirmedFirstNativeDelivery reports whether a native-hook worker
-// (codex or claude) has never bound a session or confirmed its first delivery
-// via a prompt hook or receive.
+// (codex or claude) has never bound a session, never confirmed a turn, and
+// never acknowledged its first delivery via receive.
 func (a *member) unconfirmedFirstNativeDelivery() bool {
-	return a != nil && a.nativeHooks() && a.Session == "" && a.TurnDelivery == ""
+	return a != nil && a.nativeHooks() && a.Session == "" && a.TurnDelivery == "" && !a.FirstDeliveryAcked
 }
 
 // A manual inbox will never drain itself after the worker's last turn.
@@ -130,7 +130,7 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	// skip turn confirmation. Successor handoffs still wait for the 3-second
 	// grace window below and honor Held, TakenOver, and unread mail.
 	cancelledLaunch := j.State == "cancelled" && j.Worker == a.ID &&
-		j.Message != "" && j.Message == a.FirstDelivery && a.TurnDelivery == ""
+		j.Message != "" && j.Message == a.FirstDelivery && a.TurnDelivery == "" && !a.FirstDeliveryAcked
 	unclaimedNativeHandoff := a.unconfirmedFirstNativeDelivery() && a.Active != ""
 	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch && !unclaimedNativeHandoff {
 		if j.State == "cancelled" {
