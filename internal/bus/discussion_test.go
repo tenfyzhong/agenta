@@ -2573,3 +2573,205 @@ func TestDiscussionSuccessiveFailuresReplaceQueuedAlert(t *testing.T) {
 		t.Fatalf("unexpected alert set (sawAExit=%v sawStaleBlank=%v sawPeerB=%v): %+v", sawAExit, sawStaleBlank, sawPeerB, evs)
 	}
 }
+
+func TestDiscussionDebateModeReviseStancePeerContextAndSummaryTrajectory(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"team_title": "Dialectical Storage Debate",
+		"title":      "Storage Engine Debate",
+		"topic":      "Should we use SQLite WAL or embedded Pebble for team state?",
+		"mode":       "debate",
+		"max_rounds": 3,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi", "focus": "Simplicity and operational footprint"},
+			{"key": "backend", "agent": "pi", "focus": "Write concurrency and durability"},
+			{"key": "reviewer", "agent": "pi", "focus": "Failure modes and edge cases"},
+		},
+	})
+	discID := started["discussion"].(string)
+	if started["mode"] != "debate" {
+		t.Fatalf("expected mode=debate, got %v", started["mode"])
+	}
+
+	// Round 1 in debate mode runs ALL 3 participants in PARALLEL (independent theses).
+	r.tick()
+	if len(h.launches) != 3 {
+		t.Fatalf("expected 3 parallel launches in debate R1, got %d", len(h.launches))
+	}
+	workerByKey := map[string]client{}
+	r1Events := map[string]obj{}
+	for _, l := range h.launches {
+		w := r.worker(l)
+		ev := w.take()
+		pKey := ev["discussion"].(obj)["participant"].(string)
+		workerByKey[pKey] = w
+		r1Events[pKey] = ev
+	}
+
+	// Verify dialectical anti-relay instructions and peer roster metadata.
+	archMeta := r1Events["arch"]["discussion"].(obj)
+	peers, ok := archMeta["peers"].([]any)
+	if !ok || len(peers) != 2 {
+		t.Fatalf("expected 2 peers in discussion metadata, got %+v", archMeta["peers"])
+	}
+	archText := r1Events["arch"]["text"].(string)
+	if !strings.Contains(archText, "Do NOT merely summarize") || !strings.Contains(archText, "backend") || !strings.Contains(archText, "reviewer") {
+		t.Fatalf("expected anti-relay instructions and peer listing in R1 prompt:\n%s", archText)
+	}
+
+	// Round 1 rejects "revise" (only propose/agree/concerns/object allowed in R1).
+	confirmAllRequired(workerByKey["arch"], r1Events["arch"])
+	requireStanceError(t, workerByKey["arch"], obj{"delivery": r1Events["arch"]["id"], "summary": "R1 revise invalid", "stance": "revise"})
+	workerByKey["arch"].call("complete", obj{"delivery": r1Events["arch"]["id"], "summary": "SQLite WAL keeps zero extra deps", "stance": "propose"})
+
+	confirmAllRequired(workerByKey["backend"], r1Events["backend"])
+	workerByKey["backend"].call("complete", obj{"delivery": r1Events["backend"]["id"], "summary": "SQLite write lock contention risk", "stance": "concerns"})
+
+	confirmAllRequired(workerByKey["reviewer"], r1Events["reviewer"])
+	workerByKey["reviewer"].call("complete", obj{"delivery": r1Events["reviewer"]["id"], "summary": "Pebble lacks SQL queryability and adds recovery risk", "stance": "object"})
+
+	// Round 2 in debate mode runs SEQUENTIALLY: ONLY arch receives R2 first!
+	r.tick()
+	if got := events(workerByKey["backend"].call("receive", nil)); len(got) != 0 {
+		t.Fatalf("backend should wait for arch in debate R2, got %+v", got)
+	}
+	if got := events(workerByKey["reviewer"].call("receive", nil)); len(got) != 0 {
+		t.Fatalf("reviewer should wait in debate R2, got %+v", got)
+	}
+
+	evArch2 := workerByKey["arch"].take()
+	arch2Meta := evArch2["discussion"].(obj)
+	hasRevise := false
+	for _, v := range arch2Meta["allowed_stances"].([]any) {
+		if v == "revise" {
+			hasRevise = true
+		}
+	}
+	if !hasRevise {
+		t.Fatalf("expected revise in R2 allowed_stances, got %+v", arch2Meta["allowed_stances"])
+	}
+	arch2Text := evArch2["text"].(string)
+	if strings.HasSuffix(arch2Text, "…") || !strings.Contains(arch2Text, "Cross-Examination") || !strings.Contains(arch2Text, "revise") {
+		t.Fatalf("expected untruncated R2 cross-examination and revise guidance:\n%s", arch2Text)
+	}
+	confirmAllRequired(workerByKey["arch"], evArch2)
+	arch2Res := workerByKey["arch"].call("complete", obj{
+		"delivery": evArch2["id"],
+		"summary":  "Revised unified proposal: SQLite WAL + busy_timeout + batched transactions",
+		"stance":   "revise",
+	})
+	arch2Ref := arch2Res["ref"].(string)
+
+	// Now backend receives R2 and MUST read BOTH round-1.md AND arch's R2 revision!
+	r.tick()
+	if got := events(workerByKey["reviewer"].call("receive", nil)); len(got) != 0 {
+		t.Fatalf("reviewer should still wait for backend in debate R2, got %+v", got)
+	}
+	evBack2 := workerByKey["backend"].take()
+	reqBack2 := evBack2["required"].([]any)
+	sawArch2Req := false
+	for _, raw := range reqBack2 {
+		if raw.(obj)["ref"] == arch2Ref {
+			sawArch2Req = true
+		}
+	}
+	if !sawArch2Req {
+		t.Fatalf("backend R2 must require arch R2 result %q, got %+v", arch2Ref, reqBack2)
+	}
+	confirmAllRequired(workerByKey["backend"], evBack2)
+	back2Res := workerByKey["backend"].call("complete", obj{
+		"delivery": evBack2["id"],
+		"summary":  "Need explicit write-tx retry budget on SQLITE_BUSY",
+		"stance":   "concerns",
+	})
+	back2Ref := back2Res["ref"].(string)
+
+	// Now reviewer receives R2 and MUST read round-1.md + arch R2 + backend R2!
+	r.tick()
+	evRev2 := workerByKey["reviewer"].take()
+	reqRev2 := evRev2["required"].([]any)
+	sawArch2InRev, sawBack2InRev := false, false
+	for _, raw := range reqRev2 {
+		ref := raw.(obj)["ref"]
+		if ref == arch2Ref {
+			sawArch2InRev = true
+		}
+		if ref == back2Ref {
+			sawBack2InRev = true
+		}
+	}
+	if !sawArch2InRev || !sawBack2InRev {
+		t.Fatalf("reviewer R2 must require arch (%v) and backend (%v) R2 results, got %+v", sawArch2InRev, sawBack2InRev, reqRev2)
+	}
+	confirmAllRequired(workerByKey["reviewer"], evRev2)
+	workerByKey["reviewer"].call("complete", obj{
+		"delivery": evRev2["id"],
+		"summary":  "Agree with batched WAL plus retry budget",
+		"stance":   "agree",
+	})
+
+	// Round 3: arch proposes one more tweak ("revise"), backend & reviewer agree ->
+	// MUST NOT falsely converge because arch used "revise"! Should hit max_rounds=3.
+	r.tick()
+	evArch3 := workerByKey["arch"].take()
+	confirmAllRequired(workerByKey["arch"], evArch3)
+	workerByKey["arch"].call("complete", obj{
+		"delivery": evArch3["id"],
+		"summary":  "Add 50ms jittered busy retry cap",
+		"stance":   "revise",
+	})
+	r.tick()
+	evBack3 := workerByKey["backend"].take()
+	confirmAllRequired(workerByKey["backend"], evBack3)
+	workerByKey["backend"].call("complete", obj{
+		"delivery": evBack3["id"],
+		"summary":  "Accepts 50ms jittered busy retry cap",
+		"stance":   "agree",
+	})
+	r.tick()
+	evRev3 := workerByKey["reviewer"].take()
+	confirmAllRequired(workerByKey["reviewer"], evRev3)
+	workerByKey["reviewer"].call("complete", obj{
+		"delivery": evRev3["id"],
+		"summary":  "Verified 50ms jittered busy retry cap",
+		"stance":   "agree",
+	})
+
+	// Root wakes with max_rounds (NOT converged, because arch revised in R3).
+	rootEvs := events(r.call("receive", nil))
+	if len(rootEvs) != 1 || rootEvs[0].(obj)["type"] != "discussion.max_rounds" {
+		t.Fatalf("expected discussion.max_rounds when R3 contains revise, got %+v", rootEvs)
+	}
+	fullSum3 := r.call("read", obj{"ref": discID, "view": "full"})["text"].(string)
+	for _, want := range []string{
+		"## Evolution Across Rounds",
+		"R1 `propose` -> R2 `revise` -> R3 `revise`",
+		"## Unresolved Objections & Revisions",
+		"arch",
+	} {
+		if !strings.Contains(fullSum3, want) {
+			t.Fatalf("summary-r3 missing %q:\n%s", want, fullSum3)
+		}
+	}
+
+	// Continue 1 more round -> all 3 agree -> converges cleanly!
+	r.call("discuss.continue", obj{
+		"discussion": discID,
+		"guidance":   "Confirm final unified WAL + jittered retry design if no objections remain.",
+		"rounds":     1,
+	})
+	for _, key := range []string{"arch", "backend", "reviewer"} {
+		r.tick()
+		ev := workerByKey[key].take()
+		confirmAllRequired(workerByKey[key], ev)
+		workerByKey[key].call("complete", obj{
+			"delivery": ev["id"],
+			"summary":  key + " signs off on final WAL + jittered retry design",
+			"stance":   "agree",
+		})
+	}
+	rootEvs2 := events(r.call("receive", nil))
+	if len(rootEvs2) != 1 || rootEvs2[0].(obj)["type"] != "discussion.converged" {
+		t.Fatalf("expected discussion.converged after unanimous R4 agree, got %+v", rootEvs2)
+	}
+}

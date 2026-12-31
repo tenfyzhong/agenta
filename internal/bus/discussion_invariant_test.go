@@ -12,7 +12,7 @@ import (
 // machine invariants across modes, participant counts, plan bindings, mixed
 // provider lifecycles, and stance sequences.
 func TestDiscussionInvariantsMatrix(t *testing.T) {
-	modes := []string{"parallel", "sequential"}
+	modes := []string{"parallel", "sequential", "debate"}
 	planBindings := []bool{false, true}
 	providerSets := [][]string{
 		{"pi", "pi"},
@@ -24,6 +24,8 @@ func TestDiscussionInvariantsMatrix(t *testing.T) {
 		{{"propose", "concerns", "propose"}, {"agree", "agree", "agree"}},
 		// Round 1 all agree: converges in R1 ONLY when plan_ref != "".
 		{{"agree", "agree", "agree"}, {"agree", "agree", "agree"}},
+		// Round 2 revise prevents premature convergence; converges on Round 3.
+		{{"propose", "concerns", "propose"}, {"revise", "agree", "agree"}, {"agree", "agree", "agree"}},
 		// Never converges -> hits max_rounds.
 		{{"propose", "object", "concerns"}, {"agree", "concerns", "agree"}, {"agree", "object", "agree"}},
 	}

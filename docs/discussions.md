@@ -16,10 +16,15 @@ immutable Markdown document store:
    `discussions/<team>/<disc-id>/<ref>/` and optionally binds an existing draft
    or approved `plan_ref` (superseded revisions are rejected on new bindings,
    while already-running rounds remain pinned to their revision).
-2. **Turn ordering**:
-   - `parallel` (default): every participant runs concurrently in Round `R`
-     against the compiled outputs of Round `1..R-1`.
-   - `sequential`: participants speak in declared order within each round;
+2. **Turn ordering & dialectical debate mode**:
+   - `debate` (recommended for 2–6 agents): Round 1 runs all participants in
+     **parallel** so each forms an independent thesis without anchoring or
+     copying peers; Round 2+ runs **sequentially** so every participant reads
+     earlier critiques and counter-proposals in the same round and cross-examines
+     them directly.
+   - `parallel` (default for backward compatibility): every participant runs
+     concurrently in Round `R` against the compiled outputs of Round `1..R-1`.
+   - `sequential`: participants speak in declared order within every round;
      later turns immediately read earlier turns from the same round.
 3. **Same-session continuity & persistent team tab across all 6 providers**:
    - All discussion participants stay online while the discussion remains open
@@ -47,16 +52,25 @@ immutable Markdown document store:
      `discuss.conclude`. When `round == max_rounds` (including `max_rounds: 1`),
      the discussion finishes in `max_rounds` and wakes the root with
      `discussion.max_rounds` (you can still extend it with `discuss.continue`).
-   - **2 to 6 participants (multi-agent)**: Each participant completes its turn
-     with `agenta call complete` and a required `stance`:
+   - **2 to 6 participants (multi-agent dialectical debate)**: Each participant
+     receives its peers' keys, focuses, and latest stances, must read every
+     required prior round/turn, and must critically cross-examine peer proposals
+     against the codebase rather than passively summarizing or relaying them.
+     Each turn submits `agenta call complete` with a required `stance`:
      - Round 1: `propose`, `agree`, `concerns`, or `object`
-     - Round 2+: `agree`, `concerns`, or `object`
+     - Round 2+: `agree`, `revise`, `concerns`, or `object`
+       - Use `revise` whenever introducing a modified, alternative, or newly
+         synthesized unified design so peers must verify it before convergence.
+       - Use `agree` only when endorsing an already-proposed design as-is with
+         zero remaining material objections.
    - Convergence is deterministic (**Strict Round Unanimity**): a multi-agent
-     discussion converges as soon as all participants finish a round with
-     `stance: "agree"` (Round 2+ for open topics, or Round 1+ when reviewing a
-     `plan_ref`).
-   - Otherwise, Agenta compiles `round-R.md` and automatically queues Round
-     `R+1` until convergence or `max_rounds`.
+     discussion converges only when all participants finish a round with
+     `stance: "agree"` and zero `revise`/`concerns`/`object` (Round 2+ for open
+     topics, or Round 1+ when reviewing a `plan_ref`).
+   - Otherwise, Agenta compiles `round-R.md` (including active disagreements
+     and revisions) and automatically queues Round `R+1` until convergence or
+     `max_rounds`, compiling `summary-rR.md` with a stance matrix, round-by-round
+     evolution, and any unresolved objections or revisions.
 5. **Root wakeups**: Agenta wakes the root on `discussion.turn_ready` (1v1
    round replies), `discussion.converged`, `discussion.max_rounds`, or
    `discussion.blocked`.
@@ -69,11 +83,11 @@ agenta call discuss.start '{
   "team_title": "Cache architecture debate",
   "title": "Cache Invalidation Debate",
   "topic": "Should we use write-through caching or event-driven invalidation for session lookups?",
-  "mode": "parallel",
+  "mode": "debate",
   "max_rounds": 3,
   "participants": [
-    {"key": "arch", "agent": "codex", "focus": "Operational simplicity and failure modes"},
-    {"key": "backend", "agent": "claude", "focus": "Consistency guarantees and latency"}
+    {"key": "arch", "agent": "codex", "focus": "Operational simplicity and minimal moving parts"},
+    {"key": "backend", "agent": "claude", "focus": "Consistency guarantees, race conditions, and failure modes"}
   ]
 }'
 ```

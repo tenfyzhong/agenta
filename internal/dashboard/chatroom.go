@@ -790,6 +790,8 @@ func (m *model) openChatDocumentInEditor() tea.Cmd {
 	return nil
 }
 
+var reviseStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "90", Dark: "177"})
+
 func stanceBadge(stance string) string {
 	label := "[" + strings.ToUpper(stance) + "]"
 	switch stance {
@@ -797,6 +799,8 @@ func stanceBadge(stance string) string {
 		return good.Render(label)
 	case "propose":
 		return accent.Render(label)
+	case "revise":
+		return reviseStyle.Render(label)
 	case "concerns":
 		return notice.Render(label)
 	case "object":

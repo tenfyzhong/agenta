@@ -20,6 +20,7 @@ import (
 const (
 	discussionModeParallel   = "parallel"
 	discussionModeSequential = "sequential"
+	discussionModeDebate     = "debate"
 
 	discussionStateRunning       = "running"
 	discussionStateAwaitingReply = "awaiting_reply"
@@ -154,15 +155,23 @@ func decodeDiscussionEvent(t *team, raw string) (discussionEventPayload, bool) {
 	}, true
 }
 
+type discussionPeerInfo struct {
+	Key           string `json:"key"`
+	Focus         string `json:"focus,omitempty"`
+	LatestStance  string `json:"latest_stance,omitempty"`
+	LatestSummary string `json:"latest_summary,omitempty"`
+}
+
 type discussionDelivery struct {
-	ID             string   `json:"id"`
-	Title          string   `json:"title"`
-	Round          int      `json:"round"`
-	MaxRounds      int      `json:"max_rounds"`
-	Mode           string   `json:"mode"`
-	Participant    string   `json:"participant"`
-	Focus          string   `json:"focus,omitempty"`
-	AllowedStances []string `json:"allowed_stances"`
+	ID             string               `json:"id"`
+	Title          string               `json:"title"`
+	Round          int                  `json:"round"`
+	MaxRounds      int                  `json:"max_rounds"`
+	Mode           string               `json:"mode"`
+	Participant    string               `json:"participant"`
+	Focus          string               `json:"focus,omitempty"`
+	AllowedStances []string             `json:"allowed_stances"`
+	Peers          []discussionPeerInfo `json:"peers,omitempty"`
 }
 
 func discussionStateLive(state string) bool {
@@ -244,7 +253,30 @@ func (d *discussion) roundEntry(round int) *discussionRound {
 	return nil
 }
 
+// roundIsSequential is the Single Source of Truth for whether turns within a
+// given round execute sequentially (later turns read earlier turns in the same
+// round). In "debate" mode Round 1 runs in parallel (independent proposals to
+// avoid anchoring) and Round 2+ runs sequentially for direct cross-examination.
+func (d *discussion) roundIsSequential(round int) bool {
+	return d.Mode == discussionModeSequential || (d.Mode == discussionModeDebate && round >= 2)
+}
+
+func (d *discussion) latestCompletedTurn(key string) *discussionTurn {
+	for i := len(d.Rounds) - 1; i >= 0; i-- {
+		for j := range d.Rounds[i].Turns {
+			turn := &d.Rounds[i].Turns[j]
+			if turn.Participant == key && turn.State == "done" {
+				return turn
+			}
+		}
+	}
+	return nil
+}
+
 func (d *discussion) latestStance(key string) string {
+	if turn := d.latestCompletedTurn(key); turn != nil && turn.Stance != "" {
+		return turn.Stance
+	}
 	for i := len(d.Rounds) - 1; i >= 0; i-- {
 		for _, turn := range d.Rounds[i].Turns {
 			if turn.Participant == key && turn.Stance != "" {
@@ -255,11 +287,27 @@ func (d *discussion) latestStance(key string) string {
 	return ""
 }
 
+func (d *discussion) peerContext(selfKey string) []discussionPeerInfo {
+	var peers []discussionPeerInfo
+	for _, p := range d.Participants {
+		if p.Key == selfKey {
+			continue
+		}
+		info := discussionPeerInfo{Key: p.Key, Focus: p.Focus}
+		if turn := d.latestCompletedTurn(p.Key); turn != nil {
+			info.LatestStance = turn.Stance
+			info.LatestSummary = short(turn.Summary, 240)
+		}
+		peers = append(peers, info)
+	}
+	return peers
+}
+
 func allowedStances(round int) []string {
 	if round <= 1 {
 		return []string{"propose", "agree", "concerns", "object"}
 	}
-	return []string{"agree", "concerns", "object"}
+	return []string{"agree", "revise", "concerns", "object"}
 }
 
 func (d *discussion) isRoundConverged(round int) bool {
@@ -460,8 +508,8 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		}
 	}
 	mode := cmp.Or(p.Mode, discussionModeParallel)
-	if mode != discussionModeParallel && mode != discussionModeSequential {
-		return nil, errors.New("mode must be parallel or sequential")
+	if mode != discussionModeParallel && mode != discussionModeSequential && mode != discussionModeDebate {
+		return nil, errors.New("mode must be debate, parallel, or sequential")
 	}
 	if p.PlanRef != "" {
 		if err := tx.checkBindablePlan(p.PlanRef); err != nil {
@@ -837,14 +885,14 @@ func rootDiscussionNext(mode, mainAgent, discID string) string {
 	default:
 		wait = "Run watch_command once in the background if the shell notifies this session, otherwise once in the foreground without polling."
 	}
-	return fmt.Sprintf("%s On wake run agenta call receive, then inspect the summary with agenta call read '{\"ref\":\"%s\",\"view\":\"full\"}'. Reply via discuss.continue on this same discussion ID to keep the same session and team tab; call discuss.conclude only when finished.", wait, discID)
+	return fmt.Sprintf("%s On wake run agenta call receive, then inspect the summary with agenta call read '{\"ref\":\"%s\",\"view\":\"full\"}'. Critically evaluate all arguments instead of passively relaying them; challenge unresolved flaws or push for a cleaner unified design via discuss.continue on this same discussion ID (keeping the same session and team tab), and call discuss.conclude only once the best design is verified.", wait, discID)
 }
 
 func (tx *transaction) queueDiscussionRound(d *discussion, round int) error {
 	rd := discussionRound{Round: round, PlanRef: d.PlanRef}
 	d.Rounds = append(d.Rounds, rd)
 	d.CurrentRound = round
-	if d.Mode == discussionModeSequential {
+	if d.roundIsSequential(round) {
 		return tx.queueDiscussionTurn(d, len(d.Rounds)-1, 0)
 	}
 	for i := range d.Participants {
@@ -910,28 +958,58 @@ func discussionTurnTitle(title, participant string, round int) string {
 
 func (tx *transaction) formatTurnInstructions(d *discussion, p discussionParticipant, round int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Discussion %s (%s) — Round %d/%d as participant %q.\n", d.ID, d.Title, round, d.MaxRounds, p.Key)
+	fmt.Fprintf(&b, "Discussion %s (%s) — R%d/%d (%s) as %q.\n", d.ID, d.Title, round, d.MaxRounds, d.Mode, p.Key)
 	if p.Focus != "" {
-		fmt.Fprintf(&b, "Your focus: %s\n", p.Focus)
+		fmt.Fprintf(&b, "Focus: %s\n", short(p.Focus, 160))
 	}
-	b.WriteString("Read every required file first (topic, attached plan if any, steering guidance, and previous peer rounds/turns).\n")
+	peers := d.peerContext(p.Key)
+	if len(peers) > 0 {
+		var tags []string
+		for _, peer := range peers {
+			tag := peer.Key
+			if peer.LatestStance != "" {
+				tag += "[" + peer.LatestStance + "]"
+			}
+			tags = append(tags, tag)
+		}
+		fmt.Fprintf(&b, "Peers: %s (details in discussion.peers & required files).\n", strings.Join(tags, ", "))
+	}
+	b.WriteString("Read all required files first. Do NOT merely summarize or relay peer ideas: verify claims against the codebase (read-only), challenge weak assumptions/failure modes, and drive toward the single best, simplest design.\n")
+
+	hasPeerTurnsToCritique := false
+	if round > 1 && len(peers) > 0 {
+		hasPeerTurnsToCritique = true
+	} else if d.roundIsSequential(round) && len(peers) > 0 {
+		if rd := d.roundEntry(round); rd != nil {
+			for _, turn := range rd.Turns {
+				if turn.State == "done" {
+					hasPeerTurnsToCritique = true
+					break
+				}
+			}
+		}
+	}
+
 	if round == 1 {
 		if d.PlanRef != "" {
-			b.WriteString("Review the attached plan and topic from your perspective. Inspect the codebase read-only as needed. State concrete approvals, concerns, risks, or alternative designs.\n")
+			b.WriteString("Sections: ## Position & Plan Critique | ## Assumptions & Failure Modes | ## Key Questions to Challenge.\n")
 		} else {
-			b.WriteString("Analyze the topic from your perspective. Inspect the codebase read-only as needed. Propose a concrete design with tradeoffs and open questions.\n")
+			b.WriteString("Sections: ## Position & Proposed Design | ## Assumptions & Failure Modes | ## Key Questions to Challenge.\n")
 		}
-		b.WriteString("Submit with agenta call complete including \"stance\" set to one of: propose, agree, concerns, object.\n")
-	} else {
-		if len(d.Participants) == 1 {
-			b.WriteString("Respond directly to the main agent's latest guidance. State what you accept, what concerns or objections remain, and concrete revisions.\n")
-		} else {
-			b.WriteString("Respond directly to specific peers by participant key. State what you accept, what concerns or objections remain, and concrete revisions.\n")
+		if hasPeerTurnsToCritique {
+			b.WriteString("Also add ## Cross-Examination addressing earlier R1 peers by key.\n")
 		}
-		b.WriteString("Do not rubber-stamp. Only set \"stance\":\"agree\" if you have no remaining material objections to the emerging consensus.\n")
-		b.WriteString("Submit with agenta call complete including \"stance\" set to one of: agree, concerns, object.\n")
+		b.WriteString("Submit via complete with stance: propose, agree, concerns, or object. Use result.prepare for >2048B Markdown.")
+		return b.String()
 	}
-	b.WriteString("For detailed responses (>2048 bytes), call result.prepare, write Markdown to the returned path, and pass result_ref alongside summary and stance.")
+
+	if len(d.Participants) == 1 {
+		b.WriteString("Challenge weak assumptions in the latest guidance with codebase evidence instead of passively agreeing.\n")
+	} else {
+		b.WriteString("Sections: 1. ## Cross-Examination (critique each peer by key with codebase evidence; reject flaws, adopt stronger parts on merit) 2. ## Best Unified Design (head-to-head comparison, not a mashup) 3. ## Verdict.\n")
+	}
+	b.WriteString("Stance: \"agree\" ONLY if a design already on the table has zero material flaws and you add no new changes; \"revise\" if proposing any modified/unified design for peers to verify; \"concerns\"/\"object\" for open risks/flaws.\n")
+	b.WriteString("Submit via complete with stance: agree, revise, concerns, or object. Use result.prepare for >2048B Markdown.")
 	return b.String()
 }
 
@@ -997,8 +1075,9 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 		return nil
 	}
 
-	// Sequential mode: queue the next participant in the current round if any remain.
-	if d.Mode == discussionModeSequential && len(rd.Turns) < len(d.Participants) {
+	// Sequential rounds (sequential mode, or Round 2+ of debate mode): queue
+	// the next participant in the current round if any remain.
+	if d.roundIsSequential(rd.Round) && len(rd.Turns) < len(d.Participants) {
 		roundIdx := len(d.Rounds) - 1
 		return tx.queueDiscussionTurn(d, roundIdx, len(rd.Turns))
 	}
@@ -1150,7 +1229,7 @@ func (t *team) discussionRequiredRefs(j *task) []string {
 			add(rd.DocRef)
 		}
 	}
-	if d.Mode == discussionModeSequential {
+	if d.roundIsSequential(j.DiscussionRound) {
 		if rd := d.roundEntry(j.DiscussionRound); rd != nil {
 			for _, turn := range rd.Turns {
 				if turn.Task == j.ID {
@@ -1232,6 +1311,7 @@ func (tx *transaction) discussionDeliveryMeta(j *task) *discussionDelivery {
 		Participant:    j.ParticipantKey,
 		Focus:          focus,
 		AllowedStances: allowedStances(j.DiscussionRound),
+		Peers:          d.peerContext(j.ParticipantKey),
 	}
 }
 
@@ -1320,8 +1400,23 @@ func (tx *transaction) stageDiscussionRoundDoc(d *discussion, rd *discussionRoun
 	fmt.Fprintf(&b, "- Discussion ID: `%s`\n", d.ID)
 	fmt.Fprintf(&b, "- Round: `%d/%d`\n\n", rd.Round, d.MaxRounds)
 	b.WriteString("## Stances\n\n")
+	var openIssues []discussionTurn
 	for _, turn := range rd.Turns {
 		fmt.Fprintf(&b, "- **%s**: `%s` — %s (ref `%s`)\n", turn.Participant, turn.Stance, turn.Summary, turn.ResultRef)
+		if turn.Stance != "agree" {
+			openIssues = append(openIssues, turn)
+		}
+	}
+	b.WriteString("\n## Debate Status\n\n")
+	if d.isRoundConverged(rd.Round) {
+		b.WriteString("- Unanimous agreement reached with zero remaining objections or unreviewed revisions.\n")
+	} else if len(openIssues) == 0 {
+		b.WriteString("- Round complete; awaiting cross-examination in the next round.\n")
+	} else {
+		b.WriteString("Active revisions, concerns, or objections to cross-examine next:\n")
+		for _, turn := range openIssues {
+			fmt.Fprintf(&b, "- **%s** (`%s`): %s\n", turn.Participant, turn.Stance, turn.Summary)
+		}
 	}
 	for _, turn := range rd.Turns {
 		fmt.Fprintf(&b, "\n## %s (`%s`)\n\n", turn.Participant, turn.Stance)
@@ -1406,23 +1501,43 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 		b.WriteString("\n")
 	}
 
-	b.WriteString("\n## Latest Positions\n\n")
+	b.WriteString("\n## Evolution Across Rounds\n\n")
 	for _, p := range d.Participants {
-		var latest *discussionTurn
-		for i := len(d.Rounds) - 1; i >= 0 && latest == nil; i-- {
-			for j := range d.Rounds[i].Turns {
-				turn := &d.Rounds[i].Turns[j]
-				if turn.Participant == p.Key && turn.State == "done" {
-					latest = turn
+		var steps []string
+		for _, rd := range d.Rounds {
+			for _, turn := range rd.Turns {
+				if turn.Participant == p.Key && turn.Stance != "" {
+					steps = append(steps, fmt.Sprintf("R%d `%s`", rd.Round, turn.Stance))
 					break
 				}
 			}
 		}
+		if len(steps) == 0 {
+			fmt.Fprintf(&b, "- **%s**: no completed turns\n", p.Key)
+		} else {
+			fmt.Fprintf(&b, "- **%s**: %s\n", p.Key, strings.Join(steps, " -> "))
+		}
+	}
+
+	b.WriteString("\n## Latest Positions\n\n")
+	var unresolved []discussionTurn
+	for _, p := range d.Participants {
+		latest := d.latestCompletedTurn(p.Key)
 		if latest == nil {
 			fmt.Fprintf(&b, "- **%s**: no completed turn\n", p.Key)
 			continue
 		}
 		fmt.Fprintf(&b, "- **%s** (`%s`, ref `%s`): %s\n", p.Key, latest.Stance, latest.ResultRef, latest.Summary)
+		if latest.Stance != "agree" {
+			unresolved = append(unresolved, *latest)
+		}
+	}
+
+	if len(unresolved) > 0 {
+		b.WriteString("\n## Unresolved Objections & Revisions\n\n")
+		for _, turn := range unresolved {
+			fmt.Fprintf(&b, "- **%s** (`%s`, ref `%s`): %s\n", turn.Participant, turn.Stance, turn.ResultRef, turn.Summary)
+		}
 	}
 
 	if len(d.Rounds) > 0 {

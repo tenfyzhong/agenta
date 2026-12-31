@@ -439,6 +439,9 @@ func TestDashboardChatChatroomAndPreviewRenderMarkdownAndMermaid(t *testing.T) {
 	drainCmd(m, m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap}))
 
 	// 1. Default IM chatPanel renders Markdown & Mermaid.
+	if got := ansi.Strip(stanceBadge("revise")); got != "[REVISE]" {
+		t.Fatalf("expected [REVISE] stance badge, got %q", got)
+	}
 	chatView := ansi.Strip(m.View())
 	for _, want := range []string{"Storage Proposal", "WAL mode", "☑ Crash safe", "Read p99", "Client", "Bus", "SQLite"} {
 		if !strings.Contains(chatView, want) {
