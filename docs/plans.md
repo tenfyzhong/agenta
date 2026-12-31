@@ -28,7 +28,7 @@ flowchart TD
     Revise["Main agent revises<br/>the plan"]
     Write["Writer submits code,<br/>tests and evidence"]
     Review{"Independent<br/>review"}
-    Retry["Main agent requests<br/>a correction"]
+    Retry["Return feedback to writer<br/>automatically with until_pass<br/>or on parent retry"]
     Integrate["Agenta integrates<br/>the commit"]
     Check{"All checks<br/>integrated?"}
     Follow["Main agent follows up<br/>on outstanding tasks"]
@@ -58,7 +58,8 @@ flowchart TD
 - **If the code falls short of the approved plan**, the main agent can
   request a correction without asking you to approve the same plan again.
   Agenta blocks integration after a `gaps` verdict. The main agent decides
-  when to retry. The writer reads the feedback, corrects the commit and
+  when to retry by default. With [automatic corrections](#automatic-corrections),
+  the broker can return the findings directly to the writer. The writer reads the feedback, corrects the commit and
   submits fresh evidence for another independent review.
 
 ### What the agents verify
@@ -271,8 +272,9 @@ cannot supply this evidence. The broker verifies the report structure and
 file reads. The assessment is a worker attestation.
 
 After Git verification the write stays in `review`. Agenta automatically
-queues a separate read-only worker using the writer's provider, model,
-effort and profile, with its own session and no writer role instructions.
+queues a separate read-only worker with its own session. By default it
+inherits the writer's provider, model, effort and profile. It never
+inherits the writer's role instructions.
 The review appears in the same batch. Read the task file, implementation
 report and every source, including the full audit. Compare the original
 findings with task coverage and check for omissions across tasks.
@@ -294,6 +296,75 @@ and submit fresh evidence for another review. If the writer is offline,
 cancel the write and delegate on a fresh queue. Retry a blocked reviewer
 by its own task ID. Cancelling a write cancels its unfinished review.
 Reviewed reports are pinned and cannot be replaced with `publish`.
+
+## Automatic corrections
+
+After approving a plan with sources and checks, request a writer and an
+independent reviewer. For example, have Codex implement the API and
+Antigravity review each candidate until it passes.
+
+```sh
+agenta call delegate '{
+  "agent": "codex",
+  "mode": "write",
+  "plan_ref": "<approved-plan-ref>",
+  "task_key": "api",
+  "reviewer": {"agent": "agy"},
+  "review_loop": {"mode": "until_pass"}
+}'
+```
+
+Both options are independent. The reviewer can use `agent`, `worker` or
+`role` with optional `model` and `effort`. A write queue has one read-only
+reviewer queue. Reusing the write queue keeps the same reviewer settings.
+Request the loop on each delegation that should use it. Each write task
+has its own history. Without `review_loop`, the parent handles retries.
+
+1. The reviewer reads the assigned sources, candidate report and any prior
+   feedback. Inspect the fixes since `previous_commit` when available, then
+   check the entire diff from `review_base` to `review_commit`. Include
+   `"reviewed_commit": "<review_commit>"` with the verdict and per-check
+   evidence in `complete`. Only `pass` for the current candidate allows
+   integration. Optional suggestions can accompany a pass. With
+   `review: true`, the parent must still call `accept`.
+2. Use `gaps` for actionable blockers tied to check IDs. The broker returns
+   the report to the original writer. Read `feedback_ref`, repeat
+   `plan.check`, amend the single signed-off commit on the original base
+   and submit new evidence. A fresh session must read its required files
+   again. An idle manual inbox can restart in the same checkout after the
+   normal handoff grace period.
+3. The parent can inspect `review_history` with `read` on the write task.
+   Each entry links the candidate and review reports. Use `read` on their
+   refs for evidence. Intermediate reports stay in the batch without
+   sending a new root notification each round. The dashboard shows the
+   reviewer and verdicts in the write task details.
+
+There is no default round limit. Set a positive `max_rounds` inside
+`review_loop` to cap each window, counting the first review. A final
+`gaps` pauses the write. Resuming renews an exhausted window. Without a
+limit, continually changing code can keep consuming model time.
+
+For the same plan, dependency revision and base, returning to an earlier tree (A → B → A)
+or resubmitting unchanged code and check evidence pauses before review.
+For unchanged code with different check evidence, one evidence-only
+review is allowed. If the reviewer still finds gaps, the loop pauses.
+The broker compares the submitted evidence strings. The reviewer judges
+their substance.
+
+```sh
+agenta call pause '{"task":"<write-task>"}'
+agenta call read '{"ref":"<write-task>"}'
+agenta call resume '{"task":"<write-task>"}'
+```
+
+A pause during active work takes effect at the next handoff. Inspect
+`reason` and the reports before resuming. A pause never counts as a pass.
+Use `hold` on a worker for terminal takeover and `release` when finished.
+For contradictory requirements or external blockers, use `block`.
+Investigate the resulting notification and retry the blocked task by its
+own ID, including when the reviewer blocked. Uncertain deliveries, changed
+checkouts and integration conflicts require inspection. To stop entirely,
+cancel the write task.
 
 ## Collect and acknowledge
 

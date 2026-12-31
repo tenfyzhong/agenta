@@ -600,7 +600,7 @@ func (m *model) visibleTasks() []board.Task {
 	query := strings.ToLower(strings.TrimSpace(string(m.query)))
 	var visible []board.Task
 	for _, task := range m.snapshot.Tasks {
-		if m.attention && !task.Hold && !board.NeedsAttention(task.State) {
+		if m.attention && !task.ReviewPaused && !task.Hold && !board.NeedsAttention(task.State) {
 			continue
 		}
 		if query != "" {

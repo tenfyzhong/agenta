@@ -52,6 +52,8 @@ func (j *task) displayTitle(a *member) string {
 func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		workerRequest
+		Reviewer           *workerRequest
+		ReviewLoop         *reviewPolicy `json:"review_loop"`
 		Task, Queue, Title string
 		TeamTitle          string  `json:"team_title"`
 		SessionTitle       string  `json:"session_title"`
@@ -154,6 +156,14 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
+	if p.Reviewer != nil || p.ReviewLoop != nil {
+		if p.Mode != "write" || len(tx.PlanVersions[ref].Sources) == 0 {
+			return nil, errors.New("reviewer and review_loop require a write plan with sources and checks")
+		}
+		if p.ReviewLoop != nil && (p.ReviewLoop.Mode != "until_pass" || p.ReviewLoop.MaxRounds != nil && *p.ReviewLoop.MaxRounds <= 0) {
+			return nil, errors.New("use review_loop mode until_pass and an optional positive max_rounds")
+		}
+	}
 	var branch, base, parent, run string
 	if p.Mode == "write" {
 		if tx.me.Parent == "" {
@@ -174,7 +184,10 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		j := &task{Title: s.Title, ID: keys[s.Key], Key: s.Key, Description: s.Task, PlanRef: ref, Queue: p.Queue, Mode: p.Mode, Owner: tx.me.ID, State: "waiting", Priority: s.Priority, Review: p.Review}
 		j.Batch = batch
 		j.FileTask = s.Task == ""
-		if err := tx.bindTask(j); err != nil {
+		if p.ReviewLoop != nil {
+			j.Loop = &reviewLoop{Policy: *p.ReviewLoop}
+		}
+		if err := tx.bindTask(j, p.Reviewer); err != nil {
 			return nil, err
 		}
 
@@ -234,7 +247,21 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		reply["strategy"] = "rebase"
 		if len(tx.PlanVersions[ref].Sources) > 0 {
 			reply["independent_review"] = true
-			reply["next"] = reply["next"].(string) + " Collect the independent review in this batch. Resolve gaps before integration."
+			if p.ReviewLoop != nil {
+				reply["review_loop"] = p.ReviewLoop
+			}
+			for _, a := range tx.Members {
+				if a.ReviewsQueue == p.Queue {
+					info := object{"agent": a.ID}
+					a.describeWorker(info)
+					reply["reviewer"] = info
+				}
+			}
+			if p.ReviewLoop != nil {
+				reply["next"] = reply["next"].(string) + " Corrections run automatically. Inspect review_history on task.review before resuming a paused loop or accepting a pass."
+			} else {
+				reply["next"] = reply["next"].(string) + " Collect the independent review in this batch. Resolve gaps before integration."
+			}
 		}
 	}
 	if len(keys) == 1 && len(workers) == 1 {
@@ -319,8 +346,12 @@ func (t *team) nextTask() (*task, *member) {
 	// Do not build on an unreviewed result or a worker whose previous tip
 	// belongs to an already frozen rebase (including a queued retry).
 	reserved := map[string]bool{}
+	corrections := map[string]string{}
 	pending := map[string]*task{}
 	for _, j := range t.Tasks {
+		if prev := j.correction(); prev != nil && j.State != "cancelled" {
+			corrections[prev.Writer] = j.ID
+		}
 		if j.Mode == "write" && (j.State == "review" || j.inFrozenBatch()) {
 			reserved[j.Worker] = true
 		} else if j.State == "pending_integration" {
@@ -347,6 +378,12 @@ func (t *team) nextTask() (*task, *member) {
 			}
 		}
 		for _, a := range t.Members {
+			if owner := corrections[a.ID]; owner != "" && owner != j.ID {
+				continue
+			}
+			if prev := j.correction(); prev != nil && prev.Writer != a.ID {
+				continue
+			}
 			// A pending parent commit must travel in the same rebase as any
 			// new descendant. Other targets would inherit an unapproved SHA.
 			if prev := pending[a.ID]; prev != nil && (prev.TargetBranch != j.TargetBranch ||
@@ -402,6 +439,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 					}
 				}
 				run = id("x")
+				if j.correction() != nil {
+					run = j.Execution
+				}
 				j.State = "preparing"
 				j.Execution = run
 				j.Worker = a.ID
@@ -460,7 +500,11 @@ func (b *Broker) Tick(ctx context.Context) error {
 				if !a.manualInbox() || !a.Online {
 					a.cancelExit()
 				}
-				j.Base = head
+				base, err := j.preparedBase(a, dir, head)
+				if err != nil {
+					return tx.failTask(j, a, "blocked", err.Error())
+				}
+				j.Base = base
 				a.Dir = dir
 				// Until integration supplies SyncTo, SyncFrom identifies the
 				// tip to synchronize if this assignment is never claimed.
@@ -472,7 +516,12 @@ func (b *Broker) Tick(ctx context.Context) error {
 				if err != nil {
 					return err
 				}
-				if _, err = tx.db.Exec("INSERT INTO runs VALUES(?,?,?,?,?,?,unixepoch())", run, k, j.ID, a.ID, snapshot, head); err != nil {
+				if j.correction() != nil {
+					_, err = tx.db.Exec("UPDATE runs SET snapshot=? WHERE id=? AND team=?", snapshot, run, k)
+				} else {
+					_, err = tx.db.Exec("INSERT INTO runs VALUES(?,?,?,?,?,?,unixepoch())", run, k, j.ID, a.ID, snapshot, base)
+				}
+				if err != nil {
 					return err
 				}
 				msg, err := tx.emit(message{Kind: "task.assign", Task: j.ID, Execution: run, From: j.Owner, To: a.ID, Text: j.Description})
@@ -590,8 +639,14 @@ func (t *team) prompt(m message) string {
 			if j.Feedback != "" {
 				instructions += " Read feedback_ref in full. Correct the reviewed commit with git commit --amend -s, preserving the original base."
 			}
+			if j.Loop != nil && j.Feedback != "" {
+				instructions += " Resolve each blocker or provide new counterevidence keyed by check ID. Use block for disputed requirements. Do not make empty amendments."
+			}
 			instructions += " Before coding, compare original sources, checks, callers and edge cases. If anything is missing or conflicting, block with details for the parent. Otherwise run agenta call plan.check with delivery and assessment. Include evidence keyed by every check ID in complete."
 		} else if j != nil && j.ReviewOf != "" {
+			if j.Round > 0 {
+				instructions += " Return reviewed_commit equal to review_commit. Verify previous feedback_ref against this candidate, inspect changes since previous_commit when available, then recheck the full diff for regressions. Use gaps only for actionable blocking defects with check IDs. Put optional suggestions under pass. Use block for ambiguous requirements."
+			}
 			instructions += " Independent read-only review. Check all sources including full audits for omissions across tasks. The task file is a specification only. Inspect the exact commit in receive. Include evidence keyed by every check ID and verdict pass or gaps in complete."
 		}
 		instructions += " Follow assignment instructions and check dependency result_path files. Respect read mode. For write tasks make one signed-off commit after verification. Report with agenta call complete using summary and verification before ending the turn. For long reports see agenta help result.prepare. Report an obstacle with block or fail."
@@ -706,8 +761,8 @@ func (b *Broker) Run(ctx context.Context, report func(error)) {
 	}
 }
 
-func (tx *transaction) bindTask(j *task) error {
-	if err := tx.reserveReviewer(j); err != nil {
+func (tx *transaction) bindTask(j *task, reviewer *workerRequest) error {
+	if err := tx.reserveReviewer(j, reviewer); err != nil {
 		return err
 	}
 	if j.FileTask {

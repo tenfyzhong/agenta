@@ -83,6 +83,13 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
 		return nil
 	}
+	// Keep a push-capable reviewer in context while the writer addresses gaps.
+	// Manual inboxes instead consume the persisted feedback on a fresh launch.
+	if j.Round > 0 && j.Verdict == "gaps" && !a.manualInbox() {
+		if target := tx.task(j.ReviewOf); target != nil && target.correction() != nil && target.Feedback == j.Result.Ref && !target.finished() {
+			return nil
+		}
+	}
 	// After refresh the same task can be on hold on a different worker.
 	if j.Worker == a.ID && j.Hold {
 		return nil

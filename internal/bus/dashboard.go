@@ -68,6 +68,7 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 			DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
 			Tasks                                                                   []struct {
 				ID, Queue, State, Title string
+				Loop                    *struct{ Paused bool }
 				Hold                    bool
 			}
 		}
@@ -83,7 +84,7 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 			Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 		}
 		for _, j := range t.Tasks {
-			countDashboardTask(&summary, j.State, j.Hold)
+			countDashboardTask(&summary, j.State, j.Hold || j.Loop != nil && j.Loop.Paused)
 		}
 		if len(t.Tasks) > 0 {
 			summary.TeamTitle = cmp.Or(t.TeamTitle, t.Tasks[0].Title)
@@ -247,7 +248,7 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 	})
 	completed := make(map[string]int)
 	for _, j := range t.Tasks {
-		countDashboardTask(&snapshot.Team, j.State, j.Hold)
+		countDashboardTask(&snapshot.Team, j.State, j.Hold || j.Loop != nil && j.Loop.Paused)
 		if j.State == "done" && !j.Hold {
 			completed[j.Worker]++
 		}
@@ -256,6 +257,15 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 			Parent: j.ParentTask, Execution: j.Execution, Branch: j.TargetBranch,
 			Hold: j.Hold, Dependencies: j.Dependencies,
 			Created: j.DashboardCreated, Assigned: j.DashboardAssigned, Started: j.DashboardStarted, Finished: j.DashboardFinished,
+		}
+		if l := j.Loop; l != nil {
+			item.ReviewRound, item.ReviewPaused, item.ReviewHistory = j.reviewRound(), l.Paused, l.History
+			for _, a := range t.Members {
+				if a.Queue == j.ReviewerQueue {
+					item.Reviewer = a.ID
+					break
+				}
+			}
 		}
 		if j.PlanRef != "" {
 			if v := t.PlanVersions[j.PlanRef]; v != nil {

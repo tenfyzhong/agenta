@@ -239,8 +239,7 @@ func testE2ECancelTree(r *e2eClient) {
 	r.empty()
 }
 
-func testE2ECoverageReview(r *e2eClient) {
-	base := r.repository()
+func coveragePlan(r *e2eClient) any {
 	draft := r.call("plan.prepare", fields{})
 	dir := draft["directory"].(string)
 	for path, body := range map[string]string{
@@ -255,20 +254,68 @@ func testE2ECoverageReview(r *e2eClient) {
 	}
 	ref := r.call("plan.create", fields{"draft_id": draft["draft_id"]})["plan_ref"]
 	r.call("plan.approve", fields{"plan_ref": ref})
-	job := r.call("delegate", fields{"agent": "pi", "mode": "write", "task_key": "api", "plan_ref": ref})
-	r.check(job, fields{"independent_review": true})
-	confirm := func(c *e2eClient, m fields) {
-		for _, d := range m["required"].([]any) {
-			doc := d.(fields)
-			c.call("read", fields{"view": "full", "ref": doc["ref"]})
+	return ref
+}
+
+func confirmCoverage(c *e2eClient, m fields) {
+	for _, d := range m["required"].([]any) {
+		doc := d.(fields)
+		c.call("read", fields{"view": "full", "ref": doc["ref"]})
+	}
+}
+
+func testE2EReviewLoop(r *e2eClient) {
+	base := r.repository()
+	job := r.call("delegate", fields{"agent": "pi", "mode": "write", "task_key": "api", "plan_ref": coveragePlan(r), "reviewer": fields{"agent": "omp"}, "review_loop": fields{"mode": "until_pass"}})
+	w := r.launch("pi")
+	var reviewer *e2eClient
+	var feedback any
+	for i, verdict := range []string{"gaps", "pass"} {
+		m := w.take("task.assign", job["task"])
+		confirmCoverage(w, m)
+		w.call("plan.check", fields{"delivery": m["id"], "assessment": "checked"})
+		if i == 0 {
+			w.commit("tracked", "first")
+		} else {
+			w.check(m, fields{"feedback_ref": feedback})
+			w.write("tracked", "corrected")
+			w.git("commit", "-as", "--amend", "--no-edit")
+		}
+		head := w.git("rev-parse", "HEAD")
+		w.call("complete", fields{"delivery": m["id"], "summary": "implemented", "evidence": fields{"R1": "verified"}})
+		if i == 0 {
+			reviewer = r.launch("omp")
+		}
+		a := reviewer.take("task.assign", nil)
+		reviewer.check(a, fields{"review_commit": head, "review_base": base, "review_round": float64(i + 1)})
+		confirmCoverage(reviewer, a)
+		feedback = reviewer.call("complete", fields{"delivery": a["id"], "summary": "reviewed", "reviewed_commit": head, "verdict": verdict, "evidence": fields{"R1": "checked file"}})["ref"]
+		if i == 0 {
+			r.stop()
+			r.empty()
+			if r.git("rev-parse", "HEAD") != base {
+				r.t.Fatal("integrated gaps")
+			}
 		}
 	}
+	r.take("task.result", job["task"])
+	r.empty()
+	if r.git("show", "HEAD:tracked") != "corrected" || r.git("rev-parse", "HEAD^") != base {
+		r.t.Fatal("incorrect integration")
+	}
+}
+
+func testE2ECoverageReview(r *e2eClient) {
+	base := r.repository()
+	ref := coveragePlan(r)
+	job := r.call("delegate", fields{"agent": "pi", "mode": "write", "task_key": "api", "plan_ref": ref})
+	r.check(job, fields{"independent_review": true})
 	w := r.launch("pi")
 	m := w.take("task.assign", job["task"])
 	if len(m["references"].(fields)) != 1 || len(m["required"].([]any)) != 3 {
 		r.t.Fatal(m)
 	}
-	confirm(w, m)
+	confirmCoverage(w, m)
 	w.call("plan.check", fields{"delivery": m["id"], "assessment": "Inspected tracked path and original request"})
 	w.commit("tracked", "covered")
 	w.call("complete", fields{"summary": "implemented", "evidence": fields{"R1": "tracked updated"}})
@@ -281,7 +328,7 @@ func testE2ECoverageReview(r *e2eClient) {
 	if audit["references"] != nil || len(audit["required"].([]any)) != 5 {
 		r.t.Fatal(audit)
 	}
-	confirm(reviewer, audit)
+	confirmCoverage(reviewer, audit)
 	reviewer.call("complete", fields{"summary": "reviewed", "verdict": "pass", "evidence": fields{"R1": "tracked content matches"}})
 	r.take("task.result", audit["task"])
 	r.take("task.result", job["task"])

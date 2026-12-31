@@ -171,7 +171,10 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 		a.ExitInboxSeq = tx.latestActorSeq(a.ID)
 	}
 	if j.ReviewerQueue != "" {
-		tx.queueReview(j)
+		err = tx.submitCandidate(ctx, j)
+	} else if j.Round > 0 {
+		// Automatic review results stay in the batch without waking the parent.
+		err = tx.finishReview(j)
 	} else if j.State != "pending_integration" || j.ParentTask != "" {
 		err = tx.resultNotice(j)
 		if err == nil && j.ReviewOf != "" {
@@ -557,6 +560,9 @@ func (tx *transaction) cancelTask(j *task) error {
 		return tx.releaseUnconfirmedLaunch(j, a)
 	}
 	assigned := j.State == "assigned"
+	if j.Loop != nil {
+		j.Loop.Paused = false
+	}
 	j.State = "cancelled"
 	if a == nil || a.Active != j.ID {
 		return nil
@@ -622,6 +628,14 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			}
 		}
 	case "retry":
+		// An explicit retry hands a blocked manual session back to the scheduler.
+		// Keep its idle-exit marker so an unclaimed assignment can be relaunched.
+		if (j.Loop != nil || j.Round > 0) && a != nil && a.Online && a.manualInbox() && a.Active == "" && a.Current == "" && (j.State == "blocked" || j.State == "failed") {
+			a.ExitTask = j.ID
+		}
+		if j.Loop != nil && j.Loop.Paused && j.State == "review" {
+			return nil, errors.New("resume the paused review loop")
+		}
 		if j.State == "review" && j.ReviewTask != "" {
 			if err := tx.retryGaps(j, a); err != nil {
 				return nil, err
@@ -655,16 +669,37 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		j.Hold = false
 		j.Snapshot = nil
 	case "pause":
+		if j.Loop != nil && (j.State == "review" || j.State == "running" || j.State == "assigned" || j.State == "preparing") {
+			if rev := tx.task(j.ReviewTask); rev != nil && rev.State == "done" {
+				return nil, errors.New("review already settled")
+			}
+			j.Loop.Paused = true
+			break
+		}
 		if j.State != "waiting" {
 			return nil, errors.New("only queued tasks can be paused")
 		}
 		j.State = "paused"
 	case "resume":
+		if j.Loop != nil && j.Loop.Paused && j.State != "paused" {
+			if err := tx.resumeLoop(ctx, j); err != nil {
+				return nil, err
+			}
+			break
+		}
 		if j.State != "paused" {
 			return nil, errors.New("task is not paused")
 		}
 		j.State = "waiting"
 	case "accept":
+		if j.Loop != nil && j.Loop.Paused {
+			return nil, errors.New("resume the paused review loop")
+		}
+		if j.Loop != nil && j.State == "review" {
+			if err := tx.verifyCandidate(ctx, j); err != nil {
+				return nil, err
+			}
+		}
 		if j.ReviewerQueue != "" {
 			rev := tx.task(j.ReviewTask)
 			if rev == nil || rev.State != "done" || rev.Verdict != "pass" || rev.ReviewRef != j.Result.Ref {
@@ -696,8 +731,17 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 				return nil, err
 			}
 			j.IntegrationHead, j.IntegrationBatch, j.AppliedCommit = "", "", ""
-			j.Result, j.AckedRef, j.ReadEvidence = version{}, "", nil
-			j.Assessment, j.ReviewTask, j.Feedback = "", "", ""
+			var feedback string
+			if j.Loop != nil && j.State == "review" {
+				// The review may not have finished. In that case give the writer
+				// its own superseded report as context for the new inputs.
+				feedback = j.Loop.latest().Report
+				if feedback == "" {
+					feedback = j.Result.Ref
+				}
+				j.InputRevision++
+			}
+			j.resetCandidate(feedback)
 			j.Conflict = nil
 			j.State = "waiting"
 			j.Hold = false
@@ -714,16 +758,20 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if !ready {
 			return nil, errors.New("dependencies are not ready")
 		}
-		_, head, e := tx.host.Prepare(ctx, Launch{Root: tx.Root, Member: a.ID, Team: tx.ID, Mode: j.Mode}, commits(updated))
+		dir, head, e := tx.host.Prepare(ctx, Launch{Root: tx.Root, Member: a.ID, Team: tx.ID, Mode: j.Mode}, commits(updated))
 		if e != nil {
 			return nil, e
 		}
-		j.Base = head
+		base, e := j.preparedBase(a, dir, head)
+		if e != nil {
+			return nil, e
+		}
+		j.Base = base
 		snapshot, e := json.Marshal(updated)
 		if e != nil {
 			return nil, e
 		}
-		if _, e = tx.db.Exec("UPDATE runs SET snapshot=?,base=? WHERE id=? AND team=?", snapshot, head, j.Execution, tx.ID); e != nil {
+		if _, e = tx.db.Exec("UPDATE runs SET snapshot=?,base=? WHERE id=? AND team=?", snapshot, base, j.Execution, tx.ID); e != nil {
 			return nil, e
 		}
 		j.Snapshot = updated

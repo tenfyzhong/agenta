@@ -251,7 +251,7 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	j.PlanRef = ref
 	j.Assessment = ""
 	if j.FileTask {
-		if err := tx.bindTask(j); err != nil {
+		if err := tx.bindTask(j, nil); err != nil {
 			return nil, err
 		}
 	}

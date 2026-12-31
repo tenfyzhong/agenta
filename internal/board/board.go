@@ -49,28 +49,46 @@ type Summary struct {
 	Failed      int    `json:"failed"`
 }
 
+// ReviewRound links the immutable candidate and review documents.
+type ReviewRound struct {
+	InputRevision int    `json:"input_revision,omitempty"`
+	Plan          string `json:"plan_ref,omitempty"`
+	Base          string `json:"base,omitempty"`
+	Commit        string `json:"commit,omitempty"`
+	Tree          string `json:"tree,omitempty"`
+	Writer        string `json:"writer,omitempty"`
+	Result        string `json:"result_ref,omitempty"`
+	Task          string `json:"review_task,omitempty"`
+	Report        string `json:"review_ref,omitempty"`
+	Verdict       string `json:"verdict,omitempty"`
+}
+
 type Task struct {
-	ID           string   `json:"id"`
-	Key          string   `json:"key"`
-	Title        string   `json:"title"`
-	State        string   `json:"state"`
-	Worker       string   `json:"worker"`
-	Reason       string   `json:"reason"`
-	Parent       string   `json:"parent"`
-	Execution    string   `json:"execution"`
-	Branch       string   `json:"branch"`
-	Commit       string   `json:"commit"`
-	Result       string   `json:"result"`
-	PlanRef      string   `json:"plan_ref,omitempty"`
-	PlanVersion  int      `json:"plan_version,omitempty"`
-	PlanPath     string   `json:"plan_path,omitempty"`
-	Hold         bool     `json:"hold"`
-	Dependencies []string `json:"dependencies"`
-	WaitingFor   []string `json:"waiting_for"`
-	Created      int64    `json:"created"`
-	Assigned     int64    `json:"assigned"`
-	Started      int64    `json:"started"`
-	Finished     int64    `json:"finished"`
+	ReviewRound   int           `json:"review_round,omitempty"`
+	ReviewPaused  bool          `json:"review_paused,omitempty"`
+	ReviewHistory []ReviewRound `json:"review_history,omitempty"`
+	Reviewer      string        `json:"reviewer,omitempty"`
+	ID            string        `json:"id"`
+	Key           string        `json:"key"`
+	Title         string        `json:"title"`
+	State         string        `json:"state"`
+	Worker        string        `json:"worker"`
+	Reason        string        `json:"reason"`
+	Parent        string        `json:"parent"`
+	Execution     string        `json:"execution"`
+	Branch        string        `json:"branch"`
+	Commit        string        `json:"commit"`
+	Result        string        `json:"result"`
+	PlanRef       string        `json:"plan_ref,omitempty"`
+	PlanVersion   int           `json:"plan_version,omitempty"`
+	PlanPath      string        `json:"plan_path,omitempty"`
+	Hold          bool          `json:"hold"`
+	Dependencies  []string      `json:"dependencies"`
+	WaitingFor    []string      `json:"waiting_for"`
+	Created       int64         `json:"created"`
+	Assigned      int64         `json:"assigned"`
+	Started       int64         `json:"started"`
+	Finished      int64         `json:"finished"`
 }
 
 type Worker struct {

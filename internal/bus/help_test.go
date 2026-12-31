@@ -76,6 +76,9 @@ func TestHelpFieldReturnsOnlyRequestedDetails(t *testing.T) {
 		want  []string
 	}{
 		{"delegate", "role", []string{"roles.list", "label"}},
+		{"delegate", "reviewer", []string{"read-only", "agent"}},
+		{"delegate", "review_loop", []string{"until_pass", "max_rounds", "resume"}},
+		{"complete", "reviewed_commit", []string{"review_commit"}},
 		{"delegate", "team_title", []string{"root", "120", "dashboard"}},
 		{"delegate", "worker", []string{"workers.list", "role"}},
 		{"delegate", "model", []string{"override"}},

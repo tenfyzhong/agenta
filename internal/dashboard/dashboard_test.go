@@ -44,6 +44,28 @@ func (c *pickerClient) WatchList(_ context.Context, after int64) ([]board.Summar
 	return c.teams, after + 1, nil
 }
 
+func TestReviewLoopDisplay(t *testing.T) {
+	m := newModel(t.Context(), &fixtureClient{}, "g", false)
+	t.Cleanup(m.cancel)
+	task := board.Task{ID: "w", Title: "Writer", State: "review", ReviewRound: 2, Reviewer: "a", ReviewPaused: true, ReviewHistory: []board.ReviewRound{{Commit: "abc123456789", Verdict: "gaps", Report: "r123"}, {Commit: "def456789101"}}}
+	m.snapshot.Tasks = []board.Task{task}
+	m.snapshot.Workers = []board.Worker{{ID: "a", Provider: "agy"}}
+	m.indexLabels()
+	m.attention = true
+	if len(m.visibleTasks()) != 1 || !strings.Contains(ansi.Strip(m.taskRow(task, 100)), "Paused") {
+		t.Fatal("review pause hidden from attention list")
+	}
+	var text string
+	for _, line := range m.taskDetailLines(task) {
+		text += ansi.Strip(line.text) + "\n"
+	}
+	for _, want := range []string{"Review round", "2 · agy", "paused", "gaps", "abc12345", "r123", "pending"} {
+		if !strings.Contains(text, want) {
+			t.Fatal(text)
+		}
+	}
+}
+
 func TestPickerFollowsTeamActivityWithoutInput(t *testing.T) {
 	for _, history := range []bool{false, true} {
 		client := &pickerClient{}

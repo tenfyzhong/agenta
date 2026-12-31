@@ -126,9 +126,11 @@ type member struct {
 	PlanReads                                                map[string]planRead `json:",omitempty"`
 }
 type task struct {
-	Feedback                                                        string `json:",omitempty"`
-	ReviewerQueue, ReviewOf, ReviewTask, ReviewRef                  string `json:",omitempty"`
-	Assessment, Verdict                                             string `json:",omitempty"`
+	Loop                                                            *reviewLoop `json:",omitempty"`
+	Round                                                           int         `json:",omitempty"`
+	Feedback                                                        string      `json:",omitempty"`
+	ReviewerQueue, ReviewOf, ReviewTask, ReviewRef                  string      `json:",omitempty"`
+	Assessment, Verdict                                             string      `json:",omitempty"`
 	InputRevision                                                   int
 	ReadEvidence                                                    map[string]string `json:",omitempty"`
 	Batch, Assignment, AckedRef                                     string
