@@ -442,6 +442,9 @@ func TestDashboardChatChatroomAndPreviewRenderMarkdownAndMermaid(t *testing.T) {
 	if got := ansi.Strip(stanceBadge("revise")); got != "[REVISE]" {
 		t.Fatalf("expected [REVISE] stance badge, got %q", got)
 	}
+	if got := ansi.Strip(stanceBadge("synthesis")); got != "[SYNTHESIS]" {
+		t.Fatalf("expected [SYNTHESIS] stance badge, got %q", got)
+	}
 	chatView := ansi.Strip(m.View())
 	for _, want := range []string{"Storage Proposal", "WAL mode", "☑ Crash safe", "Read p99", "Client", "Bus", "SQLite"} {
 		if !strings.Contains(chatView, want) {

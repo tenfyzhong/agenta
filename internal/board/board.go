@@ -78,10 +78,14 @@ type Discussion struct {
 	Mode         string                  `json:"mode"`
 	Round        int                     `json:"round"`
 	MaxRounds    int                     `json:"max_rounds"`
+	Stalled      bool                    `json:"stalled,omitempty"`
+	StallReason  string                  `json:"stall_reason,omitempty"`
 	PlanRef      string                  `json:"plan_ref,omitempty"`
 	TopicRef     string                  `json:"topic_ref,omitempty"`
 	SummaryRef   string                  `json:"summary_ref,omitempty"`
 	Participants []DiscussionParticipant `json:"participants,omitempty"`
+	Synthesizer  *DiscussionParticipant  `json:"synthesizer,omitempty"`
+	Synthesis    *DiscussionTurn         `json:"synthesis,omitempty"`
 	Guidance     []DiscussionGuidance    `json:"guidance,omitempty"`
 	Rounds       []DiscussionRound       `json:"rounds,omitempty"`
 	Created      int64                   `json:"created,omitempty"`

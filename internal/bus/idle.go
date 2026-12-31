@@ -61,7 +61,7 @@ func (b *Broker) hasWork(ctx context.Context, key string) (bool, error) {
 		}
 	}
 	for _, d := range tx.Discussions {
-		if d.State == discussionStateRunning {
+		if d.State == discussionStateRunning || d.State == discussionStateSynthesizing {
 			return true, nil
 		}
 	}

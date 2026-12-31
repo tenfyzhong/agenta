@@ -65,9 +65,9 @@ func (m *model) previewDiscussionDoc(d board.Discussion, from panel) tea.Cmd {
 
 func discussionStateStyle(state string) lipgloss.Style {
 	switch state {
-	case "converged", "concluded":
+	case "converged", "synthesized", "concluded":
 		return good
-	case "running", "awaiting_reply":
+	case "running", "synthesizing", "awaiting_reply":
 		return accent
 	case "blocked", "max_rounds":
 		return notice
@@ -148,6 +148,16 @@ func (m *model) discussionPreviewLines(d board.Discussion, width int) []string {
 	}
 	if d.Reason != "" {
 		lines = append(lines, notice.Render(CleanText("Reason  "+d.Reason)))
+	}
+	if d.Stalled && d.StallReason != "" {
+		lines = append(lines, notice.Render(CleanText("Stalled  "+d.StallReason)))
+	}
+	if d.Synthesizer != nil {
+		label := CleanText(d.Synthesizer.Key)
+		if d.Synthesizer.Provider != "" {
+			label += " (" + CleanText(d.Synthesizer.Provider) + ")"
+		}
+		lines = append(lines, detail("Arbiter", label))
 	}
 	if len(d.Participants) > 0 {
 		lines = append(lines, detail("Participants", stancePills(d)))

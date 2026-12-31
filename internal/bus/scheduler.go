@@ -341,6 +341,9 @@ func (t *team) capacityUsed() int {
 			for _, p := range d.Participants {
 				queues[p.Queue] = true
 			}
+			if d.Synthesizer != nil {
+				queues[d.Synthesizer.Queue] = true
+			}
 		}
 	}
 	n := 0

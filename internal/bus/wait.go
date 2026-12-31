@@ -201,7 +201,7 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 
 func actorTasksAllDone(t *team, actorID string) bool {
 	for _, d := range t.Discussions {
-		if d.Owner == actorID && (d.State == discussionStateRunning || d.State == discussionStateBlocked) {
+		if d.Owner == actorID && (d.State == discussionStateRunning || d.State == discussionStateSynthesizing || d.State == discussionStateBlocked) {
 			return false
 		}
 	}

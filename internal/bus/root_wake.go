@@ -19,7 +19,7 @@ type rootWakeProbe interface {
 const (
 	wakeKindsSQL = `'task.result','task.review','task.rebase_conflict','task.integration_blocked','task.blocked','task.failed',
 		'task.cancel','context.updated','decision.request','decision.response','message.question','message.send','message.reply',
-		'discussion.turn_ready','discussion.converged','discussion.max_rounds','discussion.blocked'`
+		'discussion.turn_ready','discussion.converged','discussion.synthesized','discussion.max_rounds','discussion.blocked'`
 	wakePageSize   = 50
 	maxWakeRetries = 3
 )

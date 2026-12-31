@@ -23,8 +23,10 @@ const (
 	discussionModeDebate     = "debate"
 
 	discussionStateRunning       = "running"
+	discussionStateSynthesizing  = "synthesizing"
 	discussionStateAwaitingReply = "awaiting_reply"
 	discussionStateConverged     = "converged"
+	discussionStateSynthesized   = "synthesized"
 	discussionStateMaxRounds     = "max_rounds"
 	discussionStateBlocked       = "blocked"
 	discussionStateConcluded     = "concluded"
@@ -37,27 +39,30 @@ const (
 )
 
 type discussion struct {
-	ID             string                  `json:"id"`
-	Title          string                  `json:"title"`
-	Owner          string                  `json:"owner"`
-	Batch          string                  `json:"batch"`
-	Mode           string                  `json:"mode"`
-	State          string                  `json:"state"`
-	Reason         string                  `json:"reason,omitempty"`
-	PlanRef        string                  `json:"plan_ref,omitempty"`
-	TopicRef       string                  `json:"topic_ref"`
-	TopicAfterSeq  int64                   `json:"topic_after_seq,omitempty"`
-	TopicSubSeq    int64                   `json:"topic_sub_seq,omitempty"`
-	SummaryRef     string                  `json:"summary_ref,omitempty"`
-	SummaryHistory []string                `json:"summary_history,omitempty"`
-	CurrentRound   int                     `json:"current_round"`
-	MaxRounds      int                     `json:"max_rounds"`
-	Participants   []discussionParticipant `json:"participants"`
-	Guidance       []discussionGuidance    `json:"guidance,omitempty"`
-	Rounds         []discussionRound       `json:"rounds,omitempty"`
-	CreatedAt      int64                   `json:"created_at"`
-	UpdatedAt      int64                   `json:"updated_at"`
-	FinishedAt     int64                   `json:"finished_at,omitempty"`
+	ID               string                  `json:"id"`
+	Title            string                  `json:"title"`
+	Owner            string                  `json:"owner"`
+	Batch            string                  `json:"batch"`
+	Mode             string                  `json:"mode"`
+	State            string                  `json:"state"`
+	Reason           string                  `json:"reason,omitempty"`
+	PlanRef          string                  `json:"plan_ref,omitempty"`
+	TopicRef         string                  `json:"topic_ref"`
+	TopicAfterSeq    int64                   `json:"topic_after_seq,omitempty"`
+	TopicSubSeq      int64                   `json:"topic_sub_seq,omitempty"`
+	SummaryRef       string                  `json:"summary_ref,omitempty"`
+	SummaryHistory   []string                `json:"summary_history,omitempty"`
+	CurrentRound     int                     `json:"current_round"`
+	MaxRounds        int                     `json:"max_rounds"`
+	Participants     []discussionParticipant `json:"participants"`
+	Synthesizer      *discussionParticipant  `json:"synthesizer,omitempty"`
+	Synthesis        *discussionSynthesis    `json:"synthesis,omitempty"`
+	SynthesisHistory []discussionSynthesis   `json:"synthesis_history,omitempty"`
+	Guidance         []discussionGuidance    `json:"guidance,omitempty"`
+	Rounds           []discussionRound       `json:"rounds,omitempty"`
+	CreatedAt        int64                   `json:"created_at"`
+	UpdatedAt        int64                   `json:"updated_at"`
+	FinishedAt       int64                   `json:"finished_at,omitempty"`
 }
 
 type discussionParticipant struct {
@@ -65,6 +70,19 @@ type discussionParticipant struct {
 	Member string `json:"member"`
 	Queue  string `json:"queue"`
 	Focus  string `json:"focus,omitempty"`
+}
+
+type discussionSynthesis struct {
+	Participant string `json:"participant"`
+	Member      string `json:"member"`
+	Task        string `json:"task"`
+	Round       int    `json:"round"`
+	State       string `json:"state"`
+	Summary     string `json:"summary,omitempty"`
+	ResultRef   string `json:"result_ref,omitempty"`
+	CompletedAt int64  `json:"completed_at,omitempty"`
+	AfterSeq    int64  `json:"after_seq,omitempty"`
+	SubSeq      int64  `json:"sub_seq,omitempty"`
 }
 
 type discussionGuidance struct {
@@ -170,12 +188,13 @@ type discussionDelivery struct {
 	Mode           string               `json:"mode"`
 	Participant    string               `json:"participant"`
 	Focus          string               `json:"focus,omitempty"`
-	AllowedStances []string             `json:"allowed_stances"`
+	Synthesis      bool                 `json:"synthesis,omitempty"`
+	AllowedStances []string             `json:"allowed_stances,omitempty"`
 	Peers          []discussionPeerInfo `json:"peers,omitempty"`
 }
 
 func discussionStateLive(state string) bool {
-	return state == discussionStateRunning || state == discussionStateBlocked || state == discussionStateAwaitingReply
+	return state == discussionStateRunning || state == discussionStateSynthesizing || state == discussionStateBlocked || state == discussionStateAwaitingReply
 }
 
 func (d *discussion) live() bool {
@@ -193,6 +212,13 @@ func (t *team) liveTurnState(turn discussionTurn) (state, reason string) {
 	return turn.State, ""
 }
 
+func (t *team) liveSynthesisState(syn discussionSynthesis) (state, reason string) {
+	if j := t.task(syn.Task); j != nil {
+		return j.State, j.Reason
+	}
+	return syn.State, ""
+}
+
 func isBlockingTurnState(state string) bool {
 	switch state {
 	case "blocked", "failed", "awaiting_plan", "awaiting_result", "awaiting_children", "stale":
@@ -202,9 +228,28 @@ func isBlockingTurnState(state string) bool {
 }
 
 // syncDiscussionState reconciles a live discussion's state and reason strictly
-// from its current round's live turn states (Single Source of Truth).
+// from its active synthesis turn or current round's live turn states (Single Source of Truth).
 func (tx *transaction) syncDiscussionState(d *discussion) {
-	if d == nil || (d.State != discussionStateRunning && d.State != discussionStateBlocked) {
+	if d == nil || (d.State != discussionStateRunning && d.State != discussionStateSynthesizing && d.State != discussionStateBlocked) {
+		return
+	}
+	now := time.Now().Unix()
+	if d.Synthesis != nil && d.Synthesis.Task != "" && d.Synthesis.State != "done" && d.Synthesis.State != "cancelled" {
+		state, reason := tx.liveSynthesisState(*d.Synthesis)
+		d.Synthesis.State = state
+		j := tx.task(d.Synthesis.Task)
+		unconfirmed := j != nil && tx.member(j.Worker).hasUnconfirmedLaunch(j)
+		if isBlockingTurnState(state) || unconfirmed {
+			d.State = discussionStateBlocked
+			d.Reason = short(fmt.Sprintf("synthesizer %s (%s) %s: %s", d.Synthesis.Participant, d.Synthesis.Task, state, reason), 640)
+			d.UpdatedAt = now
+			return
+		}
+		if d.State == discussionStateBlocked {
+			d.State = discussionStateSynthesizing
+			d.Reason = ""
+			d.UpdatedAt = now
+		}
 		return
 	}
 	rd := d.roundEntry(d.CurrentRound)
@@ -221,7 +266,6 @@ func (tx *transaction) syncDiscussionState(d *discussion) {
 			blockingReason = short(fmt.Sprintf("participant %s (%s) %s: %s", rd.Turns[i].Participant, rd.Turns[i].Task, state, reason), 640)
 		}
 	}
-	now := time.Now().Unix()
 	if blockingReason != "" {
 		d.State = discussionStateBlocked
 		d.Reason = blockingReason
@@ -311,7 +355,7 @@ func allowedStances(round int) []string {
 }
 
 func (d *discussion) isRoundConverged(round int) bool {
-	// Strict Round Unanimity applies only to multi-agent discussions (2..6).
+	// Consensus applies only to multi-agent discussions (2..6).
 	// Single-participant (1v1) discussions pause in awaiting_reply while
 	// round < max_rounds and terminate in max_rounds at the limit.
 	if len(d.Participants) < 2 {
@@ -324,12 +368,63 @@ func (d *discussion) isRoundConverged(round int) bool {
 	if round < 2 && d.PlanRef == "" {
 		return false
 	}
-	for _, turn := range rd.Turns {
-		if turn.State != "done" || turn.Stance != "agree" {
+	allAgree := true
+	for i, turn := range rd.Turns {
+		if turn.State != "done" {
 			return false
 		}
+		if turn.Stance != "agree" {
+			allAgree = false
+			// In sequential rounds, speaker 0 may propose a concrete unified
+			// revision ("revise") and if EVERY subsequent speaker 1..N-1 reads
+			// it and submits "agree", all participants have verified and
+			// endorsed that exact proposal without wasting an extra round.
+			if !(i == 0 && d.roundIsSequential(round) && turn.Stance == "revise") {
+				return false
+			}
+		}
 	}
-	return true
+	return allAgree || (d.roundIsSequential(round) && rd.Turns[0].Stance == "revise")
+}
+
+// detectStall reports whether the two most recent completed rounds show a
+// non-converging deadlock (zero "revise" synthesis attempts in the latest round
+// and a non-shrinking count of "concerns"/"object" blockers).
+func (d *discussion) detectStall() (bool, string) {
+	if len(d.Participants) < 2 {
+		return false, ""
+	}
+	var completed []*discussionRound
+	for i := range d.Rounds {
+		if d.Rounds[i].FinishedAt != 0 {
+			completed = append(completed, &d.Rounds[i])
+		}
+	}
+	if len(completed) < 2 {
+		return false, ""
+	}
+	prev := completed[len(completed)-2]
+	cur := completed[len(completed)-1]
+	if d.isRoundConverged(cur.Round) {
+		return false, ""
+	}
+	countBlockers := func(rd *discussionRound) (keys []string, hasRevise bool) {
+		for _, turn := range rd.Turns {
+			switch turn.Stance {
+			case "revise":
+				hasRevise = true
+			case "concerns", "object":
+				keys = append(keys, fmt.Sprintf("%s (%s)", turn.Participant, turn.Stance))
+			}
+		}
+		return keys, hasRevise
+	}
+	prevBlockers, _ := countBlockers(prev)
+	curBlockers, curHasRevise := countBlockers(cur)
+	if len(prevBlockers) == 0 || len(curBlockers) == 0 || curHasRevise || len(curBlockers) < len(prevBlockers) {
+		return false, ""
+	}
+	return true, fmt.Sprintf("No new revisions in R%d and unresolved objections persisted from R%d: %s", cur.Round, prev.Round, strings.Join(curBlockers, ", "))
 }
 
 func (t *team) discussion(id string) *discussion {
@@ -350,6 +445,9 @@ func (t *team) memberInOpenDiscussion(memberID string) bool {
 			if p.Member == memberID {
 				return true
 			}
+		}
+		if d.Synthesizer != nil && d.Synthesizer.Member == memberID {
+			return true
 		}
 	}
 	return false
@@ -472,6 +570,12 @@ type participantSpec struct {
 	Focus string `json:"focus"`
 }
 
+type synthesizerSpec struct {
+	workerRequest
+	Participant string `json:"participant,omitempty"`
+	Focus       string `json:"focus,omitempty"`
+}
+
 func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		Title        string            `json:"title"`
@@ -482,6 +586,7 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		Mode         string            `json:"mode"`
 		MaxRounds    int               `json:"max_rounds"`
 		Participants []participantSpec `json:"participants"`
+		Synthesizer  *synthesizerSpec  `json:"synthesizer"`
 	}
 	if err := decode(raw, &p); err != nil {
 		return nil, err
@@ -536,7 +641,26 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 	if len(p.Participants) < 1 || len(p.Participants) > 6 {
 		return nil, errors.New("provide between 1 and 6 participants")
 	}
-	if tx.capacityUsed()+len(p.Participants) > 6 {
+	extraSynthWorker := 0
+	if p.Synthesizer != nil {
+		if len(p.Participants) < 2 {
+			return nil, errors.New("synthesizer requires at least 2 participants")
+		}
+		if !utf8.ValidString(p.Synthesizer.Focus) || strings.ContainsRune(p.Synthesizer.Focus, 0) || len(p.Synthesizer.Focus) > maxDiscussionFocusBytes {
+			return nil, fmt.Errorf("synthesizer focus must be valid UTF-8 at most %d bytes", maxDiscussionFocusBytes)
+		}
+		if p.Synthesizer.Participant != "" {
+			if p.Synthesizer.Agent != "" || p.Synthesizer.Worker != "" || p.Synthesizer.Role != "" || p.Synthesizer.Model != "" || p.Synthesizer.Effort != "" || p.Synthesizer.Mode != "" {
+				return nil, errors.New("synthesizer.participant cannot be combined with worker selection fields")
+			}
+		} else {
+			if p.Synthesizer.Mode != "" && p.Synthesizer.Mode != "read" {
+				return nil, errors.New("synthesizer must run in read mode")
+			}
+			extraSynthWorker = 1
+		}
+	}
+	if tx.capacityUsed()+len(p.Participants)+extraSynthWorker > 6 {
 		return nil, errors.New("team limit is six workers")
 	}
 
@@ -571,6 +695,33 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		resolvedMembers = append(resolvedMembers, m)
 	}
 
+	var resolvedSynthMember *member
+	if p.Synthesizer != nil {
+		if p.Synthesizer.Participant != "" {
+			if !seenKeys[p.Synthesizer.Participant] {
+				return nil, fmt.Errorf("synthesizer.participant %q must match a declared participant key", p.Synthesizer.Participant)
+			}
+		} else {
+			if !utf8.ValidString(p.Synthesizer.Role) || strings.ContainsRune(p.Synthesizer.Role, 0) {
+				return nil, errors.New("synthesizer role must be valid UTF-8 without NUL bytes")
+			}
+			req := p.Synthesizer.workerRequest
+			req.Mode = "read"
+			sm, err := req.resolve(tx.Root)
+			if err != nil {
+				return nil, workerSelectionError(err)
+			}
+			if !utf8.ValidString(sm.Role) || strings.ContainsRune(sm.Role, 0) {
+				return nil, errors.New("synthesizer role must be valid UTF-8 without NUL bytes")
+			}
+			sm.Mode = "read"
+			if sm.Role == "" {
+				sm.Role = "synthesizer"
+			}
+			resolvedSynthMember = &sm
+		}
+	}
+
 	now := time.Now().Unix()
 	discID := id("dc")
 	batch := id("b")
@@ -598,6 +749,37 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		participantReplies = append(participantReplies, item)
 	}
 
+	var synth *discussionParticipant
+	if p.Synthesizer != nil {
+		if p.Synthesizer.Participant != "" {
+			for _, part := range participants {
+				if part.Key == p.Synthesizer.Participant {
+					synth = &discussionParticipant{
+						Key:    part.Key,
+						Member: part.Member,
+						Queue:  part.Queue,
+						Focus:  cmp.Or(strings.TrimSpace(p.Synthesizer.Focus), part.Focus),
+					}
+					break
+				}
+			}
+		} else if resolvedSynthMember != nil {
+			sm := *resolvedSynthMember
+			sm.ID = id("a")
+			sm.Parent = tx.me.ID
+			sm.Depth = tx.me.Depth + 1
+			sm.Queue = id("q")
+			sm.Index = len(tx.Members) - 1
+			tx.Members = append(tx.Members, &sm)
+			synth = &discussionParticipant{
+				Key:    "synthesizer",
+				Member: sm.ID,
+				Queue:  sm.Queue,
+				Focus:  strings.TrimSpace(p.Synthesizer.Focus),
+			}
+		}
+	}
+
 	topicRef := id("f")
 	topicAfterSeq, topicSubSeq := tx.nextDiscussionOrder()
 	d := &discussion{
@@ -614,6 +796,7 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		CurrentRound:  1,
 		MaxRounds:     maxRounds,
 		Participants:  participants,
+		Synthesizer:   synth,
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
@@ -655,8 +838,8 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 	if d == nil || d.Owner != tx.me.ID {
 		return nil, errors.New("unknown discussion")
 	}
-	if d.State != discussionStateMaxRounds && d.State != discussionStateConverged && d.State != discussionStateAwaitingReply {
-		return nil, errors.New("continue requires a discussion in awaiting_reply, max_rounds, or converged state")
+	if d.State != discussionStateMaxRounds && d.State != discussionStateConverged && d.State != discussionStateSynthesized && d.State != discussionStateAwaitingReply {
+		return nil, errors.New("continue requires a discussion in awaiting_reply, max_rounds, synthesized, or converged state")
 	}
 	if strings.TrimSpace(p.Guidance) == "" || !utf8.ValidString(p.Guidance) || strings.ContainsRune(p.Guidance, 0) || len(p.Guidance) > maxDiscussionTopicBytes {
 		return nil, errors.New("guidance must be 1 to 32768 bytes of UTF-8 text")
@@ -696,12 +879,16 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 
-	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.turn_ready"); err != nil {
+	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.synthesized", "discussion.max_rounds", "discussion.turn_ready"); err != nil {
 		return nil, err
 	}
 	if d.SummaryRef != "" {
 		d.SummaryHistory = append(d.SummaryHistory, d.SummaryRef)
 		d.SummaryRef = ""
+	}
+	if d.Synthesis != nil {
+		d.SynthesisHistory = append(d.SynthesisHistory, *d.Synthesis)
+		d.Synthesis = nil
 	}
 	guideAfterSeq, guideSubSeq := tx.nextDiscussionOrder()
 	d.Guidance = append(d.Guidance, discussionGuidance{
@@ -746,16 +933,22 @@ func (tx *transaction) concludeDiscussion(raw json.RawMessage) (any, error) {
 	if err := tx.cancelDiscussionTurns(d); err != nil {
 		return nil, err
 	}
-	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.blocked", "discussion.turn_ready"); err != nil {
+	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.synthesized", "discussion.max_rounds", "discussion.blocked", "discussion.turn_ready"); err != nil {
 		return nil, err
 	}
-	for _, part := range d.Participants {
-		if m := tx.member(part.Member); m != nil {
+	closeMember := func(memberID string) {
+		if m := tx.member(memberID); m != nil {
 			if m.Online {
 				m.SessionClosed = true
 			}
 			m.clearResume(!m.Online)
 		}
+	}
+	for _, part := range d.Participants {
+		closeMember(part.Member)
+	}
+	if d.Synthesizer != nil {
+		closeMember(d.Synthesizer.Member)
 	}
 	now := time.Now().Unix()
 	d.State = discussionStateConcluded
@@ -798,16 +991,22 @@ func (tx *transaction) cancelDiscussion(raw json.RawMessage) (any, error) {
 	if err := tx.cancelDiscussionTurns(d); err != nil {
 		return nil, err
 	}
-	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.blocked", "discussion.turn_ready"); err != nil {
+	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.synthesized", "discussion.max_rounds", "discussion.blocked", "discussion.turn_ready"); err != nil {
 		return nil, err
 	}
-	for _, part := range d.Participants {
-		if m := tx.member(part.Member); m != nil {
+	closeMember := func(memberID string) {
+		if m := tx.member(memberID); m != nil {
 			if m.Online {
 				m.SessionClosed = true
 			}
 			m.clearResume(!m.Online)
 		}
+	}
+	for _, part := range d.Participants {
+		closeMember(part.Member)
+	}
+	if d.Synthesizer != nil {
+		closeMember(d.Synthesizer.Member)
 	}
 	now := time.Now().Unix()
 	if d.SummaryRef != "" {
@@ -839,6 +1038,14 @@ func (tx *transaction) cancelDiscussionTurns(d *discussion) error {
 			turn.State = "cancelled"
 		}
 	}
+	if d.Synthesis != nil && d.Synthesis.Task != "" {
+		if j := tx.task(d.Synthesis.Task); j != nil && j.State != "done" && j.State != "cancelled" {
+			if err := tx.cancelTask(j); err != nil {
+				return err
+			}
+			d.Synthesis.State = "cancelled"
+		}
+	}
 	return nil
 }
 
@@ -864,6 +1071,16 @@ func (tx *transaction) discussionReceipt(d *discussion, participants []object) o
 	}
 	if len(participants) > 0 {
 		reply["participants"] = participants
+	}
+	if d.Synthesizer != nil {
+		sItem := object{"key": d.Synthesizer.Key, "agent": d.Synthesizer.Member, "queue": d.Synthesizer.Queue}
+		if d.Synthesizer.Focus != "" {
+			sItem["focus"] = d.Synthesizer.Focus
+		}
+		if m := tx.member(d.Synthesizer.Member); m != nil {
+			m.describeWorker(sItem)
+		}
+		reply["synthesizer"] = sItem
 	}
 	return reply
 }
@@ -974,7 +1191,7 @@ func (tx *transaction) formatTurnInstructions(d *discussion, p discussionPartici
 		}
 		fmt.Fprintf(&b, "Peers: %s (details in discussion.peers & required files).\n", strings.Join(tags, ", "))
 	}
-	b.WriteString("Read all required files first. Do NOT merely summarize or relay peer ideas: verify claims against the codebase (read-only), challenge weak assumptions/failure modes, and drive toward the single best, simplest design.\n")
+	b.WriteString("Read all required files first. Do NOT merely summarize or relay peer ideas: verify claims against the codebase (read-only), challenge flaws/assumptions, and drive to the single best, simplest design.\n")
 
 	hasPeerTurnsToCritique := false
 	if round > 1 && len(peers) > 0 {
@@ -1006,11 +1223,64 @@ func (tx *transaction) formatTurnInstructions(d *discussion, p discussionPartici
 	if len(d.Participants) == 1 {
 		b.WriteString("Challenge weak assumptions in the latest guidance with codebase evidence instead of passively agreeing.\n")
 	} else {
-		b.WriteString("Sections: 1. ## Cross-Examination (critique each peer by key with codebase evidence; reject flaws, adopt stronger parts on merit) 2. ## Best Unified Design (head-to-head comparison, not a mashup) 3. ## Verdict.\n")
+		b.WriteString("Sections: 1. ## Cross-Examination (critique each peer by key with code evidence; reject flaws, adopt stronger parts on merit) 2. ## Best Unified Design 3. ## Verdict.\n")
+		if round == d.MaxRounds {
+			b.WriteString("FINAL ROUND: avoid non-blocking tweaks. Sign off (\"agree\") on the best design on the table, or if blocking (\"concerns\"/\"object\"), distill <=2 concrete decision options.\n")
+		}
 	}
-	b.WriteString("Stance: \"agree\" ONLY if a design already on the table has zero material flaws and you add no new changes; \"revise\" if proposing any modified/unified design for peers to verify; \"concerns\"/\"object\" for open risks/flaws.\n")
-	b.WriteString("Submit via complete with stance: agree, revise, concerns, or object. Use result.prepare for >2048B Markdown.")
+	b.WriteString("Stance: \"agree\" ONLY if an existing design has zero material flaws and no new changes; \"revise\" for modified/unified designs; \"concerns\"/\"object\" for open flaws. Use result.prepare for >2048B.")
 	return b.String()
+}
+
+func (tx *transaction) formatSynthesisInstructions(d *discussion, round int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Discussion %s (%s) — Final Arbiter Synthesis after R%d/%d.\n", d.ID, d.Title, round, d.MaxRounds)
+	if d.Synthesizer != nil && d.Synthesizer.Focus != "" {
+		fmt.Fprintf(&b, "Focus: %s\n", short(d.Synthesizer.Focus, 140))
+	}
+	b.WriteString("Read ALL required files (topic, plan, guidance, and every round transcript). Do NOT merely list or relay opinions: verify contested claims against the codebase (read-only) and make a decisive technical judgment.\n")
+	b.WriteString("Sections: 1. ## Recommended Unified Design (ONE concrete actionable design) 2. ## Rejected Alternatives & Why 3. ## Minority Objections & Residual Risks 4. ## Decisions Needed from User/Root (<=2 sharp tradeoffs if any).\n")
+	b.WriteString("Submit via agenta call complete with delivery, summary, and optional result_ref (no stance required; use result.prepare for >2048B Markdown).")
+	return b.String()
+}
+
+func (tx *transaction) queueDiscussionSynthesis(d *discussion, round int) error {
+	if d.Synthesis != nil {
+		d.SynthesisHistory = append(d.SynthesisHistory, *d.Synthesis)
+		d.Synthesis = nil
+	}
+	syn := d.Synthesizer
+	title := discussionTurnTitle(d.Title, "synth", round)
+	j := &task{
+		ID:              id("t"),
+		Key:             fmt.Sprintf("%s-r%d-synthesis", d.ID, round),
+		Title:           title,
+		Description:     tx.formatSynthesisInstructions(d, round),
+		PlanRef:         d.PlanRef,
+		Queue:           syn.Queue,
+		Mode:            "read",
+		Owner:           d.Owner,
+		State:           "waiting",
+		Batch:           d.Batch,
+		Discussion:      d.ID,
+		DiscussionRound: round,
+		ParticipantKey:  syn.Key,
+		Synthesis:       true,
+	}
+	if err := tx.bindTask(j, nil); err != nil {
+		return err
+	}
+	tx.Tasks = append(tx.Tasks, j)
+	d.State = discussionStateSynthesizing
+	d.Reason = ""
+	d.Synthesis = &discussionSynthesis{
+		Participant: syn.Key,
+		Member:      syn.Member,
+		Task:        j.ID,
+		Round:       round,
+		State:       "waiting",
+	}
+	return tx.dashboardEvent(time.Now().Unix(), j.ID, d.Owner, "discussion.synthesizing", fmt.Sprintf("%s (after round %d/%d)", d.Title, round, d.MaxRounds))
 }
 
 func (tx *transaction) validateDiscussionTurn(j *task, p report) error {
@@ -1021,6 +1291,15 @@ func (tx *transaction) validateDiscussionTurn(j *task, p report) error {
 		return nil
 	}
 	d := tx.discussion(j.Discussion)
+	if j.Synthesis {
+		if d == nil || (d.State != discussionStateSynthesizing && d.State != discussionStateBlocked) || d.Synthesis == nil || d.Synthesis.Task != j.ID {
+			return errors.New("discussion synthesis is not active")
+		}
+		if p.Stance != "" && p.Stance != "synthesis" {
+			return errors.New("synthesis turns do not take debate stances; omit stance")
+		}
+		return nil
+	}
 	if d == nil || (d.State != discussionStateRunning && d.State != discussionStateBlocked) || j.DiscussionRound != d.CurrentRound {
 		return errors.New("discussion is not active")
 	}
@@ -1042,6 +1321,38 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 	}
 	now := time.Now().Unix()
 	d.UpdatedAt = now
+	if j.Synthesis {
+		if d.Synthesis == nil || d.Synthesis.Task != j.ID {
+			return nil
+		}
+		synAfterSeq, synSubSeq := tx.nextDiscussionOrder()
+		d.Synthesis.State = "done"
+		d.Synthesis.Summary = j.Result.Summary
+		d.Synthesis.ResultRef = j.Result.Ref
+		d.Synthesis.CompletedAt = now
+		d.Synthesis.AfterSeq = synAfterSeq
+		d.Synthesis.SubSeq = synSubSeq
+		d.State = discussionStateSynthesized
+		d.Reason = ""
+		d.FinishedAt = now
+		summaryRef, err := tx.stageDiscussionSummary(d, fmt.Sprintf("summary-r%d.md", d.Synthesis.Round))
+		if err != nil {
+			return err
+		}
+		d.SummaryRef = summaryRef
+		if err := tx.dashboardEvent(now, j.ID, d.Owner, "discussion.synthesized", fmt.Sprintf("%s (round %d/%d)", d.Title, d.Synthesis.Round, d.MaxRounds)); err != nil {
+			return err
+		}
+		_, err = tx.emit(message{
+			From:      j.Worker,
+			To:        d.Owner,
+			Kind:      "discussion.synthesized",
+			Task:      j.ID,
+			Execution: j.Execution,
+			Text:      encodeDiscussionEvent(d, d.SummaryRef, ""),
+		})
+		return err
+	}
 	rd := d.roundEntry(j.DiscussionRound)
 	if rd == nil {
 		return nil
@@ -1092,13 +1403,13 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 		}
 	}
 
-	// Compile the completed round document atomically.
+	// Mark round finished before compiling so stall detection sees this round.
+	rd.FinishedAt = now
 	roundRef, err := tx.stageDiscussionRoundDoc(d, rd)
 	if err != nil {
 		return err
 	}
 	rd.DocRef = roundRef
-	rd.FinishedAt = now
 
 	// 1v1 discussions (Main Agent <-> 1 Sub-Agent) pause after each round so the
 	// main agent can inspect the turn and reply via discuss.continue (reusing the
@@ -1120,6 +1431,9 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 	}
 
 	if d.isRoundConverged(rd.Round) || rd.Round >= d.MaxRounds {
+		if !d.isRoundConverged(rd.Round) && len(d.Participants) >= 2 && d.Synthesizer != nil {
+			return tx.queueDiscussionSynthesis(d, rd.Round)
+		}
 		if d.isRoundConverged(rd.Round) {
 			d.State = discussionStateConverged
 		} else {
@@ -1159,19 +1473,32 @@ func (tx *transaction) onDiscussionTurnFailed(j *task, state, reason string) err
 	}
 	now := time.Now().Unix()
 	d.UpdatedAt = now
-	if rd := d.roundEntry(j.DiscussionRound); rd != nil {
-		for i := range rd.Turns {
-			if rd.Turns[i].Task == j.ID {
-				rd.Turns[i].State = state
-				break
+	if j.Synthesis {
+		if d.Synthesis != nil && d.Synthesis.Task == j.ID {
+			d.Synthesis.State = state
+		}
+		if d.State != discussionStateSynthesizing && d.State != discussionStateBlocked {
+			return nil
+		}
+	} else {
+		if rd := d.roundEntry(j.DiscussionRound); rd != nil {
+			for i := range rd.Turns {
+				if rd.Turns[i].Task == j.ID {
+					rd.Turns[i].State = state
+					break
+				}
 			}
 		}
-	}
-	if (d.State != discussionStateRunning && d.State != discussionStateBlocked) || j.DiscussionRound != d.CurrentRound {
-		return nil
+		if (d.State != discussionStateRunning && d.State != discussionStateBlocked) || j.DiscussionRound != d.CurrentRound {
+			return nil
+		}
 	}
 	tx.syncDiscussionState(d)
-	turnReason := short(fmt.Sprintf("participant %s (%s) %s: %s", j.ParticipantKey, j.ID, state, reason), 640)
+	roleLabel := "participant"
+	if j.Synthesis {
+		roleLabel = "synthesizer"
+	}
+	turnReason := short(fmt.Sprintf("%s %s (%s) %s: %s", roleLabel, j.ParticipantKey, j.ID, state, reason), 640)
 	if err := tx.dashboardEvent(now, j.ID, j.Worker, "discussion.blocked", turnReason); err != nil {
 		return err
 	}
@@ -1220,16 +1547,20 @@ func (t *team) discussionRequiredRefs(j *task) []string {
 	}
 	add(d.TopicRef)
 	for _, g := range d.Guidance {
-		if g.BeforeRound <= j.DiscussionRound {
+		if j.Synthesis || g.BeforeRound <= j.DiscussionRound {
 			add(g.Ref)
 		}
 	}
 	for _, rd := range d.Rounds {
-		if rd.Round < j.DiscussionRound {
+		if j.Synthesis {
+			if rd.Round <= j.DiscussionRound {
+				add(rd.DocRef)
+			}
+		} else if rd.Round < j.DiscussionRound {
 			add(rd.DocRef)
 		}
 	}
-	if d.roundIsSequential(j.DiscussionRound) {
+	if !j.Synthesis && d.roundIsSequential(j.DiscussionRound) {
 		if rd := d.roundEntry(j.DiscussionRound); rd != nil {
 			for _, turn := range rd.Turns {
 				if turn.Task == j.ID {
@@ -1281,7 +1612,10 @@ func (t *team) discussionReferences(j *task) map[string]string {
 		}
 	}
 	for _, rd := range d.Rounds {
-		if rd.Round >= j.DiscussionRound {
+		if !j.Synthesis && rd.Round >= j.DiscussionRound {
+			continue
+		}
+		if j.Synthesis && rd.Round > j.DiscussionRound {
 			continue
 		}
 		for _, turn := range rd.Turns {
@@ -1299,20 +1633,26 @@ func (tx *transaction) discussionDeliveryMeta(j *task) *discussionDelivery {
 		return nil
 	}
 	var focus string
-	if p := d.participant(j.ParticipantKey); p != nil {
+	if j.Synthesis && d.Synthesizer != nil {
+		focus = d.Synthesizer.Focus
+	} else if p := d.participant(j.ParticipantKey); p != nil {
 		focus = p.Focus
 	}
-	return &discussionDelivery{
-		ID:             d.ID,
-		Title:          d.Title,
-		Round:          j.DiscussionRound,
-		MaxRounds:      d.MaxRounds,
-		Mode:           d.Mode,
-		Participant:    j.ParticipantKey,
-		Focus:          focus,
-		AllowedStances: allowedStances(j.DiscussionRound),
-		Peers:          d.peerContext(j.ParticipantKey),
+	meta := &discussionDelivery{
+		ID:          d.ID,
+		Title:       d.Title,
+		Round:       j.DiscussionRound,
+		MaxRounds:   d.MaxRounds,
+		Mode:        d.Mode,
+		Participant: j.ParticipantKey,
+		Focus:       focus,
+		Synthesis:   j.Synthesis,
+		Peers:       d.peerContext(j.ParticipantKey),
 	}
+	if !j.Synthesis {
+		meta.AllowedStances = allowedStances(j.DiscussionRound)
+	}
+	return meta
 }
 
 func (tx *transaction) stageDiscussionDoc(d document, body string) error {
@@ -1409,7 +1749,7 @@ func (tx *transaction) stageDiscussionRoundDoc(d *discussion, rd *discussionRoun
 	}
 	b.WriteString("\n## Debate Status\n\n")
 	if d.isRoundConverged(rd.Round) {
-		b.WriteString("- Unanimous agreement reached with zero remaining objections or unreviewed revisions.\n")
+		b.WriteString("- Consensus reached with zero remaining objections or unreviewed revisions.\n")
 	} else if len(openIssues) == 0 {
 		b.WriteString("- Round complete; awaiting cross-examination in the next round.\n")
 	} else {
@@ -1417,6 +1757,10 @@ func (tx *transaction) stageDiscussionRoundDoc(d *discussion, rd *discussionRoun
 		for _, turn := range openIssues {
 			fmt.Fprintf(&b, "- **%s** (`%s`): %s\n", turn.Participant, turn.Stance, turn.Summary)
 		}
+	}
+	if stalled, stallReason := d.detectStall(); stalled {
+		b.WriteString("\n## Stall Alert\n\n")
+		b.WriteString("- " + stallReason + "\n")
 	}
 	for _, turn := range rd.Turns {
 		fmt.Fprintf(&b, "\n## %s (`%s`)\n\n", turn.Participant, turn.Stance)
@@ -1540,6 +1884,28 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 		}
 	}
 
+	if stalled, stallReason := d.detectStall(); stalled {
+		b.WriteString("\n## Stall / Deadlock Detected\n\n")
+		b.WriteString("- " + stallReason + "\n")
+		b.WriteString("- Recommended action: inject explicit product/scope constraints via `discuss.continue` or adopt the arbiter's recommendation.\n")
+	}
+
+	if d.Synthesis != nil && d.Synthesis.State == "done" {
+		b.WriteString("\n## Arbiter Synthesis & Final Recommendation\n\n")
+		fmt.Fprintf(&b, "- Arbiter: **%s** (ref `%s`)\n", d.Synthesis.Participant, d.Synthesis.ResultRef)
+		fmt.Fprintf(&b, "- Verdict summary: %s\n\n", d.Synthesis.Summary)
+		if d.Synthesis.ResultRef != "" {
+			body, err := tx.readDocBody(d.Synthesis.ResultRef)
+			if err != nil {
+				return "", err
+			}
+			if len(body) > maxCompiledTurnBodyBytes {
+				body = truncateUTF8(body, maxCompiledTurnBodyBytes) + fmt.Sprintf("\n\n… (truncated; read full synthesis via ref `%s`)", d.Synthesis.ResultRef)
+			}
+			b.WriteString(strings.TrimRight(body, "\n") + "\n")
+		}
+	}
+
 	if len(d.Rounds) > 0 {
 		b.WriteString("\n## Round Transcripts\n\n")
 		for _, rd := range d.Rounds {
@@ -1632,6 +1998,10 @@ func (tx *transaction) readDiscussion(d *discussion, view string, after int64) (
 		rounds = append(rounds, rItem)
 	}
 	out := tx.discussionSummaryItem(d)
+	if stalled, stallReason := d.detectStall(); stalled {
+		out["stalled"] = true
+		out["stall_reason"] = stallReason
+	}
 	out["topic_path"] = tx.describe(d.TopicRef).Path
 	if d.SummaryRef != "" {
 		out["summary_path"] = tx.describe(d.SummaryRef).Path
@@ -1640,6 +2010,36 @@ func (tx *transaction) readDiscussion(d *discussion, view string, after int64) (
 		out["summary_history"] = d.SummaryHistory
 	}
 	out["participants"] = participants
+	if d.Synthesizer != nil {
+		sItem := object{"key": d.Synthesizer.Key, "agent": d.Synthesizer.Member, "queue": d.Synthesizer.Queue}
+		if d.Synthesizer.Focus != "" {
+			sItem["focus"] = d.Synthesizer.Focus
+		}
+		if m := tx.member(d.Synthesizer.Member); m != nil {
+			m.describeWorker(sItem)
+		}
+		out["synthesizer"] = sItem
+	}
+	if d.Synthesis != nil {
+		synState, synReason := tx.liveSynthesisState(*d.Synthesis)
+		synItem := object{
+			"participant": d.Synthesis.Participant,
+			"task":        d.Synthesis.Task,
+			"round":       d.Synthesis.Round,
+			"state":       synState,
+		}
+		if synReason != "" {
+			synItem["reason"] = synReason
+		}
+		if d.Synthesis.Summary != "" {
+			synItem["summary"] = d.Synthesis.Summary
+		}
+		if d.Synthesis.ResultRef != "" {
+			synItem["result_ref"] = d.Synthesis.ResultRef
+			synItem["result_path"] = tx.describe(d.Synthesis.ResultRef).Path
+		}
+		out["synthesis"] = synItem
+	}
 	out["rounds"] = rounds
 	if len(d.Guidance) > 0 {
 		guidance := make([]object, 0, len(d.Guidance))

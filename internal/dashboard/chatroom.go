@@ -117,7 +117,7 @@ func (m *model) restoreChatAnchor(a chatAnchor, fallbackScroll int) {
 }
 
 func isCollapsibleChatAnchor(anchor string) bool {
-	return anchor == "topic" || strings.HasPrefix(anchor, "guide:") || strings.HasPrefix(anchor, "turn:")
+	return anchor == "topic" || strings.HasPrefix(anchor, "guide:") || strings.HasPrefix(anchor, "turn:") || strings.HasPrefix(anchor, "synthesis:")
 }
 
 func (m *model) chatCollapsibleAnchors() []string {
@@ -349,6 +349,9 @@ func (m *model) chatDocEntries(d board.Discussion) []chatDocEntry {
 				entries = append(entries, chatDocEntry{anchor: "turn:" + turn.Task, ref: turn.ResultRef, isTurn: true})
 			}
 		}
+	}
+	if !m.chatCompact && d.Synthesis != nil && d.Synthesis.State == "done" && d.Synthesis.ResultRef != "" {
+		entries = append(entries, chatDocEntry{anchor: "synthesis:" + d.Synthesis.Task, ref: d.Synthesis.ResultRef, isTurn: true})
 	}
 	return entries
 }
@@ -795,7 +798,7 @@ var reviseStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveCol
 func stanceBadge(stance string) string {
 	label := "[" + strings.ToUpper(stance) + "]"
 	switch stance {
-	case "agree":
+	case "agree", "synthesis":
 		return good.Render(label)
 	case "propose":
 		return accent.Render(label)
@@ -888,6 +891,9 @@ func (m *model) chatLines() []docLine {
 	}
 	if d.Reason != "" {
 		addText(notice.Render(CleanText("Reason  " + d.Reason)))
+	}
+	if d.Stalled && d.StallReason != "" {
+		addText(notice.Render(CleanText("Stalled  " + d.StallReason)))
 	}
 	cardPrefix := func(anchor string, fallback lipgloss.Style) (string, lipgloss.Style, string) {
 		selected := m.chatSelected == anchor
@@ -1086,7 +1092,77 @@ func (m *model) chatLines() []docLine {
 		}
 	}
 
-	if d.State != "running" {
+	if d.Synthesis != nil {
+		currentAnchor = "synthesis:" + d.Synthesis.Task
+		prefix, style, chevron := cardPrefix(currentAnchor, good)
+		collapsed := m.chatCollapsed[currentAnchor]
+		addText("")
+		synDiv := "── Arbiter Synthesis "
+		addText(muted.Render(synDiv + strings.Repeat("─", max(2, width-ansi.StringWidth(synDiv)))))
+		arbiter := primary.Render(CleanText(d.Synthesis.Participant))
+		if d.Synthesizer != nil && d.Synthesizer.Provider != "" {
+			arbiter += muted.Render(" (" + CleanText(d.Synthesizer.Provider) + ")")
+		}
+		if d.Synthesis.State == "done" {
+			header := style.Render(prefix) + chevron + " ★ " + arbiter + "  " + stanceBadge("synthesis")
+			if at := unixTime(d.Synthesis.CompletedAt); !at.IsZero() {
+				header += muted.Render("  " + at.Format("15:04:05"))
+			}
+			if collapsed {
+				header += muted.Render("  (collapsed)")
+			}
+			addText(header)
+			if !collapsed {
+				body := strings.TrimSpace(d.Synthesis.Summary)
+				var errMsg string
+				var deferredNotice bool
+				var bodyTruncated bool
+				if !m.chatCompact && d.Synthesis.ResultRef != "" {
+					if loaded, ok := m.chatBodies[d.Synthesis.ResultRef]; ok {
+						bodyTruncated = m.chatTruncated[d.Synthesis.ResultRef]
+						if trimmed := strings.TrimSpace(loaded); trimmed != "" {
+							body = trimmed
+						}
+					} else if msg, failed := m.chatErrors[d.Synthesis.ResultRef]; failed {
+						errMsg = msg
+					} else if m.isChatRefLoading(d.Synthesis.ResultRef) {
+						if body == "" {
+							body = "Loading synthesis…"
+						}
+					} else {
+						deferredNotice = true
+					}
+				}
+				if body == "" && errMsg == "" && !deferredNotice {
+					body = "(empty synthesis)"
+				}
+				if body != "" {
+					addMarkdownBlock(prefix, body, style, maxChatCardLines, bodyTruncated, "r Results")
+				}
+				if deferredNotice {
+					addNoticeBlock(prefix, "Full synthesis deferred by cache budget (r Results)", style, 4)
+				}
+				if errMsg != "" {
+					addNoticeBlock(prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 8)
+				}
+			}
+		} else {
+			statusText := accent.Render(stateLabel(d.Synthesis.State))
+			if d.Synthesis.State == "running" {
+				statusText = accent.Render("Synthesizing…")
+			}
+			header := style.Render(prefix) + chevron + " ○ " + arbiter + "  " + statusText
+			if collapsed {
+				header += muted.Render("  (collapsed)")
+			}
+			addText(header)
+			if !collapsed && d.Synthesis.Reason != "" {
+				addNoticeBlock(prefix, d.Synthesis.Reason, notice, 16)
+			}
+		}
+	}
+
+	if d.State != "running" && d.State != "synthesizing" {
 		currentAnchor = "footer"
 		addText("")
 		footer := discussionStateStyle(d.State).Render("■ Discussion " + discussionStateLabel(d.State))

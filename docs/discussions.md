@@ -63,17 +63,37 @@ immutable Markdown document store:
          synthesized unified design so peers must verify it before convergence.
        - Use `agree` only when endorsing an already-proposed design as-is with
          zero remaining material objections.
-   - Convergence is deterministic (**Strict Round Unanimity**): a multi-agent
-     discussion converges only when all participants finish a round with
-     `stance: "agree"` and zero `revise`/`concerns`/`object` (Round 2+ for open
-     topics, or Round 1+ when reviewing a `plan_ref`).
-   - Otherwise, Agenta compiles `round-R.md` (including active disagreements
-     and revisions) and automatically queues Round `R+1` until convergence or
-     `max_rounds`, compiling `summary-rR.md` with a stance matrix, round-by-round
-     evolution, and any unresolved objections or revisions.
+   - Convergence is deterministic with four layered guarantees:
+     1. **Unanimous Agreement / Sequential Sole-Revision Consensus**: a
+        multi-agent discussion converges early when all participants submit
+        `stance: "agree"` (Round 2+ for open topics, Round 1+ with `plan_ref`),
+        or—in sequential rounds (`sequential` mode or Round 2+ of `debate`
+        mode)—when speaker 0 submits `revise` and every subsequent speaker reads
+        it and submits `agree`.
+     2. **Final-Round Convergence Funnel**: on `round == max_rounds`,
+        participants are instructed to stop non-blocking tweaks and either sign
+        off (`agree`) or distill irreconcilable tradeoffs into at most 2
+        concrete decision options for the user/root.
+     3. **Deadlock / Stall Detection**: if two consecutive completed rounds fail
+        to converge with zero `revise` attempts and non-shrinking `object` /
+        `concerns` blockers, Agenta flags `stalled: true` and writes `## Stall
+        Alert` / `## Stall / Deadlock Detected` into round and summary docs.
+     4. **Optional Arbiter Synthesizer (`synthesizer`)**: when `synthesizer` is
+        configured on `discuss.start` (either `{"participant": "<key>"}` to
+        reuse a participant with 0 extra worker slots, or an independent
+        read-only worker within the 6-worker cap) and the final round finishes
+        without consensus, Agenta automatically enters `synthesizing`, schedules
+        one read-only arbiter turn requiring all round transcripts, embeds the
+        arbiter's `## Recommended Unified Design` + minority report directly
+        into `summary-rR.md`, and wakes the root with `discussion.synthesized`
+        (from which you can accept, conclude, or still continue via
+        `discuss.continue`).
+   - Without a `synthesizer`, an unresolved final round stops cleanly in
+     `max_rounds` and compiles `summary-rR.md` with a stance matrix,
+     round-by-round evolution, and any unresolved objections or revisions.
 5. **Root wakeups**: Agenta wakes the root on `discussion.turn_ready` (1v1
-   round replies), `discussion.converged`, `discussion.max_rounds`, or
-   `discussion.blocked`.
+   round replies), `discussion.converged`, `discussion.synthesized`,
+   `discussion.max_rounds`, or `discussion.blocked`.
 
 ## Start an open-topic discussion
 
@@ -88,7 +108,8 @@ agenta call discuss.start '{
   "participants": [
     {"key": "arch", "agent": "codex", "focus": "Operational simplicity and minimal moving parts"},
     {"key": "backend", "agent": "claude", "focus": "Consistency guarantees, race conditions, and failure modes"}
-  ]
+  ],
+  "synthesizer": {"participant": "arch"}
 }'
 ```
 
@@ -125,7 +146,7 @@ agenta call discuss.start '{
 ## Steer, conclude, or cancel
 
 - **Steer or reply (`discuss.continue`)**: Available when a discussion is in
-  `awaiting_reply`, `max_rounds`, or `converged`. Injects a durable
+  `awaiting_reply`, `max_rounds`, `synthesized`, or `converged`. Injects a durable
   `guidance-rN.md` note, optionally attaches a current draft or approved
   `plan_ref`, clears the previous summary pointer (preserving it in
   `summary_history`), and schedules the next turn (keeping the existing round
