@@ -507,6 +507,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			prevScroll := m.scroll
 			preserveChatAnchor := m.panel == discussionChatPanel && !m.chatFollow
 			preserveStreamAnchor := m.panel == chatPanel && !m.streamFollow
+			selectedVisible := preserveStreamAnchor && m.streamSelectionVisible()
 			if preserveChatAnchor {
 				anchor = m.currentChatAnchor()
 			} else if preserveStreamAnchor {
@@ -534,7 +535,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.panel == chatPanel {
 				if preserveStreamAnchor {
 					m.restoreStreamAnchor(anchor, prevScroll)
-					m.ensureStreamSelectionVisible()
+					m.keepStreamSelectionVisible(selectedVisible)
 				} else {
 					m.clampOrSnapStreamScroll()
 				}

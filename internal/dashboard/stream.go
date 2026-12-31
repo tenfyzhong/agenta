@@ -603,6 +603,47 @@ func (m *model) reconcileSavedStreamViewport(newer bool) {
 	}
 }
 
+func (m *model) streamSelectionVisible() bool {
+	if !m.inTeamChat() || m.streamSelected == "" {
+		return false
+	}
+	visible, _, _ := m.streamVisibleAnchors()
+	return visible[m.streamSelected]
+}
+
+func (m *model) keepStreamSelectionVisible(wasVisible bool) {
+	if !m.inTeamChat() || m.streamFollow {
+		return
+	}
+	if m.streamSelectionVisible() {
+		return
+	}
+	if wasVisible && m.streamSelected != "" {
+		lines := m.streamLines(m.streamViewportWidth())
+		first, lastCard := -1, -1
+		for i, l := range lines {
+			if l.anchor == m.streamSelected {
+				if first < 0 {
+					first = i
+				}
+				lastCard = i
+			}
+		}
+		if first >= 0 {
+			page := max(1, m.pageSize())
+			if lastCard >= m.scroll+page {
+				m.clampStreamScroll(max(0, lastCard-page+1))
+			} else if first < m.scroll {
+				m.clampStreamScroll(first)
+			}
+			if m.streamSelectionVisible() {
+				return
+			}
+		}
+	}
+	m.ensureStreamSelectionVisible()
+}
+
 func (m *model) ensureStreamSelectionVisible() {
 	if !m.inTeamChat() || m.streamFollow {
 		return
@@ -688,9 +729,6 @@ func (m *model) jumpStreamMessageMode(delta int, wrap bool) tea.Cmd {
 		if line.anchor == m.streamSelected {
 			last := max(0, len(lines)-m.pageSize())
 			m.scroll = max(0, min(i, last))
-			if !m.streamDetached && !m.streamHasNewer && cur == len(msgs)-1 && m.scroll >= last {
-				m.streamFollow = true
-			}
 			break
 		}
 	}

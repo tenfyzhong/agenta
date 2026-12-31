@@ -494,6 +494,65 @@ func TestStreamEnterPreservesHighlightedStatusWhenClearingNoticeInLiveFollow(t *
 	}
 }
 
+func TestStreamWrapSearchToTrailingStatusAcrossCacheBoundaryKeepsStatusSelected(t *testing.T) {
+	chat := make([]board.ChatMessage, 0, 53)
+	docs := make(map[string]string, 52)
+	docList := make([]board.Document, 0, 52)
+	for i := 3; i <= 54; i++ {
+		ref := fmt.Sprintf("r-%02d", i)
+		id := fmt.Sprintf("m%02d", i)
+		docs[ref] = fmt.Sprintf("Expanded body for %02d\nLine 2 for %02d\nLine 3 for %02d", i, i, i)
+		docList = append(docList, board.Document{Ref: ref, Kind: "result", Path: "/tmp/" + ref + ".md", Title: "Res " + id})
+		chat = append(chat, board.ChatMessage{
+			ID: id, Seq: int64(i), Kind: "result", Sender: "w1", SenderName: "arch",
+			Title: "Task " + id, Summary: "Summary " + id, DocRef: ref,
+		})
+	}
+	// Trailing running status card m55 with no DocRef, also from arch.
+	chat = append(chat, board.ChatMessage{
+		ID: "m55", Kind: "status", Sender: "w1", SenderName: "arch",
+		State: "running", Title: "Active m55", Summary: "Working on m55",
+	})
+	snap := board.Snapshot{
+		Team:      board.Summary{ID: "g1", TeamTitle: "Mixed Wrap", Version: 1, Total: 53, Done: 52, Running: 1},
+		Documents: docList,
+		Chat:      chat,
+	}
+	client := &chatClient{snap: snap, bodies: docs}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.send(tea.WindowSizeMsg{Width: 100, Height: 22})
+	drainAllChatWaves(t, m, m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap}), 20)
+
+	// Search "a" (matches all 53 cards from arch), drain loads, confirm m03 is selected.
+	m.key('/')
+	drainAllChatWaves(t, m, m.key('a'), 20)
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.streamSelected != "m03" {
+		t.Fatalf("expected m03 selected after searching 'a', got %q", m.streamSelected)
+	}
+
+	// Press N to wrap across the 48-doc cache boundary to trailing status m55!
+	drainAllChatWaves(t, m, m.key('N'), 20)
+	if len(m.chatPending) != 0 {
+		t.Fatalf("expected no pending loads, got %+v", m.chatPending)
+	}
+	if m.streamFollow {
+		t.Fatal("explicit N wrap to trailing status must NOT re-enable streamFollow")
+	}
+	if m.streamSelected != "m55" {
+		t.Fatalf("after N wrap and draining loads: streamSelected = %q, want m55", m.streamSelected)
+	}
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "Working on m55") {
+		t.Fatalf("m55 must remain visible after loading nearby results:\n%s", view)
+	}
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.panel != previewPanel || m.previewBody != "Working on m55" {
+		t.Fatalf("Enter after N wrap opened panel=%d doc=%+v body=%q, want Working on m55", m.panel, m.previewDoc, m.previewBody)
+	}
+}
+
 func TestStreamTabRoundTripRestoresSelectedMessageAndTruncatedInlinePreview(t *testing.T) {
 	snap := streamFixtureSnapshot()
 	snap.Chat[2].Truncated = true

@@ -503,6 +503,7 @@ func (m *model) scheduleChatDocsWithNotice(clearDeferred, clearErrors bool, noti
 	prevScroll := m.scroll
 	preserveChat := m.panel == discussionChatPanel && !m.chatFollow
 	preserveStream := m.panel == chatPanel && !m.streamFollow
+	selectedVisible := preserveStream && m.streamSelectionVisible()
 	if preserveChat {
 		anchor = m.currentChatAnchor()
 	} else if preserveStream {
@@ -586,7 +587,7 @@ func (m *model) scheduleChatDocsWithNotice(clearDeferred, clearErrors bool, noti
 		} else if m.panel == chatPanel {
 			if preserveStream {
 				m.restoreStreamAnchor(anchor, prevScroll)
-				m.ensureStreamSelectionVisible()
+				m.keepStreamSelectionVisible(selectedVisible)
 			} else {
 				m.clampOrSnapStreamScroll()
 			}
