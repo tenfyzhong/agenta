@@ -755,6 +755,14 @@ func (m *model) toggleStreamMessageFold(id string) tea.Cmd {
 	anchor := m.currentStreamAnchor()
 	prevScroll := m.scroll
 	wasFollowing := m.streamFollow
+	if wasFollowing {
+		m.syncStreamSelection()
+		if id != m.streamSelected {
+			m.streamFollow = false
+			wasFollowing = false
+		}
+	}
+	m.streamSelected = id
 	selectedVisible := !wasFollowing && m.streamSelectionVisible()
 	nextCollapsed := !m.streamCollapsed[id]
 	if nextCollapsed {
@@ -765,15 +773,14 @@ func (m *model) toggleStreamMessageFold(id string) tea.Cmd {
 	m.streamCollapseVer++
 	if wasFollowing {
 		m.snapStreamScroll()
+		if visible, _, _ := m.streamVisibleAnchors(); visible[id] {
+			m.streamSelected = id
+		}
 	} else {
 		m.restoreStreamAnchor(anchor, prevScroll)
 		m.keepStreamSelectionVisible(selectedVisible)
 	}
-	if !nextCollapsed {
-		clear(m.chatDeferred)
-		return m.loadChatDocs()
-	}
-	return nil
+	return m.scheduleChatDocs(true, false)
 }
 
 func (m *model) handleStreamClick(x, y int) tea.Cmd {
@@ -809,7 +816,6 @@ func (m *model) handleStreamClick(x, y int) tea.Cmd {
 	if anchor == "" {
 		return nil
 	}
-	m.streamSelected = anchor
 	return m.toggleStreamMessageFold(anchor)
 }
 

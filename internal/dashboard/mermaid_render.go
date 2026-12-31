@@ -8,10 +8,73 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+const (
+	maxMermaidNodes   = 128
+	maxMermaidEdges   = 256
+	maxMermaidEvents  = 256
+	maxMermaidBoxes   = 64
+	maxMermaidMembers = 256
+)
+
+// indexFoldASCII returns the first byte index of ASCII needle in s using
+// ASCII-only case folding so the returned index is always valid in s even when
+// s contains Unicode runes whose full case-folding changes UTF-8 byte length.
+func indexFoldASCII(s, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			a, b := s[i+j], needle[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// hasPrefixFoldASCII reports whether s begins with ASCII prefix using
+// ASCII-only case folding so slicing s[len(prefix):] is always safe.
+func hasPrefixFoldASCII(s, prefix string) bool {
+	if len(prefix) > len(s) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		a, b := s[i], prefix[i]
+		if a >= 'A' && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
 // renderMermaidDiagram renders a fenced ```mermaid block into readable Unicode
-// box-drawing lines strictly bounded by width. Unsupported or malformed
-// diagrams fall back gracefully to a framed sanitized source view.
-func renderMermaidDiagram(src string, width int) []string {
+// box-drawing lines strictly bounded by width and maxLines (<=0 means unlimited).
+// Unsupported, oversized, or malformed diagrams fall back gracefully to a framed
+// sanitized source view.
+func renderMermaidDiagram(src string, width, maxLines int) []string {
 	width = max(1, width)
 	rawLines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(src, "\r\n", "\n"), "\r", "\n"), "\n")
 	lines := make([]string, len(rawLines))
@@ -31,10 +94,15 @@ func renderMermaidDiagram(src string, width int) []string {
 		break
 	}
 	if headerIdx < 0 {
-		return frameMermaidDiagram("mermaid", []string{"(empty diagram)"}, width)
+		return frameMermaidDiagram("mermaid", []string{"(empty diagram)"}, width, maxLines)
 	}
 
-	fields := strings.Fields(headerLine)
+	headerStmts := splitStatements(headerLine)
+	firstStmt := strings.TrimSpace(headerStmts[0])
+	fields := strings.Fields(firstStmt)
+	if len(fields) == 0 {
+		return frameMermaidDiagram("mermaid", []string{"(empty diagram)"}, width, maxLines)
+	}
 	kind := strings.ToLower(fields[0])
 	innerWidth := max(4, width-4)
 	if width < 12 {
@@ -44,58 +112,84 @@ func renderMermaidDiagram(src string, width int) []string {
 	switch kind {
 	case "flowchart", "graph":
 		dir := "TD"
+		var flowLines []string
 		if len(fields) > 1 {
-			d := strings.ToUpper(strings.TrimRight(fields[1], ";"))
+			d := strings.ToUpper(fields[1])
 			switch d {
 			case "TD", "TB", "BT", "LR", "RL":
 				dir = d
+				if len(fields) > 2 {
+					if idx := indexFoldASCII(firstStmt, fields[1]); idx >= 0 {
+						if rem := strings.TrimSpace(firstStmt[idx+len(fields[1]):]); rem != "" {
+							flowLines = append(flowLines, rem)
+						}
+					}
+				}
+			default:
+				if idx := indexFoldASCII(firstStmt, fields[0]); idx >= 0 {
+					if rem := strings.TrimSpace(firstStmt[idx+len(fields[0]):]); rem != "" {
+						flowLines = append(flowLines, rem)
+					}
+				}
 			}
 		}
-		g := parseFlowchart(lines[headerIdx+1:], dir)
-		if len(g.nodes) == 0 {
-			return renderMermaidFallback(kind, lines, width)
+		for _, extra := range headerStmts[1:] {
+			if strings.TrimSpace(extra) != "" {
+				flowLines = append(flowLines, extra)
+			}
+		}
+		flowLines = append(flowLines, lines[headerIdx+1:]...)
+
+		g := parseFlowchart(flowLines, dir)
+		if g.overflow || len(g.nodes) == 0 {
+			return renderMermaidFallback(kind, lines, width, maxLines)
 		}
 		body := renderMermaidGraph(g, innerWidth)
-		return frameMermaidDiagram("flowchart "+dir, body, width)
+		return frameMermaidDiagram("flowchart "+dir, body, width, maxLines)
 
 	case "sequencediagram":
 		seq := parseSequenceDiagram(lines[headerIdx+1:])
-		if len(seq.participants) == 0 && len(seq.events) == 0 {
-			return renderMermaidFallback("sequence", lines, width)
+		if seq.overflow || (len(seq.participants) == 0 && len(seq.events) == 0) {
+			return renderMermaidFallback("sequence", lines, width, maxLines)
 		}
 		body := renderSequenceDiagram(seq, innerWidth)
-		return frameMermaidDiagram("sequence", body, width)
+		return frameMermaidDiagram("sequence", body, width, maxLines)
 
 	case "statediagram", "statediagram-v2":
 		g := parseStateDiagram(lines[headerIdx+1:])
-		if len(g.nodes) == 0 {
-			return renderMermaidFallback("state", lines, width)
+		if g.overflow || len(g.nodes) == 0 {
+			return renderMermaidFallback("state", lines, width, maxLines)
 		}
 		body := renderMermaidGraph(g, innerWidth)
-		return frameMermaidDiagram("state", body, width)
+		return frameMermaidDiagram("state", body, width, maxLines)
 
 	case "classdiagram":
 		cd := parseClassDiagram(lines[headerIdx+1:])
-		if len(cd.boxes) == 0 && len(cd.relations) == 0 {
-			return renderMermaidFallback("class", lines, width)
+		if cd.overflow || (len(cd.boxes) == 0 && len(cd.relations) == 0) {
+			return renderMermaidFallback("class", lines, width, maxLines)
 		}
 		body := renderBoxRelationDiagram(cd, innerWidth)
-		return frameMermaidDiagram("class", body, width)
+		return frameMermaidDiagram("class", body, width, maxLines)
 
 	case "erdiagram":
 		er := parseERDiagram(lines[headerIdx+1:])
-		if len(er.boxes) == 0 && len(er.relations) == 0 {
-			return renderMermaidFallback("er", lines, width)
+		if er.overflow || (len(er.boxes) == 0 && len(er.relations) == 0) {
+			return renderMermaidFallback("er", lines, width, maxLines)
 		}
 		body := renderBoxRelationDiagram(er, innerWidth)
-		return frameMermaidDiagram("er", body, width)
+		return frameMermaidDiagram("er", body, width, maxLines)
 
 	default:
-		return renderMermaidFallback(kind, lines, width)
+		return renderMermaidFallback(kind, lines, width, maxLines)
 	}
 }
 
-func frameMermaidDiagram(label string, body []string, width int) []string {
+func frameMermaidDiagram(label string, body []string, width, maxLines int) []string {
+	// Keep at most maxLines+1 lines when a caller budget is set so mdCollector
+	// accurately records truncation without allocating unbounded output.
+	if maxLines > 0 && len(body) > maxLines+1 {
+		body = body[:maxLines+1]
+	}
 	title := "mermaid"
 	if label != "" && label != "mermaid" {
 		title = "mermaid · " + label
@@ -130,24 +224,34 @@ func frameMermaidDiagram(label string, body []string, width int) []string {
 	return out
 }
 
-func renderMermaidFallback(kind string, lines []string, width int) []string {
+func renderMermaidFallback(kind string, lines []string, width, maxLines int) []string {
 	inner := max(4, width-4)
 	if width < 12 {
 		inner = width
 	}
+	bodyLimit := 0
+	if maxLines > 0 {
+		bodyLimit = maxLines + 1
+	}
 	var body []string
 	for _, l := range lines {
+		if bodyLimit > 0 && len(body) >= bodyLimit {
+			break
+		}
 		if strings.TrimSpace(l) == "" && len(body) == 0 {
 			continue
 		}
 		for _, part := range strings.Split(ansi.Hardwrap(l, inner, true), "\n") {
 			body = append(body, mdCodeTextStyle.Render(part))
+			if bodyLimit > 0 && len(body) >= bodyLimit {
+				break
+			}
 		}
 	}
 	if len(body) == 0 {
 		body = []string{muted.Render("(empty diagram)")}
 	}
-	return frameMermaidDiagram(kind, body, width)
+	return frameMermaidDiagram(kind, body, width, maxLines)
 }
 
 // --- Shared Graph IR (Flowchart + State Diagram) ---
@@ -204,6 +308,7 @@ type mermaidGraph struct {
 	edges     []*mermaidEdge
 	subgraphs []*mermaidSubgraph
 	subMap    map[string]*mermaidSubgraph
+	overflow  bool
 }
 
 func newMermaidGraph(dir string) *mermaidGraph {
@@ -214,6 +319,15 @@ func newMermaidGraph(dir string) *mermaidGraph {
 	}
 }
 
+func (g *mermaidGraph) addEdge(e *mermaidEdge) bool {
+	if len(g.edges) >= maxMermaidEdges {
+		g.overflow = true
+		return false
+	}
+	g.edges = append(g.edges, e)
+	return true
+}
+
 func (g *mermaidGraph) ensureNode(id, label string, shape nodeShape, hasExplicit bool, subID string) *mermaidNode {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -221,6 +335,10 @@ func (g *mermaidGraph) ensureNode(id, label string, shape nodeShape, hasExplicit
 	}
 	n, ok := g.nodeMap[id]
 	if !ok {
+		if len(g.nodes) >= maxMermaidNodes {
+			g.overflow = true
+			return nil
+		}
 		lbl := strings.TrimSpace(label)
 		if lbl == "" {
 			lbl = id
@@ -269,24 +387,29 @@ func parseFlowchart(lines []string, dir string) *mermaidGraph {
 	subCounter := 0
 
 	for _, rawLine := range lines {
+		if g.overflow {
+			return g
+		}
 		for _, stmt := range splitStatements(rawLine) {
+			if g.overflow {
+				return g
+			}
 			t := strings.TrimSpace(stmt)
 			if t == "" || strings.HasPrefix(t, "%%") {
 				continue
 			}
-			lower := strings.ToLower(t)
-			if strings.HasPrefix(lower, "classdef ") || strings.HasPrefix(lower, "class ") ||
-				strings.HasPrefix(lower, "style ") || strings.HasPrefix(lower, "linkstyle ") ||
-				strings.HasPrefix(lower, "click ") || strings.HasPrefix(lower, "direction ") {
+			if hasPrefixFoldASCII(t, "classdef ") || hasPrefixFoldASCII(t, "class ") ||
+				hasPrefixFoldASCII(t, "style ") || hasPrefixFoldASCII(t, "linkstyle ") ||
+				hasPrefixFoldASCII(t, "click ") || hasPrefixFoldASCII(t, "direction ") {
 				continue
 			}
-			if lower == "end" {
+			if strings.EqualFold(t, "end") {
 				if len(subStack) > 0 {
 					subStack = subStack[:len(subStack)-1]
 				}
 				continue
 			}
-			if strings.HasPrefix(lower, "subgraph") && (len(t) == 8 || t[8] == ' ') {
+			if hasPrefixFoldASCII(t, "subgraph") && (len(t) == 8 || t[8] == ' ') {
 				rest := strings.TrimSpace(t[8:])
 				subCounter++
 				subID, subTitle := parseSubgraphHeader(rest, subCounter)
@@ -387,6 +510,9 @@ func parseFlowStatement(g *mermaidGraph, stmt, curSub string) {
 	if len(ops) == 0 {
 		for _, part := range splitAmpersand(segments[0]) {
 			registerNodeToken(g, part, curSub)
+			if g.overflow {
+				return
+			}
 		}
 		return
 	}
@@ -398,18 +524,23 @@ func parseFlowStatement(g *mermaidGraph, stmt, curSub string) {
 			if n := registerNodeToken(g, part, curSub); n != nil {
 				group = append(group, n)
 			}
+			if g.overflow {
+				return
+			}
 		}
 		if i > 0 && len(prevGroup) > 0 && len(group) > 0 {
 			op := ops[i-1]
 			for _, src := range prevGroup {
 				for _, dst := range group {
-					g.edges = append(g.edges, &mermaidEdge{
+					if !g.addEdge(&mermaidEdge{
 						from:  src.id,
 						to:    dst.id,
 						label: strings.TrimSpace(op.label),
 						style: op.style,
 						bidir: op.bidir,
-					})
+					}) {
+						return
+					}
 				}
 			}
 		}
@@ -675,6 +806,7 @@ func assignGraphLayers(g *mermaidGraph) (layers [][]*mermaidNode, nodeLayer map[
 	nodeLayer = make(map[string]int, len(g.nodes))
 	var queue []string
 	for _, n := range g.nodes {
+		nodeLayer[n.id] = 0
 		if dagIn[n.id] == 0 {
 			queue = append(queue, n.id)
 		}
@@ -799,23 +931,30 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 		}
 	}
 
-	// Compute connector labels between adjacent layers.
+	// Compute connector labels between adjacent layers. Only inline a single
+	// edge between adjacent singleton layers; multi-edges or branching edges
+	// are emitted via extraEdges so no label or direction is ever overwritten.
 	gapLabels := make([]string, len(layers)-1)
 	gapStyles := make([]edgeStyle, len(layers)-1)
+	gapBidir := make([]bool, len(layers)-1)
+	gapEdges := make([][]*mermaidEdge, len(layers)-1)
 	var extraEdges []*mermaidEdge
 	for _, e := range g.edges {
 		fl, tl := nodeLayer[e.from], nodeLayer[e.to]
-		if !e.isBack && tl == fl+1 && len(layers[fl]) == 1 && len(layers[tl]) == 1 {
-			gapLabels[fl] = e.label
-			gapStyles[fl] = e.style
-		} else if !e.isBack && tl == fl+1 {
-			if gapLabels[fl] == "" {
-				gapLabels[fl] = e.label
-				gapStyles[fl] = e.style
-			}
-			extraEdges = append(extraEdges, e)
+		if !e.isBack && tl == fl+1 {
+			gapEdges[fl] = append(gapEdges[fl], e)
 		} else {
 			extraEdges = append(extraEdges, e)
+		}
+	}
+	for li, edges := range gapEdges {
+		if len(edges) == 1 && len(layers[li]) == 1 && len(layers[li+1]) == 1 {
+			gapLabels[li] = edges[0].label
+			gapStyles[li] = edges[0].style
+			gapBidir[li] = edges[0].bidir
+		} else if len(edges) > 0 {
+			gapStyles[li] = edges[0].style
+			extraEdges = append(extraEdges, edges...)
 		}
 	}
 
@@ -824,8 +963,14 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 		totalW += w
 		if li < len(gapWidths) {
 			gw := 5
+			if gapBidir[li] {
+				gw = 6
+			}
 			if gapLabels[li] != "" {
 				gw = ansi.StringWidth(gapLabels[li]) + 6
+				if gapBidir[li] {
+					gw += 2
+				}
 			}
 			gapWidths[li] = gw
 			totalW += gw
@@ -877,7 +1022,7 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 			if li < len(gapWidths) {
 				gw := gapWidths[li]
 				if r == midRow {
-					row.WriteString(renderHorizArrow(gapLabels[li], gapStyles[li], gw, g.dir == "RL"))
+					row.WriteString(renderHorizArrow(gapLabels[li], gapStyles[li], gapBidir[li], gw, g.dir == "RL"))
 				} else {
 					row.WriteString(strings.Repeat(" ", gw))
 				}
@@ -886,22 +1031,27 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 		out = append(out, row.String())
 	}
 
-	// Emit any non-adjacent, multi-branch, or cycle edges concisely underneath.
+	// Emit any non-adjacent, multi-edge, multi-branch, or cycle edges concisely underneath.
 	for _, e := range extraEdges {
-		if e.isBack || nodeLayer[e.to] != nodeLayer[e.from]+1 || len(layers[nodeLayer[e.from]]) > 1 || len(layers[nodeLayer[e.to]]) > 1 {
-			out = append(out, formatEdgeSummary(g, e, width)...)
-		}
+		out = append(out, formatEdgeSummary(g, e, width)...)
 	}
 	return out, true
 }
 
-func renderHorizArrow(label string, style edgeStyle, width int, reverse bool) string {
+func renderHorizArrow(label string, style edgeStyle, bidir bool, width int, reverse bool) string {
 	ch := "─"
 	switch style {
 	case edgeDashed:
 		ch = "┄"
 	case edgeThick:
 		ch = "═"
+	}
+	if bidir {
+		if label == "" {
+			stem := strings.Repeat(ch, max(1, width-4))
+			return mdDiagramEdge.Render(" ◀" + stem + "▶ ")
+		}
+		return mdDiagramEdge.Render(" ◀" + ch + " " + label + " " + ch + "▶ ")
 	}
 	arrow := "▶"
 	if reverse {
@@ -960,6 +1110,22 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 		clamped := clampRenderedLine(line, inner)
 		pad := max(0, inner-ansi.StringWidth(clamped))
 		return mdDiagramFrame.Render("│ ") + clamped + strings.Repeat(" ", pad) + mdDiagramFrame.Render(" │")
+	}
+
+	// Pre-index outgoing edges by source layer once (O(L + E) instead of O(L * E)).
+	directByLayer := make([][]*mermaidEdge, len(layers))
+	sideByLayer := make([][]*mermaidEdge, len(layers))
+	for _, e := range g.edges {
+		fl, okFrom := nodeLayer[e.from]
+		tl, okTo := nodeLayer[e.to]
+		if !okFrom || !okTo || fl < 0 || fl >= len(layers) {
+			continue
+		}
+		if !e.isBack && tl == fl+1 {
+			directByLayer[fl] = append(directByLayer[fl], e)
+		} else {
+			sideByLayer[fl] = append(sideByLayer[fl], e)
+		}
 	}
 
 	layerCenter := make([]int, len(layers))
@@ -1037,17 +1203,8 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 		}
 
 		// Render outgoing edges from this layer.
-		var directEdges, sideEdges []*mermaidEdge
-		for _, e := range g.edges {
-			if nodeLayer[e.from] != li {
-				continue
-			}
-			if !e.isBack && nodeLayer[e.to] == li+1 {
-				directEdges = append(directEdges, e)
-			} else {
-				sideEdges = append(sideEdges, e)
-			}
-		}
+		directEdges := directByLayer[li]
+		sideEdges := sideByLayer[li]
 
 		// Close subgraph before drawing connectors if next layer leaves this subgraph.
 		if li+1 < len(layers) && activeSub != "" {
@@ -1080,13 +1237,16 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 				stem = "║"
 			}
 			pad := strings.Repeat(" ", cx)
+			if e.bidir {
+				out = append(out, wrapInSub(pad+mdDiagramEdge.Render("▲")))
+			}
 			if e.label != "" {
 				out = append(out, wrapInSub(pad+mdDiagramEdge.Render(stem+" "+e.label)))
 			} else {
 				out = append(out, wrapInSub(pad+mdDiagramEdge.Render(stem)))
 			}
 			head := "▼"
-			if e.style == edgeUndirected {
+			if e.style == edgeUndirected && !e.bidir {
 				head = stem
 			}
 			out = append(out, wrapInSub(pad+mdDiagramEdge.Render(head)))
@@ -1182,6 +1342,7 @@ type sequenceDiagram struct {
 	participants []*seqParticipant
 	partMap      map[string]*seqParticipant
 	events       []seqEvent
+	overflow     bool
 }
 
 func (sd *sequenceDiagram) ensureParticipant(id, label string, actor, explicit bool) *seqParticipant {
@@ -1198,6 +1359,10 @@ func (sd *sequenceDiagram) ensureParticipant(id, label string, actor, explicit b
 		}
 		return p
 	}
+	if len(sd.participants) >= maxMermaidNodes {
+		sd.overflow = true
+		return nil
+	}
 	if label == "" {
 		label = id
 	}
@@ -1207,23 +1372,34 @@ func (sd *sequenceDiagram) ensureParticipant(id, label string, actor, explicit b
 	return p
 }
 
+func (sd *sequenceDiagram) addEvent(ev seqEvent) bool {
+	if len(sd.events) >= maxMermaidEvents {
+		sd.overflow = true
+		return false
+	}
+	sd.events = append(sd.events, ev)
+	return true
+}
+
 func parseSequenceDiagram(lines []string) *sequenceDiagram {
 	sd := &sequenceDiagram{partMap: make(map[string]*seqParticipant)}
 	for _, raw := range lines {
+		if sd.overflow {
+			return sd
+		}
 		t := strings.TrimSpace(raw)
 		if t == "" || strings.HasPrefix(t, "%%") {
 			continue
 		}
-		lower := strings.ToLower(t)
-		if strings.HasPrefix(lower, "autonumber") || strings.HasPrefix(lower, "activate ") || strings.HasPrefix(lower, "deactivate ") {
+		if hasPrefixFoldASCII(t, "autonumber") || hasPrefixFoldASCII(t, "activate ") || hasPrefixFoldASCII(t, "deactivate ") {
 			continue
 		}
 		// participant / actor declarations.
-		if strings.HasPrefix(lower, "participant ") || strings.HasPrefix(lower, "actor ") {
-			isActor := strings.HasPrefix(lower, "actor ")
+		if hasPrefixFoldASCII(t, "participant ") || hasPrefixFoldASCII(t, "actor ") {
+			isActor := hasPrefixFoldASCII(t, "actor ")
 			rest := strings.TrimSpace(t[strings.IndexByte(t, ' ')+1:])
 			id, alias := rest, rest
-			if idx := strings.Index(strings.ToLower(rest), " as "); idx > 0 {
+			if idx := indexFoldASCII(rest, " as "); idx > 0 {
 				id = strings.TrimSpace(rest[:idx])
 				alias = strings.TrimSpace(rest[idx+4:])
 			}
@@ -1231,40 +1407,39 @@ func parseSequenceDiagram(lines []string) *sequenceDiagram {
 			continue
 		}
 		// Block frames: alt / opt / loop / par / critical / rect / else / and / option / end
-		if lower == "end" {
-			sd.events = append(sd.events, seqEvent{kind: seqBlockEnd})
+		if strings.EqualFold(t, "end") {
+			sd.addEvent(seqEvent{kind: seqBlockEnd})
 			continue
 		}
 		if matched := matchSeqBlock(t, []string{"alt", "opt", "loop", "par", "critical", "rect"}); matched != nil {
-			sd.events = append(sd.events, seqEvent{kind: seqBlockStart, tag: matched[0], text: matched[1]})
+			sd.addEvent(seqEvent{kind: seqBlockStart, tag: matched[0], text: matched[1]})
 			continue
 		}
 		if matched := matchSeqBlock(t, []string{"else", "and", "option"}); matched != nil {
-			sd.events = append(sd.events, seqEvent{kind: seqBlockMid, tag: matched[0], text: matched[1]})
+			sd.addEvent(seqEvent{kind: seqBlockMid, tag: matched[0], text: matched[1]})
 			continue
 		}
 		// Note left/right/over
-		if strings.HasPrefix(lower, "note ") {
+		if hasPrefixFoldASCII(t, "note ") {
 			if ev, ok := parseSeqNote(sd, t); ok {
-				sd.events = append(sd.events, ev)
+				sd.addEvent(ev)
 				continue
 			}
 		}
 		// Message arrow: From ->> To: Text
 		if ev, ok := parseSeqMessage(sd, t); ok {
-			sd.events = append(sd.events, ev)
+			sd.addEvent(ev)
 		}
 	}
 	return sd
 }
 
 func matchSeqBlock(line string, keywords []string) []string {
-	lower := strings.ToLower(line)
 	for _, kw := range keywords {
-		if lower == kw {
+		if strings.EqualFold(line, kw) {
 			return []string{kw, ""}
 		}
-		if strings.HasPrefix(lower, kw+" ") {
+		if hasPrefixFoldASCII(line, kw+" ") {
 			return []string{kw, strings.TrimSpace(line[len(kw)+1:])}
 		}
 	}
@@ -1278,14 +1453,13 @@ func parseSeqNote(sd *sequenceDiagram, line string) (seqEvent, bool) {
 	}
 	header := strings.TrimSpace(line[:colon])
 	text := strings.TrimSpace(line[colon+1:])
-	lower := strings.ToLower(header)
 	var target string
 	switch {
-	case strings.HasPrefix(lower, "note over "):
+	case hasPrefixFoldASCII(header, "note over "):
 		target = strings.TrimSpace(header[len("note over "):])
-	case strings.HasPrefix(lower, "note left of "):
+	case hasPrefixFoldASCII(header, "note left of "):
 		target = strings.TrimSpace(header[len("note left of "):])
-	case strings.HasPrefix(lower, "note right of "):
+	case hasPrefixFoldASCII(header, "note right of "):
 		target = strings.TrimSpace(header[len("note right of "):])
 	default:
 		return seqEvent{}, false
@@ -1302,6 +1476,14 @@ func parseSeqNote(sd *sequenceDiagram, line string) (seqEvent, bool) {
 }
 
 func parseSeqMessage(sd *sequenceDiagram, line string) (seqEvent, bool) {
+	// Split at the first colon before matching arrows so arrow-like tokens
+	// inside the message text never hijack the real sender->receiver operator.
+	header, text := line, ""
+	if colon := strings.IndexByte(line, ':'); colon >= 0 {
+		header = line[:colon]
+		text = strings.TrimSpace(line[colon+1:])
+	}
+
 	type arrowSpec struct {
 		token  string
 		dashed bool
@@ -1317,33 +1499,34 @@ func parseSeqMessage(sd *sequenceDiagram, line string) (seqEvent, bool) {
 		{"-->", true, false},
 		{"->", false, false},
 	}
+	bestIdx := -1
+	var bestSpec arrowSpec
 	for _, sp := range specs {
-		idx := strings.Index(line, sp.token)
+		idx := strings.Index(header, sp.token)
 		if idx <= 0 {
 			continue
 		}
-		from := strings.TrimSpace(line[:idx])
-		rest := line[idx+len(sp.token):]
-		// Strip optional activation +/- prefix.
-		if strings.HasPrefix(rest, "+") || strings.HasPrefix(rest, "-") {
-			rest = rest[1:]
+		if bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(sp.token) > len(bestSpec.token)) {
+			bestIdx = idx
+			bestSpec = sp
 		}
-		to := rest
-		text := ""
-		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
-			to = strings.TrimSpace(rest[:colon])
-			text = strings.TrimSpace(rest[colon+1:])
-		} else {
-			to = strings.TrimSpace(to)
-		}
-		if from == "" || to == "" {
-			return seqEvent{}, false
-		}
-		sd.ensureParticipant(from, "", false, false)
-		sd.ensureParticipant(to, "", false, false)
-		return seqEvent{kind: seqMsg, from: from, to: to, text: text, dashed: sp.dashed, cross: sp.cross}, true
 	}
-	return seqEvent{}, false
+	if bestIdx <= 0 {
+		return seqEvent{}, false
+	}
+	from := strings.TrimSpace(header[:bestIdx])
+	rest := header[bestIdx+len(bestSpec.token):]
+	// Strip optional activation +/- prefix.
+	if strings.HasPrefix(rest, "+") || strings.HasPrefix(rest, "-") {
+		rest = rest[1:]
+	}
+	to := strings.TrimSpace(rest)
+	if from == "" || to == "" {
+		return seqEvent{}, false
+	}
+	sd.ensureParticipant(from, "", false, false)
+	sd.ensureParticipant(to, "", false, false)
+	return seqEvent{kind: seqMsg, from: from, to: to, text: text, dashed: bestSpec.dashed, cross: bestSpec.cross}, true
 }
 
 func renderSequenceDiagram(sd *sequenceDiagram, width int) []string {
@@ -1596,8 +1779,11 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 	g := newMermaidGraph("TD")
 	var subStack []string
 	for _, raw := range lines {
+		if g.overflow {
+			return g
+		}
 		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "%%") || strings.HasPrefix(strings.ToLower(t), "direction ") {
+		if t == "" || strings.HasPrefix(t, "%%") || hasPrefixFoldASCII(t, "direction ") {
 			continue
 		}
 		if t == "}" {
@@ -1611,16 +1797,16 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 			curSub = subStack[len(subStack)-1]
 		}
 		// Composite state: state Name {
-		if strings.HasPrefix(strings.ToLower(t), "state ") && strings.HasSuffix(t, "{") {
+		if hasPrefixFoldASCII(t, "state ") && strings.HasSuffix(t, "{") {
 			name := strings.TrimSpace(t[6 : len(t)-1])
 			g.ensureSubgraph(name, unquoteLabel(name))
 			subStack = append(subStack, name)
 			continue
 		}
 		// state "Label" as ID
-		if strings.HasPrefix(strings.ToLower(t), "state ") {
+		if hasPrefixFoldASCII(t, "state ") {
 			rest := strings.TrimSpace(t[6:])
-			if idx := strings.Index(strings.ToLower(rest), " as "); idx > 0 {
+			if idx := indexFoldASCII(rest, " as "); idx > 0 {
 				lbl := unquoteLabel(strings.TrimSpace(rest[:idx]))
 				id := strings.TrimSpace(rest[idx+4:])
 				g.ensureNode(id, lbl, shapeRound, true, curSub)
@@ -1638,9 +1824,11 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 			}
 			fromID, fromLabel, fromShape := stateEndpoint(fromRaw, true)
 			toID, toLabel, toShape := stateEndpoint(toRaw, false)
-			g.ensureNode(fromID, fromLabel, fromShape, true, curSub)
-			g.ensureNode(toID, toLabel, toShape, true, curSub)
-			g.edges = append(g.edges, &mermaidEdge{from: fromID, to: toID, label: label, style: edgeSolid})
+			g.ensureNode(fromID, fromLabel, fromShape, fromRaw == "[*]", curSub)
+			g.ensureNode(toID, toLabel, toShape, toRaw == "[*]", curSub)
+			if !g.addEdge(&mermaidEdge{from: fromID, to: toID, label: label, style: edgeSolid}) {
+				return g
+			}
 			continue
 		}
 		// State description: StateID : description
@@ -1680,9 +1868,11 @@ type boxRelation struct {
 }
 
 type boxRelationDiagram struct {
-	boxes     []*boxRecord
-	boxMap    map[string]*boxRecord
-	relations []boxRelation
+	boxes        []*boxRecord
+	boxMap       map[string]*boxRecord
+	relations    []boxRelation
+	totalMembers int
+	overflow     bool
 }
 
 func newBoxRelationDiagram() *boxRelationDiagram {
@@ -1697,10 +1887,65 @@ func (d *boxRelationDiagram) ensureBox(name string) *boxRecord {
 	if b, ok := d.boxMap[name]; ok {
 		return b
 	}
+	if len(d.boxes) >= maxMermaidBoxes {
+		d.overflow = true
+		return nil
+	}
 	b := &boxRecord{name: name}
 	d.boxMap[name] = b
 	d.boxes = append(d.boxes, b)
 	return b
+}
+
+func (d *boxRelationDiagram) addMember(b *boxRecord, member string) bool {
+	if b == nil {
+		return false
+	}
+	if d.totalMembers >= maxMermaidMembers {
+		d.overflow = true
+		return false
+	}
+	b.members = append(b.members, member)
+	d.totalMembers++
+	return true
+}
+
+func (d *boxRelationDiagram) addRelation(rel boxRelation) bool {
+	if len(d.relations) >= maxMermaidEdges {
+		d.overflow = true
+		return false
+	}
+	d.relations = append(d.relations, rel)
+	return true
+}
+
+// extractClassName strips optional quoted cardinality annotations adjacent to
+// a class relation operator (e.g. `A "1"` on the left or `"*" B` on the right).
+func extractClassName(side string, leftOfOp bool) string {
+	s := strings.TrimSpace(side)
+	if s == "" {
+		return ""
+	}
+	if leftOfOp {
+		if n := len(s); n >= 2 && (s[n-1] == '"' || s[n-1] == '\'') {
+			q := s[n-1]
+			if open := strings.LastIndexByte(s[:n-1], q); open >= 0 {
+				s = strings.TrimSpace(s[:open])
+			}
+		}
+		fields := strings.Fields(s)
+		if len(fields) == 0 {
+			return ""
+		}
+		return fields[len(fields)-1]
+	}
+	if s[0] == '"' || s[0] == '\'' {
+		q := s[0]
+		if closeIdx := strings.IndexByte(s[1:], q); closeIdx >= 0 {
+			s = strings.TrimSpace(s[closeIdx+2:])
+		}
+	}
+	return firstWord(s)
 }
 
 func parseClassDiagram(lines []string) *boxRelationDiagram {
@@ -1709,8 +1954,11 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 	classOps := []string{"<|--", "--|>", "*--", "--*", "o--", "--o", "<..", "..>", "<--", "-->", "..|>", "<|..", "--", ".."}
 
 	for _, raw := range lines {
+		if d.overflow {
+			return d
+		}
 		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "%%") || strings.HasPrefix(strings.ToLower(t), "direction ") {
+		if t == "" || strings.HasPrefix(t, "%%") || hasPrefixFoldASCII(t, "direction ") {
 			continue
 		}
 		if activeClass != nil {
@@ -1718,10 +1966,10 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 				activeClass = nil
 				continue
 			}
-			activeClass.members = append(activeClass.members, t)
+			d.addMember(activeClass, t)
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(t), "class ") {
+		if hasPrefixFoldASCII(t, "class ") {
 			rest := strings.TrimSpace(t[6:])
 			openBrace := strings.HasSuffix(rest, "{")
 			name := strings.TrimSpace(strings.TrimSuffix(rest, "{"))
@@ -1731,37 +1979,39 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 			}
 			continue
 		}
-		// Check relation operators.
-		matchedRel := false
+		// Split optional label at the first colon before matching relation
+		// operators so arrow-like tokens in the label don't hijack parsing.
+		header, label := t, ""
+		if colon := strings.IndexByte(t, ':'); colon >= 0 {
+			header = strings.TrimSpace(t[:colon])
+			label = strings.TrimSpace(t[colon+1:])
+		}
+		bestIdx := -1
+		bestOp := ""
 		for _, op := range classOps {
-			if idx := strings.Index(t, op); idx > 0 {
-				left := firstWord(strings.TrimSpace(t[:idx]))
-				rest := strings.TrimSpace(t[idx+len(op):])
-				right, label := rest, ""
-				if colon := strings.IndexByte(rest, ':'); colon >= 0 {
-					right = firstWord(strings.TrimSpace(rest[:colon]))
-					label = strings.TrimSpace(rest[colon+1:])
-				} else {
-					right = firstWord(rest)
-				}
-				if left != "" && right != "" {
-					d.ensureBox(left)
-					d.ensureBox(right)
-					d.relations = append(d.relations, boxRelation{left: left, op: op, right: right, label: label})
-					matchedRel = true
-					break
+			if idx := strings.Index(header, op); idx > 0 {
+				if bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(op) > len(bestOp)) {
+					bestIdx = idx
+					bestOp = op
 				}
 			}
 		}
-		if matchedRel {
-			continue
+		if bestIdx > 0 {
+			left := extractClassName(header[:bestIdx], true)
+			right := extractClassName(header[bestIdx+len(bestOp):], false)
+			if left != "" && right != "" {
+				d.ensureBox(left)
+				d.ensureBox(right)
+				d.addRelation(boxRelation{left: left, op: bestOp, right: right, label: label})
+				continue
+			}
 		}
 		// Inline member: ClassName : +member
 		if colon := strings.IndexByte(t, ':'); colon > 0 {
 			name := firstWord(strings.TrimSpace(t[:colon]))
 			member := strings.TrimSpace(t[colon+1:])
 			if b := d.ensureBox(name); b != nil && member != "" {
-				b.members = append(b.members, member)
+				d.addMember(b, member)
 			}
 		}
 	}
@@ -1772,6 +2022,9 @@ func parseERDiagram(lines []string) *boxRelationDiagram {
 	d := newBoxRelationDiagram()
 	var activeEntity *boxRecord
 	for _, raw := range lines {
+		if d.overflow {
+			return d
+		}
 		t := strings.TrimSpace(raw)
 		if t == "" || strings.HasPrefix(t, "%%") {
 			continue
@@ -1781,7 +2034,7 @@ func parseERDiagram(lines []string) *boxRelationDiagram {
 				activeEntity = nil
 				continue
 			}
-			activeEntity.members = append(activeEntity.members, t)
+			d.addMember(activeEntity, t)
 			continue
 		}
 		if strings.HasSuffix(t, "{") {
@@ -1789,17 +2042,18 @@ func parseERDiagram(lines []string) *boxRelationDiagram {
 			activeEntity = d.ensureBox(name)
 			continue
 		}
-		// ER relation: ENTITY1 ||--o{ ENTITY2 : label
-		fields := strings.Fields(t)
+		// ER relation: ENTITY1 ||--o{ ENTITY2 : label (also ENTITY2: label)
+		header, label := t, ""
+		if colon := strings.IndexByte(t, ':'); colon >= 0 {
+			header = strings.TrimSpace(t[:colon])
+			label = unquoteLabel(strings.TrimSpace(t[colon+1:]))
+		}
+		fields := strings.Fields(header)
 		if len(fields) >= 3 && (strings.Contains(fields[1], "--") || strings.Contains(fields[1], "..")) {
 			left, op, right := fields[0], fields[1], fields[2]
-			label := ""
-			if colon := strings.IndexByte(t, ':'); colon >= 0 {
-				label = unquoteLabel(strings.TrimSpace(t[colon+1:]))
-			}
 			d.ensureBox(left)
 			d.ensureBox(right)
-			d.relations = append(d.relations, boxRelation{left: left, op: op, right: right, label: label})
+			d.addRelation(boxRelation{left: left, op: op, right: right, label: label})
 		}
 	}
 	return d

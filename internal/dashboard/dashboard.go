@@ -323,6 +323,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.restoreChatAnchor(anchor, prevScroll)
 			} else {
 				m.clampOrSnapChatScroll()
+				m.ensureChatSelectionVisible()
 			}
 			return m, m.loadChatDocs()
 		} else if m.inTeamChat() {
@@ -537,6 +538,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.restoreChatAnchor(anchor, prevScroll)
 				} else {
 					m.clampOrSnapChatScroll()
+					m.ensureChatSelectionVisible()
 				}
 				return m, m.loadChatDocs()
 			}

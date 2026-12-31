@@ -675,7 +675,7 @@ func (t *team) prompt(m message) string {
 			}
 		}
 		if j != nil && j.Discussion != "" {
-			instructions += " Proposal discussion turn (read-only). Engage directly with peers' arguments and include \"stance\" (" + strings.Join(allowedStances(j.DiscussionRound), "|") + ") in agenta call complete."
+			instructions += j.discussionPromptInstructions()
 		}
 		if j != nil && j.ReviewerQueue != "" {
 			if j.Feedback != "" {

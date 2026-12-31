@@ -351,6 +351,7 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 			bd.Synthesis = &board.DiscussionTurn{
 				Participant: d.Synthesis.Participant,
 				Task:        d.Synthesis.Task,
+				Round:       d.Synthesis.Round,
 				State:       state,
 				Stance:      "synthesis",
 				Summary:     d.Synthesis.Summary,
@@ -358,6 +359,20 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 				ResultRef:   d.Synthesis.ResultRef,
 				CompletedAt: d.Synthesis.CompletedAt,
 			}
+		}
+		for _, syn := range d.SynthesisHistory {
+			state, reason := t.liveSynthesisState(syn)
+			bd.SynthesisHistory = append(bd.SynthesisHistory, board.DiscussionTurn{
+				Participant: syn.Participant,
+				Task:        syn.Task,
+				Round:       syn.Round,
+				State:       state,
+				Stance:      "synthesis",
+				Summary:     syn.Summary,
+				Reason:      reason,
+				ResultRef:   syn.ResultRef,
+				CompletedAt: syn.CompletedAt,
+			})
 		}
 		for _, g := range d.Guidance {
 			bd.Guidance = append(bd.Guidance, board.DiscussionGuidance{

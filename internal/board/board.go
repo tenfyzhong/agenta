@@ -71,26 +71,27 @@ type ChatMessage struct {
 }
 
 type Discussion struct {
-	ID           string                  `json:"id"`
-	Title        string                  `json:"title"`
-	State        string                  `json:"state"`
-	Reason       string                  `json:"reason,omitempty"`
-	Mode         string                  `json:"mode"`
-	Round        int                     `json:"round"`
-	MaxRounds    int                     `json:"max_rounds"`
-	Stalled      bool                    `json:"stalled,omitempty"`
-	StallReason  string                  `json:"stall_reason,omitempty"`
-	PlanRef      string                  `json:"plan_ref,omitempty"`
-	TopicRef     string                  `json:"topic_ref,omitempty"`
-	SummaryRef   string                  `json:"summary_ref,omitempty"`
-	Participants []DiscussionParticipant `json:"participants,omitempty"`
-	Synthesizer  *DiscussionParticipant  `json:"synthesizer,omitempty"`
-	Synthesis    *DiscussionTurn         `json:"synthesis,omitempty"`
-	Guidance     []DiscussionGuidance    `json:"guidance,omitempty"`
-	Rounds       []DiscussionRound       `json:"rounds,omitempty"`
-	Created      int64                   `json:"created,omitempty"`
-	Updated      int64                   `json:"updated,omitempty"`
-	Finished     int64                   `json:"finished,omitempty"`
+	ID               string                  `json:"id"`
+	Title            string                  `json:"title"`
+	State            string                  `json:"state"`
+	Reason           string                  `json:"reason,omitempty"`
+	Mode             string                  `json:"mode"`
+	Round            int                     `json:"round"`
+	MaxRounds        int                     `json:"max_rounds"`
+	Stalled          bool                    `json:"stalled,omitempty"`
+	StallReason      string                  `json:"stall_reason,omitempty"`
+	PlanRef          string                  `json:"plan_ref,omitempty"`
+	TopicRef         string                  `json:"topic_ref,omitempty"`
+	SummaryRef       string                  `json:"summary_ref,omitempty"`
+	Participants     []DiscussionParticipant `json:"participants,omitempty"`
+	Synthesizer      *DiscussionParticipant  `json:"synthesizer,omitempty"`
+	Synthesis        *DiscussionTurn         `json:"synthesis,omitempty"`
+	SynthesisHistory []DiscussionTurn        `json:"synthesis_history,omitempty"`
+	Guidance         []DiscussionGuidance    `json:"guidance,omitempty"`
+	Rounds           []DiscussionRound       `json:"rounds,omitempty"`
+	Created          int64                   `json:"created,omitempty"`
+	Updated          int64                   `json:"updated,omitempty"`
+	Finished         int64                   `json:"finished,omitempty"`
 }
 
 type DiscussionParticipant struct {
@@ -119,6 +120,7 @@ type DiscussionGuidance struct {
 type DiscussionTurn struct {
 	Participant    string `json:"participant"`
 	Task           string `json:"task"`
+	Round          int    `json:"round,omitempty"`
 	State          string `json:"state"`
 	Stance         string `json:"stance,omitempty"`
 	Summary        string `json:"summary,omitempty"`

@@ -15,13 +15,13 @@ func TestTopicHelpShowsOnlyTheRequestedLevel(t *testing.T) {
 	}{
 		{[]string{"delegate"}, []string{"approved plan", "agenta call delegate", "agenta help delegate --field"}, "Wait up to"},
 		{[]string{"plan"}, []string{"agenta call plan.prepare", "plan.approve", "tasks/<key>.md"}, "Queue a team message"},
-		{[]string{"discuss"}, []string{"agenta call discuss.start", "stance", "discuss.continue"}, "Queue a team message"},
-		{[]string{"discuss.start", "--field", "mode"}, []string{"parallel", "sequential"}, "approved plan"},
+		{[]string{"discuss"}, []string{"agenta call discuss.start", "stance", "debate", "synthesizer", "R2+ open topics", "discussion.synthesized", "discuss.continue"}, "Queue a team message"},
+		{[]string{"discuss.start", "--field", "mode"}, []string{"parallel", "sequential", "debate"}, "approved plan"},
 		{[]string{"team"}, []string{"agenta call delegate", "depends_on", "agenta help collect"}, "Application launch options"},
 		{[]string{"receive"}, []string{"agenta call receive", "plan_ref"}, "A replacement SHA"},
 		{[]string{"collect"}, []string{"agenta call collect", "ack"}, "Stop the local daemon"},
 		{[]string{"integrate"}, []string{"agenta call integrate", "task.rebase_conflict"}, "Mandatory host settings"},
-		{[]string{"worker"}, []string{"agenta call receive", "complete", "result.prepare"}, "A replacement SHA"},
+		{[]string{"worker"}, []string{"agenta call receive", "complete", "omit stance", "result.prepare"}, "A replacement SHA"},
 		{[]string{"delegate", "--field", "agent"}, []string{"Worker backend.", "agy"}, "approved plan"},
 	} {
 		t.Run(strings.Join(tc.args, "/"), func(t *testing.T) {

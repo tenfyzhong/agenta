@@ -2714,3 +2714,242 @@ func TestChatStreamRound5PaginationInvariants(t *testing.T) {
 		}
 	})
 }
+
+func TestChatroomRendersArchivedSynthesisHistoryAcrossContinue(t *testing.T) {
+	snap := discussionSnapshot()
+	snap.Documents = append(snap.Documents,
+		board.Document{Ref: "r-syn-1", Name: "result.md", Kind: "result", Path: "/tmp/syn1.md"},
+		board.Document{Ref: "r-syn-2", Name: "result.md", Kind: "result", Path: "/tmp/syn2.md"},
+	)
+	snap.Discussions[0].State = "synthesized"
+	snap.Discussions[0].Synthesizer = &board.DiscussionParticipant{Key: "arbiter", Provider: "codex"}
+	snap.Discussions[0].SynthesisHistory = []board.DiscussionTurn{
+		{
+			Participant: "arbiter", Task: "t-syn-1", State: "done", Round: 1,
+			Summary: "Round 1 arbiter verdict", ResultRef: "r-syn-1", CompletedAt: 1700000150,
+		},
+	}
+	snap.Discussions[0].Synthesis = &board.DiscussionTurn{
+		Participant: "arbiter", Task: "t-syn-2", State: "done", Round: 2,
+		Summary: "Round 2 arbiter verdict", ResultRef: "r-syn-2", CompletedAt: 1700000250,
+	}
+
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "## Topic\nDebate topic",
+			"f-guide-2": "## Guidance\nCheck synthesis",
+			"r-turn-1":  "Arch R1 body",
+			"r-turn-2":  "Backend R1 body",
+			"r-turn-3":  "Arch R2 body",
+			"r-syn-1":   "ARCHIVED_R1_SYNTHESIS_BODY",
+			"r-syn-2":   "CURRENT_R2_SYNTHESIS_BODY",
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 60
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	drainAllChatWaves(t, m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 15)
+
+	allText := func() string {
+		lines := m.chatLines()
+		out := make([]string, len(lines))
+		for i, l := range lines {
+			out[i] = ansi.Strip(l.text)
+		}
+		return strings.Join(out, "\n")
+	}()
+	idxR1 := strings.Index(allText, "── Round 1")
+	idxSyn1 := strings.Index(allText, "ARCHIVED_R1_SYNTHESIS_BODY")
+	idxR2 := strings.Index(allText, "── Round 2")
+	idxSyn2 := strings.Index(allText, "CURRENT_R2_SYNTHESIS_BODY")
+	if idxR1 < 0 || idxSyn1 < 0 || idxR2 < 0 || idxSyn2 < 0 {
+		t.Fatalf("missing expected round/synthesis blocks:\n%s", allText)
+	}
+	if !(idxR1 < idxSyn1 && idxSyn1 < idxR2 && idxR2 < idxSyn2) {
+		t.Fatalf("expected chronological order R1 (%d) < Syn1 (%d) < R2 (%d) < Syn2 (%d)", idxR1, idxSyn1, idxR2, idxSyn2)
+	}
+}
+
+func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
+	// 1. discussionChatPanel: selecting topic then jumping to tail with G must fold a visible tail card, NOT off-screen topic!
+	snap := discussionSnapshot()
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "## Topic\n" + strings.Repeat("Topic line\n", 15),
+			"f-guide-2": "## Guidance\n" + strings.Repeat("Guide line\n", 10),
+			"r-turn-1":  strings.Repeat("Arch R1 line\n", 15),
+			"r-turn-2":  strings.Repeat("Backend R1 line\n", 15),
+			"r-turn-3":  "VISIBLE_TAIL_TURN_3\n" + strings.Repeat("Arch R2 line\n", 10),
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 18
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	drainAllChatWaves(t, m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
+
+	// Jump to top, select topic explicitly.
+	m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
+	if m.chatSelected != "topic" {
+		t.Fatalf("expected topic selected at top, got %q", m.chatSelected)
+	}
+	// Jump to bottom with G (topic is now off-screen!).
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	if m.chatSelected == "topic" {
+		t.Fatalf("jumping to tail with G left off-screen topic selected")
+	}
+	m.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	if m.chatCollapsed["topic"] {
+		t.Fatalf("Space at live tail folded off-screen topic!")
+	}
+	visible, _, _ := m.chatVisibleAnchors()
+	foldedVisible := false
+	for anchor, collapsed := range m.chatCollapsed {
+		if collapsed && visible[anchor] {
+			foldedVisible = true
+		}
+	}
+	if !foldedVisible {
+		t.Fatalf("Space at live tail should fold a visible tail card, collapsed=%v visible=%v", m.chatCollapsed, visible)
+	}
+
+	// 2. chatPanel: clicking an earlier visible card in live-tail mode must keep it selected for Space/Enter!
+	snap2 := board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Click Live Tail", Version: 1, Total: 2, Done: 2},
+		Chat: []board.ChatMessage{
+			{ID: "m1", Seq: 1, Kind: "message", Sender: "w1", SenderName: "arch", Summary: "FIRST_CLICK_TARGET_BODY"},
+			{ID: "m2", Seq: 2, Kind: "message", Sender: "w2", SenderName: "backend", Summary: "SECOND_TAIL_BODY"},
+		},
+	}
+	client2 := &chatClient{snap: snap2}
+	m2 := newModel(t.Context(), client2, "g1", false)
+	t.Cleanup(m2.cancel)
+	m2.width, m2.height = 120, 28
+	m2.send(snapshotMsg{team: "g1", generation: m2.generation, snapshot: snap2})
+	if !m2.streamFollow || m2.streamSelected != "m2" {
+		t.Fatalf("expected initial live-tail on m2, got follow=%v selected=%q", m2.streamFollow, m2.streamSelected)
+	}
+
+	rendered := strings.Split(ansi.Strip(m2.View()), "\n")
+	m1Y := -1
+	for y, row := range rendered {
+		if strings.Contains(row, "FIRST_CLICK_TARGET_BODY") {
+			m1Y = y
+			break
+		}
+	}
+	if m1Y < 0 {
+		t.Fatalf("could not locate m1 body in live-tail view:\n%s", strings.Join(rendered, "\n"))
+	}
+	// Click m1 while live-tail is active: must select & collapse m1 without snapping selection back to m2!
+	m2.send(tea.MouseMsg{X: 40, Y: m1Y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if m2.streamSelected != "m1" {
+		t.Fatalf("clicking m1 in live-tail clobbered selection to %q", m2.streamSelected)
+	}
+	if !m2.streamCollapsed["m1"] {
+		t.Fatalf("clicking m1 must collapse m1")
+	}
+	// Pressing Enter immediately opens m1, not m2!
+	drainCmd(m2, m2.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+	if m2.panel != previewPanel || m2.previewBody != "FIRST_CLICK_TARGET_BODY" {
+		t.Fatalf("Enter after clicking m1 opened %q, want FIRST_CLICK_TARGET_BODY", m2.previewBody)
+	}
+}
+
+func TestCollapsingTallCardSchedulesNewlyRevealedDeferredDocs(t *testing.T) {
+	// 1. discussionChatPanel: collapsing a tall card must schedule newly revealed deferred card below it.
+	snap := discussionSnapshot()
+	snap.Discussions[0].Guidance = nil
+	snap.Discussions[0].Rounds = nil
+	bodies := map[string]string{"f-topic-1": "## Topic\nCollapse reload test"}
+	for i := 1; i <= 52; i++ {
+		ref := fmt.Sprintf("r-col-%02d", i)
+		snap.Documents = append(snap.Documents, board.Document{
+			Ref: ref, Name: "result.md", Kind: "result", Path: "/tmp/" + ref + ".md",
+		})
+		if i == 1 {
+			bodies[ref] = "TALL_CARD_1\n" + strings.Repeat("Tall line\n", 40)
+		} else {
+			bodies[ref] = fmt.Sprintf("REVEALED_BODY_%02d", i)
+		}
+		snap.Discussions[0].Rounds = append(snap.Discussions[0].Rounds, board.DiscussionRound{
+			Round: i,
+			Turns: []board.DiscussionTurn{{
+				Participant: "arch", Task: fmt.Sprintf("tc-%02d", i), State: "done",
+				Stance: "propose", Summary: fmt.Sprintf("Sum %02d", i),
+				ResultRef: ref, CompletedAt: int64(1700000000 + i), CompletedOrder: 1,
+			}},
+		})
+	}
+	client := &chatClient{snap: snap, bodies: bodies}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 22
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	drainAllChatWaves(t, m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 30)
+
+	// Scroll to top (tall card 1 fills the viewport), then mark card 2 deferred & evicted.
+	drainAllChatWaves(t, m, m.handleKey(tea.KeyMsg{Type: tea.KeyHome}), 30)
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}}) // topic
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}}) // turn:tc-01
+	delete(m.chatBodies, "r-col-02")
+	m.deferChatRef("r-col-02")
+
+	// Collapse tall card 1 -> must immediately return a cmd and load r-col-02!
+	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	if cmd == nil {
+		t.Fatalf("collapsing tall card in discussionChatPanel returned nil cmd instead of loading newly revealed deferred doc")
+	}
+	drainAllChatWaves(t, m, cmd, 15)
+	if _, ok := m.chatBodies["r-col-02"]; !ok {
+		t.Fatalf("newly revealed deferred card r-col-02 did not load after collapsing tall card above it")
+	}
+
+	// 2. chatPanel: collapsing a tall message must also schedule newly revealed deferred message!
+	var chat []board.ChatMessage
+	var docs []board.Document
+	sBodies := map[string]string{}
+	for i := 1; i <= 52; i++ {
+		ref := fmt.Sprintf("r-scol-%02d", i)
+		docs = append(docs, board.Document{Ref: ref, Name: "result.md", Kind: "result", Path: "/tmp/" + ref + ".md"})
+		if i == 1 {
+			sBodies[ref] = "STREAM_TALL_1\n" + strings.Repeat("Stream tall line\n", 40)
+		} else {
+			sBodies[ref] = fmt.Sprintf("STREAM_REVEALED_%02d", i)
+		}
+		chat = append(chat, board.ChatMessage{
+			ID: fmt.Sprintf("ms-%02d", i), Seq: int64(i), Kind: "result",
+			Sender: "w1", SenderName: "arch", Summary: fmt.Sprintf("Sum %02d", i), DocRef: ref,
+		})
+	}
+	snapS := board.Snapshot{
+		Team:      board.Summary{ID: "g1", Title: "Stream Collapse Reload", Version: 1, Total: 52, Done: 52},
+		Documents: docs,
+		Chat:      chat,
+		ChatTotal: 52,
+	}
+	clientS := &chatClient{snap: snapS, bodies: sBodies}
+	mS := newModel(t.Context(), clientS, "g1", false)
+	t.Cleanup(mS.cancel)
+	mS.width, mS.height = 120, 22
+	drainAllChatWaves(t, mS, mS.send(snapshotMsg{team: "g1", generation: mS.generation, snapshot: snapS}), 30)
+	drainAllChatWaves(t, mS, mS.handleKey(tea.KeyMsg{Type: tea.KeyHome}), 30)
+	delete(mS.chatBodies, "r-scol-02")
+	mS.deferChatRef("r-scol-02")
+
+	cmdS := mS.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	if cmdS == nil {
+		t.Fatalf("collapsing tall card in chatPanel returned nil cmd instead of loading newly revealed deferred doc")
+	}
+	drainAllChatWaves(t, mS, cmdS, 15)
+	if _, ok := mS.chatBodies["r-scol-02"]; !ok {
+		t.Fatalf("newly revealed deferred stream doc r-scol-02 did not load after collapsing tall card above it")
+	}
+}

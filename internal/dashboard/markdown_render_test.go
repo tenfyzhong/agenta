@@ -495,3 +495,209 @@ func TestDashboardChatChatroomAndPreviewRenderMarkdownAndMermaid(t *testing.T) {
 		t.Fatalf("discussionChatPanel leaked raw mermaid fence:\n%s", roomView)
 	}
 }
+
+func TestMermaidUnicodeCaseExpansionAndContractionSafe(t *testing.T) {
+	// U+023A (2 bytes) lowercases to U+2C65 (3 bytes); U+0130 (2 bytes) expands
+	// to 3 bytes; U+212A (3 bytes) contracts to 'k' (1 byte). None may panic or
+	// corrupt UTF-8 when parsing "as" aliases in sequence or state diagrams.
+	seqSrc := strings.Join([]string{
+		"```mermaid",
+		"sequenceDiagram",
+		"  participant \u023a\u023a as ExpandAlias",
+		"  participant \u0130\u212a as ContractAlias",
+		"  \u023a\u023a->>\u0130\u212a: ping",
+		"```",
+		"",
+		"```mermaid",
+		"stateDiagram-v2",
+		"  state \"\u023a\u023a\" as sExpand",
+		"  state \"\u0130\u212a\" as sContract",
+		"  sExpand --> sContract : go",
+		"```",
+	}, "\n")
+
+	lines, _ := renderMarkdownLines(seqSrc, 80, 0)
+	assertWidthAndSafety(t, "unicode-case-fold", lines, 80)
+	plain := stripLines(lines)
+	for _, want := range []string{"ExpandAlias", "ContractAlias", "\u023a\u023a", "\u0130\u212a"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q preserved after case-folding safe parse:\n%s", want, plain)
+		}
+	}
+}
+
+func TestMermaidOversizedCartesianDiagramBoundedInAllModes(t *testing.T) {
+	// 200 & 200 nodes = 40,000 Cartesian edges if uncapped.
+	var lhs, rhs []string
+	for i := 0; i < 200; i++ {
+		lhs = append(lhs, fmt.Sprintf("L%d", i))
+		rhs = append(rhs, fmt.Sprintf("R%d", i))
+	}
+	hugeFlow := "```mermaid\nflowchart TD\n  " + strings.Join(lhs, " & ") + " --> " + strings.Join(rhs, " & ") + "\n```"
+
+	for _, maxLines := range []int{200, 12, 0} {
+		start := time.Now()
+		lines, _ := renderMarkdownLines(hugeFlow, 80, maxLines)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("maxLines=%d: oversized Cartesian flowchart took %v", maxLines, elapsed)
+		}
+		if maxLines > 0 && len(lines) > maxLines {
+			t.Fatalf("maxLines=%d: exceeded cap with %d lines", maxLines, len(lines))
+		}
+		assertWidthAndSafety(t, fmt.Sprintf("cartesian-cap-%d", maxLines), lines, 80)
+	}
+
+	// Oversized sequence diagram (>256 events) must also bound cleanly.
+	var seqB strings.Builder
+	seqB.WriteString("```mermaid\nsequenceDiagram\n")
+	for i := 0; i < 600; i++ {
+		seqB.WriteString(fmt.Sprintf("  A->>B: msg %d\n", i))
+	}
+	seqB.WriteString("```")
+	start := time.Now()
+	seqLines, truncated := renderMarkdownLines(seqB.String(), 80, 50)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("oversized sequence diagram took %v", elapsed)
+	}
+	if !truncated || len(seqLines) > 50 {
+		t.Fatalf("expected truncated<=50 lines, got truncated=%v len=%d", truncated, len(seqLines))
+	}
+}
+
+func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
+	// 1. Header trailing statements: graph LR; A-->B;\nB-->C
+	srcHeader := "```mermaid\ngraph LR; A[Alpha]-->B[Beta];\nB-->C[Gamma]\n```"
+	hLines, _ := renderMarkdownLines(srcHeader, 80, 0)
+	assertWidthAndSafety(t, "header-stmts", hLines, 80)
+	hPlain := stripLines(hLines)
+	for _, want := range []string{"Alpha", "Beta", "Gamma"} {
+		if !strings.Contains(hPlain, want) {
+			t.Fatalf("header trailing statement lost %q:\n%s", want, hPlain)
+		}
+	}
+
+	// 2. Bidirectional arrows in both LR (horizontal) and TD (vertical).
+	srcBidirLR := "```mermaid\nflowchart LR\n  A[Client] <-->|sync| B[Server]\n```"
+	lrLines, _ := renderMarkdownLines(srcBidirLR, 80, 0)
+	lrPlain := stripLines(lrLines)
+	if !strings.Contains(lrPlain, "◀") || !strings.Contains(lrPlain, "▶") || !strings.Contains(lrPlain, "sync") {
+		t.Fatalf("horizontal bidirectional edge missing ◀/▶/label:\n%s", lrPlain)
+	}
+
+	srcBidirTD := "```mermaid\nflowchart TD\n  A[Client] <-->|sync| B[Server]\n```"
+	tdLines, _ := renderMarkdownLines(srcBidirTD, 60, 0)
+	tdPlain := stripLines(tdLines)
+	if !strings.Contains(tdPlain, "▲") || !strings.Contains(tdPlain, "▼") || !strings.Contains(tdPlain, "sync") {
+		t.Fatalf("vertical bidirectional edge missing ▲/▼/label:\n%s", tdPlain)
+	}
+
+	// 3. Multiple distinct edges between the same adjacent singleton layers must NOT overwrite labels.
+	srcMulti := "```mermaid\nflowchart LR\n  A[Producer] -->|fast| B[Consumer]\n  A -->|slow| B\n```"
+	mLines, _ := renderMarkdownLines(srcMulti, 80, 0)
+	mPlain := stripLines(mLines)
+	if !strings.Contains(mPlain, "fast") || !strings.Contains(mPlain, "slow") {
+		t.Fatalf("multi-edge between singleton layers lost a label:\n%s", mPlain)
+	}
+}
+
+func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
+	// 1. Sequence message with arrow token inside text.
+	seqSrc := "```mermaid\nsequenceDiagram\n  A->>B: reply with -->> later\n```"
+	seqLines, _ := renderMarkdownLines(seqSrc, 80, 0)
+	seqPlain := stripLines(seqLines)
+	if !strings.Contains(seqPlain, "reply with -->> later") || strings.Contains(seqPlain, "B: reply") {
+		t.Fatalf("sequence message with -->> in text mis-parsed:\n%s", seqPlain)
+	}
+
+	// 2. State transition must NOT overwrite explicit `state "Label" as id`.
+	stateSrc := "```mermaid\nstateDiagram-v2\n  state \"Idle State\" as s1\n  s1 --> s2 : wake\n```"
+	stLines, _ := renderMarkdownLines(stateSrc, 72, 0)
+	stPlain := stripLines(stLines)
+	if !strings.Contains(stPlain, "Idle State") {
+		t.Fatalf("state transition overwrote explicit label 'Idle State':\n%s", stPlain)
+	}
+
+	// 3. Class diagram with quoted cardinality multiplicities.
+	classSrc := "```mermaid\nclassDiagram\n  Order \"1\" --> \"*\" LineItem : owns\n```"
+	clLines, _ := renderMarkdownLines(classSrc, 72, 0)
+	clPlain := stripLines(clLines)
+	if !strings.Contains(clPlain, "Order") || !strings.Contains(clPlain, "LineItem") || strings.Contains(clPlain, `│ "*" │`) {
+		t.Fatalf("class diagram multiplicity mis-parsed as class name:\n%s", clPlain)
+	}
+
+	// 4. ER diagram with colon directly attached to entity name (`ORDER: places`).
+	erSrc := "```mermaid\nerDiagram\n  CUSTOMER ||--o{ ORDER: places\n```"
+	erLines, _ := renderMarkdownLines(erSrc, 72, 0)
+	erPlain := stripLines(erLines)
+	if !strings.Contains(erPlain, "│ ORDER │") || !strings.Contains(erPlain, "places") || strings.Contains(erPlain, "ORDER:") {
+		t.Fatalf("ER diagram entity with adjacent colon mis-parsed:\n%s", erPlain)
+	}
+}
+
+func TestMarkdownNarrowTablePreservesWideCJK(t *testing.T) {
+	c1, c2, c3 := "\u67b6\u6784", "\u540e\u7aef", "\u6d4b\u8bd5"
+	src := strings.Join([]string{
+		"| " + c1 + " | " + c2 + " | " + c3 + " |",
+		"| --- | --- | --- |",
+		"| " + c1 + " | " + c2 + " | " + c3 + " |",
+	}, "\n")
+	for _, w := range []int{13, 14, 16, 24} {
+		lines, _ := renderMarkdownLines(src, w, 0)
+		assertWidthAndSafety(t, fmt.Sprintf("narrow-cjk-table-w%d", w), lines, w)
+		plain := stripLines(lines)
+		for _, want := range []string{c1, c2, c3} {
+			for _, r := range want {
+				if !strings.ContainsRune(plain, r) {
+					t.Fatalf("width=%d: narrow table erased CJK rune %q from %q:\n%s", w, r, want, plain)
+				}
+			}
+		}
+	}
+}
+
+func TestMarkdownInlineAdversarialPerformanceAndNestingBound(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"unmatched_brackets", strings.Repeat("[", 256*1024)},
+		{"unmatched_brackets_tail_link", strings.Repeat("[", 128*1024) + "ok](https://example.com)"},
+		{"unmatched_backticks", strings.Repeat("`a ", 64*1024)},
+		{"unmatched_stars", strings.Repeat("*a ", 64*1024)},
+		{"unmatched_underscores", strings.Repeat("_a ", 64*1024)},
+		{"unmatched_strike", strings.Repeat("~~a ", 64*1024)},
+		{"unmatched_angles", strings.Repeat("<https://x ", 32*1024)},
+		{"deeply_nested_links", strings.Repeat("[a ", 2000) + "leaf" + strings.Repeat("](u)", 2000)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			out := renderInlineMarkdown(tc.src)
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Fatalf("%s took %v (possible O(N^2) regression)", tc.name, elapsed)
+			}
+			if out == "" {
+				t.Fatalf("%s returned empty output", tc.name)
+			}
+		})
+	}
+}
+
+func TestMarkdownTableEscapedPipesAndBackslashes(t *testing.T) {
+	if got := splitTableRow(`a | b\|`); len(got) != 2 || got[0] != "a" || got[1] != "b|" {
+		t.Fatalf("splitTableRow(a | b\\|) = %q, want [a b|]", got)
+	}
+	if got := splitTableRow(`a\\|b`); len(got) != 2 || got[0] != `a\\` || got[1] != "b" {
+		t.Fatalf("splitTableRow(a\\\\|b) = %q, want [a\\\\ b]", got)
+	}
+	if got := splitTableRow(`| a\\\|b | c |`); len(got) != 2 || got[0] != `a\\|b` || got[1] != "c" {
+		t.Fatalf("splitTableRow(| a\\\\\\|b | c |) = %q, want [a\\\\|b c]", got)
+	}
+
+	tbl := "| Left | Right |\n| --- | --- |\n| a | b\\| |\n| a\\\\|b |"
+	lines, _ := renderMarkdownLines(tbl, 48, 0)
+	plain := stripLines(lines)
+	if !strings.Contains(plain, "b|") || !strings.Contains(plain, `a\`) {
+		t.Fatalf("rendered table mishandled escaped pipes/backslashes:\n%s", plain)
+	}
+}

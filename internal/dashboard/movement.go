@@ -111,6 +111,7 @@ func (m *model) goToRow(row int) {
 		} else if row == 1 {
 			m.chatFollow = false
 		}
+		m.ensureChatSelectionVisible()
 	}
 	if m.inTeamChat() {
 		if row == 0 {

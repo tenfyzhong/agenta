@@ -167,7 +167,7 @@ worktrees. Keep private information out of titles.
 | --- | --- | --- |
 | `roles.list`, `workers.list` | Optional `after` | Discover [templates and CLI options](workers.md) for this workspace. |
 | `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` for writes, optional `task_key` | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
-| `discuss.start`, `discuss.continue`, `discuss.conclude`, `discuss.cancel`, `discuss.list` | `title`, `topic` or `plan_ref`, `participants`, `mode` (`parallel`/`sequential`), `max_rounds`, `guidance` | Run a [multi-agent proposal discussion](discussions.md) across any mix of providers. |
+| `discuss.start`, `discuss.continue`, `discuss.conclude`, `discuss.cancel`, `discuss.list` | `title`, `topic` or `plan_ref`, `participants`, `mode` (`debate`/`parallel`/`sequential`), `max_rounds`, optional `synthesizer`, `guidance` | Run a [multi-agent proposal discussion](discussions.md) across any mix of providers. |
 | `plan.prepare`, `plan.create`, `plan.approve`, `plan.revise` | `draft_id` for local Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `plan.check` | `delivery`, `assessment` | Record coverage after reading a write plan with sources. Report gaps with `block`. |
 | `plan.confirm` | `ref`, `digest` | Confirm a full local read of one required file. |

@@ -175,7 +175,7 @@ func renderMarkdownBlocks(rawLines []string, width int, c *mdCollector, depth in
 			}
 			lang := strings.ToLower(firstWord(info))
 			if lang == "mermaid" || lang == "mermaidjs" {
-				diagLines := renderMermaidDiagram(strings.Join(codeLines, "\n"), width)
+				diagLines := renderMermaidDiagram(strings.Join(codeLines, "\n"), width, remainingLines(c))
 				for _, dl := range diagLines {
 					if !c.emit(dl, width) {
 						return
@@ -602,30 +602,62 @@ func splitTableRow(line string) []string {
 	if !strings.ContainsRune(s, '|') {
 		return nil
 	}
-	s = strings.TrimPrefix(s, "|")
-	s = strings.TrimSuffix(s, "|")
+	hasLeadingPipe := strings.HasPrefix(s, "|")
+	start := 0
+	if hasLeadingPipe {
+		start = 1
+	}
 	var cells []string
 	var cur strings.Builder
-	escaped := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if escaped {
-			cur.WriteByte(ch)
-			escaped = false
+	hasUnescapedPipe := hasLeadingPipe
+	endedWithUnescapedPipe := false
+	for i := start; i < len(s); {
+		if s[i] == '\\' {
+			bs := 0
+			for i+bs < len(s) && s[i+bs] == '\\' {
+				bs++
+			}
+			if i+bs < len(s) && s[i+bs] == '|' {
+				if bs%2 == 1 {
+					for k := 0; k < bs-1; k++ {
+						cur.WriteByte('\\')
+					}
+					cur.WriteByte('|')
+					i += bs + 1
+					endedWithUnescapedPipe = false
+					continue
+				}
+				for k := 0; k < bs; k++ {
+					cur.WriteByte('\\')
+				}
+				i += bs
+				continue
+			}
+			for k := 0; k < bs; k++ {
+				cur.WriteByte('\\')
+			}
+			i += bs
+			endedWithUnescapedPipe = false
 			continue
 		}
-		if ch == '\\' && i+1 < len(s) && s[i+1] == '|' {
-			escaped = true
-			continue
-		}
-		if ch == '|' {
+		if s[i] == '|' {
+			hasUnescapedPipe = true
 			cells = append(cells, strings.TrimSpace(cur.String()))
 			cur.Reset()
+			i++
+			endedWithUnescapedPipe = (i == len(s))
 			continue
 		}
-		cur.WriteByte(ch)
+		cur.WriteByte(s[i])
+		i++
+		endedWithUnescapedPipe = false
 	}
-	cells = append(cells, strings.TrimSpace(cur.String()))
+	if !hasUnescapedPipe {
+		return nil
+	}
+	if !endedWithUnescapedPipe {
+		cells = append(cells, strings.TrimSpace(cur.String()))
+	}
 	return cells
 }
 
@@ -661,6 +693,15 @@ func parseTableDelimiter(line string) ([]tableAlign, bool) {
 	return aligns, true
 }
 
+func hasWideRune(styled string) bool {
+	for _, r := range ansi.Strip(styled) {
+		if r >= 0x80 && ansi.StringWidth(string(r)) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func renderMarkdownTable(header []string, aligns []tableAlign, body [][]string, width int, c *mdCollector) bool {
 	cols := max(len(header), len(aligns))
 	for _, row := range body {
@@ -669,8 +710,8 @@ func renderMarkdownTable(header []string, aligns []tableAlign, body [][]string, 
 	if cols == 0 {
 		return true
 	}
-	// If terminal is too tiny for box borders (need at least 4*cols+1), render compact rows.
-	if width < cols*4+1 {
+
+	renderCompact := func() bool {
 		for rIdx := -1; rIdx < len(body); rIdx++ {
 			var src []string
 			if rIdx == -1 {
@@ -693,6 +734,11 @@ func renderMarkdownTable(header []string, aligns []tableAlign, body [][]string, 
 		return true
 	}
 
+	overhead := cols*3 + 1
+	if width < overhead+cols {
+		return renderCompact()
+	}
+
 	normRow := func(r []string) []string {
 		out := make([]string, cols)
 		copy(out, r)
@@ -706,12 +752,17 @@ func renderMarkdownTable(header []string, aligns []tableAlign, body [][]string, 
 		rows[i] = normRow(r)
 	}
 
-	// Render inline content for width calculation.
+	// Render inline content for width and minimum wide-rune width calculation.
 	hdrRendered := make([]string, cols)
 	colWidths := make([]int, cols)
+	minColWidths := make([]int, cols)
 	for j := 0; j < cols; j++ {
 		hdrRendered[j] = renderInlineWithBase(hdr[j], mdTableHeaderStyle)
 		colWidths[j] = max(1, ansi.StringWidth(hdrRendered[j]))
+		minColWidths[j] = 1
+		if hasWideRune(hdrRendered[j]) {
+			minColWidths[j] = 2
+		}
 	}
 	bodyRendered := make([][]string, len(rows))
 	for i, r := range rows {
@@ -719,12 +770,23 @@ func renderMarkdownTable(header []string, aligns []tableAlign, body [][]string, 
 		for j := 0; j < cols; j++ {
 			bodyRendered[i][j] = renderInlineMarkdown(r[j])
 			colWidths[j] = max(colWidths[j], ansi.StringWidth(bodyRendered[i][j]))
+			if minColWidths[j] < 2 && hasWideRune(bodyRendered[i][j]) {
+				minColWidths[j] = 2
+			}
 		}
 	}
 
-	// Shrink widest columns until total width <= available width.
-	overhead := cols*3 + 1
-	avail := max(cols, width-overhead)
+	minTotal := 0
+	for _, mw := range minColWidths {
+		minTotal += mw
+	}
+	if width < overhead+minTotal {
+		return renderCompact()
+	}
+
+	// Shrink widest columns until total width <= available width without
+	// crushing wide-rune columns below display width 2.
+	avail := width - overhead
 	sumWidths := func() int {
 		s := 0
 		for _, w := range colWidths {
@@ -732,14 +794,19 @@ func renderMarkdownTable(header []string, aligns []tableAlign, body [][]string, 
 		}
 		return s
 	}
-	minCol := 3
-	if avail < cols*minCol {
-		minCol = 1
+	targetMin := make([]int, cols)
+	prefSum := 0
+	for j := 0; j < cols; j++ {
+		targetMin[j] = max(3, minColWidths[j])
+		prefSum += targetMin[j]
+	}
+	if avail < prefSum {
+		copy(targetMin, minColWidths)
 	}
 	for sumWidths() > avail {
 		widest := -1
 		for j, w := range colWidths {
-			if w > minCol && (widest < 0 || w > colWidths[widest]) {
+			if w > targetMin[j] && (widest < 0 || w > colWidths[widest]) {
 				widest = j
 			}
 		}
@@ -847,11 +914,89 @@ func wrapStyledLines(styled string, width int) []string {
 	return out
 }
 
+const maxInlineDepth = 4
+
 func renderInlineMarkdown(s string) string {
-	return renderInlineWithBase(s, lipgloss.NewStyle())
+	return renderInlineWithBaseDepth(s, lipgloss.NewStyle(), 0)
 }
 
 func renderInlineWithBase(s string, base lipgloss.Style) string {
+	return renderInlineWithBaseDepth(s, base, 0)
+}
+
+// linkMatchIndex caches O(N) bracket and parenthesis matches for a string so
+// arbitrarily many unmatched '[' characters never cause O(N^2) rescans.
+type linkMatchIndex struct {
+	built        bool
+	hasCandidate bool
+	bracketMatch map[int]int
+	parenMatch   map[int]int
+}
+
+func (idx *linkMatchIndex) ensure(s string) {
+	if idx.built {
+		return
+	}
+	idx.built = true
+	if !strings.Contains(s, "](") {
+		return
+	}
+	idx.hasCandidate = true
+	idx.bracketMatch = make(map[int]int)
+	idx.parenMatch = make(map[int]int)
+	var bStack []int
+	var pStack []int
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		switch s[i] {
+		case '[':
+			bStack = append(bStack, i)
+		case ']':
+			if len(bStack) > 0 {
+				open := bStack[len(bStack)-1]
+				bStack = bStack[:len(bStack)-1]
+				idx.bracketMatch[open] = i
+			}
+		case '(':
+			pStack = append(pStack, i)
+		case ')':
+			if len(pStack) > 0 {
+				open := pStack[len(pStack)-1]
+				pStack = pStack[:len(pStack)-1]
+				idx.parenMatch[open] = i
+			}
+		}
+	}
+}
+
+func (idx *linkMatchIndex) parseAt(s string, start int) (label, url string, nextIdx int, ok bool) {
+	if start >= len(s) || s[start] != '[' {
+		return "", "", 0, false
+	}
+	idx.ensure(s)
+	if !idx.hasCandidate {
+		return "", "", 0, false
+	}
+	closeBracket, ok := idx.bracketMatch[start]
+	if !ok || closeBracket+1 >= len(s) || s[closeBracket+1] != '(' {
+		return "", "", 0, false
+	}
+	closeParen, ok := idx.parenMatch[closeBracket+1]
+	if !ok {
+		return "", "", 0, false
+	}
+	label = s[start+1 : closeBracket]
+	url = strings.TrimSpace(s[closeBracket+2 : closeParen])
+	if sp := strings.IndexByte(url, ' '); sp > 0 {
+		url = url[:sp]
+	}
+	return label, url, closeParen + 1, true
+}
+
+func renderInlineWithBaseDepth(s string, base lipgloss.Style, depth int) string {
 	hasBase := base.GetBold() || base.GetItalic() || base.GetUnderline() || base.GetForeground() != (lipgloss.NoColor{})
 	emitPlain := func(b *strings.Builder, txt string) {
 		if txt == "" {
@@ -863,6 +1008,12 @@ func renderInlineWithBase(s string, base lipgloss.Style) string {
 			b.WriteString(txt)
 		}
 	}
+	if depth >= maxInlineDepth {
+		if hasBase {
+			return base.Render(s)
+		}
+		return s
+	}
 
 	var b strings.Builder
 	var plain strings.Builder
@@ -872,6 +1023,18 @@ func renderInlineWithBase(s string, base lipgloss.Style) string {
 			plain.Reset()
 		}
 	}
+
+	var (
+		links          linkMatchIndex
+		minFailedTicks int
+		noAngleClose   bool
+		noStrike       bool
+		noBoldItalic   bool
+		noBoldStar     bool
+		noBoldUnder    bool
+		noItalicStar   bool
+		noItalicUnder  bool
+	)
 
 	n := len(s)
 	for i := 0; i < n; {
@@ -888,22 +1051,30 @@ func renderInlineWithBase(s string, base lipgloss.Style) string {
 			for i+ticks < n && s[i+ticks] == '`' {
 				ticks++
 			}
-			delim := s[i : i+ticks]
-			if end := strings.Index(s[i+ticks:], delim); end >= 0 {
-				code := s[i+ticks : i+ticks+end]
-				if len(code) >= 2 && strings.HasPrefix(code, " ") && strings.HasSuffix(code, " ") && strings.TrimSpace(code) != "" {
-					code = code[1 : len(code)-1]
+			if minFailedTicks == 0 || ticks < minFailedTicks {
+				delim := s[i : i+ticks]
+				if end := strings.Index(s[i+ticks:], delim); end >= 0 {
+					code := s[i+ticks : i+ticks+end]
+					if len(code) >= 2 && strings.HasPrefix(code, " ") && strings.HasSuffix(code, " ") && strings.TrimSpace(code) != "" {
+						code = code[1 : len(code)-1]
+					}
+					flushPlain()
+					b.WriteString(mdInlineCodeStyle.Render(code))
+					i += ticks + end + ticks
+					continue
 				}
-				flushPlain()
-				b.WriteString(mdInlineCodeStyle.Render(code))
-				i += ticks + end + ticks
-				continue
+				minFailedTicks = ticks
 			}
+			// Emit the entire unmatched backtick run at once so nested suffixes
+			// are not re-evaluated.
+			plain.WriteString(s[i : i+ticks])
+			i += ticks
+			continue
 		}
 
 		// Image: ![alt](url)
 		if s[i] == '!' && i+1 < n && s[i+1] == '[' {
-			if label, _, nextIdx, ok := parseMarkdownLink(s, i+1); ok {
+			if label, _, nextIdx, ok := links.parseAt(s, i+1); ok {
 				flushPlain()
 				if label == "" {
 					b.WriteString(muted.Render("[img]"))
@@ -917,9 +1088,9 @@ func renderInlineWithBase(s string, base lipgloss.Style) string {
 
 		// Link: [label](url)
 		if s[i] == '[' {
-			if label, url, nextIdx, ok := parseMarkdownLink(s, i); ok {
+			if label, url, nextIdx, ok := links.parseAt(s, i); ok {
 				flushPlain()
-				b.WriteString(renderInlineWithBase(label, link))
+				b.WriteString(renderInlineWithBaseDepth(label, link, depth+1))
 				if url != "" && url != label {
 					b.WriteString(muted.Render(" (" + url + ")"))
 				}
@@ -929,21 +1100,35 @@ func renderInlineWithBase(s string, base lipgloss.Style) string {
 		}
 
 		// Autolink: <https://...> or <http://...>
-		if s[i] == '<' {
-			if end := strings.IndexByte(s[i+1:], '>'); end > 0 {
-				candidate := s[i+1 : i+1+end]
-				if (strings.HasPrefix(candidate, "https://") || strings.HasPrefix(candidate, "http://")) && !strings.ContainsAny(candidate, " \t") {
-					flushPlain()
-					b.WriteString(link.Render(candidate))
-					i += end + 2
-					continue
+		if s[i] == '<' && !noAngleClose && (strings.HasPrefix(s[i+1:], "https://") || strings.HasPrefix(s[i+1:], "http://")) {
+			end := -1
+			hitBad := false
+			for j := i + 1; j < n; j++ {
+				if s[j] == '>' {
+					end = j
+					break
 				}
+				if s[j] == ' ' || s[j] == '\t' || s[j] == '<' {
+					hitBad = true
+					break
+				}
+			}
+			if end > i+1 {
+				candidate := s[i+1 : end]
+				flushPlain()
+				b.WriteString(link.Render(candidate))
+				i = end + 1
+				continue
+			}
+			if !hitBad {
+				noAngleClose = true
 			}
 		}
 
 		// Strikethrough: ~~text~~
-		if strings.HasPrefix(s[i:], "~~") {
-			if end := findClosingDelim(s, i+2, "~~", false); end >= 0 {
+		if !noStrike && strings.HasPrefix(s[i:], "~~") {
+			end, exhausted := findClosingDelim(s, i+2, "~~", false)
+			if end >= 0 {
 				inner := s[i+2 : end]
 				if inner != "" {
 					flushPlain()
@@ -951,67 +1136,84 @@ func renderInlineWithBase(s string, base lipgloss.Style) string {
 					i = end + 2
 					continue
 				}
+			} else if exhausted {
+				noStrike = true
 			}
 		}
 
 		// Bold+Italic: ***text***
-		if strings.HasPrefix(s[i:], "***") {
-			if end := findClosingDelim(s, i+3, "***", false); end >= 0 {
+		if !noBoldItalic && strings.HasPrefix(s[i:], "***") {
+			end, exhausted := findClosingDelim(s, i+3, "***", false)
+			if end >= 0 {
 				inner := s[i+3 : end]
 				if inner != "" {
 					flushPlain()
-					b.WriteString(renderInlineWithBase(inner, mdBoldItalicStyle))
+					b.WriteString(renderInlineWithBaseDepth(inner, mdBoldItalicStyle, depth+1))
 					i = end + 3
 					continue
 				}
+			} else if exhausted {
+				noBoldItalic = true
 			}
 		}
 
 		// Bold: **text** or __text__ (word-boundary guarded for _)
-		if strings.HasPrefix(s[i:], "**") {
-			if end := findClosingDelim(s, i+2, "**", false); end >= 0 {
+		if !noBoldStar && strings.HasPrefix(s[i:], "**") {
+			end, exhausted := findClosingDelim(s, i+2, "**", false)
+			if end >= 0 {
 				inner := s[i+2 : end]
 				if inner != "" {
 					flushPlain()
-					b.WriteString(renderInlineWithBase(inner, mdBoldStyle))
+					b.WriteString(renderInlineWithBaseDepth(inner, mdBoldStyle, depth+1))
 					i = end + 2
 					continue
 				}
+			} else if exhausted {
+				noBoldStar = true
 			}
 		}
-		if strings.HasPrefix(s[i:], "__") && isUnderscoreOpenBoundary(s, i) {
-			if end := findClosingDelim(s, i+2, "__", true); end >= 0 {
+		if !noBoldUnder && strings.HasPrefix(s[i:], "__") && isUnderscoreOpenBoundary(s, i) {
+			end, exhausted := findClosingDelim(s, i+2, "__", true)
+			if end >= 0 {
 				inner := s[i+2 : end]
 				if inner != "" {
 					flushPlain()
-					b.WriteString(renderInlineWithBase(inner, mdBoldStyle))
+					b.WriteString(renderInlineWithBaseDepth(inner, mdBoldStyle, depth+1))
 					i = end + 2
 					continue
 				}
+			} else if exhausted {
+				noBoldUnder = true
 			}
 		}
 
 		// Italic: *text* or _text_ (word-boundary guarded for _)
-		if s[i] == '*' && (i+1 < n && s[i+1] != ' ' && s[i+1] != '*') {
-			if end := findSingleItalicEnd(s, i+1, '*'); end >= 0 {
+		if !noItalicStar && s[i] == '*' && (i+1 < n && s[i+1] != ' ' && s[i+1] != '*') {
+			end, exhausted := findSingleItalicEnd(s, i+1, '*')
+			if end >= 0 {
 				inner := s[i+1 : end]
 				if inner != "" {
 					flushPlain()
-					b.WriteString(renderInlineWithBase(inner, mdItalicStyle))
+					b.WriteString(renderInlineWithBaseDepth(inner, mdItalicStyle, depth+1))
 					i = end + 1
 					continue
 				}
+			} else if exhausted {
+				noItalicStar = true
 			}
 		}
-		if s[i] == '_' && isUnderscoreOpenBoundary(s, i) && (i+1 < n && s[i+1] != ' ' && s[i+1] != '_') {
-			if end := findSingleItalicEnd(s, i+1, '_'); end >= 0 {
+		if !noItalicUnder && s[i] == '_' && isUnderscoreOpenBoundary(s, i) && (i+1 < n && s[i+1] != ' ' && s[i+1] != '_') {
+			end, exhausted := findSingleItalicEnd(s, i+1, '_')
+			if end >= 0 {
 				inner := s[i+1 : end]
 				if inner != "" {
 					flushPlain()
-					b.WriteString(renderInlineWithBase(inner, mdItalicStyle))
+					b.WriteString(renderInlineWithBaseDepth(inner, mdItalicStyle, depth+1))
 					i = end + 1
 					continue
 				}
+			} else if exhausted {
+				noItalicUnder = true
 			}
 		}
 
@@ -1038,9 +1240,9 @@ func isUnderscoreCloseBoundary(s string, endIdx int) bool {
 	return endIdx >= len(s) || !isWordByte(s[endIdx])
 }
 
-func findClosingDelim(s string, start int, delim string, underscoreWordGuard bool) int {
+func findClosingDelim(s string, start int, delim string, underscoreWordGuard bool) (int, bool) {
 	if start >= len(s) || s[start] == ' ' {
-		return -1
+		return -1, false
 	}
 	for pos := start; pos+len(delim) <= len(s); pos++ {
 		if s[pos] == '\\' && pos+1 < len(s) {
@@ -1058,13 +1260,13 @@ func findClosingDelim(s string, start int, delim string, underscoreWordGuard boo
 			if underscoreWordGuard && !isUnderscoreCloseBoundary(s, pos+len(delim)) {
 				continue
 			}
-			return pos
+			return pos, false
 		}
 	}
-	return -1
+	return -1, true
 }
 
-func findSingleItalicEnd(s string, start int, ch byte) int {
+func findSingleItalicEnd(s string, start int, ch byte) (int, bool) {
 	for pos := start; pos < len(s); pos++ {
 		if s[pos] == '\\' && pos+1 < len(s) {
 			pos++
@@ -1085,60 +1287,8 @@ func findSingleItalicEnd(s string, start int, ch byte) int {
 			if ch == '_' && !isUnderscoreCloseBoundary(s, pos+1) {
 				continue
 			}
-			return pos
+			return pos, false
 		}
 	}
-	return -1
-}
-
-func parseMarkdownLink(s string, start int) (label, url string, nextIdx int, ok bool) {
-	if start >= len(s) || s[start] != '[' {
-		return "", "", 0, false
-	}
-	closeBracket := -1
-	depth := 0
-	for i := start; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
-			continue
-		}
-		if s[i] == '[' {
-			depth++
-		} else if s[i] == ']' {
-			depth--
-			if depth == 0 {
-				closeBracket = i
-				break
-			}
-		}
-	}
-	if closeBracket < 0 || closeBracket+1 >= len(s) || s[closeBracket+1] != '(' {
-		return "", "", 0, false
-	}
-	parenDepth := 0
-	closeParen := -1
-	for i := closeBracket + 1; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
-			continue
-		}
-		if s[i] == '(' {
-			parenDepth++
-		} else if s[i] == ')' {
-			parenDepth--
-			if parenDepth == 0 {
-				closeParen = i
-				break
-			}
-		}
-	}
-	if closeParen < 0 {
-		return "", "", 0, false
-	}
-	label = s[start+1 : closeBracket]
-	url = strings.TrimSpace(s[closeBracket+2 : closeParen])
-	if sp := strings.IndexByte(url, ' '); sp > 0 {
-		url = url[:sp]
-	}
-	return label, url, closeParen + 1, true
+	return -1, true
 }

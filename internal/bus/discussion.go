@@ -331,14 +331,63 @@ func (d *discussion) latestStance(key string) string {
 	return ""
 }
 
-func (d *discussion) peerContext(selfKey string) []discussionPeerInfo {
+func (d *discussion) visiblePeerTurn(peerKey string, j *task) *discussionTurn {
+	if j == nil {
+		return d.latestCompletedTurn(peerKey)
+	}
+	if j.Synthesis {
+		for i := len(d.Rounds) - 1; i >= 0; i-- {
+			if d.Rounds[i].Round > j.DiscussionRound {
+				continue
+			}
+			for k := range d.Rounds[i].Turns {
+				turn := &d.Rounds[i].Turns[k]
+				if turn.Participant == peerKey && turn.State == "done" {
+					return turn
+				}
+			}
+		}
+		return nil
+	}
+	if d.roundIsSequential(j.DiscussionRound) {
+		if rd := d.roundEntry(j.DiscussionRound); rd != nil {
+			for k := range rd.Turns {
+				turn := &rd.Turns[k]
+				if turn.Task == j.ID {
+					break
+				}
+				if turn.Participant == peerKey && turn.State == "done" {
+					return turn
+				}
+			}
+		}
+	}
+	for i := len(d.Rounds) - 1; i >= 0; i-- {
+		if d.Rounds[i].Round >= j.DiscussionRound {
+			continue
+		}
+		for k := range d.Rounds[i].Turns {
+			turn := &d.Rounds[i].Turns[k]
+			if turn.Participant == peerKey && turn.State == "done" {
+				return turn
+			}
+		}
+	}
+	return nil
+}
+
+func (d *discussion) peerContextForTask(j *task) []discussionPeerInfo {
+	selfKey := ""
+	if j != nil && !j.Synthesis {
+		selfKey = j.ParticipantKey
+	}
 	var peers []discussionPeerInfo
 	for _, p := range d.Participants {
 		if p.Key == selfKey {
 			continue
 		}
 		info := discussionPeerInfo{Key: p.Key, Focus: p.Focus}
-		if turn := d.latestCompletedTurn(p.Key); turn != nil {
+		if turn := d.visiblePeerTurn(p.Key, j); turn != nil {
 			info.LatestStance = turn.Stance
 			info.LatestSummary = short(turn.Summary, 240)
 		}
@@ -388,7 +437,7 @@ func (d *discussion) isRoundConverged(round int) bool {
 }
 
 // detectStall reports whether the two most recent completed rounds show a
-// non-converging deadlock (zero "revise" synthesis attempts in the latest round
+// non-converging deadlock (zero "revise" synthesis attempts across both rounds
 // and a non-shrinking count of "concerns"/"object" blockers).
 func (d *discussion) detectStall() (bool, string) {
 	if len(d.Participants) < 2 {
@@ -419,12 +468,12 @@ func (d *discussion) detectStall() (bool, string) {
 		}
 		return keys, hasRevise
 	}
-	prevBlockers, _ := countBlockers(prev)
+	prevBlockers, prevHasRevise := countBlockers(prev)
 	curBlockers, curHasRevise := countBlockers(cur)
-	if len(prevBlockers) == 0 || len(curBlockers) == 0 || curHasRevise || len(curBlockers) < len(prevBlockers) {
+	if len(prevBlockers) == 0 || len(curBlockers) == 0 || prevHasRevise || curHasRevise || len(curBlockers) < len(prevBlockers) {
 		return false, ""
 	}
-	return true, fmt.Sprintf("No new revisions in R%d and unresolved objections persisted from R%d: %s", cur.Round, prev.Round, strings.Join(curBlockers, ", "))
+	return true, fmt.Sprintf("No revisions in R%d-R%d and unresolved objections persisted: %s", prev.Round, cur.Round, strings.Join(curBlockers, ", "))
 }
 
 func (t *team) discussion(id string) *discussion {
@@ -936,25 +985,12 @@ func (tx *transaction) concludeDiscussion(raw json.RawMessage) (any, error) {
 	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.synthesized", "discussion.max_rounds", "discussion.blocked", "discussion.turn_ready"); err != nil {
 		return nil, err
 	}
-	closeMember := func(memberID string) {
-		if m := tx.member(memberID); m != nil {
-			if m.Online {
-				m.SessionClosed = true
-			}
-			m.clearResume(!m.Online)
-		}
-	}
-	for _, part := range d.Participants {
-		closeMember(part.Member)
-	}
-	if d.Synthesizer != nil {
-		closeMember(d.Synthesizer.Member)
-	}
 	now := time.Now().Unix()
 	d.State = discussionStateConcluded
 	d.Reason = ""
 	d.UpdatedAt = now
 	d.FinishedAt = now
+	tx.closeDiscussionMembers(d)
 	summaryRef, err := tx.stageDiscussionSummary(d, "summary-concluded.md")
 	if err != nil {
 		return nil, err
@@ -994,20 +1030,6 @@ func (tx *transaction) cancelDiscussion(raw json.RawMessage) (any, error) {
 	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.synthesized", "discussion.max_rounds", "discussion.blocked", "discussion.turn_ready"); err != nil {
 		return nil, err
 	}
-	closeMember := func(memberID string) {
-		if m := tx.member(memberID); m != nil {
-			if m.Online {
-				m.SessionClosed = true
-			}
-			m.clearResume(!m.Online)
-		}
-	}
-	for _, part := range d.Participants {
-		closeMember(part.Member)
-	}
-	if d.Synthesizer != nil {
-		closeMember(d.Synthesizer.Member)
-	}
 	now := time.Now().Unix()
 	if d.SummaryRef != "" {
 		d.SummaryHistory = append(d.SummaryHistory, d.SummaryRef)
@@ -1017,11 +1039,72 @@ func (tx *transaction) cancelDiscussion(raw json.RawMessage) (any, error) {
 	d.Reason = ""
 	d.UpdatedAt = now
 	d.FinishedAt = now
+	tx.closeDiscussionMembers(d)
 	if err := tx.dashboardEvent(now, "", tx.me.ID, "discussion.cancelled", d.Title); err != nil {
 		return nil, err
 	}
 	tx.dirty = true
 	return object{"discussion": d.ID, "state": d.State, "round": d.CurrentRound}, nil
+}
+
+// closeDiscussionMembers retires resume state and arms idle auto-exit for
+// workers belonging to a newly closed discussion (including workers that
+// previously blocked/failed and had ExitTask cleared), while preserving
+// ordinary held/busy/taken-over safety guards in retireIfIdle.
+func (tx *transaction) closeDiscussionMembers(d *discussion) {
+	seen := make(map[string]bool)
+	closeOne := func(memberID string) {
+		if memberID == "" || seen[memberID] {
+			return
+		}
+		seen[memberID] = true
+		m := tx.member(memberID)
+		if m == nil {
+			return
+		}
+		if m.Online {
+			m.SessionClosed = true
+		}
+		m.clearResume(!m.Online)
+		if !m.Online || m.Busy || m.Held || m.TakenOver || m.Starting || m.Active != "" || m.Current != "" || m.ExitTask != "" || tx.memberInOpenDiscussion(m.ID) {
+			return
+		}
+		if lastTask := tx.lastDiscussionTaskForMember(d, m.ID); lastTask != "" {
+			m.ExitTask = lastTask
+			m.ExitAfter = 0
+		}
+	}
+	for _, part := range d.Participants {
+		closeOne(part.Member)
+	}
+	if d.Synthesizer != nil {
+		closeOne(d.Synthesizer.Member)
+	}
+}
+
+func (tx *transaction) lastDiscussionTaskForMember(d *discussion, memberID string) string {
+	if d.Synthesis != nil && d.Synthesis.Member == memberID && d.Synthesis.Task != "" {
+		return d.Synthesis.Task
+	}
+	for i := len(d.SynthesisHistory) - 1; i >= 0; i-- {
+		if d.SynthesisHistory[i].Member == memberID && d.SynthesisHistory[i].Task != "" {
+			return d.SynthesisHistory[i].Task
+		}
+	}
+	for i := len(d.Rounds) - 1; i >= 0; i-- {
+		for k := len(d.Rounds[i].Turns) - 1; k >= 0; k-- {
+			turn := d.Rounds[i].Turns[k]
+			if p := d.participant(turn.Participant); p != nil && p.Member == memberID && turn.Task != "" {
+				return turn.Task
+			}
+		}
+	}
+	for i := len(tx.Tasks) - 1; i >= 0; i-- {
+		if tx.Tasks[i].Discussion == d.ID && tx.Tasks[i].Worker == memberID {
+			return tx.Tasks[i].ID
+		}
+	}
+	return ""
 }
 
 func (tx *transaction) cancelDiscussionTurns(d *discussion) error {
@@ -1089,7 +1172,7 @@ func rootDiscussionNext(mode, mainAgent, discID string) string {
 	var wait string
 	switch mode {
 	case wakeModePush:
-		wait = "Agenta will automatically wake this session when a turn is ready, converges, hits max_rounds, or blocks. End your turn without polling."
+		wait = "Agenta will automatically wake this session when a turn is ready, converges, synthesizes, hits max_rounds, or blocks. End your turn without polling."
 	case wakeModePluginWatch:
 		wait = "Agenta will automatically wake this session after agenta install; end your turn without polling, or run watch_command if wake is unavailable."
 	case wakeModeBackgroundWait:
@@ -1124,12 +1207,10 @@ func (tx *transaction) queueDiscussionTurn(d *discussion, roundIdx, participantI
 	p := d.Participants[participantIdx]
 	round := d.Rounds[roundIdx].Round
 	turnTitle := discussionTurnTitle(d.Title, p.Key, round)
-	instructions := tx.formatTurnInstructions(d, p, round)
 	j := &task{
 		ID:              id("t"),
 		Key:             fmt.Sprintf("%s-r%d-%s", d.ID, round, p.Key),
 		Title:           turnTitle,
-		Description:     instructions,
 		PlanRef:         d.Rounds[roundIdx].PlanRef,
 		Queue:           p.Queue,
 		Mode:            "read",
@@ -1140,15 +1221,16 @@ func (tx *transaction) queueDiscussionTurn(d *discussion, roundIdx, participantI
 		DiscussionRound: round,
 		ParticipantKey:  p.Key,
 	}
-	if err := tx.bindTask(j, nil); err != nil {
-		return err
-	}
-	tx.Tasks = append(tx.Tasks, j)
 	d.Rounds[roundIdx].Turns = append(d.Rounds[roundIdx].Turns, discussionTurn{
 		Participant: p.Key,
 		Task:        j.ID,
 		State:       "waiting",
 	})
+	j.Description = tx.formatTurnInstructions(d, p, j)
+	if err := tx.bindTask(j, nil); err != nil {
+		return err
+	}
+	tx.Tasks = append(tx.Tasks, j)
 	return nil
 }
 
@@ -1173,13 +1255,21 @@ func discussionTurnTitle(title, participant string, round int) string {
 	return fmt.Sprintf("Discussion R%d %s", round, participant)
 }
 
-func (tx *transaction) formatTurnInstructions(d *discussion, p discussionParticipant, round int) string {
+func (j *task) discussionPromptInstructions() string {
+	if j.Synthesis {
+		return " Final discussion arbiter synthesis (read-only). Read all required round transcripts and submit your decisive unified recommendation via agenta call complete with summary and optional result_ref (omit stance)."
+	}
+	return " Proposal discussion turn (read-only). Engage directly with peers' arguments and include \"stance\" (" + strings.Join(allowedStances(j.DiscussionRound), "|") + ") in agenta call complete."
+}
+
+func (tx *transaction) formatTurnInstructions(d *discussion, p discussionParticipant, j *task) string {
+	round := j.DiscussionRound
 	var b strings.Builder
 	fmt.Fprintf(&b, "Discussion %s (%s) — R%d/%d (%s) as %q.\n", d.ID, d.Title, round, d.MaxRounds, d.Mode, p.Key)
 	if p.Focus != "" {
 		fmt.Fprintf(&b, "Focus: %s\n", short(p.Focus, 160))
 	}
-	peers := d.peerContext(p.Key)
+	peers := d.peerContextForTask(j)
 	if len(peers) > 0 {
 		var tags []string
 		for _, peer := range peers {
@@ -1194,16 +1284,10 @@ func (tx *transaction) formatTurnInstructions(d *discussion, p discussionPartici
 	b.WriteString("Read all required files first. Do NOT merely summarize or relay peer ideas: verify claims against the codebase (read-only), challenge flaws/assumptions, and drive to the single best, simplest design.\n")
 
 	hasPeerTurnsToCritique := false
-	if round > 1 && len(peers) > 0 {
-		hasPeerTurnsToCritique = true
-	} else if d.roundIsSequential(round) && len(peers) > 0 {
-		if rd := d.roundEntry(round); rd != nil {
-			for _, turn := range rd.Turns {
-				if turn.State == "done" {
-					hasPeerTurnsToCritique = true
-					break
-				}
-			}
+	for _, peer := range peers {
+		if peer.LatestStance != "" {
+			hasPeerTurnsToCritique = true
+			break
 		}
 	}
 
@@ -1216,7 +1300,10 @@ func (tx *transaction) formatTurnInstructions(d *discussion, p discussionPartici
 		if hasPeerTurnsToCritique {
 			b.WriteString("Also add ## Cross-Examination addressing earlier R1 peers by key.\n")
 		}
-		b.WriteString("Submit via complete with stance: propose, agree, concerns, or object. Use result.prepare for >2048B Markdown.")
+		if round == d.MaxRounds && len(d.Participants) >= 2 {
+			b.WriteString("FINAL ROUND: avoid non-blocking tweaks. Sign off (\"agree\") on the best design on the table, or if blocking (\"concerns\"/\"object\"), distill <=2 concrete decision options.\n")
+		}
+		b.WriteString("Submit via complete with stance: propose, agree, concerns, or object. Use result.prepare for >2048B.")
 		return b.String()
 	}
 
@@ -1560,6 +1647,14 @@ func (t *team) discussionRequiredRefs(j *task) []string {
 			add(rd.DocRef)
 		}
 	}
+	for _, syn := range d.SynthesisHistory {
+		if syn.State != "done" || syn.ResultRef == "" {
+			continue
+		}
+		if syn.Round < j.DiscussionRound || (j.Synthesis && syn.Round <= j.DiscussionRound) {
+			add(syn.ResultRef)
+		}
+	}
 	if !j.Synthesis && d.roundIsSequential(j.DiscussionRound) {
 		if rd := d.roundEntry(j.DiscussionRound); rd != nil {
 			for _, turn := range rd.Turns {
@@ -1624,6 +1719,14 @@ func (t *team) discussionReferences(j *task) map[string]string {
 			}
 		}
 	}
+	for _, syn := range d.SynthesisHistory {
+		if syn.State != "done" || syn.ResultRef == "" {
+			continue
+		}
+		if syn.Round < j.DiscussionRound || (j.Synthesis && syn.Round <= j.DiscussionRound) {
+			refs[fmt.Sprintf("synthesis/r%d", syn.Round)] = syn.ResultRef
+		}
+	}
 	return refs
 }
 
@@ -1647,7 +1750,7 @@ func (tx *transaction) discussionDeliveryMeta(j *task) *discussionDelivery {
 		Participant: j.ParticipantKey,
 		Focus:       focus,
 		Synthesis:   j.Synthesis,
-		Peers:       d.peerContext(j.ParticipantKey),
+		Peers:       d.peerContextForTask(j),
 	}
 	if !j.Synthesis {
 		meta.AllowedStances = allowedStances(j.DiscussionRound)
@@ -1864,6 +1967,13 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 	}
 
 	b.WriteString("\n## Latest Positions\n\n")
+	latestRoundConverged := false
+	for i := len(d.Rounds) - 1; i >= 0; i-- {
+		if d.Rounds[i].FinishedAt != 0 {
+			latestRoundConverged = d.isRoundConverged(d.Rounds[i].Round)
+			break
+		}
+	}
 	var unresolved []discussionTurn
 	for _, p := range d.Participants {
 		latest := d.latestCompletedTurn(p.Key)
@@ -1872,7 +1982,7 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 			continue
 		}
 		fmt.Fprintf(&b, "- **%s** (`%s`, ref `%s`): %s\n", p.Key, latest.Stance, latest.ResultRef, latest.Summary)
-		if latest.Stance != "agree" {
+		if latest.Stance != "agree" && !latestRoundConverged {
 			unresolved = append(unresolved, *latest)
 		}
 	}

@@ -98,6 +98,7 @@ func (m *model) currentChatAnchor() chatAnchor {
 func (m *model) restoreChatAnchor(a chatAnchor, fallbackScroll int) {
 	if a.id == "" {
 		m.clampChatScroll(fallbackScroll)
+		m.ensureChatSelectionVisible()
 		return
 	}
 	lines := m.chatLines()
@@ -111,9 +112,11 @@ func (m *model) restoreChatAnchor(a chatAnchor, fallbackScroll int) {
 		}
 		off := min(a.offset, max(0, end-i))
 		m.clampChatScroll(i + off)
+		m.ensureChatSelectionVisible()
 		return
 	}
 	m.clampChatScroll(fallbackScroll)
+	m.ensureChatSelectionVisible()
 }
 
 func isCollapsibleChatAnchor(anchor string) bool {
@@ -134,7 +137,8 @@ func (m *model) chatCollapsibleAnchors() []string {
 }
 
 func (m *model) chatTargetAnchor() string {
-	if isCollapsibleChatAnchor(m.chatSelected) {
+	visible, _, _ := m.chatVisibleAnchors()
+	if isCollapsibleChatAnchor(m.chatSelected) && visible[m.chatSelected] {
 		return m.chatSelected
 	}
 	lines := m.chatLines()
@@ -147,6 +151,13 @@ func (m *model) chatTargetAnchor() string {
 		visStart = max(0, len(lines)-page)
 	}
 	visEnd := min(len(lines), visStart+page)
+	if m.chatFollow {
+		for i := visEnd - 1; i >= visStart; i-- {
+			if isCollapsibleChatAnchor(lines[i].anchor) {
+				return lines[i].anchor
+			}
+		}
+	}
 	for _, line := range lines[visStart:visEnd] {
 		if isCollapsibleChatAnchor(line.anchor) {
 			return line.anchor
@@ -157,6 +168,20 @@ func (m *model) chatTargetAnchor() string {
 		return anchors[len(anchors)-1]
 	}
 	return ""
+}
+
+func (m *model) ensureChatSelectionVisible() {
+	if m.panel != discussionChatPanel || m.chatSelected == "" {
+		return
+	}
+	visible, _, _ := m.chatVisibleAnchors()
+	if isCollapsibleChatAnchor(m.chatSelected) && visible[m.chatSelected] {
+		return
+	}
+	m.chatSelected = ""
+	if target := m.chatTargetAnchor(); target != "" && visible[target] {
+		m.chatSelected = target
+	}
 }
 
 func (m *model) jumpChatCard(delta int) tea.Cmd {
@@ -200,6 +225,13 @@ func (m *model) toggleChatCardFold(anchor string) tea.Cmd {
 	savedAnchor := m.currentChatAnchor()
 	prevScroll := m.scroll
 	wasFollowing := m.chatFollow
+	if wasFollowing {
+		anchors := m.chatCollapsibleAnchors()
+		if len(anchors) == 0 || anchors[len(anchors)-1] != anchor {
+			m.chatFollow = false
+			wasFollowing = false
+		}
+	}
 	nextCollapsed := !m.chatCollapsed[anchor]
 	if nextCollapsed {
 		m.chatCollapsed[anchor] = true
@@ -213,11 +245,7 @@ func (m *model) toggleChatCardFold(anchor string) tea.Cmd {
 	} else {
 		m.restoreChatAnchor(savedAnchor, prevScroll)
 	}
-	if !nextCollapsed {
-		clear(m.chatDeferred)
-		return m.loadChatDocs()
-	}
-	return nil
+	return m.scheduleChatDocs(true, false)
 }
 
 func (m *model) handleChatroomClick(x, y int) tea.Cmd {
@@ -324,6 +352,38 @@ type chatDocEntry struct {
 	isTurn bool
 }
 
+// discussionSynthesesByRound groups archived and active arbiter syntheses by
+// the round they follow so chatDocEntries and chatLines render them in the
+// exact same chronological order (Single Source of Truth).
+func discussionSynthesesByRound(d board.Discussion) (byRound map[int][]board.DiscussionTurn, trailing []board.DiscussionTurn) {
+	byRound = make(map[int][]board.DiscussionTurn)
+	roundExists := make(map[int]bool, len(d.Rounds))
+	for _, rd := range d.Rounds {
+		roundExists[rd.Round] = true
+	}
+	seen := make(map[string]bool)
+	add := func(syn board.DiscussionTurn) {
+		if syn.Task != "" {
+			if seen[syn.Task] {
+				return
+			}
+			seen[syn.Task] = true
+		}
+		if syn.Round > 0 && roundExists[syn.Round] {
+			byRound[syn.Round] = append(byRound[syn.Round], syn)
+			return
+		}
+		trailing = append(trailing, syn)
+	}
+	for _, syn := range d.SynthesisHistory {
+		add(syn)
+	}
+	if d.Synthesis != nil {
+		add(*d.Synthesis)
+	}
+	return byRound, trailing
+}
+
 // chatDocEntries returns all previewable documents for d in exact display
 // order (Single Source of Truth matching chatLines).
 func (m *model) chatDocEntries(d board.Discussion) []chatDocEntry {
@@ -335,6 +395,7 @@ func (m *model) chatDocEntries(d board.Discussion) []chatDocEntry {
 	for _, g := range d.Guidance {
 		guidanceByRound[g.BeforeRound] = append(guidanceByRound[g.BeforeRound], g)
 	}
+	synByRound, synTrailing := discussionSynthesesByRound(d)
 	for _, rd := range d.Rounds {
 		for _, g := range guidanceByRound[rd.Round] {
 			if g.Ref != "" {
@@ -349,9 +410,18 @@ func (m *model) chatDocEntries(d board.Discussion) []chatDocEntry {
 				entries = append(entries, chatDocEntry{anchor: "turn:" + turn.Task, ref: turn.ResultRef, isTurn: true})
 			}
 		}
+		for _, syn := range synByRound[rd.Round] {
+			if syn.State == "done" && syn.ResultRef != "" {
+				entries = append(entries, chatDocEntry{anchor: "synthesis:" + syn.Task, ref: syn.ResultRef, isTurn: true})
+			}
+		}
 	}
-	if !m.chatCompact && d.Synthesis != nil && d.Synthesis.State == "done" && d.Synthesis.ResultRef != "" {
-		entries = append(entries, chatDocEntry{anchor: "synthesis:" + d.Synthesis.Task, ref: d.Synthesis.ResultRef, isTurn: true})
+	if !m.chatCompact {
+		for _, syn := range synTrailing {
+			if syn.State == "done" && syn.ResultRef != "" {
+				entries = append(entries, chatDocEntry{anchor: "synthesis:" + syn.Task, ref: syn.ResultRef, isTurn: true})
+			}
+		}
 	}
 	return entries
 }
@@ -397,6 +467,7 @@ func (m *model) onChatScrolled(prevFocus string) tea.Cmd {
 	if m.panel != discussionChatPanel {
 		return nil
 	}
+	m.ensureChatSelectionVisible()
 	if m.chatVisibleFocusKey() == prevFocus {
 		return nil
 	}
@@ -766,6 +837,7 @@ func (m *model) snapChatScroll() {
 	}
 	last := max(0, len(m.chatLines())-m.pageSize())
 	m.scroll = last
+	m.ensureChatSelectionVisible()
 }
 
 func (m *model) openChatSummaryPreview() tea.Cmd {
@@ -939,10 +1011,85 @@ func (m *model) chatLines() []docLine {
 		}
 	}
 
-	// Group steering guidance by the round it precedes.
+	// Group steering guidance by the round it precedes, and arbiter syntheses by
+	// the round they follow (including archived SynthesisHistory across continue).
 	guidanceByRound := make(map[int][]board.DiscussionGuidance)
 	for _, g := range d.Guidance {
 		guidanceByRound[g.BeforeRound] = append(guidanceByRound[g.BeforeRound], g)
+	}
+	synByRound, synTrailing := discussionSynthesesByRound(d)
+
+	renderSynthesisCard := func(syn board.DiscussionTurn) {
+		currentAnchor = "synthesis:" + syn.Task
+		prefix, style, chevron := cardPrefix(currentAnchor, good)
+		collapsed := m.chatCollapsed[currentAnchor]
+		addText("")
+		synDiv := "── Arbiter Synthesis "
+		if syn.Round > 0 {
+			synDiv = fmt.Sprintf("── Arbiter Synthesis (R%d) ", syn.Round)
+		}
+		addText(muted.Render(synDiv + strings.Repeat("─", max(2, width-ansi.StringWidth(synDiv)))))
+		arbiter := primary.Render(CleanText(syn.Participant))
+		if d.Synthesizer != nil && d.Synthesizer.Provider != "" {
+			arbiter += muted.Render(" (" + CleanText(d.Synthesizer.Provider) + ")")
+		}
+		if syn.State == "done" {
+			header := style.Render(prefix) + chevron + " ★ " + arbiter + "  " + stanceBadge("synthesis")
+			if at := unixTime(syn.CompletedAt); !at.IsZero() {
+				header += muted.Render("  " + at.Format("15:04:05"))
+			}
+			if collapsed {
+				header += muted.Render("  (collapsed)")
+			}
+			addText(header)
+			if !collapsed {
+				body := strings.TrimSpace(syn.Summary)
+				var errMsg string
+				var deferredNotice bool
+				var bodyTruncated bool
+				if !m.chatCompact && syn.ResultRef != "" {
+					if loaded, ok := m.chatBodies[syn.ResultRef]; ok {
+						bodyTruncated = m.chatTruncated[syn.ResultRef]
+						if trimmed := strings.TrimSpace(loaded); trimmed != "" {
+							body = trimmed
+						}
+					} else if msg, failed := m.chatErrors[syn.ResultRef]; failed {
+						errMsg = msg
+					} else if m.isChatRefLoading(syn.ResultRef) {
+						if body == "" {
+							body = "Loading synthesis…"
+						}
+					} else {
+						deferredNotice = true
+					}
+				}
+				if body == "" && errMsg == "" && !deferredNotice {
+					body = "(empty synthesis)"
+				}
+				if body != "" {
+					addMarkdownBlock(prefix, body, style, maxChatCardLines, bodyTruncated, "r Results")
+				}
+				if deferredNotice {
+					addNoticeBlock(prefix, "Full synthesis deferred by cache budget (r Results)", style, 4)
+				}
+				if errMsg != "" {
+					addNoticeBlock(prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 8)
+				}
+			}
+		} else {
+			statusText := accent.Render(stateLabel(syn.State))
+			if syn.State == "running" {
+				statusText = accent.Render("Synthesizing…")
+			}
+			header := style.Render(prefix) + chevron + " ○ " + arbiter + "  " + statusText
+			if collapsed {
+				header += muted.Render("  (collapsed)")
+			}
+			addText(header)
+			if !collapsed && syn.Reason != "" {
+				addNoticeBlock(prefix, syn.Reason, notice, 16)
+			}
+		}
 	}
 
 	for _, rd := range d.Rounds {
@@ -1090,76 +1237,13 @@ func (m *model) chatLines() []docLine {
 				addNoticeBlock(prefix, turn.Reason, notice, 16)
 			}
 		}
+		for _, syn := range synByRound[rd.Round] {
+			renderSynthesisCard(syn)
+		}
 	}
 
-	if d.Synthesis != nil {
-		currentAnchor = "synthesis:" + d.Synthesis.Task
-		prefix, style, chevron := cardPrefix(currentAnchor, good)
-		collapsed := m.chatCollapsed[currentAnchor]
-		addText("")
-		synDiv := "── Arbiter Synthesis "
-		addText(muted.Render(synDiv + strings.Repeat("─", max(2, width-ansi.StringWidth(synDiv)))))
-		arbiter := primary.Render(CleanText(d.Synthesis.Participant))
-		if d.Synthesizer != nil && d.Synthesizer.Provider != "" {
-			arbiter += muted.Render(" (" + CleanText(d.Synthesizer.Provider) + ")")
-		}
-		if d.Synthesis.State == "done" {
-			header := style.Render(prefix) + chevron + " ★ " + arbiter + "  " + stanceBadge("synthesis")
-			if at := unixTime(d.Synthesis.CompletedAt); !at.IsZero() {
-				header += muted.Render("  " + at.Format("15:04:05"))
-			}
-			if collapsed {
-				header += muted.Render("  (collapsed)")
-			}
-			addText(header)
-			if !collapsed {
-				body := strings.TrimSpace(d.Synthesis.Summary)
-				var errMsg string
-				var deferredNotice bool
-				var bodyTruncated bool
-				if !m.chatCompact && d.Synthesis.ResultRef != "" {
-					if loaded, ok := m.chatBodies[d.Synthesis.ResultRef]; ok {
-						bodyTruncated = m.chatTruncated[d.Synthesis.ResultRef]
-						if trimmed := strings.TrimSpace(loaded); trimmed != "" {
-							body = trimmed
-						}
-					} else if msg, failed := m.chatErrors[d.Synthesis.ResultRef]; failed {
-						errMsg = msg
-					} else if m.isChatRefLoading(d.Synthesis.ResultRef) {
-						if body == "" {
-							body = "Loading synthesis…"
-						}
-					} else {
-						deferredNotice = true
-					}
-				}
-				if body == "" && errMsg == "" && !deferredNotice {
-					body = "(empty synthesis)"
-				}
-				if body != "" {
-					addMarkdownBlock(prefix, body, style, maxChatCardLines, bodyTruncated, "r Results")
-				}
-				if deferredNotice {
-					addNoticeBlock(prefix, "Full synthesis deferred by cache budget (r Results)", style, 4)
-				}
-				if errMsg != "" {
-					addNoticeBlock(prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 8)
-				}
-			}
-		} else {
-			statusText := accent.Render(stateLabel(d.Synthesis.State))
-			if d.Synthesis.State == "running" {
-				statusText = accent.Render("Synthesizing…")
-			}
-			header := style.Render(prefix) + chevron + " ○ " + arbiter + "  " + statusText
-			if collapsed {
-				header += muted.Render("  (collapsed)")
-			}
-			addText(header)
-			if !collapsed && d.Synthesis.Reason != "" {
-				addNoticeBlock(prefix, d.Synthesis.Reason, notice, 16)
-			}
-		}
+	for _, syn := range synTrailing {
+		renderSynthesisCard(syn)
 	}
 
 	if d.State != "running" && d.State != "synthesizing" {

@@ -15,6 +15,7 @@ import (
 )
 
 func TestWaitCommandOneShotAndStream(t *testing.T) {
+	t.Setenv("AGENTA_TOKEN", "")
 	home := filepath.Join(t.TempDir(), "home")
 	workspace := t.TempDir()
 	local, err := resolveLocalPaths(home)
