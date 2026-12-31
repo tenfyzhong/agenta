@@ -900,6 +900,22 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 				{from: "B", to: "C", label: "", style: edgeSolid, arrow: arrowForward},
 			},
 		},
+		{
+			name: "chained_pipe_labels_with_year_apostrophes",
+			line: "A -->|Q1 '24| B -->|Q2 '24| C",
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "Q1 '24", style: edgeSolid, arrow: arrowForward},
+				{from: "B", to: "C", label: "Q2 '24", style: edgeSolid, arrow: arrowForward},
+			},
+		},
+		{
+			name: "quoted_node_label_with_triple_colon_and_class_suffix",
+			line: `A["arn:aws:s3:::bucket"]:::storage --> B:::svc --> C`,
+			edges: []wantEdge{
+				{from: "A", to: "B", label: "", style: edgeSolid, arrow: arrowForward},
+				{from: "B", to: "C", label: "", style: edgeSolid, arrow: arrowForward},
+			},
+		},
 	}
 	for _, tc := range inlineCases {
 		g := parseFlowchart([]string{tc.line}, "LR")
@@ -929,6 +945,20 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 				t.Fatalf("%s: rendered bidir inline edge missing ◀/▶:\n%s", tc.name, plain)
 			}
 		}
+	}
+
+	// Independently verify literal node labels for triple-colon ARN inside quotes
+	// plus real :::class suffixes, without deriving expectations from g.nodes.
+	arnSrc := "```mermaid\nflowchart LR\n  A[\"arn:aws:s3:::bucket\"]:::storage --> B:::svc --> C\n```"
+	arnLines, _ := renderMarkdownLines(arnSrc, 80, 0)
+	arnPlain := stripLines(arnLines)
+	for _, want := range []string{"│ arn:aws:s3:::bucket │", "│ B │", "│ C │"} {
+		if !strings.Contains(arnPlain, want) {
+			t.Fatalf("triple-colon ARN / class suffix output missing %q:\n%s", want, arnPlain)
+		}
+	}
+	if strings.Contains(arnPlain, "storage") || strings.Contains(arnPlain, "svc") {
+		t.Fatalf("class suffix leaked into rendered node labels:\n%s", arnPlain)
 	}
 }
 

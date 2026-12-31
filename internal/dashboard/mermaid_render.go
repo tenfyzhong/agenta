@@ -83,28 +83,12 @@ func wrapMermaidBounded(s string, width, maxLines int) ([]string, bool) {
 	return parts, truncated
 }
 
-// isMermaidQuoteStart reports whether s[i] opens a quoted span in Mermaid.
-// Double quotes always open a quoted span; single quotes open a quoted span
-// only when not an apostrophe inside/trailing a word (e.g. "don't", "users'")
-// and a matching closing single quote exists later in s.
-func isMermaidQuoteStart(s string, i int) bool {
-	ch := s[i]
-	if ch == '"' {
-		return true
-	}
-	if ch != '\'' {
-		return false
-	}
-	if i > 0 && isWordByte(s[i-1]) {
-		return false
-	}
-	return strings.IndexByte(s[i+1:], '\'') >= 0
-}
-
-// advanceMermaidQuote updates *inQuote at byte index i in s and reports
-// whether s[i] is inside (or toggles) a quoted span. Single Source of Truth
-// shared by indexUnquoted, splitStatements, splitAmpersand, findNextEdgeOp,
-// and inline/pipe edge label scanning.
+// advanceMermaidQuote updates *inQuote at byte index i in s for Mermaid
+// double-quoted strings and reports whether s[i] is inside (or toggles) a
+// quoted span. Single quotes (') are ordinary text characters in Mermaid
+// (e.g. "don't", "Q1 '24"). Single Source of Truth shared by indexUnquoted,
+// splitStatements, splitAmpersand, findNextEdgeOp, stripNodeClassSuffix, and
+// inline/pipe edge label scanning.
 func advanceMermaidQuote(s string, i int, inQuote *byte) bool {
 	ch := s[i]
 	if *inQuote != 0 {
@@ -113,8 +97,8 @@ func advanceMermaidQuote(s string, i int, inQuote *byte) bool {
 		}
 		return true
 	}
-	if isMermaidQuoteStart(s, i) {
-		*inQuote = ch
+	if ch == '"' {
+		*inQuote = '"'
 		return true
 	}
 	return false
@@ -969,15 +953,36 @@ func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 	return parsedEdgeOp{start: i, end: end, label: label, style: style, arrow: arrow}, true
 }
 
+func stripNodeClassSuffix(token string) string {
+	inQuote := byte(0)
+	depth := 0
+	for i := 0; i < len(token); i++ {
+		if advanceMermaidQuote(token, i, &inQuote) {
+			continue
+		}
+		switch token[i] {
+		case '[', '(', '{':
+			depth++
+		case ']', ')', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ':':
+			if depth == 0 && strings.HasPrefix(token[i:], ":::") {
+				return strings.TrimSpace(token[:i])
+			}
+		}
+	}
+	return token
+}
+
 func registerNodeToken(g *mermaidGraph, token, curSub string) *mermaidNode {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return nil
 	}
-	// Strip optional class annotation :::className
-	if idx := strings.Index(token, ":::"); idx >= 0 {
-		token = strings.TrimSpace(token[:idx])
-	}
+	// Strip optional class annotation :::className only outside node shape & quotes.
+	token = stripNodeClassSuffix(token)
 	if token == "" {
 		return nil
 	}
@@ -1023,7 +1028,7 @@ func extractNodeShape(s string) (string, nodeShape) {
 
 func unquoteLabel(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		s = s[1 : len(s)-1]
 	}
 	s = strings.ReplaceAll(s, "<br/>", " / ")
