@@ -1213,6 +1213,16 @@ func (m *model) streamLines(width int) []docLine {
 		rows = append(rows, docLine{text: ""}, docLine{text: muted.Render("Loading newer history…")})
 	} else if m.streamHasNewer {
 		rows = append(rows, docLine{text: ""}, docLine{text: muted.Render("↓ Newer history available (scroll down or press G for live tail)")})
+	} else if !m.streamDetached && query == "" {
+		activeShown := 0
+		for _, msg := range msgs {
+			if msg.Kind == "status" {
+				activeShown++
+			}
+		}
+		if omitted := m.snapshot.ChatStatusTotal - activeShown; omitted > 0 {
+			rows = append(rows, docLine{text: ""}, docLine{text: muted.Render(fmt.Sprintf("… %d more active/queued items (press Tab for Tasks)", omitted))})
+		}
 	}
 
 	m.streamCacheKey = key
@@ -1261,7 +1271,11 @@ func (m *model) streamView(width, room int) []string {
 			countLabel = fmt.Sprintf("latest %d of %d", historyCount, max(historyCount, m.snapshot.ChatTotal))
 		}
 		if activeStatuses > 0 {
-			countLabel += fmt.Sprintf(" (+%d active)", activeStatuses)
+			if !m.streamDetached && m.snapshot.ChatStatusTotal > activeStatuses {
+				countLabel += fmt.Sprintf(" (+%d/%d active)", activeStatuses, m.snapshot.ChatStatusTotal)
+			} else {
+				countLabel += fmt.Sprintf(" (+%d active)", activeStatuses)
+			}
 		}
 	}
 	heading := accent.Render("CHAT") + muted.Render(fmt.Sprintf("  ·  %s  ·  %s  ·  %s", countLabel, modeLabel, followLabel))

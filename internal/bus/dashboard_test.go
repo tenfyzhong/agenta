@@ -1061,4 +1061,115 @@ func TestDashboardSnapshotProjectsUnifiedChatStream(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("prioritizes_live_and_reply_needed_statuses_over_queued_and_failed_across_64_65_128_budget", func(t *testing.T) {
+		for _, totalCount := range []int{64, 65, 128} {
+			t.Run(fmt.Sprintf("statuses_%d", totalCount), func(t *testing.T) {
+				root, host, _ := setup(t)
+				// Create 1 running task, 1 failed task, 1 awaiting_reply 1v1 discussion,
+				// and fill the rest with older waiting tasks so total statuses == totalCount.
+				disc := root.call("discuss.start", obj{
+					"title":      "Reply Needed 1v1",
+					"topic":      "Check status priority",
+					"max_rounds": 3,
+					"participants": []obj{
+						{"key": "partner", "agent": "codex"},
+					},
+				})
+				teamID := disc["team"].(string)
+				discID := disc["discussion"].(string)
+				root.tick()
+				wDisc := root.worker(host.launches[0])
+				evDisc := wDisc.take()
+				confirmAllRequired(wDisc, evDisc)
+				wDisc.call("complete", obj{"delivery": evDisc["id"], "summary": "R1 reply", "stance": "propose"})
+				root.tick()
+
+				// Create one failed task and one running task + waiting tasks on a single worker queue.
+				root.call("delegate", obj{"agent": "codex", "title": "Older Failed Task", "task": "Fail once"})
+				root.tick()
+				wFail := root.worker(host.launches[len(host.launches)-1])
+				evFail := wFail.take()
+				wFail.call("fail", obj{"delivery": evFail["id"], "text": "terminal failure"})
+
+				runDel := root.call("delegate", obj{"agent": "codex", "title": "Active Working Task", "task": "Run now"})
+				runTaskID := runDel["task"].(string)
+				queue := runDel["queue"].(string)
+				root.tick()
+				wRun := root.worker(host.launches[len(host.launches)-1])
+				_ = wRun.take()
+
+				// Queue waiting tasks on the same busy worker queue to reach totalCount statuses:
+				// 1 awaiting_reply + 1 failed + 1 running + (totalCount - 3) waiting.
+				waitingNeeded := totalCount - 3
+				for i := 0; i < waitingNeeded; i++ {
+					root.call("delegate", obj{"queue": queue, "title": fmt.Sprintf("Queued %03d", i), "task": "Wait in queue"})
+				}
+
+				// Stamp older timestamps on waiting & failed tasks and newer timestamps on running & awaiting_reply!
+				if err := root.b.update(context.Background(), teamID, func(tx *transaction) error {
+					for _, j := range tx.Tasks {
+						switch j.State {
+						case "waiting":
+							j.DashboardCreated = 1000
+						case "failed":
+							j.DashboardCreated = 1000
+							j.DashboardStarted = 1001
+						case "running":
+							j.DashboardCreated = 2000
+							j.DashboardStarted = 2005
+						}
+					}
+					if d := tx.discussion(discID); d != nil {
+						d.UpdatedAt = 2010
+					}
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				snap := dashboardSnapshot(t, root.b, teamID)
+				if snap.ChatStatusTotal != totalCount {
+					t.Fatalf("ChatStatusTotal = %d, want %d", snap.ChatStatusTotal, totalCount)
+				}
+				var statuses []board.ChatMessage
+				hasWorking, hasAwaitingReply, hasFailed := false, false, false
+				for _, c := range snap.Chat {
+					if c.Kind != "status" {
+						continue
+					}
+					statuses = append(statuses, c)
+					if c.TaskID == runTaskID && c.State == "running" {
+						hasWorking = true
+					}
+					if c.DiscussionID == discID && c.State == discussionStateAwaitingReply {
+						hasAwaitingReply = true
+					}
+					if c.State == "failed" {
+						hasFailed = true
+					}
+				}
+				wantReturned := min(totalCount, maxChatStatusRows)
+				if len(statuses) != wantReturned {
+					t.Fatalf("returned statuses = %d, want %d", len(statuses), wantReturned)
+				}
+				if !hasWorking {
+					t.Fatalf("newest running task was dropped from bounded %d status window", wantReturned)
+				}
+				if !hasAwaitingReply {
+					t.Fatalf("newest awaiting_reply 1v1 discussion was dropped from bounded %d status window", wantReturned)
+				}
+				if totalCount > maxChatStatusRows && hasFailed {
+					t.Fatalf("terminal failed task should be evicted before live/queued cards when overflowing (%d > 64)", totalCount)
+				}
+				// Verify chronological order of returned statuses.
+				for i := 1; i < len(statuses); i++ {
+					if statuses[i].Time < statuses[i-1].Time {
+						t.Fatalf("statuses out of chronological order at %d: %d < %d", i, statuses[i].Time, statuses[i-1].Time)
+					}
+				}
+			})
+		}
+	})
 }

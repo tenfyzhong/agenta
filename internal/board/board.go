@@ -19,16 +19,17 @@ type Document struct {
 	Acknowledged bool   `json:"acknowledged,omitempty"`
 }
 type Snapshot struct {
-	Documents     []Document    `json:"documents,omitempty"`
-	Discussions   []Discussion  `json:"discussions,omitempty"`
-	Chat          []ChatMessage `json:"chat,omitempty"`
-	ChatTotal     int           `json:"chat_total,omitempty"`
-	ChatTruncated bool          `json:"chat_truncated,omitempty"`
-	ChatCursor    string        `json:"chat_cursor,omitempty"`
-	Team          Summary       `json:"team"`
-	Tasks         []Task        `json:"tasks"`
-	Workers       []Worker      `json:"workers"`
-	Events        []Event       `json:"events"`
+	Documents       []Document    `json:"documents,omitempty"`
+	Discussions     []Discussion  `json:"discussions,omitempty"`
+	Chat            []ChatMessage `json:"chat,omitempty"`
+	ChatTotal       int           `json:"chat_total,omitempty"`
+	ChatStatusTotal int           `json:"chat_status_total,omitempty"`
+	ChatTruncated   bool          `json:"chat_truncated,omitempty"`
+	ChatCursor      string        `json:"chat_cursor,omitempty"`
+	Team            Summary       `json:"team"`
+	Tasks           []Task        `json:"tasks"`
+	Workers         []Worker      `json:"workers"`
+	Events          []Event       `json:"events"`
 }
 
 // ChatPage returns one chronological slice of historical team chat messages

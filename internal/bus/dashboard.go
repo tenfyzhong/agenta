@@ -225,6 +225,7 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	}
 	snapshot.Chat = page.messages
 	snapshot.ChatTotal = page.total
+	snapshot.ChatStatusTotal = page.statusTotal
 	snapshot.ChatTruncated = page.hasMore
 	snapshot.ChatCursor = page.cursor
 	if err := db.Commit(); err != nil {

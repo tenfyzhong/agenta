@@ -109,12 +109,31 @@ type bodyPreviewRow struct {
 }
 
 type chatPageResult struct {
-	messages   []board.ChatMessage
-	total      int
-	hasMore    bool
-	cursor     string
-	hasNewer   bool
-	nextCursor string
+	messages    []board.ChatMessage
+	total       int
+	statusTotal int
+	hasMore     bool
+	cursor      string
+	hasNewer    bool
+	nextCursor  string
+}
+
+// chatStatusPriority ranks status cards for the bounded live status window so
+// reply-needed and actively running cards are never crowded out by queued or
+// terminal failed tasks.
+func chatStatusPriority(state string) int {
+	switch state {
+	case discussionStateAwaitingReply, "blocked", "awaiting_result", "awaiting_plan", "integration_blocked", "stale":
+		return 0
+	case "running", "assigned", "preparing", "awaiting_children":
+		return 1
+	case "waiting", "paused":
+		return 2
+	case "failed":
+		return 3
+	default:
+		return 4
+	}
 }
 
 func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after string, limit int, includeStatus bool) (chatPageResult, error) {
@@ -551,6 +570,7 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 		chat = append(chat, entry.msg)
 	}
 
+	totalStatuses := 0
 	if includeStatus {
 		var statuses []board.ChatMessage
 		for _, j := range t.Tasks {
@@ -596,21 +616,33 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 				})
 			}
 		}
+		totalStatuses = len(statuses)
+		if len(statuses) > maxChatStatusRows {
+			// Select highest-priority and newest cards first so live working and
+			// reply-needed cards survive overflow ahead of queued/failed items.
+			slices.SortStableFunc(statuses, func(a, b board.ChatMessage) int {
+				return cmp.Or(
+					cmp.Compare(chatStatusPriority(a.State), chatStatusPriority(b.State)),
+					cmp.Compare(b.Time, a.Time),
+					cmp.Compare(b.ID, a.ID),
+				)
+			})
+			statuses = statuses[:maxChatStatusRows]
+		}
+		// Always display the selected status cards in chronological order.
 		slices.SortStableFunc(statuses, func(a, b board.ChatMessage) int {
 			return cmp.Or(cmp.Compare(a.Time, b.Time), cmp.Compare(a.ID, b.ID))
 		})
-		if len(statuses) > maxChatStatusRows {
-			statuses = statuses[:maxChatStatusRows]
-		}
 		chat = append(chat, statuses...)
 	}
 	return chatPageResult{
-		messages:   chat,
-		total:      totalHistory,
-		hasMore:    hasMore,
-		cursor:     oldestCursor,
-		hasNewer:   hasNewer,
-		nextCursor: nextCursor,
+		messages:    chat,
+		total:       totalHistory,
+		statusTotal: totalStatuses,
+		hasMore:     hasMore,
+		cursor:      oldestCursor,
+		hasNewer:    hasNewer,
+		nextCursor:  nextCursor,
 	}, nil
 }
 

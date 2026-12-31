@@ -579,6 +579,40 @@ func TestStreamWrapSearchToTrailingStatusAcrossCacheBoundaryKeepsStatusSelected(
 	}
 }
 
+func TestStreamHeadingAndFooterExposeOmittedStatusOverflowCount(t *testing.T) {
+	chat := []board.ChatMessage{
+		{ID: "m1", Seq: 1, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Hello"},
+	}
+	for i := 1; i <= 64; i++ {
+		chat = append(chat, board.ChatMessage{
+			ID:      fmt.Sprintf("status:t%02d", i),
+			Kind:    "status",
+			State:   "waiting",
+			Title:   fmt.Sprintf("Queued %02d", i),
+			Summary: "Queued",
+		})
+	}
+	snap := board.Snapshot{
+		Team:            board.Summary{ID: "g1", Title: "Status Overflow", Version: 1, Total: 128, Waiting: 128},
+		Chat:            chat,
+		ChatTotal:       1,
+		ChatStatusTotal: 128,
+	}
+	client := &chatClient{snap: snap}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.send(tea.WindowSizeMsg{Width: 120, Height: 22})
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "+64/128 active") {
+		t.Fatalf("heading must expose omitted status count (+64/128 active):\n%s", view)
+	}
+	if !strings.Contains(view, "64 more active/queued") {
+		t.Fatalf("tail must expose omitted status overflow hint:\n%s", view)
+	}
+}
+
 func TestStreamTabRoundTripRestoresSelectedMessageAndTruncatedInlinePreview(t *testing.T) {
 	snap := streamFixtureSnapshot()
 	snap.Chat[2].Truncated = true
