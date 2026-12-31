@@ -514,9 +514,10 @@ type mermaidEdge struct {
 }
 
 type mermaidSubgraph struct {
-	id    string
-	title string
-	nodes []string
+	id     string
+	title  string
+	parent string
+	nodes  []string
 }
 
 type mermaidGraph struct {
@@ -586,17 +587,42 @@ func (g *mermaidGraph) ensureNode(id, label string, shape nodeShape, hasExplicit
 	return n
 }
 
-func (g *mermaidGraph) ensureSubgraph(id, title string) *mermaidSubgraph {
+func (g *mermaidGraph) ensureSubgraph(id, title, parent string) *mermaidSubgraph {
 	if sg, ok := g.subMap[id]; ok {
+		if sg.parent == "" && parent != "" && parent != id {
+			sg.parent = parent
+		}
 		return sg
 	}
 	if title == "" {
 		title = id
 	}
-	sg := &mermaidSubgraph{id: id, title: title}
+	if parent == id {
+		parent = ""
+	}
+	sg := &mermaidSubgraph{id: id, title: title, parent: parent}
 	g.subMap[id] = sg
 	g.subgraphs = append(g.subgraphs, sg)
 	return sg
+}
+
+// subgraphTitle formats the full ancestor breadcrumb (e.g. "Outer › Inner")
+// so nested subgraphs and nested composite states never drop enclosing scopes.
+func (g *mermaidGraph) subgraphTitle(id string) string {
+	var parts []string
+	seen := make(map[string]bool)
+	for cur := id; cur != "" && !seen[cur]; {
+		seen[cur] = true
+		sg, ok := g.subMap[cur]
+		if !ok {
+			parts = append(parts, cur)
+			break
+		}
+		parts = append(parts, sg.title)
+		cur = sg.parent
+	}
+	slices.Reverse(parts)
+	return strings.Join(parts, " › ")
 }
 
 func parseFlowchart(lines []string, dir string) *mermaidGraph {
@@ -631,7 +657,11 @@ func parseFlowchart(lines []string, dir string) *mermaidGraph {
 				rest := strings.TrimSpace(t[8:])
 				subCounter++
 				subID, subTitle := parseSubgraphHeader(rest, subCounter)
-				g.ensureSubgraph(subID, subTitle)
+				parentSub := ""
+				if len(subStack) > 0 {
+					parentSub = subStack[len(subStack)-1]
+				}
+				g.ensureSubgraph(subID, subTitle, parentSub)
 				subStack = append(subStack, subID)
 				continue
 			}
@@ -1448,10 +1478,7 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 		if subID == "" {
 			return true
 		}
-		title := subID
-		if sg, ok := g.subMap[subID]; ok {
-			title = sg.title
-		}
+		title := g.subgraphTitle(subID)
 		head := "╭─ " + clipMermaidText(title, max(4, width-5)) + " "
 		fill := max(0, width-ansi.StringWidth(head)-1)
 		activeSub = subID
@@ -2361,6 +2388,16 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 		if len(subStack) > 0 {
 			curSub = subStack[len(subStack)-1]
 		}
+		// Skip known styling directives.
+		if hasPrefixFoldASCII(t, "classdef ") || hasPrefixFoldASCII(t, "class ") || hasPrefixFoldASCII(t, "style ") {
+			continue
+		}
+		// Unsupported state constructs (notes, concurrency bars, stereotypes) fall
+		// back cleanly to the framed source view rather than silently dropping content.
+		if hasPrefixFoldASCII(t, "note ") || strings.EqualFold(t, "end note") || t == "--" || strings.Contains(t, "<<") {
+			g.overflow = true
+			return g
+		}
 		// Composite state: state Name { or state "Label" as ID {
 		if hasPrefixFoldASCII(t, "state ") && strings.HasSuffix(t, "{") {
 			rest := strings.TrimSpace(t[6 : len(t)-1])
@@ -2369,11 +2406,11 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 				subTitle = unquoteLabel(strings.TrimSpace(rest[:idx]))
 				subID = strings.TrimSpace(rest[idx+4:])
 			}
-			g.ensureSubgraph(subID, subTitle)
+			g.ensureSubgraph(subID, subTitle, curSub)
 			subStack = append(subStack, subID)
 			continue
 		}
-		// state "Label" as ID
+		// state "Label" as ID (or bare `state ID`)
 		if hasPrefixFoldASCII(t, "state ") {
 			rest := strings.TrimSpace(t[6:])
 			if idx := indexFoldASCIIUnquoted(rest, " as "); idx > 0 {
@@ -2382,6 +2419,12 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 				g.ensureNode(id, lbl, shapeRound, true, curSub)
 				continue
 			}
+			if fields := splitQuotedFields(rest); len(fields) == 1 && fields[0] != "" {
+				g.ensureNode(fields[0], fields[0], shapeRound, false, curSub)
+				continue
+			}
+			g.overflow = true
+			return g
 		}
 		// Classify by first structural delimiter: split at the first unquoted
 		// colon first so arrow-like tokens inside state descriptions
@@ -2410,13 +2453,31 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 		// State description: StateID : description
 		if hasColon && header != "" && afterColon != "" {
 			g.ensureNode(header, header+": "+afterColon, shapeRound, true, curSub)
+			continue
 		}
+		// Bare standalone state declaration (e.g. `Standby` inside a composite).
+		if !hasColon && !strings.ContainsAny(header, " \t") && header != "" {
+			g.ensureNode(header, header, shapeRound, false, curSub)
+			continue
+		}
+		// Any remaining unrecognized statement falls back to framed source.
+		g.overflow = true
+		return g
 	}
 	// Resolve any transition endpoint referencing a composite state ID against
-	// its declared composite alias regardless of declaration order.
+	// its declared composite alias regardless of declaration order, and ensure
+	// empty declared composites remain visible.
+	hasChildSub := make(map[string]bool)
+	for _, sg := range g.subgraphs {
+		if sg.parent != "" {
+			hasChildSub[sg.parent] = true
+		}
+	}
 	for _, sg := range g.subgraphs {
 		if n := g.nodeMap[sg.id]; n != nil && sg.title != "" && n.label == sg.id {
 			n.label = sg.title
+		} else if len(sg.nodes) == 0 && !hasChildSub[sg.id] && g.nodeMap[sg.id] == nil {
+			g.ensureNode(sg.id, sg.title, shapeRound, true, sg.parent)
 		}
 	}
 	return g

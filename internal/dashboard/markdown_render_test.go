@@ -1173,6 +1173,67 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		}
 	}
 
+	// Bare standalone states inside composites and nested composite parent chains
+	// must NEVER silently vanish!
+	bareStateSrc := strings.Join([]string{
+		"```mermaid",
+		"stateDiagram-v2",
+		`  [*] --> s1`,
+		`  state "Idle State" as s1 {`,
+		`    Standby`,
+		`  }`,
+		`  s1 --> [*]`,
+		"```",
+	}, "\n")
+	bareLines, _ := renderMarkdownLines(bareStateSrc, 72, 0)
+	assertWidthAndSafety(t, "bare-state-in-composite", bareLines, 72)
+	barePlain := stripLines(bareLines)
+	for _, want := range []string{"● Start", "╭─ Idle State", "│ Standby │", "│ Idle State │", "◎ End"} {
+		if !strings.Contains(barePlain, want) {
+			t.Fatalf("bare state in composite missing %q:\n%s", want, barePlain)
+		}
+	}
+
+	nestedStateSrc := strings.Join([]string{
+		"```mermaid",
+		"stateDiagram-v2",
+		`  state Outer {`,
+		`    state Inner {`,
+		`      [*] --> A`,
+		`      A --> [*]`,
+		`    }`,
+		`  }`,
+		"```",
+	}, "\n")
+	nestedLines, _ := renderMarkdownLines(nestedStateSrc, 72, 0)
+	assertWidthAndSafety(t, "nested-composite-state", nestedLines, 72)
+	nestedPlain := stripLines(nestedLines)
+	for _, want := range []string{"Outer › Inner", "● Start", "│ A │", "◎ End"} {
+		if !strings.Contains(nestedPlain, want) {
+			t.Fatalf("nested composite state missing %q:\n%s", want, nestedPlain)
+		}
+	}
+
+	// Nested subgraphs in flowcharts must also preserve ancestor titles!
+	nestedFlowSrc := strings.Join([]string{
+		"```mermaid",
+		"flowchart TD",
+		`  subgraph Outer`,
+		`    subgraph Inner`,
+		`      A[Step1] --> B[Step2]`,
+		`    end`,
+		`  end`,
+		"```",
+	}, "\n")
+	nestedFlowLines, _ := renderMarkdownLines(nestedFlowSrc, 72, 0)
+	assertWidthAndSafety(t, "nested-flowchart-subgraph", nestedFlowLines, 72)
+	nestedFlowPlain := stripLines(nestedFlowLines)
+	for _, want := range []string{"Outer › Inner", "Step1", "Step2"} {
+		if !strings.Contains(nestedFlowPlain, want) {
+			t.Fatalf("nested flowchart subgraph missing %q:\n%s", want, nestedFlowPlain)
+		}
+	}
+
 	// 3. Class diagram with quoted cardinality multiplicities, including "0..*" ranges on either side!
 	classSrc := strings.Join([]string{
 		"```mermaid",
