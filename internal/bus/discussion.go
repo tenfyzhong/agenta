@@ -870,7 +870,7 @@ func (tx *transaction) queueDiscussionTurn(d *discussion, roundIdx, participantI
 		DiscussionRound: round,
 		ParticipantKey:  p.Key,
 	}
-	if err := tx.bindTask(j); err != nil {
+	if err := tx.bindTask(j, nil); err != nil {
 		return err
 	}
 	tx.Tasks = append(tx.Tasks, j)

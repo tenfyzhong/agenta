@@ -626,7 +626,7 @@ func (tx *transaction) redeliver(j *task) error {
 	}
 	j.Assessment = ""
 	j.Message, j.State = m.ID, "assigned"
-	if (j.Loop != nil || j.Round > 0) && a.manualInbox() {
+	if (j.Loop != nil || j.Round > 0) && a.manualInbox() && !a.TakenOver {
 		a.ExitTask = j.ID
 	}
 	return nil
@@ -652,7 +652,7 @@ func (tx *transaction) cancelChildren(parent *task) error {
 // grace period still protects a busy worker or a human takeover.
 func (j *task) releaseBlockedSession(a *member) {
 	if (j.Loop != nil || j.Round > 0) && (j.State == "blocked" || j.State == "failed") &&
-		a != nil && a.Online && a.manualInbox() && a.Active == "" && a.Current == "" {
+		a != nil && a.Online && a.manualInbox() && !a.TakenOver && a.Active == "" && a.Current == "" {
 		a.ExitTask = j.ID
 	}
 }
