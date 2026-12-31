@@ -201,8 +201,10 @@ Rex's tab switcher to return to the dashboard.
 Press `p` for Documents, including implementation plans, discussion transcripts,
 task instructions, sections, drafts and historical approvals. Press `r` for Results.
 Press `c` for Discussions to inspect multi-agent proposal debates, round progress,
-and participant stance matrices; press Enter on a discussion to preview its compiled
-summary or transcript. Published reports remain available after workers exit.
+and participant stance matrices; press Enter on a discussion to open its live
+**Discussion Chatroom** timeline (press `f` to toggle full/compact bodies, `s`
+for the compiled summary preview, `p` for editor, and `G` for live tail).
+Published reports remain available after workers exit.
 Use `/` to filter by title, filename, reference, batch or status. Select
 a file with `j` and `k`, then press Enter or click the file to preview it.
 Press `Esc` or `q` to return to the same selection.

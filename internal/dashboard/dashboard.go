@@ -40,6 +40,7 @@ const (
 	plansPanel
 	resultsPanel
 	discussionsPanel
+	discussionChatPanel
 	previewPanel
 )
 
@@ -48,6 +49,11 @@ type model struct {
 	fileQuery    []rune
 	discIndex    int
 	discQuery    []rune
+	chatDiscID   string
+	chatCompact  bool
+	chatFollow   bool
+	chatBodies   map[string]string
+	chatPending  map[string]bool
 	previewFrom  panel
 	previewDoc   board.Document
 	previewBody  string
@@ -155,6 +161,8 @@ func (m *model) setTeam(team string) {
 	m.workerNames = nil
 	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, tasksPanel
+	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
+	m.chatBodies, m.chatPending = nil, nil
 	m.panel, m.list, m.scroll = tasksPanel, tasksPanel, 0
 	m.task, m.worker, m.notice = "", "", ""
 	m.editing, m.attention, m.query = false, false, nil
@@ -257,7 +265,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.indexLabels()
 		m.connected()
 		m.syncSelection()
-		return m, tea.Batch(m.refresh(), m.readTerminals())
+		cmds := []tea.Cmd{m.refresh(), m.readTerminals()}
+		if m.panel == discussionChatPanel {
+			if cmd := m.loadChatDocs(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			m.snapChatScroll()
+		}
+		return m, tea.Batch(cmds...)
 	case listMsg:
 		if msg.generation != m.generation {
 			break
@@ -301,6 +316,19 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.err != nil {
 				m.previewBody = msg.err.Error()
 			}
+		}
+	case chatDocMsg:
+		if msg.team == m.team {
+			delete(m.chatPending, msg.ref)
+			if m.chatBodies == nil {
+				m.chatBodies = make(map[string]string)
+			}
+			if msg.err != nil {
+				m.chatBodies[msg.ref] = msg.err.Error()
+			} else {
+				m.chatBodies[msg.ref] = msg.body
+			}
+			m.snapChatScroll()
 		}
 	case planPreparedMsg:
 		if msg.generation != m.generation {
@@ -382,6 +410,9 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		if k == "p" && m.panel == previewPanel {
 			return m.openPlan(m.previewDoc.Path)
 		}
+		if k == "p" && m.panel == discussionChatPanel {
+			return m.openChatDocumentInEditor()
+		}
 		target := plansPanel
 		if k == "r" {
 			target = resultsPanel
@@ -395,8 +426,21 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 			m.discIndex, m.discQuery = 0, nil
 			m.switchView(discussionsPanel)
 		}
+	case "f":
+		if m.panel == discussionChatPanel {
+			m.chatCompact = !m.chatCompact
+			m.snapChatScroll()
+		}
+	case "s":
+		if m.panel == discussionChatPanel {
+			return m.openChatSummaryPreview()
+		}
 	case "a", "q", "h":
 		if k != "a" && m.panel == previewPanel {
+			if m.previewFrom == discussionChatPanel {
+				m.switchView(discussionChatPanel)
+				return m.loadChatDocs()
+			}
 			if m.previewFrom == discussionsPanel {
 				m.switchView(discussionsPanel)
 			} else if m.previewDoc.Kind == "result" {
@@ -404,6 +448,10 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 			} else {
 				m.switchView(plansPanel)
 			}
+			return nil
+		}
+		if k != "a" && m.panel == discussionChatPanel {
+			m.switchView(discussionsPanel)
 			return nil
 		}
 		if k != "a" && m.panel != m.list {
@@ -435,7 +483,7 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		}
 	case "enter":
 		if m.panel == discussionsPanel {
-			return m.previewDiscussion()
+			return m.openDiscussionChat()
 		}
 		if m.browsing() {
 			if docs := m.documents(); len(docs) > 0 {

@@ -93,6 +93,10 @@ func (m *model) moveSelection(update func(index, length int) int) {
 		}
 	default:
 		last := max(0, len(m.documentLines())-m.pageSize())
-		m.scroll = update(min(m.scroll, last), last+1)
+		next := update(min(m.scroll, last), last+1)
+		m.scroll = next
+		if m.panel == discussionChatPanel {
+			m.chatFollow = next >= last
+		}
 	}
 }

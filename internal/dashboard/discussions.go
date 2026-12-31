@@ -36,26 +36,26 @@ func (m *model) selectedDiscussion() board.Discussion {
 	return discs[min(m.discIndex, len(discs)-1)]
 }
 
-func (m *model) previewDiscussion() tea.Cmd {
-	d := m.selectedDiscussion()
+func latestDiscussionDocRef(d board.Discussion) string {
+	if d.SummaryRef != "" {
+		return d.SummaryRef
+	}
+	for i := len(d.Rounds) - 1; i >= 0; i-- {
+		if d.Rounds[i].DocRef != "" {
+			return d.Rounds[i].DocRef
+		}
+	}
+	return d.TopicRef
+}
+
+func (m *model) previewDiscussionDoc(d board.Discussion, from panel) tea.Cmd {
 	if d.ID == "" {
 		return nil
 	}
-	targetRef := d.SummaryRef
-	if targetRef == "" {
-		for i := len(d.Rounds) - 1; i >= 0; i-- {
-			if d.Rounds[i].DocRef != "" {
-				targetRef = d.Rounds[i].DocRef
-				break
-			}
-		}
-	}
-	if targetRef == "" {
-		targetRef = d.TopicRef
-	}
+	targetRef := latestDiscussionDocRef(d)
 	for _, doc := range m.snapshot.Documents {
 		if doc.Ref == targetRef {
-			m.previewFrom = discussionsPanel
+			m.previewFrom = from
 			return m.preview(doc)
 		}
 	}

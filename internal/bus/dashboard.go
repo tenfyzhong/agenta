@@ -237,6 +237,10 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 		TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
 		Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 	}}
+	index := make(map[string]*task, len(t.Tasks))
+	for _, j := range t.Tasks {
+		index[j.ID] = j
+	}
 	discIndex := make(map[string]*discussion, len(t.Discussions))
 	for _, d := range t.Discussions {
 		discIndex[d.ID] = d
@@ -255,21 +259,28 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 			}
 			bd.Participants = append(bd.Participants, bp)
 		}
+		for _, g := range d.Guidance {
+			bd.Guidance = append(bd.Guidance, board.DiscussionGuidance{
+				BeforeRound: g.BeforeRound, Ref: g.Ref, PlanRef: g.PlanRef, CreatedAt: g.CreatedAt,
+			})
+		}
 		for _, rd := range d.Rounds {
 			brd := board.DiscussionRound{Round: rd.Round, DocRef: rd.DocRef, FinishedAt: rd.FinishedAt}
 			for _, turn := range rd.Turns {
+				state, reason := turn.State, ""
+				if live := index[turn.Task]; live != nil {
+					state = live.State
+					reason = live.Reason
+				}
 				brd.Turns = append(brd.Turns, board.DiscussionTurn{
-					Participant: turn.Participant, Task: turn.Task, State: turn.State,
-					Stance: turn.Stance, Summary: turn.Summary, ResultRef: turn.ResultRef,
+					Participant: turn.Participant, Task: turn.Task, State: state,
+					Stance: turn.Stance, Summary: turn.Summary, Reason: reason,
+					ResultRef: turn.ResultRef, CompletedAt: turn.CompletedAt,
 				})
 			}
 			bd.Rounds = append(bd.Rounds, brd)
 		}
 		snapshot.Discussions = append(snapshot.Discussions, bd)
-	}
-	index := make(map[string]*task, len(t.Tasks))
-	for _, j := range t.Tasks {
-		index[j.ID] = j
 	}
 	for _, d := range t.Documents {
 		item := board.Document{Ref: d.Ref, Name: filepath.Base(d.Path), Path: filepath.Join(home, d.Path), Kind: d.Kind, Title: d.Title, Digest: d.Digest, Discussion: d.Discussion, Task: d.Task, Verification: d.Verification}

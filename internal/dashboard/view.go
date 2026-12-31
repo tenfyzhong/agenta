@@ -227,7 +227,13 @@ func (m *model) controls() string {
 		keys = "h/Esc/q Back   j/k Move   l Details   Tab Switch"
 		hints = []string{"p Docs", "r Results", "c Discussions", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
 	case m.panel == discussionsPanel:
-		keys = "q Back   j/k Move   Enter Preview   / Search   p Docs   r Results"
+		keys = "q Back   j/k Move   Enter Chatroom   / Search   p Docs   r Results"
+	case m.panel == discussionChatPanel:
+		mode := "Compact"
+		if m.chatCompact {
+			mode = "Full"
+		}
+		keys = "q Back   j/k Scroll   f " + mode + "   s Summary   p Editor   G Tail"
 	case m.browsing():
 		keys = "q Back   j/k Move   Enter Preview   / Search   p Docs   r Results"
 	case m.panel == previewPanel:

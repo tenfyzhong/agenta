@@ -39,6 +39,7 @@ type Discussion struct {
 	TopicRef     string                  `json:"topic_ref,omitempty"`
 	SummaryRef   string                  `json:"summary_ref,omitempty"`
 	Participants []DiscussionParticipant `json:"participants,omitempty"`
+	Guidance     []DiscussionGuidance    `json:"guidance,omitempty"`
 	Rounds       []DiscussionRound       `json:"rounds,omitempty"`
 	Created      int64                   `json:"created,omitempty"`
 	Updated      int64                   `json:"updated,omitempty"`
@@ -61,13 +62,22 @@ type DiscussionRound struct {
 	FinishedAt int64            `json:"finished_at,omitempty"`
 }
 
+type DiscussionGuidance struct {
+	BeforeRound int    `json:"before_round"`
+	Ref         string `json:"ref"`
+	PlanRef     string `json:"plan_ref,omitempty"`
+	CreatedAt   int64  `json:"created_at,omitempty"`
+}
+
 type DiscussionTurn struct {
 	Participant string `json:"participant"`
 	Task        string `json:"task"`
 	State       string `json:"state"`
 	Stance      string `json:"stance,omitempty"`
 	Summary     string `json:"summary,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 	ResultRef   string `json:"result_ref,omitempty"`
+	CompletedAt int64  `json:"completed_at,omitempty"`
 }
 
 // Times in the protocol are Unix seconds. Zero means unknown.

@@ -457,6 +457,17 @@ func TestDashboardDiscussionProjection(t *testing.T) {
 	for _, l := range host.launches {
 		w := root.worker(l)
 		ev := w.take()
+		// While worker is running, dashboard snapshot projects live turn state "running".
+		midSnap := dashboardSnapshot(t, root.b, teamID)
+		sawRunning := false
+		for _, turn := range midSnap.Discussions[0].Rounds[0].Turns {
+			if turn.Task == ev["task"] && turn.State == "running" {
+				sawRunning = true
+			}
+		}
+		if !sawRunning {
+			t.Fatalf("expected live running turn state in snapshot: %+v", midSnap.Discussions[0].Rounds[0].Turns)
+		}
 		confirmAllRequired(w, ev)
 		w.call("complete", obj{"delivery": ev["id"], "summary": "R1 position", "stance": "propose"})
 	}

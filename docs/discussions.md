@@ -115,5 +115,14 @@ agenta call discuss.continue '{
 
 In `agenta dashboard`, press `c` inside a team view to open **Discussions**.
 Select a discussion with `j` and `k` to inspect its round-by-round stance
-matrix, press `Enter` to preview its compiled summary or transcript Markdown,
-and press `p` in the preview to open a read-only copy in your editor.
+matrix, and press `Enter` to open the live **Discussion Chatroom** view:
+
+- Displays the topic card, root steering guidance notes, and every agent's
+  messages in chronological order with provider/role metadata, stance badges,
+  and live `Working…` / `Queued…` indicators for in-progress turns.
+- Updates automatically as each agent finishes a turn (even mid-round) and
+  follows the live tail when you stay at the bottom (`G` snaps back to live
+  tail after scrolling up).
+- Press `f` to toggle between full message bodies and compact summaries, `s`
+  to preview the compiled summary/transcript Markdown, or `p` to open a
+  read-only copy in your editor.

@@ -23,6 +23,8 @@ func panelName(p panel) string {
 		return "RESULTS"
 	case discussionsPanel:
 		return "DISCUSSIONS"
+	case discussionChatPanel:
+		return "DISCUSSION CHATROOM"
 	case previewPanel:
 		return "MARKDOWN"
 	case detailsPanel:
@@ -41,6 +43,8 @@ func (m *model) documentLines() []docLine {
 	switch m.panel {
 	case previewPanel:
 		return m.previewLines()
+	case discussionChatPanel:
+		return m.chatLines()
 	case detailsPanel:
 		if m.list == workersPanel {
 			rows = m.workerDetailLines(m.selectedWorker())
@@ -378,7 +382,8 @@ func helpRows() []string {
 		detail("Tab", "Switch between Tasks and Workers"),
 		detail("Enter", "Open the selected worker terminal"),
 		detail("p / r", "Browse documents or results. Press Enter or click a file to preview it"),
-		detail("c", "Show proposal discussions, stance matrix and transcript summaries"),
+		detail("c", "Show proposal discussions, stance matrix and Enter for live chatroom"),
+		detail("f / s in chatroom", "Toggle full/compact messages (f) or view compiled summary (s)"),
 		detail("p in preview", "Open the current file read-only in your default editor"),
 		detail("d", "Show details"),
 		detail("g", "Press once to show task dependencies"),
