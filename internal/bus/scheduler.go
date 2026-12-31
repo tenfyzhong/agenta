@@ -324,6 +324,10 @@ func (b *Broker) update(ctx context.Context, key string, fn func(*transaction) e
 func (t *team) capacityUsed() int {
 	queues := map[string]bool{}
 	for _, j := range t.Tasks {
+		if j.Loop != nil && !j.finished() && j.State != "pending_integration" {
+			queues[j.Queue], queues[j.ReviewerQueue] = true, true
+			continue
+		}
 		switch j.State {
 		case "waiting", "paused", "preparing", "assigned", "running":
 			queues[j.Queue] = true
@@ -346,11 +350,11 @@ func (t *team) nextTask() (*task, *member) {
 	// Do not build on an unreviewed result or a worker whose previous tip
 	// belongs to an already frozen rebase (including a queued retry).
 	reserved := map[string]bool{}
-	corrections := map[string]string{}
+	pinned := map[string]string{}
 	pending := map[string]*task{}
 	for _, j := range t.Tasks {
-		if prev := j.correction(); prev != nil && j.State != "cancelled" {
-			corrections[prev.Writer] = j.ID
+		if writer := j.pinnedWriter(); writer != "" {
+			pinned[writer] = j.ID
 		}
 		if j.Mode == "write" && (j.State == "review" || j.inFrozenBatch()) {
 			reserved[j.Worker] = true
@@ -378,10 +382,10 @@ func (t *team) nextTask() (*task, *member) {
 			}
 		}
 		for _, a := range t.Members {
-			if owner := corrections[a.ID]; owner != "" && owner != j.ID {
+			if owner := pinned[a.ID]; owner != "" && owner != j.ID {
 				continue
 			}
-			if prev := j.correction(); prev != nil && prev.Writer != a.ID {
+			if writer := j.pinnedWriter(); writer != "" && writer != a.ID {
 				continue
 			}
 			// A pending parent commit must travel in the same rebase as any
@@ -439,7 +443,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 					}
 				}
 				run = id("x")
-				if j.correction() != nil {
+				if j.pinnedWriter() != "" {
 					run = j.Execution
 				}
 				j.State = "preparing"
@@ -500,7 +504,8 @@ func (b *Broker) Tick(ctx context.Context) error {
 				if !a.manualInbox() || !a.Online {
 					a.cancelExit()
 				}
-				base, err := j.preparedBase(a, dir, head)
+				reuse := j.pinnedWriter() != ""
+				base, err := tx.preparedBase(ctx, j, a, dir, head, deps)
 				if err != nil {
 					return tx.failTask(j, a, "blocked", err.Error())
 				}
@@ -516,8 +521,8 @@ func (b *Broker) Tick(ctx context.Context) error {
 				if err != nil {
 					return err
 				}
-				if j.correction() != nil {
-					_, err = tx.db.Exec("UPDATE runs SET snapshot=? WHERE id=? AND team=?", snapshot, run, k)
+				if reuse {
+					_, err = tx.db.Exec("UPDATE runs SET snapshot=?,base=? WHERE id=? AND team=?", snapshot, base, run, k)
 				} else {
 					_, err = tx.db.Exec("INSERT INTO runs VALUES(?,?,?,?,?,?,unixepoch())", run, k, j.ID, a.ID, snapshot, base)
 				}
@@ -645,7 +650,7 @@ func (t *team) prompt(m message) string {
 			instructions += " Before coding, compare original sources, checks, callers and edge cases. If anything is missing or conflicting, block with details for the parent. Otherwise run agenta call plan.check with delivery and assessment. Include evidence keyed by every check ID in complete."
 		} else if j != nil && j.ReviewOf != "" {
 			if j.Round > 0 {
-				instructions += " Return reviewed_commit equal to review_commit. Verify previous feedback_ref against this candidate, inspect changes since previous_commit when available, then recheck the full diff for regressions. Use gaps only for actionable blocking defects with check IDs. Put optional suggestions under pass. Use block for ambiguous requirements."
+				instructions += " Return reviewed_commit equal to review_commit. Verify previous feedback_ref against this candidate, inspect changes since previous_commit when available, then recheck the full diff for regressions. Use gaps only for actionable blocking defects with check IDs. Put optional suggestions under pass. Use block for ambiguous requirements. The parent can apply a newer approved plan to the blocked review’s write task."
 			}
 			instructions += " Independent read-only review. Check all sources including full audits for omissions across tasks. The task file is a specification only. Inspect the exact commit in receive. Include evidence keyed by every check ID and verdict pass or gaps in complete."
 		}

@@ -516,6 +516,9 @@ func (tx *transaction) redeliver(j *task) error {
 	}
 	j.Assessment = ""
 	j.Message, j.State = m.ID, "assigned"
+	if (j.Loop != nil || j.Round > 0) && a.manualInbox() {
+		a.ExitTask = j.ID
+	}
 	return nil
 }
 
@@ -533,6 +536,15 @@ func (tx *transaction) cancelChildren(parent *task) error {
 		}
 	}
 	return nil
+}
+
+// Both retry and supersession release the old blocked delivery. The normal
+// grace period still protects a busy worker or a human takeover.
+func (j *task) releaseBlockedSession(a *member) {
+	if (j.Loop != nil || j.Round > 0) && (j.State == "blocked" || j.State == "failed") &&
+		a != nil && a.Online && a.manualInbox() && a.Active == "" && a.Current == "" {
+		a.ExitTask = j.ID
+	}
 }
 
 func (tx *transaction) cancelTask(j *task) error {
@@ -555,14 +567,15 @@ func (tx *transaction) cancelTask(j *task) error {
 		return err
 	}
 	a := tx.member(j.Worker)
+	j.releaseBlockedSession(a)
+	if j.Loop != nil {
+		j.Loop.Paused, j.Loop.OwnerPaused = false, false
+	}
 	if a.hasUnconfirmedLaunch(j) {
 		j.State = "cancelled"
 		return tx.releaseUnconfirmedLaunch(j, a)
 	}
 	assigned := j.State == "assigned"
-	if j.Loop != nil {
-		j.Loop.Paused = false
-	}
 	j.State = "cancelled"
 	if a == nil || a.Active != j.ID {
 		return nil
@@ -628,11 +641,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			}
 		}
 	case "retry":
-		// An explicit retry hands a blocked manual session back to the scheduler.
-		// Keep its idle-exit marker so an unclaimed assignment can be relaunched.
-		if (j.Loop != nil || j.Round > 0) && a != nil && a.Online && a.manualInbox() && a.Active == "" && a.Current == "" && (j.State == "blocked" || j.State == "failed") {
-			a.ExitTask = j.ID
-		}
+		j.releaseBlockedSession(a)
 		if j.Loop != nil && j.Loop.Paused && j.State == "review" {
 			return nil, errors.New("resume the paused review loop")
 		}
@@ -673,7 +682,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			if rev := tx.task(j.ReviewTask); rev != nil && rev.State == "done" {
 				return nil, errors.New("review already settled")
 			}
-			j.Loop.Paused = true
+			j.Loop.Paused, j.Loop.OwnerPaused = true, true
 			break
 		}
 		if j.State != "waiting" {
@@ -695,11 +704,6 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if j.Loop != nil && j.Loop.Paused {
 			return nil, errors.New("resume the paused review loop")
 		}
-		if j.Loop != nil && j.State == "review" {
-			if err := tx.verifyCandidate(ctx, j); err != nil {
-				return nil, err
-			}
-		}
 		if j.ReviewerQueue != "" {
 			rev := tx.task(j.ReviewTask)
 			if rev == nil || rev.State != "done" || rev.Verdict != "pass" || rev.ReviewRef != j.Result.Ref {
@@ -708,6 +712,11 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		}
 		if j.State != "review" || j.Hold {
 			return nil, errors.New("task is not ready for acceptance")
+		}
+		if j.Loop != nil {
+			if err := tx.verifyCandidate(ctx, j); err != nil {
+				return nil, err
+			}
 		}
 		if err := tx.setResultNotice(j, "task.review", "cancelled"); err != nil {
 			return nil, err
@@ -721,34 +730,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, err
 		}
 		if j.Hold && (j.State == "done" || j.State == "review" || j.State == "integration_blocked" || j.State == "pending_integration") {
-			if err := tx.retireResultNotices(j); err != nil {
+			if err := tx.requeueCandidate(j); err != nil {
 				return nil, err
 			}
-			if err := tx.cancelChildren(j); err != nil {
-				return nil, err
-			}
-			if err := tx.retireIntegrationNotice(j); err != nil {
-				return nil, err
-			}
-			j.IntegrationHead, j.IntegrationBatch, j.AppliedCommit = "", "", ""
-			var feedback string
-			if j.Loop != nil && j.State == "review" {
-				// The review may not have finished. In that case give the writer
-				// its own superseded report as context for the new inputs.
-				feedback = j.Loop.latest().Report
-				if feedback == "" {
-					feedback = j.Result.Ref
-				}
-				j.InputRevision++
-			}
-			j.resetCandidate(feedback)
-			j.Conflict = nil
-			j.State = "waiting"
-			j.Hold = false
-			j.Reason = ""
-			j.Worker = ""
-			j.Message = ""
-			j.Snapshot = nil
 			break
 		}
 		if !j.Hold || a == nil || a.Active != j.ID {
@@ -762,7 +746,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if e != nil {
 			return nil, e
 		}
-		base, e := j.preparedBase(a, dir, head)
+		base, e := tx.preparedBase(ctx, j, a, dir, head, commits(updated))
 		if e != nil {
 			return nil, e
 		}
@@ -775,7 +759,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, e
 		}
 		j.Snapshot = updated
-		j.InputRevision++
+		j.renewInputs()
 		j.Assessment = ""
 		j.Hold = false
 		j.Reason = ""
@@ -839,4 +823,43 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 	}
 	tx.dirty = true
 	return object{"task": j.ID, "state": j.State, "ref": j.Result.Ref}, nil
+}
+
+// Retire notices and superseded review work together. Unintegrated candidates
+// stay on the same checkout so the next review still covers the full diff.
+func (tx *transaction) requeueCandidate(j *task) error {
+	if err := tx.retireResultNotices(j); err != nil {
+		return err
+	}
+	if err := tx.cancelChildren(j); err != nil {
+		return err
+	}
+	if err := tx.retireIntegrationNotice(j); err != nil {
+		return err
+	}
+	j.IntegrationHead, j.IntegrationBatch, j.AppliedCommit = "", "", ""
+	var feedback string
+	if j.Loop != nil {
+		j.renewInputs()
+		if j.State == "done" {
+			j.Loop.Writer = ""
+			j.Loop.Dependencies = nil
+		} else {
+			// The review may not have finished. In that case give the writer
+			// its own superseded report as context for the new inputs.
+			feedback = j.Loop.latest().Report
+			if feedback == "" {
+				feedback = j.Result.Ref
+			}
+		}
+	}
+	j.resetCandidate(feedback)
+	j.Conflict = nil
+	j.State = "waiting"
+	j.Hold = false
+	j.Reason = ""
+	j.Worker = ""
+	j.Message = ""
+	j.Snapshot = nil
+	return nil
 }

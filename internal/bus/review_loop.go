@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 
 	"github.com/tenfyzhong/agenta/internal/board"
 	"github.com/tenfyzhong/agenta/internal/workspace"
@@ -16,10 +17,13 @@ type reviewPolicy struct {
 }
 
 type reviewLoop struct {
-	Policy      reviewPolicy
-	WindowStart int
-	Paused      bool
-	History     []board.ReviewRound
+	Policy       reviewPolicy
+	WindowStart  int
+	Paused       bool
+	OwnerPaused  bool
+	Writer       string
+	Dependencies []string
+	History      []board.ReviewRound
 }
 
 func (j *task) reviewRound() int {
@@ -46,17 +50,64 @@ func (j *task) correction() *board.ReviewRound {
 	return j.Loop.latest()
 }
 
-// Preparation returns the checkout tip. A correction amends that tip, so the
-// base stays at its original parent on both relaunch and dependency refresh.
-func (j *task) preparedBase(a *member, dir, head string) (string, error) {
-	prev := j.correction()
-	if prev == nil {
+// Pin the first prepared checkout through redelivery, including an interrupted
+// first submission. A clean, signed amendment can be submitted for fresh review
+// but can never inherit a previous verdict.
+func (j *task) pinnedWriter() string {
+	if j.Loop == nil || j.State == "cancelled" || j.State == "done" || j.State == "pending_integration" {
+		return ""
+	}
+	if prev := j.correction(); prev != nil {
+		return prev.Writer
+	}
+	return j.Loop.Writer
+}
+
+func (tx *transaction) preparedBase(ctx context.Context, j *task, a *member, dir, head string, deps []string) (string, error) {
+	if j.Loop == nil {
 		return head, nil
 	}
-	if a.ID != prev.Writer || head != prev.Commit || dir != a.Dir || j.Base != prev.Base {
-		return "", errors.New("reviewed checkout changed before correction")
+	l := j.Loop
+	base := head
+	if writer := j.pinnedWriter(); writer != "" {
+		if writer != a.ID || a.Dir != dir {
+			return "", errors.New("review checkout changed worker or directory")
+		}
+		base = j.Base
+		// Prepare has already checked the new prerequisites against HEAD.
+		// A prerequisite change alone permits moving to the recorded branch's
+		// current tip, with exactly one replacement candidate above it.
+		if !slices.Equal(l.Dependencies, deps) {
+			branch, tip, err := tx.host.Target(ctx, tx.Root)
+			if err != nil {
+				return "", err
+			}
+			if branch != j.TargetBranch {
+				return "", errors.New("review target branch changed")
+			}
+			base = tip
+		}
+		if head != base || j.correction() != nil {
+			commit, err := tx.host.Verify(ctx, dir, j.Mode, base)
+			if err != nil {
+				return "", err
+			}
+			if commit != head {
+				return "", errors.New("review checkout changed during preparation")
+			}
+		}
 	}
-	return prev.Base, nil
+	l.Writer, l.Dependencies = a.ID, deps
+	return base, nil
+}
+
+// A new input invalidates the automatic stopping window, never the owner's pause.
+func (j *task) renewInputs() {
+	j.InputRevision++
+	if l := j.Loop; l != nil {
+		l.Paused = l.OwnerPaused
+		l.WindowStart = len(l.History)
+	}
 }
 
 func (j *task) resetCandidate(feedback string) {
@@ -140,7 +191,7 @@ func (tx *transaction) resumeLoop(ctx context.Context, j *task) error {
 	if !l.Paused || j.Hold {
 		return errors.New("review loop is not resumable")
 	}
-	l.Paused = false
+	l.Paused, l.OwnerPaused = false, false
 	if j.State != "review" {
 		return nil
 	}
@@ -166,4 +217,10 @@ func (tx *transaction) resumeLoop(ctx context.Context, j *task) error {
 		l.WindowStart = len(l.History)
 	}
 	return tx.retryGaps(j, tx.member(j.Worker))
+}
+
+// Round history is append-only except for the current round's review and verdict.
+func (l *reviewLoop) changedFrom(old *reviewLoop) bool {
+	return old == nil || l.Paused != old.Paused || len(l.History) != len(old.History) ||
+		len(l.History) > 0 && *l.latest() != *old.latest()
 }

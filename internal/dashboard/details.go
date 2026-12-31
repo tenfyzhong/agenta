@@ -162,7 +162,11 @@ func (m *model) taskDetailLines(task board.Task) []docLine {
 		}
 		rows = append(rows, docLine{text: detail("Review round", label)})
 		for i, round := range task.ReviewHistory {
-			rows = append(rows, docLine{text: detail(fmt.Sprintf("Round %d", i+1), fallback(round.Verdict, "pending")+" · "+shortID(round.Commit)+" · "+round.Report)})
+			value := fallback(round.Verdict, "pending") + " · " + shortID(round.Commit)
+			if round.Report != "" {
+				value += " · " + round.Report
+			}
+			rows = append(rows, docLine{text: detail(fmt.Sprintf("Round %d", i+1), value)})
 		}
 	}
 	if task.Reason != "" {

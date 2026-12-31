@@ -119,6 +119,11 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		}
 	}
 	for _, child := range tx.Tasks {
+		// Provisional children wait for this very execution to pass review.
+		// Only its own unclaimed redelivery can carry them across a restart.
+		if a.Active == j.ID && j.Loop != nil && child.ParentTask == j.ID && child.ParentRun == j.Execution && child.State == "pending_integration" && !child.Hold {
+			continue
+		}
 		if child.Owner == a.ID && !child.finished() {
 			return nil
 		}

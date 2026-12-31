@@ -362,9 +362,23 @@ A pause during active work takes effect at the next handoff. Inspect
 Use `hold` on a worker for terminal takeover and `release` when finished.
 For contradictory requirements or external blockers, use `block`.
 Investigate the resulting notification and retry the blocked task by its
-own ID, including when the reviewer blocked. Uncertain deliveries, changed
-checkouts and integration conflicts require inspection. To stop entirely,
-cancel the write task.
+own ID, including when the reviewer blocked. If resolving a blocked review
+requires revised criteria, approve the newer version of the same plan and
+call `plan.apply` on the **write task**. This cancels the blocked review
+and sends the candidate back to its writer for a new independent review.
+
+A retry keeps the writer's checkout and base, including when the writer
+amended the commit before a stop or crash. Leave a clean checkout with a
+single signed-off commit on that base. The writer must submit its evidence
+again. Manual inbox workers can restart after the handoff grace period.
+
+Use `refresh` after a dependency is revised. This starts a new budget window
+and keeps an explicit owner pause. For a changed write prerequisite, rebase
+the unintegrated candidate onto the current target branch tip in the original
+writer checkout before refreshing. If preparation already blocked, correct
+the checkout and retry. Agenta checks the new base and prerequisites without
+rewriting the worker's history. Inspect uncertain deliveries and integration
+conflicts before continuing. To stop entirely, cancel the write task.
 
 ## Collect and acknowledge
 

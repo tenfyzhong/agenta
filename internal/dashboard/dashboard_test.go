@@ -57,6 +57,9 @@ func TestReviewLoopDisplay(t *testing.T) {
 	}
 	var text string
 	for _, line := range m.taskDetailLines(task) {
+		if strings.HasSuffix(strings.TrimSpace(ansi.Strip(line.text)), "·") {
+			t.Fatal(line.text)
+		}
 		text += ansi.Strip(line.text) + "\n"
 	}
 	for _, want := range []string{"Review round", "2 · agy", "paused", "gaps", "abc12345", "r123", "pending"} {

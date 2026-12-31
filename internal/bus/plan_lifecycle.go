@@ -233,6 +233,14 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 		}
 	}
 	switch j.State {
+	case "review":
+		rev := tx.task(j.ReviewTask)
+		if j.Loop == nil || j.Hold || rev == nil || rev.State != "blocked" {
+			return nil, errors.New("apply a revised plan only after the independent reviewer blocks")
+		}
+		if err := tx.requeueCandidate(j); err != nil {
+			return nil, err
+		}
 	case "waiting", "paused", "blocked", "failed":
 		// Preserve the parent's scheduling decision and all dependencies.
 	case "running", "assigned", "awaiting_result", "awaiting_plan":

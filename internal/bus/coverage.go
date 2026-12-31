@@ -255,8 +255,6 @@ func (tx *transaction) retryGaps(j *task, a *member) error {
 	// Manual inboxes need the previous exit marker to recycle an unclaimed delivery.
 	if j.Loop == nil || !a.manualInbox() {
 		a.cancelExit()
-	} else {
-		a.ExitTask = j.ID
 	}
 	a.Active = j.ID
 	return tx.redeliver(j)
