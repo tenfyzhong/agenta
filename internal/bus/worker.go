@@ -1,6 +1,7 @@
 package bus
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,6 +11,16 @@ import (
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
 )
+
+func (j *task) recordAssignmentRef(msgID string) {
+	if msgID == "" || j.Assignment == "" || j.ReviewOf != "" {
+		return
+	}
+	if j.AssignmentRefs == nil {
+		j.AssignmentRefs = make(map[string]string)
+	}
+	j.AssignmentRefs[msgID] = j.Assignment
+}
 
 func (j *task) finished() bool {
 	return dashboardFinal(j.State) && !(j.State == "done" && j.Hold)
@@ -368,6 +379,34 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		}
 		return ok, nil
 	}
+	if p.Kind == "delivery_failed" {
+		target := cmp.Or(p.Delivery, p.Turn)
+		if a.Current == "" || (target != "" && target != a.Current) {
+			return ignored, nil
+		}
+		m, err := tx.message(a.Current)
+		if err != nil {
+			return nil, err
+		}
+		if m.State != "delivering" {
+			return ignored, nil
+		}
+		if err := tx.setState(m.ID, "uncertain"); err != nil {
+			return nil, err
+		}
+		reason := strings.TrimSpace(p.Text)
+		if reason == "" {
+			reason = uncertainDeliveryReason
+		} else {
+			reason = short(uncertainSubmitPrefix+reason+". Inspect the worker and retry only if the prompt was not received.", 640)
+		}
+		if j := tx.task(m.Task); m.Kind == "task.assign" && j != nil && j.Message == m.ID && j.State == "assigned" {
+			return tx.awaitResult(j, reason)
+		}
+		a.Current = ""
+		tx.dirty = true
+		return ok, nil
+	}
 	if p.Turn != "" && a.Turn != "" && p.Turn != a.Turn {
 		return ignored, nil
 	}
@@ -459,10 +498,15 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		a.Busy = false
 		tx.dirty = true
 		if p.Kind == "exit" {
-			var resumeSession string
+			var resumeSession, resumeBlock string
 			var resumeReads map[string]planRead
-			if !wasBusy && a.Active == "" && !a.TakenOver && a.Session != "" && a.supportsResume() {
+			if !wasBusy && a.Active == "" && tx.canPreserveResume(a) {
 				resumeSession = a.Session
+				if a.Block != "" {
+					if _, pending := tx.PendingCloses[a.Block]; pending {
+						resumeBlock = a.Block
+					}
+				}
 				resumeReads = a.PlanReads
 			}
 			if err := tx.markOffline(a); err != nil {
@@ -470,6 +514,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			}
 			if resumeSession != "" {
 				a.ResumeSession = resumeSession
+				a.ResumeBlock = resumeBlock
 				a.PlanReads = resumeReads
 			}
 		}
@@ -520,7 +565,8 @@ func (tx *transaction) markOffline(a *member) error {
 		}
 	}
 	a.Session, a.Turn, a.TurnDelivery = "", "", ""
-	a.ResumeSession = ""
+	a.ResumeSession, a.ResumeBlock = "", ""
+	a.SessionClosed = false
 	a.UnclaimedLaunch = false
 	a.LaunchUncertain, a.PaneProofHash = false, ""
 	a.TakenOver = false
@@ -560,6 +606,7 @@ func (tx *transaction) redeliver(j *task) error {
 	if err != nil {
 		return err
 	}
+	j.recordAssignmentRef(m.ID)
 	if !j.Hold {
 		j.Reason = ""
 	}
@@ -768,8 +815,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, err
 		}
 		if a != nil && !a.Online && a.Session == "" {
-			a.ResumeSession = ""
-			a.PlanReads = nil
+			a.clearResume(true)
 		}
 		if a != nil && a.Online && a.needsFreshLaunchForFollowUp() && a.Active == "" && !a.TakenOver {
 			// Hand off retried work on a worker that cannot auto-wake by

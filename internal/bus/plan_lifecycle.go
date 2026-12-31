@@ -268,6 +268,7 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 		if err := tx.bindTask(j, nil); err != nil {
 			return nil, err
 		}
+		j.recordAssignmentRef(j.Message)
 	}
 	tx.dirty = true
 	if tx.capacityUsed() > 6 {

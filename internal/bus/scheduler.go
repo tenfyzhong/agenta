@@ -421,6 +421,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 		return e
 	}
 	for _, k := range keys {
+		if err := b.flushPendingCloses(ctx, k); err != nil {
+			return err
+		}
 		if err := b.integrateReady(ctx, k); err != nil {
 			return err
 		}
@@ -466,8 +469,14 @@ func (b *Broker) Tick(ctx context.Context) error {
 					TeamTitle: teamTitle, SessionTitle: tx.SessionTitle, Title: j.Title, RexSession: tx.RexSession,
 					Model: a.Model, Effort: a.Effort, Profile: a.Profile,
 				}
-				if !a.Online && a.supportsResume() {
-					l.ResumeSession = a.ResumeSession
+				if !a.Online {
+					if a.ResumeSession != "" && a.ResumeBlock == "" && a.supportsResume() && validMemberResumeSession(a.Provider, a.ResumeSession) {
+						l.ResumeSession = a.ResumeSession
+					} else if a.ResumeSession != "" || a.ResumeBlock != "" {
+						// Never resume while an unclosed/moved previous pane still
+						// owns the session, or if the candidate ID is invalid.
+						a.clearResume(true)
+					}
 				}
 				if a.SyncTo != "" {
 					l.SyncBranch, l.SyncFrom, l.SyncTo = a.SyncBranch, a.SyncFrom, a.SyncTo
@@ -543,6 +552,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 				if err != nil {
 					return err
 				}
+				j.recordAssignmentRef(msg.ID)
 				j.Message = msg.ID
 				a.Title = l.Title
 				if a.Online {
@@ -679,10 +689,11 @@ func (t *team) prompt(m message) string {
 const (
 	uncertainWakeReason     = "Codex did not confirm queue delivery. Inspect the worker and retry only if the prompt was not received."
 	uncertainDeliveryReason = "Worker did not confirm prompt delivery before daemon restart. Inspect the worker and retry only if the prompt was not received."
+	uncertainSubmitPrefix   = "Worker failed to submit delivery: "
 )
 
 func isUncertainDeliveryReason(reason string) bool {
-	return reason == uncertainWakeReason || reason == uncertainDeliveryReason
+	return reason == uncertainWakeReason || reason == uncertainDeliveryReason || strings.HasPrefix(reason, uncertainSubmitPrefix)
 }
 
 func (tx *transaction) confirmDelivery(j *task) error {

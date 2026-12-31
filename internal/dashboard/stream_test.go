@@ -264,3 +264,108 @@ func TestPickerEnterOpensUnifiedIMStream(t *testing.T) {
 		t.Fatalf("Enter in team picker should open team g1 on chatPanel, got team=%q panel=%d", m.team, m.panel)
 	}
 }
+
+func TestStreamSearchNextMatchReturnsLoadCmdAndPreservesSelection(t *testing.T) {
+	docs := map[string]string{}
+	var chat []board.ChatMessage
+	var docList []board.Document
+	for i := 1; i <= 55; i++ {
+		ref := fmt.Sprintf("r-%02d", i)
+		docs[ref] = fmt.Sprintf("# Turn %02d Full\n\nBody %02d", i, i)
+		docList = append(docList, board.Document{Ref: ref, Name: ref + ".md", Kind: "result", Title: fmt.Sprintf("Turn %02d", i), Path: "/tmp/" + ref + ".md"})
+		summary := fmt.Sprintf("Summary for turn %02d", i)
+		if i == 3 || i == 54 {
+			summary = fmt.Sprintf("needle match at turn %02d", i)
+		}
+		chat = append(chat, board.ChatMessage{
+			ID: fmt.Sprintf("m%02d", i), Seq: int64(i), Time: int64(1700000000 + i*10),
+			Kind: "result", Sender: "w1", SenderName: "arch", SenderProvider: "agy",
+			Recipient: "root", RecipientName: "Codex",
+			Title: fmt.Sprintf("Turn %02d", i), Summary: summary, DocRef: ref,
+		})
+	}
+	snap := board.Snapshot{
+		Team:      board.Summary{ID: "g1", TeamTitle: "Search Load", Version: 1, Total: 55, Done: 55},
+		Documents: docList,
+		Chat:      chat,
+	}
+	client := &chatClient{snap: snap, bodies: docs}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.send(tea.WindowSizeMsg{Width: 100, Height: 22})
+	drainCmd(m, m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap}))
+
+	// Search for "needle" -> selects first match m03 at top and returns load command.
+	m.key('/')
+	var searchCmd tea.Cmd
+	for _, r := range "needle" {
+		if c := m.key(r); c != nil {
+			searchCmd = c
+		}
+	}
+	drainCmd(m, searchCmd)
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.streamSelected != "m03" {
+		t.Fatalf("search should select first matching message m03, got %q", m.streamSelected)
+	}
+
+	// Press n -> jumps to m54 and returns load command so chatPending drains to 0!
+	drainCmd(m, m.key('n'))
+	if m.streamSelected != "m54" {
+		t.Fatalf("n should select second match m54, got %q", m.streamSelected)
+	}
+	if len(m.chatPending) != 0 {
+		t.Fatalf("chatPending leaked after n jump: %+v", m.chatPending)
+	}
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.panel != previewPanel || m.previewDoc.Ref != "r-54" {
+		t.Fatalf("Enter after n should preview r-54, got panel=%d doc=%+v", m.panel, m.previewDoc)
+	}
+}
+
+func TestStreamTabRoundTripRestoresSelectedMessageAndTruncatedInlinePreview(t *testing.T) {
+	snap := streamFixtureSnapshot()
+	snap.Chat[2].Truncated = true
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-assign-1": "Assign 1",
+			"r-res-1":    "Result 1",
+			"r-res-2":    "Result 2",
+			"m3":         "Full 64KiB untruncated inline message with END_SENTINEL",
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.send(tea.WindowSizeMsg{Width: 100, Height: 18})
+	drainCmd(m, m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap}))
+
+	// Scroll to top and select m3.
+	m.key('g')
+	m.key('g')
+	m.key('J')
+	m.key('J')
+	if m.streamSelected != "m3" {
+		t.Fatalf("expected m3 selected, got %q", m.streamSelected)
+	}
+
+	// Tab -> Tasks -> Workers -> Chat must keep m3 selected and visible in viewport.
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	drainCmd(m, m.send(tea.KeyMsg{Type: tea.KeyTab}))
+	if m.panel != chatPanel || m.streamSelected != "m3" {
+		t.Fatalf("Tab round-trip lost selection: panel=%d selected=%q", m.panel, m.streamSelected)
+	}
+
+	// Enter on truncated inline message m3 fetches full untruncated body via chat_message Preview!
+	previewCmd := m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.panel != previewPanel || m.previewDoc.Kind != "chat_message" || m.previewDoc.Ref != "m3" {
+		t.Fatalf("Enter on truncated inline message should request chat_message preview, got %+v", m.previewDoc)
+	}
+	if previewCmd != nil {
+		m.send(previewCmd())
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "END_SENTINEL") {
+		t.Fatalf("truncated inline message preview missing full body:\n%s", ansi.Strip(m.View()))
+	}
+}

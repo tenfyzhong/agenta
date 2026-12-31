@@ -52,12 +52,10 @@ func (m *model) visibleStreamMessages() []board.ChatMessage {
 		return m.snapshot.Chat
 	}
 	var out []board.ChatMessage
+	// Search deterministically across projected snapshot fields only (never
+	// dependent on which document bodies happen to reside in the 48-doc cache).
 	for _, msg := range m.snapshot.Chat {
-		body := ""
-		if msg.DocRef != "" {
-			body = m.chatBodies[msg.DocRef]
-		}
-		if match(query, msg.SenderName, msg.SenderProvider, msg.SenderRole, msg.RecipientName, msg.Title, msg.Summary, msg.Stance, msg.Kind, msg.State, body) {
+		if match(query, msg.SenderName, msg.SenderProvider, msg.SenderRole, msg.RecipientName, msg.Title, msg.Summary, msg.Stance, msg.Kind, msg.State, msg.Commit) {
 			out = append(out, msg)
 		}
 	}
@@ -193,6 +191,22 @@ func (m *model) clampOrSnapStreamScroll() {
 	m.clampStreamScroll(m.scroll)
 }
 
+func (m *model) restoreStreamViewport() {
+	if !m.inTeamChat() {
+		return
+	}
+	m.syncStreamSelection()
+	if m.streamFollow {
+		m.snapStreamScroll()
+		return
+	}
+	if m.streamSelected != "" {
+		m.restoreStreamAnchor(chatAnchor{id: m.streamSelected, offset: 0}, m.scroll)
+		return
+	}
+	m.clampStreamScroll(m.scroll)
+}
+
 func (m *model) jumpStreamMessage(delta int) tea.Cmd {
 	msgs := m.visibleStreamMessages()
 	if len(msgs) == 0 {
@@ -248,6 +262,14 @@ func (m *model) openStreamMessagePreview() tea.Cmd {
 		return m.preview(doc)
 	}
 	title := cmp.Or(CleanText(msg.Title), CleanText(msg.SenderName), "Message")
+	if msg.Truncated && msg.ID != "" && msg.Kind != "status" {
+		return m.preview(board.Document{
+			Ref:   msg.ID,
+			Kind:  "chat_message",
+			Batch: m.team,
+			Title: title,
+		})
+	}
 	body := strings.TrimSpace(msg.Summary)
 	if body == "" {
 		body = "(empty message)"
@@ -270,6 +292,18 @@ func (m *model) returnToStreamChat() tea.Cmd {
 			m.snapStreamScroll()
 		} else {
 			m.restoreStreamAnchor(m.streamSavedAnchor, m.streamSavedScroll)
+			// If the previously selected message/status disappeared while previewing,
+			// resync cursor to the visible message at the restored viewport.
+			found := false
+			for _, msg := range m.visibleStreamMessages() {
+				if msg.ID == m.streamSelected {
+					found = true
+					break
+				}
+			}
+			if !found {
+				m.syncStreamSelectionToViewport()
+			}
 		}
 	} else {
 		m.snapStreamScroll()
@@ -658,6 +692,9 @@ func (m *model) streamLines(width int) []docLine {
 		hint := ""
 		if msg.DocRef != "" {
 			hint = "Enter for full document"
+		} else if msg.Truncated {
+			bodyTruncated = true
+			hint = "Enter for full message"
 		}
 		if body != "" {
 			maxLines := maxChatCardLines
@@ -701,6 +738,8 @@ func (m *model) streamView(width, room int) []string {
 	countLabel := fmt.Sprintf("%d messages", len(msgs))
 	if len(msgs) != total {
 		countLabel = fmt.Sprintf("%d/%d matches", len(msgs), total)
+	} else if m.snapshot.ChatTruncated && m.snapshot.ChatTotal > 0 {
+		countLabel = fmt.Sprintf("latest %d of %d", len(msgs), m.snapshot.ChatTotal)
 	}
 	heading := accent.Render("CHAT") + muted.Render(fmt.Sprintf("  ·  %s  ·  %s  ·  %s", countLabel, modeLabel, followLabel))
 

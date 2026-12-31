@@ -41,7 +41,8 @@ export function openCodeLifecycle(context, invoke = run, {
 
     on('session.inbox.delivered', async ({ sessionID, inboxID }) => {
         const route = context.ui.router.current();
-        if (route.type !== 'session' || route.sessionID !== sessionID || typeof inboxID !== 'string') return;
+        if (typeof inboxID !== 'string') return;
+        if (!session && (route.type !== 'session' || route.sessionID !== sessionID)) return;
         const user = context.data.session.message.get(sessionID, inboxID);
         if (user?.type !== 'user' || acknowledged.has(inboxID)) return;
         const text = user.text || '';
@@ -103,17 +104,28 @@ export function openCodeLifecycle(context, invoke = run, {
     async function receiveNext(manual = true) {
         if (requested || (!manual && takenOver) || !ready()) return;
         requested = true;
+        let claimedID;
         try {
             if (!offered) {
                 const next = await invoke(['call', 'next'], {});
                 if (deliveryID(next?.prompt)) offered = next.prompt;
             }
-            if (!offered || (!manual && takenOver) || !ready()) return;
-            submitted = deliveryID(offered);
+            if (!offered) return;
+            claimedID = deliveryID(offered);
+            if ((!manual && takenOver) || !ready()) {
+                offered = undefined;
+                await report('delivery_failed', session, claimedID, 'worker unavailable before prompt submission');
+                return;
+            }
+            submitted = claimedID;
             const text = offered;
             offered = undefined;
             await context.client.session.prompt({ sessionID: session, text });
         } catch (error) {
+            if (claimedID && submitted === claimedID) submitted = undefined;
+            if (claimedID) {
+                await report('delivery_failed', session, claimedID, error?.message || 'prompt submission failed');
+            }
             notify(error);
         } finally {
             requested = false;

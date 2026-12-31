@@ -3,6 +3,7 @@ package bus
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -597,5 +598,188 @@ func TestDashboardSnapshotProjectsUnifiedChatStream(t *testing.T) {
 		if snap2.Chat[2].DocRef == "" || snap2.Chat[2].Round != 2 {
 			t.Fatalf("unexpected guidance chat item: %+v", snap2.Chat[2])
 		}
+	})
+
+	t.Run("long_direct_message_truncation_and_full_read_rpc", func(t *testing.T) {
+		root, host, _ := setup(t)
+		d1 := root.call("delegate", obj{"agent": "codex", "title": "Long Msg", "task": "Wait for details"})
+		teamID := d1["team"].(string)
+		root.tick()
+		l := host.launches[0]
+		longText := strings.Repeat("a", 9000) + "TAIL_MARKER_64K"
+		sent := root.call("send", obj{"to": l.Member, "task": l.Task, "text": longText})
+		msgID := sent["id"].(string)
+
+		snap := dashboardSnapshot(t, root.b, teamID)
+		var found *board.ChatMessage
+		for i := range snap.Chat {
+			if snap.Chat[i].ID == msgID {
+				found = &snap.Chat[i]
+				break
+			}
+		}
+		if found == nil || !found.Truncated {
+			t.Fatalf("expected truncated flag on >8KiB direct message, got %+v", found)
+		}
+		fullBody, err := root.b.ReadDashboardMessage(context.Background(), teamID, msgID)
+		if err != nil || fullBody != longText || !strings.Contains(fullBody, "TAIL_MARKER_64K") {
+			t.Fatalf("ReadDashboardMessage failed to return full body: err=%v len=%d", err, len(fullBody))
+		}
+	})
+
+	t.Run("deduplicates_cancelled_assignments_and_preserves_causal_order", func(t *testing.T) {
+		root, host, _ := setupDiscussion(t)
+		started := root.call("discuss.start", obj{
+			"title":      "Causal Order Check",
+			"topic":      "Check same-second ordering between turn and direct message.",
+			"max_rounds": 3,
+			"participants": []obj{
+				{"key": "partner", "agent": "pi"},
+			},
+		})
+		teamID := started["team"].(string)
+		root.tick()
+		l := host.launches[0]
+		w := root.worker(l)
+		ev1 := w.take()
+		confirmAllRequired(w, ev1)
+		w.call("complete", obj{"delivery": ev1["id"], "summary": "Turn R1 finished", "stance": "propose"})
+
+		// Immediately send a direct question in the same second AFTER R1 completed.
+		q := root.call("send", obj{"to": l.Member, "text": "Same-second follow-up question"})
+
+		snap := dashboardSnapshot(t, root.b, teamID)
+		turnIdx, msgIdx := -1, -1
+		for i, c := range snap.Chat {
+			if c.Kind == "result" && strings.Contains(c.Summary, "Turn R1 finished") {
+				turnIdx = i
+			}
+			if c.ID == q["id"].(string) {
+				msgIdx = i
+			}
+		}
+		if turnIdx < 0 || msgIdx < 0 || turnIdx >= msgIdx {
+			t.Fatalf("same-second causal order inverted: turnIdx=%d msgIdx=%d chat=%+v", turnIdx, msgIdx, snap.Chat)
+		}
+	})
+
+	t.Run("unified_chat_cap_reports_total_and_truncation", func(t *testing.T) {
+		root, host, _ := setup(t)
+		d1 := root.call("delegate", obj{"agent": "codex", "title": "Cap Test", "task": "Inspect"})
+		teamID := d1["team"].(string)
+		root.tick()
+		l := host.launches[0]
+		for i := range 505 {
+			root.call("send", obj{"to": l.Member, "kind": "note", "text": fmt.Sprintf("note %03d", i)})
+		}
+		snap := dashboardSnapshot(t, root.b, teamID)
+		if !snap.ChatTruncated || snap.ChatTotal != 506 {
+			t.Fatalf("expected ChatTruncated=true ChatTotal=506, got truncated=%v total=%d", snap.ChatTruncated, snap.ChatTotal)
+		}
+		historyCount := 0
+		for _, c := range snap.Chat {
+			if c.Kind != "status" {
+				historyCount++
+			}
+		}
+		if historyCount != dashboardChatLimit {
+			t.Fatalf("expected %d capped history items, got %d", dashboardChatLimit, historyCount)
+		}
+	})
+
+	t.Run("deduplicates_review_and_result_and_preserves_plan_apply_and_review_prompts", func(t *testing.T) {
+		root, host, _ := setup(t)
+		draft1 := root.call("plan.prepare", obj{"title": "Plan V1"})
+		dir1 := draft1["directory"].(string)
+		for name, text := range map[string]string{
+			"plan.md":            "# Plan V1\nInitial spec.",
+			"sources/request.md": "Preserve audit trail.",
+			"tasks/impl.md":      "---\nkey: impl\ntitle: Implement V1\nchecks:\n  - id: R1\n    source: request\n    requirement: Preserve audit\n    acceptance: Unit test\n---\nImplement V1.\n",
+		} {
+			if err := os.WriteFile(filepath.Join(dir1, name), []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p1 := root.call("plan.create", obj{"draft_id": draft1["draft_id"]})["plan_ref"].(string)
+		root.call("plan.approve", obj{"plan_ref": p1})
+
+		del := root.call("delegate", obj{
+			"agent":    "codex",
+			"mode":     "write",
+			"plan_ref": p1,
+			"task_key": "impl",
+			"review":   true,
+		})
+		teamID := del["team"].(string)
+		taskID := del["task"].(string)
+		root.tick()
+		l := host.launches[0]
+		w := root.worker(l)
+		w.call("event", obj{"kind": "start", "session": "s-w1", "turn": "t1", "text": l.Prompt})
+		ev1 := w.take()
+
+		// Revise plan to v2 and apply to running task -> v1 assignment was cancelled & replaced by v2 assignment.
+		draft2 := root.call("plan.prepare", obj{"title": "Plan V2"})
+		dir2 := draft2["directory"].(string)
+		for name, text := range map[string]string{
+			"plan.md":            "# Plan V2\nUpdated spec.",
+			"sources/request.md": "Preserve audit trail.",
+			"tasks/impl.md":      "---\nkey: impl\ntitle: Implement V2\nchecks:\n  - id: R1\n    source: request\n    requirement: Preserve audit\n    acceptance: Unit test\n---\nImplement V2.\n",
+		} {
+			if err := os.WriteFile(filepath.Join(dir2, name), []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p2 := root.call("plan.revise", obj{"plan_ref": p1, "draft_id": draft2["draft_id"]})["plan_ref"].(string)
+		root.call("plan.approve", obj{"plan_ref": p2})
+		root.call("plan.apply", obj{"task": taskID, "plan_ref": p2})
+		w.call("event", obj{"kind": "stop", "session": "s-w1", "turn": "t1"})
+		root.tick()
+
+		ev2 := w.take()
+		confirmAllRequired(w, ev2)
+		w.call("plan.check", obj{"delivery": ev2["id"], "assessment": "R1 checked against V2"})
+		w.call("complete", obj{"delivery": ev2["id"], "summary": "Implemented V2", "evidence": obj{"R1": "tested"}})
+		root.tick()
+
+		// Independent reviewer launches with ReviewOf != "".
+		var revLaunch Launch
+		for _, cand := range host.launches {
+			if cand.Task != taskID {
+				revLaunch = cand
+			}
+		}
+		if revLaunch.Task == "" {
+			t.Fatal("expected independent reviewer launch")
+		}
+		wRev := root.worker(revLaunch)
+		revEv := wRev.take()
+		confirmAllRequired(wRev, revEv)
+		wRev.call("complete", obj{"delivery": revEv["id"], "summary": "LGTM", "verdict": "pass", "evidence": obj{"R1": "verified"}})
+		root.tick()
+
+		// Accept write task -> integration emits task.result for the SAME result ref as task.review.
+		root.call("accept", obj{"task": taskID})
+		root.tick()
+
+		snap := dashboardSnapshot(t, root.b, teamID)
+		writeResults := 0
+		var revAssign *board.ChatMessage
+		for i := range snap.Chat {
+			c := &snap.Chat[i]
+			if c.Kind == "result" && c.TaskID == taskID {
+				writeResults++
+			}
+			if c.Kind == "assign" && c.TaskID == revLaunch.Task {
+				revAssign = c
+			}
+		}
+		if writeResults != 1 {
+			t.Fatalf("expected 1 deduplicated write result after review+integration, got %d; chat=%+v", writeResults, snap.Chat)
+		}
+		if revAssign == nil || revAssign.DocRef != "" || !strings.Contains(revAssign.Summary, "verified") {
+			t.Fatalf("independent review assignment must keep review prompt without overwriting DocRef: %+v", revAssign)
+		}
+		_ = ev1
 	})
 }

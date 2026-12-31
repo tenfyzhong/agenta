@@ -480,7 +480,9 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		for i, r := range key.Runes {
 			if m.editing {
 				key.Runes = key.Runes[i:]
-				m.handleSearch(key)
+				if cmd := m.handleSearch(key); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
 				break
 			}
 			cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
@@ -499,8 +501,7 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		return m.quit()
 	}
 	if m.editing {
-		m.handleSearch(key)
-		return nil
+		return m.handleSearch(key)
 	}
 	if cmd, handled := m.handleMotion(k); handled {
 		return cmd
@@ -589,7 +590,7 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		if k != "a" && m.panel != m.list {
 			m.switchView(m.list)
 			if m.panel == chatPanel {
-				m.clampOrSnapStreamScroll()
+				m.restoreStreamViewport()
 				return m.loadChatDocs()
 			}
 			break
@@ -619,8 +620,7 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		}
 		m.switchView(next)
 		if next == chatPanel {
-			m.syncStreamSelection()
-			m.clampOrSnapStreamScroll()
+			m.restoreStreamViewport()
 			return m.loadChatDocs()
 		}
 	case "l", "o", "d":

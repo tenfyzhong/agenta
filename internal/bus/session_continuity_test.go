@@ -3,13 +3,17 @@ package bus
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 )
 
 type failingStartHost struct {
 	*discussionHost
 	failNext bool
+	closeErr error
 }
 
 func (h *failingStartHost) Start(ctx context.Context, l Launch) (string, string, error) {
@@ -18,6 +22,13 @@ func (h *failingStartHost) Start(ctx context.Context, l Launch) (string, string,
 		return "", "", errors.New("resume session missing")
 	}
 	return h.discussionHost.Start(ctx, l)
+}
+
+func (h *failingStartHost) CloseWorker(ctx context.Context, session, block string) error {
+	if h.closeErr != nil {
+		return h.closeErr
+	}
+	return h.discussionHost.CloseWorker(ctx, session, block)
 }
 
 func TestOpenCodeLiveSessionMultiTurnAndDiscussion(t *testing.T) {
@@ -157,7 +168,7 @@ func TestResumeSessionContinuityAcrossDelegateAndDiscussion(t *testing.T) {
 			}
 			l1 := h.launches[0]
 			w1 := r.worker(l1)
-			const sessID = "conv_resume_01"
+			const sessID = "550e8400-e29b-41d4-a716-446655440000"
 			w1.call("event", obj{"kind": "start", "session": sessID, "turn": "t1", "text": l1.Prompt})
 			ev1 := w1.take()
 			if ev1["plan_read_required"] != true {
@@ -281,7 +292,7 @@ func TestOneOnOneContinuousDiscussion(t *testing.T) {
 			}
 			l1 := h.launches[0]
 			w1 := r.worker(l1)
-			const sessID = "sess_1v1_01"
+			const sessID = "550e8400-e29b-41d4-a716-446655440001"
 			if provider == "codex" || provider == "agy" || provider == "claude" || provider == "opencode" {
 				w1.call("event", obj{"kind": "start", "session": sessID, "turn": "r1", "text": l1.Prompt})
 			}
@@ -403,6 +414,202 @@ func TestOneOnOneContinuousDiscussion(t *testing.T) {
 			leftover := r.call("receive", obj{})["events"].([]any)
 			if len(leftover) != 0 {
 				t.Fatalf("conclude must retire queued discussion.turn_ready, got %+v", leftover)
+			}
+		})
+	}
+}
+
+func TestResumeBlockedUntilOldPaneConfirmedClosedOrMoved(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		closeErr error
+	}{
+		{"close_timeout_failure", errors.New("rex close timed out")},
+		{"pane_moved_by_user", rex.ErrWorkerMoved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, baseHost, _ := setupDiscussion(t)
+			h := &failingStartHost{discussionHost: baseHost, closeErr: tc.closeErr}
+			r.b.host = h
+
+			planRef := r.draftPlanOnly()
+			d1 := r.call("delegate", obj{"agent": "agy", "plan_ref": planRef, "title": "Turn 1", "task": "Inspect plan"})
+			teamID := d1["team"].(string)
+			r.tick()
+			l1 := h.launches[0]
+			w1 := r.worker(l1)
+			w1.call("event", obj{"kind": "start", "session": "conv_old_pane", "turn": "t1", "text": l1.Prompt})
+			ev1 := w1.take()
+			confirmAllRequired(w1, ev1)
+			w1.call("complete", obj{"delivery": ev1["id"], "summary": "Turn 1 done"})
+			w1.call("event", obj{"kind": "stop", "session": "conv_old_pane", "turn": "t1"})
+
+			// Retire idle pane, but CloseWorker fails or reports ErrWorkerMoved.
+			r.tick()
+			if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+				m := tx.member(l1.Member)
+				m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+				tx.dirty = true
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r.tick()
+
+			// Enqueue follow-up while old pane was NOT confirmed closed.
+			r.call("delegate", obj{"queue": d1["queue"], "plan_ref": planRef, "title": "Turn 2", "task": "Next step"})
+			r.tick()
+			if len(h.launches) != 2 {
+				t.Fatalf("expected 2 launches, got %d", len(h.launches))
+			}
+			if h.launches[1].ResumeSession != "" {
+				t.Fatalf("%s: must NOT resume while old pane is unclosed/moved, got ResumeSession=%q", tc.name, h.launches[1].ResumeSession)
+			}
+			w2 := r.worker(h.launches[1])
+			w2.call("event", obj{"kind": "start", "session": "conv_new_pane", "turn": "t2", "text": h.launches[1].Prompt})
+			ev2 := w2.take()
+			if ev2["plan_read_required"] != true {
+				t.Fatalf("%s: fresh fallback session must require plan read again, got %+v", tc.name, ev2)
+			}
+		})
+	}
+}
+
+func TestClosedDiscussionNeverPreservesResumeSessionAfterGraceExit(t *testing.T) {
+	for _, closeOrder := range []string{"close_before_exit", "exit_before_close"} {
+		t.Run(closeOrder, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			started := r.call("discuss.start", obj{
+				"title":      "Conclude Resume Guard",
+				"topic":      "Verify closed discussion never leaks resume session.",
+				"max_rounds": 3,
+				"participants": []obj{
+					{"key": "partner", "agent": "claude"},
+				},
+			})
+			teamID := started["team"].(string)
+			discID := started["discussion"].(string)
+			part := started["participants"].([]any)[0].(obj)
+			queue := part["queue"].(string)
+			r.tick()
+			l1 := h.launches[0]
+			w1 := r.worker(l1)
+			const sessID = "550e8400-e29b-41d4-a716-446655440099"
+			w1.call("event", obj{"kind": "start", "session": sessID, "turn": "r1", "text": l1.Prompt})
+			ev1 := w1.take()
+			confirmAllRequired(w1, ev1)
+			w1.call("complete", obj{"delivery": ev1["id"], "summary": "R1 complete", "stance": "propose"})
+			w1.call("event", obj{"kind": "stop", "session": sessID, "turn": "r1"})
+
+			// M3: While in awaiting_reply, read(ref=discID, view=full) must return Round 1 doc, NOT TopicRef.
+			full1 := r.call("read", obj{"ref": discID, "view": "full"})
+			if !strings.Contains(full1["text"].(string), "R1 complete") {
+				t.Fatalf("awaiting_reply full read returned wrong doc (missing R1 response): %+v", full1)
+			}
+
+			expireAndRetire := func() {
+				r.tick()
+				if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+					m := tx.member(l1.Member)
+					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				r.tick()
+			}
+
+			if closeOrder == "close_before_exit" {
+				r.call("discuss.conclude", obj{"discussion": discID})
+				expireAndRetire()
+			} else {
+				expireAndRetire()
+				r.call("discuss.conclude", obj{"discussion": discID})
+			}
+
+			// Reusing the participant queue via delegate must NOT inherit the concluded discussion's session.
+			r.call("delegate", obj{"queue": queue, "title": "Unrelated Task", "task": "Inspect unrelated file"})
+			r.tick()
+			if len(h.launches) != 2 {
+				t.Fatalf("expected 2 launches, got %d", len(h.launches))
+			}
+			if h.launches[1].ResumeSession != "" {
+				t.Fatalf("%s: closed discussion leaked ResumeSession=%q", closeOrder, h.launches[1].ResumeSession)
+			}
+		})
+	}
+}
+
+func TestClaudeRejectsNonUUIDResumeAndFallsBackFresh(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	d1 := r.call("delegate", obj{"agent": "claude", "title": "Bad Session Name", "task": "Inspect code"})
+	r.tick()
+	l1 := h.launches[0]
+	w1 := r.worker(l1)
+	w1.call("event", obj{"kind": "start", "session": "my.search.term", "turn": "t1", "text": l1.Prompt})
+	ev1 := w1.take()
+	w1.call("complete", obj{"delivery": ev1["id"], "summary": "Done"})
+	w1.call("event", obj{"kind": "stop", "session": "my.search.term", "turn": "t1"})
+	w1.call("offline", nil)
+
+	r.call("delegate", obj{"queue": d1["queue"], "title": "Follow Up", "task": "Next check"})
+	r.tick()
+	if len(h.launches) != 2 {
+		t.Fatalf("expected 2 launches, got %d", len(h.launches))
+	}
+	if h.launches[1].ResumeSession != "" {
+		t.Fatalf("non-UUID Claude session must never be passed to --resume, got %q", h.launches[1].ResumeSession)
+	}
+}
+
+func TestOpenCodeDeliveryFailedAllowsRetryAndLateConfirmation(t *testing.T) {
+	for _, recovery := range []string{"retry", "late_start"} {
+		t.Run(recovery, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			d1 := r.call("delegate", obj{"agent": "opencode", "title": "Turn 1", "task": "First check"})
+			r.tick()
+			l := h.launches[0]
+			w := r.worker(l)
+			w.call("event", obj{"kind": "start", "session": "ses_oc_fail", "turn": "t1", "text": l.Prompt})
+			ev1 := w.take()
+			w.call("complete", obj{"delivery": ev1["id"], "summary": "Done 1"})
+			w.call("event", obj{"kind": "stop", "session": "ses_oc_fail", "turn": "t1"})
+			r.take()
+
+			d2 := r.call("delegate", obj{"queue": d1["queue"], "title": "Turn 2", "task": "Second check"})
+			r.tick()
+			next := w.call("next", nil)
+			prompt := next["prompt"].(string)
+			// Simulate OpenCode plugin prompt rejection reporting delivery_failed.
+			taskInfo := r.call("read", obj{"ref": d2["task"]})
+			w.call("event", obj{"kind": "delivery_failed", "session": "ses_oc_fail", "turn": taskInfo["message"], "text": "session busy"})
+
+			blocked := r.take()
+			if blocked["type"] != "task.blocked" {
+				t.Fatalf("expected task.blocked notice on delivery_failed, got %+v", blocked)
+			}
+			state := r.call("read", obj{"ref": d2["task"]})["state"]
+			if state != "awaiting_result" {
+				t.Fatalf("expected awaiting_result after delivery_failed, got %v", state)
+			}
+
+			if recovery == "retry" {
+				r.call("retry", obj{"task": d2["task"]})
+				r.tick()
+				retryNext := w.call("next", nil)
+				if retryNext["prompt"] == "" {
+					t.Fatal("expected retry prompt after delivery_failed")
+				}
+				w.call("event", obj{"kind": "start", "session": "ses_oc_fail", "turn": "t2", "text": retryNext["prompt"]})
+			} else {
+				// Late start hook confirms the original delivery without retry.
+				w.call("event", obj{"kind": "start", "session": "ses_oc_fail", "turn": "t2", "text": prompt})
+			}
+			ev2 := w.take()
+			w.call("complete", obj{"delivery": ev2["id"], "summary": "Recovered 2"})
+			if got := r.call("read", obj{"ref": d2["task"]})["state"]; got != "done" {
+				t.Fatalf("expected task done after %s recovery, got %v", recovery, got)
 			}
 		})
 	}

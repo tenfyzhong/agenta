@@ -58,9 +58,15 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 	case "ctrl+b", "pgup":
 		m.moveBy(-step * m.pageSize())
 	case "n":
-		m.nextMatch(step)
+		if m.inTeamChat() {
+			return m.nextMatch(step), true
+		}
+		return m.nextMatch(step), true
 	case "N":
-		m.nextMatch(-step)
+		if m.inTeamChat() {
+			return m.nextMatch(-step), true
+		}
+		return m.nextMatch(-step), true
 	default:
 		return nil, false
 	}

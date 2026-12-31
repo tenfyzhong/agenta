@@ -45,6 +45,8 @@ type discussion struct {
 	Reason         string                  `json:"reason,omitempty"`
 	PlanRef        string                  `json:"plan_ref,omitempty"`
 	TopicRef       string                  `json:"topic_ref"`
+	TopicAfterSeq  int64                   `json:"topic_after_seq,omitempty"`
+	TopicSubSeq    int64                   `json:"topic_sub_seq,omitempty"`
 	SummaryRef     string                  `json:"summary_ref,omitempty"`
 	SummaryHistory []string                `json:"summary_history,omitempty"`
 	CurrentRound   int                     `json:"current_round"`
@@ -69,6 +71,8 @@ type discussionGuidance struct {
 	Ref         string `json:"ref"`
 	PlanRef     string `json:"plan_ref,omitempty"`
 	CreatedAt   int64  `json:"created_at"`
+	AfterSeq    int64  `json:"after_seq,omitempty"`
+	SubSeq      int64  `json:"sub_seq,omitempty"`
 }
 
 type discussionRound struct {
@@ -88,6 +92,14 @@ type discussionTurn struct {
 	ResultRef      string `json:"result_ref,omitempty"`
 	CompletedAt    int64  `json:"completed_at,omitempty"`
 	CompletedOrder int    `json:"completed_order,omitempty"`
+	AfterSeq       int64  `json:"after_seq,omitempty"`
+	SubSeq         int64  `json:"sub_seq,omitempty"`
+}
+
+func (tx *transaction) nextDiscussionOrder() (afterSeq, subSeq int64) {
+	_ = tx.db.QueryRow(`SELECT coalesce(MAX(seq), 0) FROM messages WHERE team=?`, tx.ID).Scan(&afterSeq)
+	tx.DiscussionSeq++
+	return afterSeq, tx.DiscussionSeq
 }
 
 type discussionEventPayload struct {
@@ -529,20 +541,23 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 	}
 
 	topicRef := id("f")
+	topicAfterSeq, topicSubSeq := tx.nextDiscussionOrder()
 	d := &discussion{
-		ID:           discID,
-		Title:        p.Title,
-		Owner:        tx.me.ID,
-		Batch:        batch,
-		Mode:         mode,
-		State:        discussionStateRunning,
-		PlanRef:      p.PlanRef,
-		TopicRef:     topicRef,
-		CurrentRound: 1,
-		MaxRounds:    maxRounds,
-		Participants: participants,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:            discID,
+		Title:         p.Title,
+		Owner:         tx.me.ID,
+		Batch:         batch,
+		Mode:          mode,
+		State:         discussionStateRunning,
+		PlanRef:       p.PlanRef,
+		TopicRef:      topicRef,
+		TopicAfterSeq: topicAfterSeq,
+		TopicSubSeq:   topicSubSeq,
+		CurrentRound:  1,
+		MaxRounds:     maxRounds,
+		Participants:  participants,
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 	topicBody := tx.formatDiscussionTopic(d, strings.TrimSpace(p.Topic))
 	if err := tx.stageDiscussionDoc(document{
@@ -629,11 +644,14 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 		d.SummaryHistory = append(d.SummaryHistory, d.SummaryRef)
 		d.SummaryRef = ""
 	}
+	guideAfterSeq, guideSubSeq := tx.nextDiscussionOrder()
 	d.Guidance = append(d.Guidance, discussionGuidance{
 		BeforeRound: nextRound,
 		Ref:         guidanceRef,
 		PlanRef:     p.PlanRef,
 		CreatedAt:   now,
+		AfterSeq:    guideAfterSeq,
+		SubSeq:      guideSubSeq,
 	})
 	d.MaxRounds = newMaxRounds
 	d.CurrentRound = nextRound
@@ -674,7 +692,10 @@ func (tx *transaction) concludeDiscussion(raw json.RawMessage) (any, error) {
 	}
 	for _, part := range d.Participants {
 		if m := tx.member(part.Member); m != nil {
-			m.ResumeSession = ""
+			if m.Online {
+				m.SessionClosed = true
+			}
+			m.clearResume(!m.Online)
 		}
 	}
 	now := time.Now().Unix()
@@ -723,7 +744,10 @@ func (tx *transaction) cancelDiscussion(raw json.RawMessage) (any, error) {
 	}
 	for _, part := range d.Participants {
 		if m := tx.member(part.Member); m != nil {
-			m.ResumeSession = ""
+			if m.Online {
+				m.SessionClosed = true
+			}
+			m.clearResume(!m.Online)
 		}
 	}
 	now := time.Now().Unix()
@@ -940,6 +964,7 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 		}
 	}
 	nextOrder++
+	turnAfterSeq, turnSubSeq := tx.nextDiscussionOrder()
 	for i := range rd.Turns {
 		if rd.Turns[i].Task == j.ID {
 			rd.Turns[i].State = "done"
@@ -948,6 +973,8 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 			rd.Turns[i].ResultRef = j.Result.Ref
 			rd.Turns[i].CompletedAt = now
 			rd.Turns[i].CompletedOrder = nextOrder
+			rd.Turns[i].AfterSeq = turnAfterSeq
+			rd.Turns[i].SubSeq = turnSubSeq
 			break
 		}
 	}
@@ -1413,7 +1440,13 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 
 func (tx *transaction) readDiscussion(d *discussion, view string, after int64) (object, error) {
 	if view == "full" {
-		ref := cmp.Or(d.SummaryRef, d.TopicRef)
+		ref := d.SummaryRef
+		if ref == "" && d.State == discussionStateAwaitingReply {
+			if rd := d.roundEntry(d.CurrentRound); rd != nil && rd.DocRef != "" {
+				ref = rd.DocRef
+			}
+		}
+		ref = cmp.Or(ref, d.TopicRef)
 		out := object{
 			"id": d.ID, "title": d.Title, "state": d.State, "mode": d.Mode,
 			"round": d.CurrentRound, "max_rounds": d.MaxRounds, "ref": ref,

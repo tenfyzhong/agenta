@@ -26,7 +26,7 @@ func (m *model) hasSearch() bool {
 	return strings.TrimSpace(string(m.searchQuery())) != ""
 }
 
-func (m *model) handleSearch(key tea.KeyMsg) {
+func (m *model) handleSearch(key tea.KeyMsg) tea.Cmd {
 	query := &m.query
 	if m.panel == chatPanel {
 		query = &m.streamQuery
@@ -59,37 +59,43 @@ func (m *model) handleSearch(key tea.KeyMsg) {
 	}
 	if m.team == "" {
 		m.updateTeamPicker(m.selectedTeam())
-		return
+		return nil
 	}
 	if m.panel == chatPanel {
 		m.streamFollow = false
 		m.scroll = 0
-		m.syncStreamSelection()
-		return
+		if msgs := m.visibleStreamMessages(); len(msgs) > 0 {
+			m.streamSelected = msgs[0].ID
+		} else {
+			m.streamSelected = ""
+		}
+		clear(m.chatDeferred)
+		return m.loadChatDocs()
 	}
 	if m.panel == discussionsPanel {
 		m.discIndex = 0
-		return
+		return nil
 	}
 	if m.browsing() {
 		m.fileIndex = 0
-		return
+		return nil
 	}
 	m.syncSelection()
+	return nil
 }
 
-func (m *model) nextMatch(delta int) {
+func (m *model) nextMatch(delta int) tea.Cmd {
 	if !m.hasSearch() {
-		return
+		return nil
 	}
 	if m.inTeamChat() {
-		_ = m.jumpStreamMessage(delta)
-		return
+		return m.jumpStreamMessage(delta)
 	}
 	if m.team != "" && m.panel != m.list {
-		return
+		return nil
 	}
 	m.moveSelection(func(index, length int) int {
 		return (index + delta%length + length) % length
 	})
+	return nil
 }

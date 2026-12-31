@@ -380,10 +380,21 @@ task ID.
   stays open. See [native completion](native.md#explicit-completion) for
   queue reuse and manual exit. Blocked or failed tasks remain available
   for inspection.
-- Antigravity CLI, Claude Code and OpenCode require manual follow-up delivery.
-  If a new assignment on the same queue remains unclaimed after the
-  three-second grace period, Agenta can close the idle worker and start
-  the task in a fresh session. It rechecks the checkout and dependencies.
+- Codex (`codex queue`), Pi, OMP, and OpenCode keep their live session open
+  for follow-up assignments and active discussion rounds. OpenCode's worker
+  TUI plugin auto-polls `agenta call next` while idle and stops auto-polling
+  if a user manually takes over the pane (while `/agenta-inbox` remains
+  available manually). If a follow-up submission fails, Agenta marks the
+  delivery uncertain so the owner can inspect and explicitly `retry`.
+- Antigravity CLI and Claude Code require manual follow-up delivery inside an
+  active pane. If a new assignment on the same queue remains unclaimed after
+  the three-second grace period, Agenta closes the idle worker and launches
+  the follow-up with `--resume <session-id>` once the old pane is confirmed
+  closed (preserving conversation context and session-scoped read ledgers, and
+  falling back to a fresh session if the old pane was moved, could not close,
+  was manually taken over, belonged to a closed discussion, or if `--resume`
+  launch fails and is explicitly retried). It rechecks the checkout and
+  dependencies on launch.
   This handoff also works while a read result awaits acceptance or a
   write awaits integration outside a frozen batch. It preserves the review
   decision and synchronizes the checkout if integration rewrites the commit.

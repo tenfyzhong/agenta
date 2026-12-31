@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/tenfyzhong/agenta/internal/adapter/rex"
+	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
 type workerClose struct {
 	Session, Block string
+	Member         string `json:",omitempty"`
 	RetryAfter     int64
 }
 
@@ -40,6 +43,37 @@ func (a *member) supportsResume() bool {
 		return true
 	}
 	return false
+}
+
+func validMemberResumeSession(provider, session string) bool {
+	if session == "" || len(session) > 128 || strings.HasPrefix(session, "-") {
+		return false
+	}
+	switch provider {
+	case "claude":
+		return origin.IsNativeID(session)
+	case "agy", "antigravity":
+		for _, r := range session {
+			if !((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '-' || r == '_') {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *member) clearResume(clearReads bool) {
+	a.ResumeSession = ""
+	a.ResumeBlock = ""
+	if clearReads {
+		a.PlanReads = nil
+	}
+}
+
+func (tx *transaction) canPreserveResume(a *member) bool {
+	return a != nil && a.supportsResume() && !a.TakenOver && !a.SessionClosed && validMemberResumeSession(a.Provider, a.Session)
 }
 
 // needsFreshLaunchForFollowUp reports whether an online worker cannot be woken
@@ -216,10 +250,14 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	}
 	// Persist the exact pane with the offline transition. A later assignment
 	// can safely start a new process even if Rex is temporarily unavailable.
-	var resumeSession string
+	// Bind any resume candidate to the retiring pane until closeRetired confirms
+	// the old process has actually exited (never resume while the old pane may
+	// still be running or moved).
+	var resumeSession, resumeBlock string
 	var resumeReads map[string]planRead
-	if a.supportsResume() && a.Session != "" && !a.TakenOver {
+	if tx.canPreserveResume(a) {
 		resumeSession = a.Session
+		resumeBlock = a.Block
 		resumeReads = a.PlanReads
 	}
 	if err := tx.markOffline(a); err != nil {
@@ -227,12 +265,13 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	}
 	if resumeSession != "" {
 		a.ResumeSession = resumeSession
+		a.ResumeBlock = resumeBlock
 		a.PlanReads = resumeReads
 	}
 	if tx.PendingCloses == nil {
 		tx.PendingCloses = make(map[string]workerClose)
 	}
-	tx.PendingCloses[a.Block] = workerClose{Session: tx.RexSession, Block: a.Block}
+	tx.PendingCloses[a.Block] = workerClose{Session: tx.RexSession, Block: a.Block, Member: a.ID}
 	return nil
 }
 
@@ -304,18 +343,58 @@ func (b *Broker) cleanupSession(ctx context.Context, team, session string, worke
 	})
 }
 
+func (b *Broker) flushPendingCloses(ctx context.Context, team string) error {
+	var closing []workerClose
+	err := b.update(ctx, team, func(tx *transaction) error {
+		now := time.Now().Unix()
+		for _, pane := range tx.PendingCloses {
+			if pane.RetryAfter <= now {
+				closing = append(closing, pane)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, pane := range closing {
+		if err := b.closeRetired(ctx, team, pane); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (b *Broker) closeRetired(ctx context.Context, team string, pane workerClose) error {
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 	err := b.host.CloseWorker(bounded, pane.Session, pane.Block)
 	cancel()
 	return b.update(ctx, team, func(tx *transaction) error {
-		if err != nil {
+		releaseResume := func(confirmed bool) {
+			for _, m := range tx.Members {
+				if m.ResumeBlock != pane.Block {
+					continue
+				}
+				if confirmed {
+					m.ResumeBlock = ""
+				} else {
+					m.clearResume(true)
+				}
+			}
+		}
+		if errors.Is(err, rex.ErrWorkerMoved) {
+			// The pane no longer belongs to this session. Never chase it and
+			// never resume its session from another process.
+			delete(tx.PendingCloses, pane.Block)
+			releaseResume(false)
+		} else if err != nil {
 			log.Printf("close completed worker %s: %v", pane.Block, err)
 			// Retry on the regular liveness probe, without spinning on notifications.
 			pane.RetryAfter = time.Now().Add(15 * time.Second).Unix()
 			tx.PendingCloses[pane.Block] = pane
 		} else {
 			delete(tx.PendingCloses, pane.Block)
+			releaseResume(true)
 		}
 		tx.dirty = true
 		return nil

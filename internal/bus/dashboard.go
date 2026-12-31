@@ -219,11 +219,13 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := rows.Err(); err != nil {
 		return board.Snapshot{}, err
 	}
-	chat, err := projectTeamChat(ctx, db, &t)
+	chat, total, truncated, err := projectTeamChat(ctx, db, &t)
 	if err != nil {
 		return board.Snapshot{}, err
 	}
 	snapshot.Chat = chat
+	snapshot.ChatTotal = total
+	snapshot.ChatTruncated = truncated
 	if err := db.Commit(); err != nil {
 		return board.Snapshot{}, err
 	}
@@ -231,6 +233,26 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 		b.resolveOrigin(ctx, &snapshot.Team, originRef{t.Tasks[0].ID, t.Tasks[0].Queue, key})
 	}
 	return snapshot, nil
+}
+
+// ReadDashboardMessage returns the full persisted text of a user-visible team
+// message for read-only dashboard preview without modifying delivery state.
+func (b *Broker) ReadDashboardMessage(ctx context.Context, teamID, messageID string) (string, error) {
+	if teamID == "" || messageID == "" {
+		return "", errors.New("specify team and message ref")
+	}
+	var body string
+	err := b.db.QueryRowContext(ctx, `SELECT body FROM messages
+		WHERE team=? AND id=?
+		  AND kind IN ('task.assign','message.question','message.send','message.reply','decision.request','decision.response')`,
+		teamID, messageID).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errors.New("unknown dashboard message")
+	}
+	if err != nil {
+		return "", err
+	}
+	return body, nil
 }
 
 func (t *team) dashboardSnapshot(home string) board.Snapshot {

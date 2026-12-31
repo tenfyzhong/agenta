@@ -23,6 +23,20 @@ const (
 )
 
 func (c dashboardClient) Preview(doc board.Document) (string, error) {
+	if doc.Kind == "chat_message" && doc.Ref != "" && doc.Batch != "" {
+		if c.socket == "" {
+			return "", errors.New("dashboard socket unavailable for message preview")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var reply struct {
+			Body string `json:"body"`
+		}
+		if err := c.read(ctx, dashboardMessage, dashboardQuery{Team: doc.Batch, Ref: doc.Ref}, &reply); err != nil {
+			return "", err
+		}
+		return reply.Body, nil
+	}
 	if !filepath.IsAbs(c.home) || !filepath.IsAbs(doc.Path) {
 		return "", errors.New("expected absolute document path")
 	}

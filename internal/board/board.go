@@ -19,13 +19,15 @@ type Document struct {
 	Acknowledged bool   `json:"acknowledged,omitempty"`
 }
 type Snapshot struct {
-	Documents   []Document    `json:"documents,omitempty"`
-	Discussions []Discussion  `json:"discussions,omitempty"`
-	Chat        []ChatMessage `json:"chat,omitempty"`
-	Team        Summary       `json:"team"`
-	Tasks       []Task        `json:"tasks"`
-	Workers     []Worker      `json:"workers"`
-	Events      []Event       `json:"events"`
+	Documents     []Document    `json:"documents,omitempty"`
+	Discussions   []Discussion  `json:"discussions,omitempty"`
+	Chat          []ChatMessage `json:"chat,omitempty"`
+	ChatTotal     int           `json:"chat_total,omitempty"`
+	ChatTruncated bool          `json:"chat_truncated,omitempty"`
+	Team          Summary       `json:"team"`
+	Tasks         []Task        `json:"tasks"`
+	Workers       []Worker      `json:"workers"`
+	Events        []Event       `json:"events"`
 }
 
 // ChatMessage represents one chronological message or live activity bubble in
@@ -50,6 +52,7 @@ type ChatMessage struct {
 	Title          string `json:"title,omitempty"`
 	Summary        string `json:"summary,omitempty"`
 	DocRef         string `json:"doc_ref,omitempty"`
+	Truncated      bool   `json:"truncated,omitempty"`
 }
 
 type Discussion struct {

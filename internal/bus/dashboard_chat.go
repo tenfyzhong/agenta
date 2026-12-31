@@ -11,10 +11,15 @@ import (
 	"github.com/tenfyzhong/agenta/internal/board"
 )
 
+const maxChatStatusRows = 64
+
 type chatSortEntry struct {
-	msg      board.ChatMessage
-	phase    int
-	subOrder int
+	msg       board.ChatMessage
+	afterSeq  int64
+	subSeq    int64
+	hasCausal bool
+	phase     int
+	subOrder  int
 }
 
 type resultSummaryRow struct {
@@ -22,7 +27,7 @@ type resultSummaryRow struct {
 	gitSHA string
 }
 
-func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMessage, error) {
+func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMessage, int, bool, error) {
 	members := make(map[string]*member, len(t.Members))
 	for _, m := range t.Members {
 		members[m.ID] = m
@@ -56,39 +61,19 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 		return cmp.Or(m.Role, m.Worker, m.Provider, m.ID), m.Provider, m.Role
 	}
 
-	// Load bounded result summaries for this team in one query.
-	results := make(map[string]resultSummaryRow)
-	resRows, err := db.QueryContext(ctx, `SELECT ref, body, git_sha FROM results WHERE team=?`, t.ID)
+	// 1. Read non-cancelled user-visible bus messages. Cancelled task.assign
+	// rows are withdrawn unclaimed handoff/redelivery attempts and never
+	// represent distinct user messages. Discussion task.assign rows are also
+	// filtered out before applying the unified chat window budget.
+	msgRows, err := db.QueryContext(ctx, `SELECT m.seq, m.id, m.sender, m.recipient, m.task, m.kind, m.body, m.created
+		FROM messages m
+		JOIN deliveries d USING(seq)
+		WHERE m.team=?
+		  AND m.kind IN ('task.assign','task.result','task.review','message.question','message.send','message.reply','decision.request','decision.response')
+		  AND NOT (m.kind='task.assign' AND d.state='cancelled')
+		ORDER BY m.seq ASC`, t.ID)
 	if err != nil {
-		return nil, err
-	}
-	for resRows.Next() {
-		var ref, body, sha string
-		if err := resRows.Scan(&ref, &body, &sha); err != nil {
-			_ = resRows.Close()
-			return nil, err
-		}
-		results[ref] = resultSummaryRow{body: body, gitSHA: sha}
-	}
-	if err := resRows.Err(); err != nil {
-		_ = resRows.Close()
-		return nil, err
-	}
-	if err := resRows.Close(); err != nil {
-		return nil, err
-	}
-
-	var entries []chatSortEntry
-
-	// 1. Project persisted bus messages (delegate assignments, results, direct
-	// peer/root messages and replies). Skip boilerplate task.assign messages for
-	// discussion turns because discussions project topic + guidance directly.
-	msgRows, err := db.QueryContext(ctx, `SELECT seq, id, sender, recipient, task, kind, body, created
-		FROM messages
-		WHERE team=? AND kind IN ('task.assign','task.result','task.review','message.question','message.send','message.reply','decision.request','decision.response')
-		ORDER BY seq DESC LIMIT ?`, t.ID, dashboardChatLimit)
-	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	type rawMsg struct {
 		seq                                      int64
@@ -100,18 +85,23 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 		var rm rawMsg
 		if err := msgRows.Scan(&rm.seq, &rm.id, &rm.sender, &rm.recipient, &rm.taskID, &rm.kind, &rm.txt, &rm.created); err != nil {
 			_ = msgRows.Close()
-			return nil, err
+			return nil, 0, false, err
 		}
 		rawMsgs = append(rawMsgs, rm)
 	}
 	if err := msgRows.Err(); err != nil {
 		_ = msgRows.Close()
-		return nil, err
+		return nil, 0, false, err
 	}
 	if err := msgRows.Close(); err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
-	slices.Reverse(rawMsgs)
+
+	var entries []chatSortEntry
+	// Deduplicate task.review + task.result notices for the exact same
+	// (taskID, resultRef) so accepted/integrated write results appear once
+	// with their latest state and commit SHA.
+	resultIndex := make(map[string]int)
 
 	for _, rm := range rawMsgs {
 		j := tasks[rm.taskID]
@@ -140,34 +130,62 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 		switch rm.kind {
 		case "task.assign":
 			cm.Kind = "assign"
-			cm.Summary = truncateUTF8(strings.TrimSpace(rm.txt), maxChatSummaryBytes)
-			if j != nil {
-				cm.DocRef = j.Assignment
+			trimmed := strings.TrimSpace(rm.txt)
+			cm.Summary = truncateUTF8(trimmed, maxChatSummaryBytes)
+			cm.Truncated = len(trimmed) > maxChatSummaryBytes
+			if j != nil && j.ReviewOf == "" {
+				if pinned := j.AssignmentRefs[rm.id]; pinned != "" {
+					cm.DocRef = pinned
+				} else {
+					cm.DocRef = j.Assignment
+				}
 			}
 		case "task.result", "task.review":
 			cm.Kind = "result"
 			cm.DocRef = rm.txt
-			if r, ok := results[rm.txt]; ok {
-				cm.Summary = truncateUTF8(strings.TrimSpace(r.body), maxChatSummaryBytes)
-				cm.Commit = r.gitSHA
-			}
 			if j != nil {
 				cm.State = j.State
-				if cm.Summary == "" {
+				if j.Result.Ref == rm.txt {
 					cm.Summary = j.Result.Summary
-				}
-				if cm.Commit == "" {
 					cm.Commit = j.effectiveCommit()
 				}
 			}
+			dedupKey := rm.taskID + "\x00" + rm.txt
+			if idx, exists := resultIndex[dedupKey]; exists {
+				// Update the existing result entry in place with latest notice
+				// metadata without duplicating the agent reply.
+				entries[idx].msg.Seq = cm.Seq
+				entries[idx].msg.Time = max(entries[idx].msg.Time, cm.Time)
+				if cm.State != "" {
+					entries[idx].msg.State = cm.State
+				}
+				if cm.Commit != "" {
+					entries[idx].msg.Commit = cm.Commit
+				}
+				if cm.Summary != "" {
+					entries[idx].msg.Summary = cm.Summary
+				}
+				continue
+			}
+			resultIndex[dedupKey] = len(entries)
 		case "message.reply", "decision.response":
 			cm.Kind = "reply"
-			cm.Summary = truncateUTF8(strings.TrimSpace(rm.txt), maxChatSummaryBytes)
+			trimmed := strings.TrimSpace(rm.txt)
+			cm.Summary = truncateUTF8(trimmed, maxChatSummaryBytes)
+			cm.Truncated = len(trimmed) > maxChatSummaryBytes
 		default:
 			cm.Kind = "message"
-			cm.Summary = truncateUTF8(strings.TrimSpace(rm.txt), maxChatSummaryBytes)
+			trimmed := strings.TrimSpace(rm.txt)
+			cm.Summary = truncateUTF8(trimmed, maxChatSummaryBytes)
+			cm.Truncated = len(trimmed) > maxChatSummaryBytes
 		}
-		entries = append(entries, chatSortEntry{msg: cm, phase: 2})
+		entries = append(entries, chatSortEntry{
+			msg:       cm,
+			afterSeq:  rm.seq,
+			subSeq:    0,
+			hasCausal: rm.seq > 0,
+			phase:     2,
+		})
 	}
 
 	// 2. Project discussion topics, root steering guidance, and completed turns.
@@ -196,7 +214,10 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 					Summary:        d.Title,
 					DocRef:         d.TopicRef,
 				},
-				phase: 1,
+				afterSeq:  d.TopicAfterSeq,
+				subSeq:    d.TopicSubSeq,
+				hasCausal: d.TopicSubSeq > 0,
+				phase:     1,
 			})
 		}
 		for _, g := range d.Guidance {
@@ -216,7 +237,10 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 					Title:          fmt.Sprintf("%s — Guidance (R%d)", d.Title, g.BeforeRound),
 					DocRef:         g.Ref,
 				},
-				phase: 10 + g.BeforeRound*10,
+				afterSeq:  g.AfterSeq,
+				subSeq:    g.SubSeq,
+				hasCausal: g.SubSeq > 0,
+				phase:     10 + g.BeforeRound*10,
 			})
 		}
 		for _, rd := range d.Rounds {
@@ -256,14 +280,26 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 						Summary:        truncateUTF8(strings.TrimSpace(turn.Summary), maxChatSummaryBytes),
 						DocRef:         turn.ResultRef,
 					},
-					phase:    10 + rd.Round*10 + 5,
-					subOrder: turn.CompletedOrder,
+					afterSeq:  turn.AfterSeq,
+					subSeq:    turn.SubSeq,
+					hasCausal: turn.SubSeq > 0,
+					phase:     10 + rd.Round*10 + 5,
+					subOrder:  turn.CompletedOrder,
 				})
 			}
 		}
 	}
 
 	slices.SortStableFunc(entries, func(a, b chatSortEntry) int {
+		if a.hasCausal && b.hasCausal {
+			if c := cmp.Compare(a.afterSeq, b.afterSeq); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.subSeq, b.subSeq); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.msg.ID, b.msg.ID)
+		}
 		if c := cmp.Compare(a.msg.Time, b.msg.Time); c != 0 {
 			return c
 		}
@@ -281,13 +317,50 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 		return cmp.Compare(a.msg.ID, b.msg.ID)
 	})
 
-	chat := make([]board.ChatMessage, 0, len(entries)+len(t.Tasks))
+	totalHistory := len(entries)
+	truncatedHistory := false
+	if len(entries) > dashboardChatLimit {
+		entries = entries[len(entries)-dashboardChatLimit:]
+		truncatedHistory = true
+	}
+
+	// Load result summaries ONLY for the exact result refs in this bounded window.
+	var needRefs []string
+	seenRef := make(map[string]bool)
+	for _, entry := range entries {
+		if entry.msg.Kind == "result" && entry.msg.DiscussionID == "" && entry.msg.DocRef != "" && !seenRef[entry.msg.DocRef] {
+			seenRef[entry.msg.DocRef] = true
+			needRefs = append(needRefs, entry.msg.DocRef)
+		}
+	}
+	if len(needRefs) > 0 {
+		results, err := queryResultSummaries(ctx, db, t.ID, needRefs)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		for i := range entries {
+			msg := &entries[i].msg
+			if msg.Kind != "result" || msg.DiscussionID != "" || msg.DocRef == "" {
+				continue
+			}
+			if r, ok := results[msg.DocRef]; ok {
+				if msg.Summary == "" || len(r.body) > 0 {
+					msg.Summary = truncateUTF8(strings.TrimSpace(r.body), maxChatSummaryBytes)
+				}
+				if msg.Commit == "" {
+					msg.Commit = r.gitSHA
+				}
+			}
+		}
+	}
+
+	chat := make([]board.ChatMessage, 0, len(entries)+min(len(t.Tasks), maxChatStatusRows))
 	for _, entry := range entries {
 		chat = append(chat, entry.msg)
 	}
 
-	// 3. Append live status bubbles for currently active/unfinished tasks and
-	// 1v1 discussions waiting for root reply.
+	// 3. Append bounded live status bubbles for currently active/unfinished
+	// tasks and 1v1 discussions waiting for root reply.
 	var statuses []board.ChatMessage
 	for _, j := range t.Tasks {
 		switch j.State {
@@ -335,6 +408,44 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 	slices.SortStableFunc(statuses, func(a, b board.ChatMessage) int {
 		return cmp.Or(cmp.Compare(a.Time, b.Time), cmp.Compare(a.ID, b.ID))
 	})
+	if len(statuses) > maxChatStatusRows {
+		statuses = statuses[:maxChatStatusRows]
+	}
 	chat = append(chat, statuses...)
-	return chat, nil
+	return chat, totalHistory, truncatedHistory, nil
+}
+
+func queryResultSummaries(ctx context.Context, db *sql.Tx, teamID string, refs []string) (map[string]resultSummaryRow, error) {
+	out := make(map[string]resultSummaryRow, len(refs))
+	const batchSize = 200
+	for start := 0; start < len(refs); start += batchSize {
+		chunk := refs[start:min(start+batchSize, len(refs))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, teamID)
+		for _, r := range chunk {
+			args = append(args, r)
+		}
+		rows, err := db.QueryContext(ctx, `SELECT ref, body, git_sha FROM results WHERE team=? AND ref IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var ref, body, sha string
+			if err := rows.Scan(&ref, &body, &sha); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[ref] = resultSummaryRow{body: body, gitSHA: sha}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

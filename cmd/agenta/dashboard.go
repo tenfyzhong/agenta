@@ -27,6 +27,7 @@ const (
 	dashboardWatchList = "dashboard.watch_list"
 	dashboardSnapshot  = "dashboard.snapshot"
 	dashboardWatch     = "dashboard.watch"
+	dashboardMessage   = "dashboard.message"
 )
 
 var errWorkerDashboard = errors.New("managed workers cannot access the local dashboard")
@@ -41,6 +42,7 @@ type dashboardListing struct {
 type dashboardQuery struct {
 	Team    string `json:"team"`
 	Version int64  `json:"version"`
+	Ref     string `json:"ref,omitempty"`
 }
 
 // Only the private socket routes here. A viewer never needs an actor, a
@@ -71,6 +73,15 @@ func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (
 		}
 		snapshot, err := b.WatchDashboard(ctx, p.Team, p.Version, wait)
 		return transport.SnapshotResult{Value: snapshot}, err
+	case dashboardMessage:
+		var p dashboardQuery
+		if err := json.Unmarshal(q.Params, &p); err != nil {
+			return nil, err
+		}
+		body, err := b.ReadDashboardMessage(ctx, p.Team, p.Ref)
+		return transport.SnapshotResult{Value: struct {
+			Body string `json:"body"`
+		}{Body: body}}, err
 	default:
 		return nil, errUnknownDashboardOperation
 	}

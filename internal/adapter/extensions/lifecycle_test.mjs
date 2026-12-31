@@ -494,6 +494,73 @@ test('OpenCode auto-polls follow-up turns when idle and stops auto-polling after
     await close();
 });
 
+test('OpenCode recovers from prompt rejection and confirms bound session across route switches', async () => {
+    const events = new Map();
+    const reported = [];
+    let currentRoute = { type: 'session', sessionID: 'ses_oc1' };
+    let failNextPrompt = true;
+    let promptCalls = 0;
+    let nextCalls = 0;
+    const pending = { type: 'user', text: 'Agenta delivery first1. Read the task.' };
+    const context = {
+        ui: {
+            router: { current: () => currentRoute },
+            toast: { show() {} },
+        },
+        data: {
+            on(name, handler) { events.set(name, handler); return () => events.delete(name); },
+            session: {
+                status: () => 'idle',
+                message: { get: () => pending },
+            },
+        },
+        client: {
+            session: {
+                async prompt() {
+                    promptCalls++;
+                    if (failNextPrompt) {
+                        failNextPrompt = false;
+                        throw new Error('session busy');
+                    }
+                },
+            },
+        },
+    };
+    let command;
+    context.keymap = { layer(factory) { [command] = factory().commands; } };
+    const close = openCodeLifecycle(context, async (args, params) => {
+        if (args[0] === 'hook') reported.push(params);
+        if (args[0] === 'call' && args[1] === 'next') {
+            nextCalls++;
+            return { prompt: `Follow up\nAgenta delivery next${nextCalls}. Read the task.` };
+        }
+        return {};
+    }, { managed: true, polling: false });
+
+    // Bind initial session and finish first turn.
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc1', inboxID: 'msg1' } });
+    await events.get('session.execution.succeeded')({ data: { sessionID: 'ses_oc1' } });
+
+    // Prompt rejects -> must clear submitted and report delivery_failed so queue does not wedge.
+    await command.run();
+    assert.equal(promptCalls, 1);
+    const failed = reported.find(ev => ev.kind === 'delivery_failed');
+    assert.ok(failed, 'expected delivery_failed hook event on prompt rejection');
+    assert.equal(failed.turn, 'next1');
+
+    // Subsequent delivery succeeds even if user switched routes before inbox.delivered arrives.
+    await command.run();
+    assert.equal(promptCalls, 2);
+    currentRoute = { type: 'home' };
+    pending.text = 'Follow up\nAgenta delivery next2. Read the task.';
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc1', inboxID: 'msg2' } });
+    assert.ok(
+        reported.some(ev => ev.kind === 'start' && ev.session === 'ses_oc1' && ev.turn === 'msg2'),
+        'bound session delivery confirmation must not be dropped on route switch',
+    );
+    await close();
+});
+
 test('Pi and OMP root extensions watch delegated teams and wake only when idle and editor is empty', async () => {
     for (const provider of ['pi', 'omp']) {
         const events = new Map();

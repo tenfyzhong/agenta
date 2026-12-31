@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
+	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
 const (
@@ -103,12 +104,10 @@ func validResumeSession(host, session string) bool {
 	if host == agy {
 		return agySessionID.MatchString(session)
 	}
-	for _, r := range session {
-		if !((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '-' || r == '_' || r == '.') {
-			return false
-		}
+	if host == claude {
+		return origin.IsNativeID(session)
 	}
-	return true
+	return false
 }
 
 func codexCommand(prompt string) []string {

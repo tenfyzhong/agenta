@@ -211,7 +211,7 @@ func TestCommandWithResume(t *testing.T) {
 		{"agy", "read", "conv-123_ABC", []string{"agy", "--mode", "plan", "--sandbox", "--resume", "conv-123_ABC", "--prompt-interactive", prompt}},
 		{"antigravity", "write", "conv-456", []string{"agy", "--resume", "conv-456", "--prompt-interactive", prompt}},
 		{"claude", "read", "550e8400-e29b-41d4-a716-446655440000", []string{"claude", "--resume", "550e8400-e29b-41d4-a716-446655440000", "--permission-mode", "plan", prompt}},
-		{"claude-code", "write", "sess_01", []string{"claude", "--resume", "sess_01", "--permission-mode", "manual", prompt}},
+		{"claude-code", "write", "123e4567-e89b-12d3-a456-426614174000", []string{"claude", "--resume", "123e4567-e89b-12d3-a456-426614174000", "--permission-mode", "manual", prompt}},
 	} {
 		t.Run(tc.provider+"/"+tc.mode, func(t *testing.T) {
 			argv, err := CommandWithResume(tc.provider, binary, prompt, tc.mode, tc.session)
@@ -238,7 +238,7 @@ func TestCommandWithResume(t *testing.T) {
 		})
 	}
 
-	// Reject unsupported provider or invalid resume session IDs.
+	// Reject unsupported provider or invalid resume session IDs (including non-UUID Claude names/search terms).
 	for _, tc := range []struct {
 		provider string
 		session  string
@@ -251,6 +251,9 @@ func TestCommandWithResume(t *testing.T) {
 		{"claude", "-badflag"},
 		{"claude", "bad id"},
 		{"claude", "bad\x00id"},
+		{"claude", "sess_01"},
+		{"claude", "my.session.name"},
+		{"claude", "550e8400-e29b-41d4-a716-44665544000"},
 	} {
 		if _, err := CommandWithResume(tc.provider, binary, prompt, "read", tc.session); err == nil {
 			t.Errorf("CommandWithResume(%q, %q) unexpectedly succeeded", tc.provider, tc.session)

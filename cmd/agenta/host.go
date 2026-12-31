@@ -116,12 +116,7 @@ type ticketData struct {
 }
 
 func (host) CloseWorker(ctx context.Context, session, block string) error {
-	err := rex.CloseWorker(ctx, session, block)
-	if errors.Is(err, rex.ErrWorkerMoved) {
-		// The pane no longer belongs to this session. Never chase it.
-		return nil
-	}
-	return err
+	return rex.CloseWorker(ctx, session, block)
 }
 
 func (host) CleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {

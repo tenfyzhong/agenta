@@ -311,8 +311,8 @@ esac
 	if err := rex.CloseWorker(t.Context(), "session:team", "block:w"); err == nil {
 		t.Fatal("accepted wrong session")
 	}
-	if err := (host{}).CloseWorker(t.Context(), "session:team", "block:w"); err != nil {
-		t.Fatal("would retry moved pane", err)
+	if err := (host{}).CloseWorker(t.Context(), "session:team", "block:w"); !errors.Is(err, rex.ErrWorkerMoved) {
+		t.Fatalf("expected rex.ErrWorkerMoved so broker releases moved pane without resuming, got %v", err)
 	}
 }
 

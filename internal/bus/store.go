@@ -104,6 +104,7 @@ type team struct {
 	PlanVersions                  map[string]*planVersion `json:",omitempty"`
 
 	DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
+	DiscussionSeq                                                           int64 `json:",omitempty"`
 }
 type member struct {
 	ReviewsQueue                                             string          `json:",omitempty"`
@@ -120,7 +121,8 @@ type member struct {
 	ID, Parent, Provider, Role, Mode, Queue                  string
 	Title                                                    string
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
-	ResumeSession                                            string `json:",omitempty"`
+	ResumeSession, ResumeBlock                               string `json:",omitempty"`
+	SessionClosed                                            bool   `json:",omitempty"`
 	Online, Busy, Held, Starting                             bool
 	TakenOver                                                bool   `json:",omitempty"`
 	ExitTask                                                 string `json:",omitempty"`
@@ -140,6 +142,7 @@ type task struct {
 	Assessment, Verdict                                             string      `json:",omitempty"`
 	InputRevision                                                   int
 	ReadEvidence                                                    map[string]string `json:",omitempty"`
+	AssignmentRefs                                                  map[string]string `json:",omitempty"`
 	Batch, Assignment, AckedRef                                     string
 	FileTask                                                        bool
 	Changed                                                         int64
