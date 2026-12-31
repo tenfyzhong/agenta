@@ -491,9 +491,7 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 			} else {
 				m.restoreChatAnchor(anchor, prevScroll)
 			}
-			if !m.chatCompact {
-				return m.loadChatDocs()
-			}
+			return m.loadChatDocs()
 		}
 	case "R":
 		if m.panel == discussionChatPanel {

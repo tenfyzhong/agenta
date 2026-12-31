@@ -811,3 +811,106 @@ func TestChatroomSnapshotUpdatePreservesManualAnchor(t *testing.T) {
 		t.Fatalf("snapshotMsg shifted manual viewport away from turn 3:\n%s", ansi.Strip(m.View()))
 	}
 }
+
+func TestChatroomCleansUnsafeRoleAndMetadata(t *testing.T) {
+	snap := discussionSnapshot()
+	snap.Discussions[0].Participants[0].Role = "evil\x1b]0;spoof\x07\n\r\u202eINJECTED"
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "# Debate\n\n## Topic\nClean role test",
+			"f-guide-2": "# Guidance\n\n## Guidance\nStay safe",
+			"r-turn-1":  "Clean body",
+			"r-turn-2":  "Clean body 2",
+			"r-turn-3":  "Clean body 3",
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 30
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	drainAllChatWaves(t, m, cmd, 10)
+	m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+
+	view := m.View()
+	if strings.ContainsAny(view, "\x07\u202e\r") {
+		t.Fatalf("chatroom view leaked unsafe terminal/direction controls from role:\n%q", view)
+	}
+	for _, line := range m.chatLines() {
+		if strings.ContainsAny(line.text, "\n\r\x07\u202e") {
+			t.Fatalf("chatLines entry contains raw newline or control from role: %q", line.text)
+		}
+	}
+}
+
+func TestChatroomEightMiBReverseNavigationTailHomeRCompactTail(t *testing.T) {
+	snap := discussionSnapshot()
+	marker := "EIGHT_MIB_NAV_TAIL_MARKER"
+	eightMiB := strings.Repeat("Z", maxChatCacheBytes-len(marker)) + marker
+	snap.Discussions[0].Guidance = nil
+	snap.Discussions[0].Rounds = []board.DiscussionRound{
+		{
+			Round: 1,
+			Turns: []board.DiscussionTurn{
+				{Participant: "arch", Task: "t1", State: "done", Stance: "propose", Summary: "Huge turn summary", ResultRef: "r-turn-1", CompletedAt: 1700000100, CompletedOrder: 1},
+			},
+		},
+	}
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "# Debate\n\n## Topic\nTOPIC_BODY_MUST_RELOAD",
+			"r-turn-1":  eightMiB,
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 30
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	// 1. Live tail loads 8 MiB turn and evicts topic.
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	drainAllChatWaves(t, m, cmd, 10)
+	if !strings.Contains(ansi.Strip(m.View()), marker) {
+		t.Fatalf("expected 8 MiB turn rendered at tail")
+	}
+
+	// 2. Home must bring topic to highest priority, evicting 8 MiB turn and rendering topic!
+	homeCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+	drainAllChatWaves(t, m, homeCmd, 10)
+	if !strings.Contains(ansi.Strip(m.View()), "TOPIC_BODY_MUST_RELOAD") {
+		t.Fatalf("Home failed to reload evicted topic:\n%s", ansi.Strip(m.View()))
+	}
+
+	// 3. Pressing R at Home must quiesce cleanly and keep topic visible (not thrash).
+	retryCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	drainAllChatWaves(t, m, retryCmd, 10)
+	if !strings.Contains(ansi.Strip(m.View()), "TOPIC_BODY_MUST_RELOAD") {
+		t.Fatalf("R at Home lost topic:\n%s", ansi.Strip(m.View()))
+	}
+
+	// 4. Return to live tail (G) -> 8 MiB turn reloads and evicts topic again.
+	tailCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	drainAllChatWaves(t, m, tailCmd, 10)
+	if !strings.Contains(ansi.Strip(m.View()), marker) {
+		t.Fatalf("G failed to reload 8 MiB turn at tail:\n%s", ansi.Strip(m.View()))
+	}
+
+	// 5. Press 'f' to enter Compact mode while topic is evicted -> must reload topic immediately (no stuck Loading topic)!
+	compactCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	drainAllChatWaves(t, m, compactCmd, 10)
+	if !strings.Contains(ansi.Strip(m.View()), "TOPIC_BODY_MUST_RELOAD") {
+		t.Fatalf("entering Compact mode did not reload evicted topic:\n%s", ansi.Strip(m.View()))
+	}
+
+	// 6. Press 'f' back to Full mode in live tail -> 8 MiB turn reloads and quiesces cleanly.
+	fullCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
+	drainAllChatWaves(t, m, fullCmd, 10)
+	if !strings.Contains(ansi.Strip(m.View()), marker) {
+		t.Fatalf("returning to Full tail failed to reload 8 MiB turn:\n%s", ansi.Strip(m.View()))
+	}
+}

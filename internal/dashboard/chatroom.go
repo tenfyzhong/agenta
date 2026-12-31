@@ -161,29 +161,73 @@ func (m *model) chatVisibleAnchors() (visible map[string]bool, visStart, totalLi
 	return visible, visStart, totalLines
 }
 
-// chatVisibleFocusKey identifies the ordered set of document-backed anchors
-// currently intersecting the chatroom viewport. Scrolling strictly within the
-// same visible message leaves this key unchanged so deferred peers are not
-// re-fetched on every line scroll.
+type chatDocEntry struct {
+	anchor string
+	ref    string
+	isTurn bool
+}
+
+// chatDocEntries returns all previewable documents for d in exact display
+// order (Single Source of Truth matching chatLines).
+func (m *model) chatDocEntries(d board.Discussion) []chatDocEntry {
+	var entries []chatDocEntry
+	if d.TopicRef != "" {
+		entries = append(entries, chatDocEntry{anchor: "topic", ref: d.TopicRef, isTurn: false})
+	}
+	guidanceByRound := make(map[int][]board.DiscussionGuidance)
+	for _, g := range d.Guidance {
+		guidanceByRound[g.BeforeRound] = append(guidanceByRound[g.BeforeRound], g)
+	}
+	for _, rd := range d.Rounds {
+		for _, g := range guidanceByRound[rd.Round] {
+			if g.Ref != "" {
+				entries = append(entries, chatDocEntry{anchor: "guide:" + g.Ref, ref: g.Ref, isTurn: false})
+			}
+		}
+		if m.chatCompact {
+			continue
+		}
+		for _, turn := range orderedTurns(rd) {
+			if turn.State == "done" && turn.ResultRef != "" {
+				entries = append(entries, chatDocEntry{anchor: "turn:" + turn.Task, ref: turn.ResultRef, isTurn: true})
+			}
+		}
+	}
+	return entries
+}
+
+// chatVisibleFocusKey identifies the ordered priority prefix of document-backed
+// anchors currently intersecting the chatroom viewport. Scrolling strictly
+// within the same visible message leaves this key unchanged so deferred peers
+// are not re-fetched on every line scroll, while switching between Home and
+// live tail updates the key when visible priority order changes.
 func (m *model) chatVisibleFocusKey() string {
-	lines := m.chatLines()
-	if len(lines) == 0 {
+	d := m.activeChatDiscussion()
+	if d.ID == "" {
 		return ""
 	}
-	page := max(1, m.pageSize())
-	var visStart int
-	if m.chatFollow {
-		visStart = max(0, len(lines)-page)
-	} else {
-		visStart = max(0, min(m.scroll, len(lines)-1))
+	visible, _, _ := m.chatVisibleAnchors()
+	if len(visible) == 0 {
+		return ""
 	}
-	visEnd := min(len(lines), visStart+page)
+	entries := m.chatDocEntries(d)
 	var anchors []string
-	for _, line := range lines[visStart:visEnd] {
-		if line.anchor == "topic" || strings.HasPrefix(line.anchor, "guide:") || strings.HasPrefix(line.anchor, "turn:") {
-			if len(anchors) == 0 || anchors[len(anchors)-1] != line.anchor {
-				anchors = append(anchors, line.anchor)
+	if m.chatFollow {
+		for i := len(entries) - 1; i >= 0; i-- {
+			if entries[i].isTurn && visible[entries[i].anchor] {
+				anchors = append(anchors, entries[i].anchor)
 			}
+		}
+		for _, e := range entries {
+			if !e.isTurn && visible[e.anchor] {
+				anchors = append(anchors, e.anchor)
+			}
+		}
+		return strings.Join(anchors, ",")
+	}
+	for _, e := range entries {
+		if visible[e.anchor] {
+			anchors = append(anchors, e.anchor)
 		}
 	}
 	return strings.Join(anchors, ",")
@@ -201,9 +245,15 @@ func (m *model) onChatScrolled(prevFocus string) tea.Cmd {
 }
 
 // chatPriorityRefs returns the viewport-centered working set of refs for d,
-// capped at maxChatCacheDocs. Visible items always outrank off-screen items so
-// a single legal 8 MiB visible turn can evict off-screen topic/guidance docs.
+// capped at maxChatCacheDocs. In live-tail mode, visible tail turns outrank
+// metadata so an 8 MiB result can render; in manual mode, documents are ranked
+// from the reader's actual top visible anchor (including topic and guidance)
+// so Home/scrolling back onto evicted metadata always reloads it.
 func (m *model) chatPriorityRefs(d board.Discussion) []string {
+	entries := m.chatDocEntries(d)
+	if len(entries) == 0 {
+		return nil
+	}
 	var desired []string
 	add := func(ref string) {
 		if ref == "" || len(desired) >= maxChatCacheDocs || slices.Contains(desired, ref) {
@@ -213,99 +263,69 @@ func (m *model) chatPriorityRefs(d board.Discussion) []string {
 	}
 	visible, visStart, totalLines := m.chatVisibleAnchors()
 
-	addVisibleMeta := func() {
-		if visible["topic"] {
-			add(d.TopicRef)
-		}
-		for _, g := range d.Guidance {
-			if visible["guide:"+g.Ref] {
-				add(g.Ref)
+	if m.chatFollow {
+		addedVisTurn := false
+		for i := len(entries) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
+			if entries[i].isTurn && visible[entries[i].anchor] {
+				add(entries[i].ref)
+				addedVisTurn = true
 			}
 		}
-	}
-	addAllMeta := func() {
-		add(d.TopicRef)
-		for _, g := range d.Guidance {
-			add(g.Ref)
-		}
-	}
-
-	if m.chatCompact {
-		addVisibleMeta()
-		addAllMeta()
-		return desired
-	}
-
-	type turnRef struct {
-		anchor string
-		ref    string
-	}
-	var all []turnRef
-	for _, rd := range d.Rounds {
-		for _, turn := range orderedTurns(rd) {
-			if turn.State == "done" && turn.ResultRef != "" {
-				all = append(all, turnRef{anchor: "turn:" + turn.Task, ref: turn.ResultRef})
+		if !addedVisTurn {
+			for i := len(entries) - 1; i >= 0; i-- {
+				if entries[i].isTurn {
+					add(entries[i].ref)
+					break
+				}
 			}
 		}
-	}
-	if len(all) == 0 {
-		addVisibleMeta()
-		addAllMeta()
+		for _, e := range entries {
+			if !e.isTurn && visible[e.anchor] {
+				add(e.ref)
+			}
+		}
+		for i := len(entries) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
+			if entries[i].isTurn {
+				add(entries[i].ref)
+			}
+		}
+		for _, e := range entries {
+			if !e.isTurn {
+				add(e.ref)
+			}
+		}
 		return desired
 	}
 
 	firstVis, lastVis := -1, -1
-	for i, tr := range all {
-		if visible[tr.anchor] {
+	for i, e := range entries {
+		if visible[e.anchor] {
 			if firstVis < 0 {
 				firstVis = i
 			}
 			lastVis = i
 		}
 	}
-
-	if m.chatFollow {
-		// In live tail mode, prioritize the visible tail turns first (newest
-		// first), then visible metadata, then older turns, then off-screen metadata.
-		if firstVis >= 0 {
-			for i := lastVis; i >= firstVis && len(desired) < maxChatCacheDocs; i-- {
-				add(all[i].ref)
-			}
-		} else {
-			add(all[len(all)-1].ref)
-		}
-		addVisibleMeta()
-		for i := len(all) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
-			add(all[i].ref)
-		}
-		addAllMeta()
-		return desired
-	}
-
-	// In manual mode, prioritize visible turns top-to-bottom, then visible
-	// metadata, then turns expanding outward from the viewport, then off-screen metadata.
-	focusStart, focusEnd := len(all)-1, len(all)-1
+	focusStart, focusEnd := len(entries)-1, len(entries)-1
 	if firstVis >= 0 {
 		focusStart, focusEnd = firstVis, lastVis
 		for i := focusStart; i <= focusEnd && len(desired) < maxChatCacheDocs; i++ {
-			add(all[i].ref)
+			add(entries[i].ref)
 		}
-	} else if visStart < totalLines/2 {
-		focusStart, focusEnd = 0, 0
+	} else {
+		if visStart < totalLines/2 {
+			focusStart, focusEnd = 0, 0
+		}
+		add(entries[focusStart].ref)
 	}
-	addVisibleMeta()
-	if firstVis < 0 {
-		add(all[focusStart].ref)
-	}
-	for dist := 1; len(desired) < maxChatCacheDocs && (focusStart-dist >= 0 || focusEnd+dist < len(all)); dist++ {
-		if focusEnd+dist < len(all) {
-			add(all[focusEnd+dist].ref)
+	for dist := 1; len(desired) < maxChatCacheDocs && (focusStart-dist >= 0 || focusEnd+dist < len(entries)); dist++ {
+		if focusEnd+dist < len(entries) {
+			add(entries[focusEnd+dist].ref)
 		}
 		if focusStart-dist >= 0 {
-			add(all[focusStart-dist].ref)
+			add(entries[focusStart-dist].ref)
 		}
 	}
-	addAllMeta()
 	return desired
 }
 
@@ -600,9 +620,9 @@ func (m *model) chatLines() []docLine {
 	roster := make([]string, 0, len(d.Participants))
 	for _, p := range d.Participants {
 		participants[p.Key] = p
-		label := p.Key
+		label := CleanText(p.Key)
 		if p.Provider != "" {
-			label += " (" + p.Provider + ")"
+			label += " (" + CleanText(p.Provider) + ")"
 		}
 		roster = append(roster, label)
 	}
@@ -680,7 +700,7 @@ func (m *model) chatLines() []docLine {
 				metaParts = append(metaParts, p.Role)
 			}
 			if len(metaParts) > 0 {
-				speaker += muted.Render(" (" + strings.Join(metaParts, "/") + ")")
+				speaker += muted.Render(" (" + CleanText(strings.Join(metaParts, "/")) + ")")
 			}
 
 			addText("")

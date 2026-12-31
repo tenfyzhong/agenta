@@ -2059,3 +2059,153 @@ func TestDiscussionRejectsNULAndInvalidUTF8InInputsAndRole(t *testing.T) {
 		t.Fatalf("expected only 1 valid discussion persisted, got %d", len(list))
 	}
 }
+
+func TestLateReceiveAfterEmptyStopClearsDiscussionBlockedAndPreservesPeerBlock(t *testing.T) {
+	t.Run("single_blocker_retires_alert_and_resumes", func(t *testing.T) {
+		r, h, _ := setupDiscussion(t)
+		started := r.call("discuss.start", obj{
+			"title":      "Late Receive Empty Stop",
+			"topic":      "Late receive after blank stop must clear discussion.blocked.",
+			"max_rounds": 2,
+			"participants": []obj{
+				{"key": "a", "agent": "pi"},
+				{"key": "b", "agent": "pi"},
+			},
+		})
+		discID := started["discussion"].(string)
+		r.tick()
+		wA, wB := r.worker(h.launches[0]), r.worker(h.launches[1])
+		// Matching start + blank stop BEFORE receive puts task A into awaiting_result and blocks discussion.
+		wA.call("event", obj{"kind": "start", "session": "sA", "turn": "tA1", "text": h.launches[0].Prompt})
+		wA.call("event", obj{"kind": "stop", "session": "sA", "turn": "tA1", "text": ""})
+		if info := r.call("read", obj{"ref": discID}); info["state"] != "blocked" {
+			t.Fatalf("expected blocked after blank stop, got %+v", info)
+		}
+
+		// Late receive accepts the delivery -> must clear awaiting_result reason, restore discussion to running, and retire stale discussion.blocked!
+		evA := wA.take()
+		taskA := r.call("read", obj{"ref": evA["task"]})
+		if taskA["state"] != "running" || taskA["reason"] != "" {
+			t.Fatalf("expected task A running with empty reason after receive, got %+v", taskA)
+		}
+		if info := r.call("read", obj{"ref": discID}); info["state"] != "running" || info["reason"] != nil {
+			t.Fatalf("expected discussion running with cleared reason after late receive, got %+v", info)
+		}
+
+		confirmAllRequired(wA, evA)
+		wA.call("complete", obj{"delivery": evA["id"], "summary": "A R1", "stance": "propose"})
+		evB := wB.take()
+		confirmAllRequired(wB, evB)
+		wB.call("complete", obj{"delivery": evB["id"], "summary": "B R1", "stance": "propose"})
+		r.tick()
+		for _, w := range []client{wA, wB} {
+			w.call("next", nil)
+			ev := w.take()
+			confirmAllRequired(w, ev)
+			w.call("complete", obj{"delivery": ev["id"], "summary": "Agree", "stance": "agree"})
+		}
+
+		evs := events(r.call("receive", nil))
+		if len(evs) != 1 || evs[0].(obj)["type"] != "discussion.converged" {
+			t.Fatalf("expected only discussion.converged (no stale discussion.blocked), got %+v", evs)
+		}
+	})
+
+	t.Run("preserves_independent_peer_block", func(t *testing.T) {
+		r, h, _ := setupDiscussion(t)
+		started := r.call("discuss.start", obj{
+			"title":      "Late Receive Peer Block",
+			"topic":      "Late receive on A must preserve independent block on B.",
+			"max_rounds": 2,
+			"participants": []obj{
+				{"key": "a", "agent": "pi"},
+				{"key": "b", "agent": "pi"},
+			},
+		})
+		discID := started["discussion"].(string)
+		r.tick()
+		wA, wB := r.worker(h.launches[0]), r.worker(h.launches[1])
+		wA.call("event", obj{"kind": "start", "session": "sA", "turn": "tA1", "text": h.launches[0].Prompt})
+		wA.call("event", obj{"kind": "stop", "session": "sA", "turn": "tA1", "text": ""})
+		evB := wB.take()
+		wB.call("block", obj{"delivery": evB["id"], "text": "peer b failure"})
+
+		// A accepts its delivery late -> discussion must STAY blocked pointing to peer B, and peer B's alert must remain queued.
+		_ = wA.take()
+		info := r.call("read", obj{"ref": discID})
+		if info["state"] != "blocked" || !strings.Contains(info["reason"].(string), "peer b failure") {
+			t.Fatalf("expected discussion still blocked by peer B, got %+v", info)
+		}
+		evs := events(r.call("receive", nil))
+		if len(evs) != 1 || !strings.Contains(evs[0].(obj)["text"].(string), "peer b failure") {
+			t.Fatalf("expected only peer B's discussion.blocked alert, got %+v", evs)
+		}
+	})
+}
+
+func TestDiscussionRejectsInvalidRawUTF8JSONAndPreservesLegitimateReplacementChar(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	rawCall := func(method string, raw []byte) (any, error) {
+		req := r.r
+		req.Method = method
+		req.Params = json.RawMessage(raw)
+		return r.b.Handle(context.Background(), req)
+	}
+
+	// Raw malformed UTF-8 bytes in topic, focus, and role must be rejected before json.Unmarshal turns them into U+FFFD.
+	badPayloads := [][]byte{
+		append(append([]byte(`{"title":"Raw UTF8 Topic","topic":"bad`), 0xff), []byte(`topic","participants":[{"key":"a","agent":"pi"},{"key":"b","agent":"pi"}]}`)...),
+		append(append([]byte(`{"title":"Raw UTF8 Focus","topic":"ok","participants":[{"key":"a","agent":"pi","focus":"bad`), 0xff), []byte(`focus"},{"key":"b","agent":"pi"}]}`)...),
+		append(append([]byte(`{"title":"Raw UTF8 Role","topic":"ok","participants":[{"key":"a","agent":"pi","role":"bad`), 0xff), []byte(`role"},{"key":"b","agent":"pi"}]}`)...),
+	}
+	for i, payload := range badPayloads {
+		if _, err := rawCall("discuss.start", payload); err == nil {
+			t.Fatalf("bad raw UTF-8 payload #%d should have failed", i)
+		}
+	}
+	// Verify zero discussions were persisted on rejection.
+	if list := r.call("discuss.list", nil)["discussions"].([]any); len(list) != 0 {
+		t.Fatalf("rejected raw UTF-8 calls mutated state: %+v", list)
+	}
+
+	// Legitimate U+FFFD replacement character in valid UTF-8 MUST still be accepted.
+	okRaw := []byte(`{"title":"Legit Replacement","topic":"Check ` + "\uFFFD" + ` marker","max_rounds":2,"participants":[{"key":"a","agent":"pi","role":"role-` + "\uFFFD" + `","focus":"focus-` + "\uFFFD" + `"},{"key":"b","agent":"pi"}]}`)
+	startedAny, err := rawCall("discuss.start", okRaw)
+	if err != nil {
+		t.Fatalf("legitimate U+FFFD should succeed, got err: %v", err)
+	}
+	discID := startedAny.(object)["discussion"].(string)
+
+	// Run discussion to convergence so we can test discuss.continue raw UTF-8 rejection & legitimate U+FFFD.
+	r.tick()
+	w1, w2 := r.worker(h.launches[0]), r.worker(h.launches[1])
+	for round := range 2 {
+		for _, w := range []client{w1, w2} {
+			if round > 0 {
+				w.call("next", nil)
+			}
+			ev := w.take()
+			confirmAllRequired(w, ev)
+			stance := "propose"
+			if round > 0 {
+				stance = "agree"
+			}
+			w.call("complete", obj{"delivery": ev["id"], "summary": "ok", "stance": stance})
+		}
+		if round == 0 {
+			r.tick()
+		}
+	}
+
+	badGuidance := append(append([]byte(`{"discussion":"`+discID+`","guidance":"bad`), 0xff), []byte(`guidance","rounds":1}`)...)
+	if _, err := rawCall("discuss.continue", badGuidance); err == nil {
+		t.Fatal("raw invalid UTF-8 guidance should have failed")
+	}
+	if info := r.call("read", obj{"ref": discID}); info["state"] != "converged" {
+		t.Fatalf("rejected continue mutated discussion state: %+v", info)
+	}
+	okGuidance := []byte(`{"discussion":"` + discID + `","guidance":"Legit ` + "\uFFFD" + ` guidance","rounds":1}`)
+	if _, err := rawCall("discuss.continue", okGuidance); err != nil {
+		t.Fatalf("legitimate U+FFFD guidance should succeed, got err: %v", err)
+	}
+}

@@ -312,7 +312,18 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			}
 			tx.me.cancelExit()
 			tx.me.Current = m.ID
+			wasAwaiting := j.State == "awaiting_result" || j.State == "awaiting_plan"
 			j.State = "running"
+			if wasAwaiting {
+				j.Reason = ""
+				if err := tx.retireFailureNotices(j); err != nil {
+					return nil, false, err
+				}
+			}
+			if j.Discussion != "" {
+				tx.syncDiscussionState(tx.discussion(j.Discussion))
+			}
+			tx.dirty = true
 			m.Context = slices.Clone(j.Snapshot)
 			for i, v := range m.Context {
 				m.Context[i].ResultPath = tx.describe(v.Ref).Path

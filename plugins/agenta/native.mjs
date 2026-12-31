@@ -124,8 +124,9 @@ export function attach(api, provider, invoke = run, {
         if (active) {
             if (active.delivery === delivery) return;
             const previous = active;
+            last = previous;
             active = undefined;
-            void report('interrupt', session, previous.turn);
+            await report('interrupt', session, previous.turn);
         }
         if (!delivery) {
             if (managed) await reportTakeover(report, session, last);

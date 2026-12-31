@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/workspace"
@@ -544,6 +545,9 @@ func (tx *transaction) commit(b *Broker) error {
 func decode(raw json.RawMessage, v any) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
+	}
+	if !utf8.Valid(raw) {
+		return errors.New("params must be valid UTF-8 JSON")
 	}
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.TrimSpace(raw)[0] != '{' {
 		return errors.New("params must be an object")

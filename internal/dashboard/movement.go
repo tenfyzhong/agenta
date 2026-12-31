@@ -66,12 +66,22 @@ func (m *model) goToRow(row int) {
 		}
 		return min(row, length) - 1
 	})
+	if m.panel == discussionChatPanel {
+		if row == 0 {
+			m.chatFollow = true
+		} else if row == 1 {
+			m.chatFollow = false
+		}
+	}
 }
 
 func (m *model) moveBy(delta int) {
 	m.moveSelection(func(index, length int) int {
 		return max(0, min(index+delta, length-1))
 	})
+	if m.panel == discussionChatPanel && delta < 0 {
+		m.chatFollow = false
+	}
 }
 
 func (m *model) moveSelection(update func(index, length int) int) {

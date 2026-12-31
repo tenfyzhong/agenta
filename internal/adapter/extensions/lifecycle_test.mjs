@@ -258,6 +258,35 @@ for (const provider of ['pi', 'omp']) {
         assert.deepEqual(host.reported.at(-1), { ...host.reported[1], kind: 'takeover', text: '' });
     });
 
+    test(provider + ' retains interrupted active turn on manual prompt for takeover and retry polling', async () => {
+        const host = fixture(provider);
+        await host.emit('session_start', {});
+        // Case 1: first active turn interrupted before settlement (last was undefined).
+        await host.emit('message_start', { message: { role: 'user', content: 'Agenta delivery task1. Read.' } });
+        const firstTurn = host.reported[0].turn;
+        await host.emit('message_start', { message: { role: 'user', content: 'human interruption on turn 1' } });
+        assert.deepEqual(host.reported.map(event => [event.kind, event.turn]), [
+            ['start', firstTurn],
+            ['interrupt', firstTurn],
+            ['takeover', firstTurn],
+        ]);
+        // Retry polling must NOT be stranded after a first-turn interruption.
+        await host.worker.poll();
+        assert.deepEqual(host.sent, ['Validate access checks\nAgenta delivery next2. Read the task.']);
+
+        // Case 2: subsequent active turn interrupted must report the second turn, not stale firstTurn.
+        host.reported.length = 0;
+        await host.emit('message_start', { message: { role: 'user', content: 'Agenta delivery task2. Read.' } });
+        const secondTurn = host.reported[0].turn;
+        assert.notEqual(secondTurn, firstTurn);
+        await host.emit('message_start', { message: { role: 'user', content: 'human interruption on turn 2' } });
+        assert.deepEqual(host.reported.map(event => [event.kind, event.turn]), [
+            ['start', secondTurn],
+            ['interrupt', secondTurn],
+            ['takeover', secondTurn],
+        ]);
+    });
+
     test(provider + ' names a managed session for each titled assignment', async () => {
         const host = fixture(provider);
         const stop = provider === 'pi' ? 'agent_settled' : 'agent_end';
