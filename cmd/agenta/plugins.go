@@ -65,7 +65,11 @@ func runPluginCommand(ctx context.Context, command string, args []string, out io
 		if dry {
 			fmt.Fprintln(out, "First-time install preview. No client commands will run or files will change.")
 		}
-		fmt.Fprintf(out, "Plugin source: %s\n", clients[0].Source)
+		source := clients[0].Source
+		if clients[0].Branch != "" {
+			source += "/tree/" + clients[0].Branch
+		}
+		fmt.Fprintf(out, "Plugin source: %s\n", source)
 	}
 	for _, client := range clients {
 		fmt.Fprintf(out, "\n%s Agenta for %s\n", action, client.Name)

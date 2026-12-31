@@ -18,8 +18,9 @@ const (
 	pluginName     = "agenta"
 	githubRepo     = "tenfyzhong/agenta"
 	GitHubURL      = "https://github.com/" + githubRepo
-	piSource       = "git:github.com/" + githubRepo + "@main"
-	openCodeSource = "github:" + githubRepo + "#main::path:" + packageDir
+	piPrefix       = "git:github.com/" + githubRepo + "@"
+	openCodePrefix = "github:" + githubRepo + "#"
+	openCodeSuffix = "::path:" + packageDir
 )
 const pluginSelector = "agenta@agenta"
 const skillFile = "skills/agenta/SKILL.md"

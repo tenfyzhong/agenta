@@ -20,11 +20,19 @@ skill, extension or TUI entry point and hooks. For OpenCode it shows the
 report reflects updates or reused registrations. Failed clients are reported
 separately and cause a nonzero exit. Installation does not start the daemon.
 
-In a checkout, `make plugin` builds the checked-out branch and uses that
-binary to install its plugins. A clean branch with an upstream is updated
-with `git pull --ff-only` before the build. A checkout with local changes
-or no upstream uses its current files. Both modes reuse the checkout.
-Use `make plugin HOSTS="pi omp"` to select clients.
+Run `make plugin` to build the installer locally and install plugins from
+the branch with the same name on `tenfyzhong/agenta` on GitHub. Push the
+branch first. Local edits and unpushed commits are excluded from the plugin.
+The command leaves the checkout alone and stops before installing if HEAD
+is detached or the remote branch cannot be resolved. Avoid `@`, `#`, `?`
+and `%` in branch names because plugin sources use them as delimiters. Use
+`make plugin HOSTS="pi omp"` to select clients.
+
+Running the command on another branch switches the selected clients to that
+branch. Run `agenta install` to return to `main`. For branches other than
+`main`, OMP reads a generated catalog under `~/.config/agenta/omp-marketplace`
+(or `$XDG_CONFIG_HOME/agenta/omp-marketplace`) and fetches `plugins/agenta`
+directly from the specified Git ref. `agenta uninstall omp` removes this catalog.
 
 Restart affected clients after installing or updating. A client may ask you
 to review hook permissions. Rerun `agenta install` to refresh the plugins.

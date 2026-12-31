@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 
 	"github.com/tenfyzhong/agenta/internal/paths"
@@ -160,7 +161,7 @@ func (p *removalPlan) openCode(base, pkg string) error {
 	if err != nil {
 		return err
 	}
-	if info != nil && bytes.Equal(data, managedSkill()) {
+	if info != nil && ownedSkill(data) {
 		p.files[path] = fileEdit{before: data, info: info}
 	}
 	path = filepath.Join(base, "cli.json")
@@ -186,10 +187,14 @@ func (p *removalPlan) native(list func(...string) ([]byte, error), root string) 
 		if err != nil {
 			return err
 		}
-		for _, source := range []string{piSource, path} {
-			if hasPiPackage(data, source) {
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			source := string(bytes.TrimSpace(line))
+			if ref, ok := strings.CutPrefix(source, piPrefix); ok && ref != "" && !strings.ContainsAny(ref, " \t") {
 				p.commands = append(p.commands, []string{"remove", source})
 			}
+		}
+		if hasPiPackage(data, path) {
+			p.commands = append(p.commands, []string{"remove", path})
 		}
 	case "agy":
 		raw, err := list("plugin", "list", "--json")
@@ -224,45 +229,72 @@ func (p *removalPlan) native(list func(...string) ([]byte, error), root string) 
 			return errors.New("refusing to uninstall an unrelated Antigravity plugin")
 		}
 	case "codex", "claude", "omp":
-		registered, err := marketplaceRegistered(list, p.host, root, GitHubURL)
-		if err != nil || !registered {
+		current, err := registeredMarketplace(list, p.host, root)
+		if err != nil {
 			return err
 		}
-		remove := []string{"plugin", "marketplace", "remove", pluginName}
-		if p.host == "codex" {
-			raw, err := list("plugin", "list", "--marketplace", pluginName, "--json")
-			if err != nil {
+		if p.host == "omp" {
+			if err := planOMPCatalog(p.files, root, ""); err != nil {
 				return err
-			}
-			var doc struct{ Installed []struct{ PluginID string } }
-			if err := json.Unmarshal(raw, &doc); err != nil {
-				return err
-			}
-			for _, item := range doc.Installed {
-				if item.PluginID == pluginSelector {
-					p.commands = append(p.commands, []string{"plugin", "remove", pluginSelector})
-					break
-				}
-			}
-		} else {
-			data, err := list("plugin", "list", "--json")
-			if err != nil {
-				return err
-			}
-			installed, err := userPluginInstalled(data, p.host)
-			if err != nil {
-				return err
-			}
-			args := []string{"plugin", "uninstall", pluginSelector, "--scope", "user"}
-			if p.host == "claude" {
-				args = append(args, "--keep-data")
-				remove = append(remove, "--scope", "user")
-			}
-			if installed {
-				p.commands = append(p.commands, args)
 			}
 		}
-		p.commands = append(p.commands, remove)
+		if current.source == "" {
+			return nil
+		}
+		removal, err := planMarketplaceRemoval(p.host, list, true)
+		if err != nil {
+			return err
+		}
+		if removal.uninstall != nil {
+			p.commands = append(p.commands, removal.uninstall)
+		}
+		p.commands = append(p.commands, removal.remove)
 	}
 	return nil
+}
+
+// Claude removes plugin data when dropping a marketplace with installed
+// plugins. Uninstall with --keep-data first, even during a source change.
+type marketplaceRemoval struct {
+	uninstall, remove []string
+}
+
+func planMarketplaceRemoval(host string, list func(...string) ([]byte, error), uninstall bool) (marketplaceRemoval, error) {
+	var plan marketplaceRemoval
+	remove := []string{"plugin", "marketplace", "remove", pluginName}
+	if host == "codex" && uninstall {
+		raw, err := list("plugin", "list", "--marketplace", pluginName, "--json")
+		if err != nil {
+			return marketplaceRemoval{}, err
+		}
+		var doc struct{ Installed []struct{ PluginID string } }
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return marketplaceRemoval{}, err
+		}
+		for _, item := range doc.Installed {
+			if item.PluginID == pluginSelector {
+				plan.uninstall = []string{"plugin", "remove", pluginSelector}
+				break
+			}
+		}
+	} else if host == "claude" || uninstall {
+		data, err := list("plugin", "list", "--json")
+		if err != nil {
+			return marketplaceRemoval{}, err
+		}
+		installed, err := userPluginInstalled(data, host)
+		if err != nil {
+			return marketplaceRemoval{}, err
+		}
+		args := []string{"plugin", "uninstall", pluginSelector, "--scope", "user"}
+		if host == "claude" {
+			args = append(args, "--keep-data")
+			remove = append(remove, "--scope", "user")
+		}
+		if installed {
+			plan.uninstall = args
+		}
+	}
+	plan.remove = remove
+	return plan, nil
 }

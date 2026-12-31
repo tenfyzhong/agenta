@@ -37,10 +37,8 @@ endif
 uninstall:
 	$(BREW) uninstall tenfyzhong/tap/agenta
 
-plugin:
-	$(NODE) scripts/plugin-source.mjs
-	$(MAKE) build
-	AGENTA_PLUGIN_SOURCE=checkout $(call shell-quote,$(OUTPUT)) install $(foreach host,$(HOSTS),$(call shell-quote,$(host)))
+plugin: build
+	AGENTA_PLUGIN_SOURCE=branch $(call shell-quote,$(OUTPUT)) install $(foreach host,$(HOSTS),$(call shell-quote,$(host)))
 
 fmt-check:
 	@set -eu; \
@@ -78,7 +76,7 @@ help:
 		'make switch       Link an installed keg without building or downloading' \
 		'                  Set VERSION=local (default), stable or head' \
 		'make uninstall    Remove the Homebrew installation' \
-		'make plugin       Install host plugins from this branch (optional HOSTS)' \
+		'make plugin       Install plugins from the current branch on GitHub (optional HOSTS)' \
 		'make check        Check formatting, run go vet, and run tests' \
 		'make e2e          Run end-to-end tests with local Rex and Codex fixtures' \
 		'make release TAG=v1.2.3  Package archives (optional TARGET=linux-amd64)' \

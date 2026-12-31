@@ -13,7 +13,7 @@ func setupHome(t *testing.T) string {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", home)
-	for _, key := range []string{"XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG"} {
+	for _, key := range []string{"XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "CODEX_HOME"} {
 		t.Setenv(key, "")
 	}
 	return home
