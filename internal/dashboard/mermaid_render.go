@@ -1601,6 +1601,72 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 			}
 		}
 
+		edgeScope := func(e *mermaidEdge) string {
+			fn, tn := g.nodeMap[e.from], g.nodeMap[e.to]
+			if fn != nil && tn != nil && fn.subgraph != "" && fn.subgraph == tn.subgraph {
+				return fn.subgraph
+			}
+			return ""
+		}
+
+		directEdges := directByLayer[li]
+		sideEdges := sideByLayer[li]
+		emittedDirect := make([]bool, len(directEdges))
+		emittedSide := make([]bool, len(sideEdges))
+
+		emitDirectConnector := func(e *mermaidEdge, center, connAvail int) bool {
+			cx := min(center, max(0, connAvail-1))
+			stem := "│"
+			switch e.style {
+			case edgeDashed:
+				stem = "┆"
+			case edgeThick:
+				stem = "║"
+			}
+			pad := strings.Repeat(" ", cx)
+			if e.arrow == arrowBidir {
+				if !out.add(wrapInSub(pad + mdDiagramEdge.Render("▲"))) {
+					return false
+				}
+			}
+			if e.label != "" {
+				lbl := clipMermaidText(e.label, max(4, connAvail-cx-2))
+				if !out.add(wrapInSub(pad + mdDiagramEdge.Render(stem+" "+lbl))) {
+					return false
+				}
+			} else {
+				if !out.add(wrapInSub(pad + mdDiagramEdge.Render(stem))) {
+					return false
+				}
+			}
+			head := "▼"
+			if e.arrow == arrowNone {
+				head = stem
+			}
+			return out.add(wrapInSub(pad + mdDiagramEdge.Render(head)))
+		}
+
+		emitEdgeSummary := func(e *mermaidEdge, connAvail int) bool {
+			if out.full() {
+				out.overflow = true
+				return false
+			}
+			elLines, ov := formatEdgeSummary(g, e, connAvail, out.remaining())
+			for _, el := range elLines {
+				if !out.add(wrapInSub(el)) {
+					return false
+				}
+			}
+			if ov {
+				out.overflow = true
+				return false
+			}
+			return true
+		}
+
+		// Render each subgraph group and immediately emit any edges scoped
+		// strictly inside that group (including outer self/back/skip edges when
+		// grp.sub == "") so outer edges NEVER leak inside a subgraph frame.
 		for _, grp := range groups {
 			if !openSub(grp.sub) {
 				return out.lines, true
@@ -1614,14 +1680,60 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 			if !ok {
 				return out.lines, true
 			}
+
+			var grpDirectIdx []int
+			for idx, e := range directEdges {
+				if !emittedDirect[idx] && edgeScope(e) == grp.sub {
+					if grp.sub != "" {
+						grpDirectIdx = append(grpDirectIdx, idx)
+					}
+				}
+			}
+			if len(grpDirectIdx) == 1 && len(layer) == 1 && li+1 < len(layers) && len(layers[li+1]) == 1 && len(directEdges) == 1 {
+				emittedDirect[grpDirectIdx[0]] = true
+				if !emitDirectConnector(directEdges[grpDirectIdx[0]], center, avail) {
+					return out.lines, true
+				}
+			} else {
+				for _, idx := range grpDirectIdx {
+					emittedDirect[idx] = true
+					if !emitEdgeSummary(directEdges[idx], avail) {
+						return out.lines, true
+					}
+				}
+			}
+			for idx, e := range sideEdges {
+				if emittedSide[idx] || edgeScope(e) != grp.sub {
+					continue
+				}
+				if grp.sub == "" {
+					fn := g.nodeMap[e.from]
+					if fn != nil && fn.subgraph != "" {
+						continue
+					}
+				}
+				emittedSide[idx] = true
+				if !emitEdgeSummary(e, avail) {
+					return out.lines, true
+				}
+			}
 		}
 
-		// Render outgoing edges from this layer.
-		directEdges := directByLayer[li]
-		sideEdges := sideByLayer[li]
+		// Collect any remaining outer or cross-subgraph edges for this layer.
+		var remDirect, remSide []*mermaidEdge
+		for idx, e := range directEdges {
+			if !emittedDirect[idx] {
+				remDirect = append(remDirect, e)
+			}
+		}
+		for idx, e := range sideEdges {
+			if !emittedSide[idx] {
+				remSide = append(remSide, e)
+			}
+		}
 
-		// Close subgraph before drawing connectors if the next layer has no
-		// nodes in activeSub (or if edges leave activeSub).
+		// Close activeSub before emitting any outer/cross-subgraph edges or
+		// when the next layer has no nodes in activeSub.
 		if activeSub != "" {
 			nextHasActive := false
 			if li+1 < len(layers) {
@@ -1632,15 +1744,7 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 					}
 				}
 			}
-			hasOuterEdge := false
-			for _, e := range directEdges {
-				fn, tn := g.nodeMap[e.from], g.nodeMap[e.to]
-				if (fn != nil && fn.subgraph != activeSub) || (tn != nil && tn.subgraph != activeSub) {
-					hasOuterEdge = true
-					break
-				}
-			}
-			if !nextHasActive || hasOuterEdge {
+			if !nextHasActive || len(remDirect) > 0 || len(remSide) > 0 {
 				if !closeSub() {
 					return out.lines, true
 				}
@@ -1651,71 +1755,19 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 		if activeSub != "" && width >= 8 {
 			connAvail = width - 4
 		}
-		if len(directEdges) == 1 && len(layer) == 1 && li+1 < len(layers) && len(layers[li+1]) == 1 {
-			e := directEdges[0]
-			cx := min(layerCenter[li], max(0, connAvail-1))
-			stem := "│"
-			switch e.style {
-			case edgeDashed:
-				stem = "┆"
-			case edgeThick:
-				stem = "║"
-			}
-			pad := strings.Repeat(" ", cx)
-			if e.arrow == arrowBidir {
-				if !out.add(wrapInSub(pad + mdDiagramEdge.Render("▲"))) {
-					return out.lines, true
-				}
-			}
-			if e.label != "" {
-				lbl := clipMermaidText(e.label, max(4, connAvail-cx-2))
-				if !out.add(wrapInSub(pad + mdDiagramEdge.Render(stem+" "+lbl))) {
-					return out.lines, true
-				}
-			} else {
-				if !out.add(wrapInSub(pad + mdDiagramEdge.Render(stem))) {
-					return out.lines, true
-				}
-			}
-			head := "▼"
-			if e.arrow == arrowNone {
-				head = stem
-			}
-			if !out.add(wrapInSub(pad + mdDiagramEdge.Render(head))) {
+		if len(remDirect) == 1 && len(directEdges) == 1 && len(layer) == 1 && li+1 < len(layers) && len(layers[li+1]) == 1 {
+			if !emitDirectConnector(remDirect[0], layerCenter[li], connAvail) {
 				return out.lines, true
 			}
-		} else if len(directEdges) > 0 {
-			for _, e := range directEdges {
-				if out.full() {
-					out.overflow = true
-					return out.lines, true
-				}
-				elLines, ov := formatEdgeSummary(g, e, connAvail, out.remaining())
-				for _, el := range elLines {
-					if !out.add(wrapInSub(el)) {
-						return out.lines, true
-					}
-				}
-				if ov {
-					out.overflow = true
+		} else {
+			for _, e := range remDirect {
+				if !emitEdgeSummary(e, connAvail) {
 					return out.lines, true
 				}
 			}
 		}
-
-		for _, e := range sideEdges {
-			if out.full() {
-				out.overflow = true
-				return out.lines, true
-			}
-			elLines, ov := formatEdgeSummary(g, e, connAvail, out.remaining())
-			for _, el := range elLines {
-				if !out.add(wrapInSub(el)) {
-					return out.lines, true
-				}
-			}
-			if ov {
-				out.overflow = true
+		for _, e := range remSide {
+			if !emitEdgeSummary(e, connAvail) {
 				return out.lines, true
 			}
 		}
@@ -2345,8 +2397,8 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 			fromRaw := strings.TrimSpace(header[:arrow])
 			toRaw := strings.TrimSpace(header[arrow+3:])
 			if fromRaw != "" && toRaw != "" {
-				fromID, fromLabel, fromShape := stateEndpoint(fromRaw, true)
-				toID, toLabel, toShape := stateEndpoint(toRaw, false)
+				fromID, fromLabel, fromShape := stateEndpoint(fromRaw, true, curSub)
+				toID, toLabel, toShape := stateEndpoint(toRaw, false, curSub)
 				g.ensureNode(fromID, fromLabel, fromShape, fromRaw == "[*]", curSub)
 				g.ensureNode(toID, toLabel, toShape, toRaw == "[*]", curSub)
 				if !g.addEdge(&mermaidEdge{from: fromID, to: toID, label: afterColon, style: edgeSolid}) {
@@ -2370,12 +2422,14 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 	return g
 }
 
-func stateEndpoint(raw string, isSource bool) (id, label string, shape nodeShape) {
+func stateEndpoint(raw string, isSource bool, curSub string) (id, label string, shape nodeShape) {
 	if raw == "[*]" {
+		// Scope [*] pseudostates by enclosing composite state using '*' and ':'
+		// which are reserved in Mermaid state IDs (strictly disjoint from user IDs).
 		if isSource {
-			return "__start__", "Start", shapeStart
+			return "*start:" + curSub, "Start", shapeStart
 		}
-		return "__end__", "End", shapeEnd
+		return "*end:" + curSub, "End", shapeEnd
 	}
 	return raw, raw, shapeRound
 }

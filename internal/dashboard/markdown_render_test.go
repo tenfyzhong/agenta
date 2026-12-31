@@ -1062,6 +1062,117 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		}
 	}
 
+	// Outer self-loop/side-edge must render OUTSIDE composite subgraph frames,
+	// never inside "Idle State" between edit and saved!
+	outerLoopSrc := strings.Join([]string{
+		"```mermaid",
+		"stateDiagram-v2",
+		`  Outside --> Outside : retry`,
+		`  state "Idle State" as s1 {`,
+		`    edit --> saved`,
+		`  }`,
+		"```",
+	}, "\n")
+	outerLines, _ := renderMarkdownLines(outerLoopSrc, 72, 0)
+	assertWidthAndSafety(t, "outer-self-loop-scope", outerLines, 72)
+	outerPlain := stripLines(outerLines)
+	idxFrameStart := strings.Index(outerPlain, "╭─ Idle State")
+	idxFrameEnd := -1
+	if idxFrameStart >= 0 {
+		// Find the closing ╰───╯ of the Idle State subgraph frame (not the outer mermaid frame).
+		for _, row := range strings.Split(outerPlain[idxFrameStart:], "\n") {
+			if strings.Contains(row, "│ ╰") && strings.Contains(row, "╯ │") {
+				idxFrameEnd = idxFrameStart + strings.Index(outerPlain[idxFrameStart:], row)
+				break
+			}
+		}
+	}
+	idxRetry := strings.Index(outerPlain, "Outside ──▶ Outside (retry)")
+	if idxFrameStart < 0 || idxFrameEnd < 0 || idxRetry < 0 {
+		t.Fatalf("outer-self-loop-scope missing expected frame or retry edge:\n%s", outerPlain)
+	}
+	if idxRetry > idxFrameStart && idxRetry < idxFrameEnd {
+		t.Fatalf("outer self-loop was rendered INSIDE Idle State subgraph frame:\n%s", outerPlain)
+	}
+
+	// Scoped [*] pseudostates: root [*], composite s1 [*], and sibling s2 [*] must
+	// remain distinct in both declaration orders!
+	for _, tc := range []struct {
+		name      string
+		lines     []string
+		wantStart int
+		wantEnd   int
+	}{
+		{
+			name: "root_and_composite_pseudostates_root_first",
+			lines: []string{
+				`[*] --> s1`,
+				`state "Idle State" as s1 {`,
+				`  [*] --> edit`,
+				`  edit --> [*]`,
+				`}`,
+				`s1 --> [*]`,
+			},
+			wantStart: 2,
+			wantEnd:   2,
+		},
+		{
+			name: "root_and_composite_pseudostates_composite_first",
+			lines: []string{
+				`state "Idle State" as s1 {`,
+				`  [*] --> edit`,
+				`  edit --> [*]`,
+				`}`,
+				`[*] --> s1`,
+				`s1 --> [*]`,
+			},
+			wantStart: 2,
+			wantEnd:   2,
+		},
+		{
+			name: "sibling_composites_distinct_pseudostates",
+			lines: []string{
+				`state "First" as s1 {`,
+				`  [*] --> a`,
+				`  a --> [*]`,
+				`}`,
+				`state "Second" as s2 {`,
+				`  [*] --> b`,
+				`  b --> [*]`,
+				`}`,
+				`[*] --> s1`,
+				`s1 --> s2`,
+				`s2 --> [*]`,
+			},
+			wantStart: 3,
+			wantEnd:   3,
+		},
+	} {
+		g := parseStateDiagram(tc.lines)
+		starts, ends := 0, 0
+		for _, n := range g.nodes {
+			if n.shape == shapeStart {
+				starts++
+			}
+			if n.shape == shapeEnd {
+				ends++
+			}
+		}
+		if starts != tc.wantStart || ends != tc.wantEnd {
+			t.Fatalf("%s: got (%d starts, %d ends), want (%d, %d)", tc.name, starts, ends, tc.wantStart, tc.wantEnd)
+		}
+		md := "```mermaid\nstateDiagram-v2\n  " + strings.Join(tc.lines, "\n  ") + "\n```"
+		rendered, _ := renderMarkdownLines(md, 72, 0)
+		assertWidthAndSafety(t, tc.name, rendered, 72)
+		plain := stripLines(rendered)
+		if gotStarts := strings.Count(plain, "● Start"); gotStarts != tc.wantStart {
+			t.Fatalf("%s: expected %d rendered '● Start' markers, got %d:\n%s", tc.name, tc.wantStart, gotStarts, plain)
+		}
+		if gotEnds := strings.Count(plain, "◎ End"); gotEnds != tc.wantEnd {
+			t.Fatalf("%s: expected %d rendered '◎ End' markers, got %d:\n%s", tc.name, tc.wantEnd, gotEnds, plain)
+		}
+	}
+
 	// 3. Class diagram with quoted cardinality multiplicities, including "0..*" ranges on either side!
 	classSrc := strings.Join([]string{
 		"```mermaid",
