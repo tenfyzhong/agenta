@@ -323,6 +323,63 @@ func TestStreamSearchNextMatchReturnsLoadCmdAndPreservesSelection(t *testing.T) 
 	}
 }
 
+func TestStreamCountedKJumpAcross48DocCacheBoundaryPreservesAnchorAndSelection(t *testing.T) {
+	chat := make([]board.ChatMessage, 0, 55)
+	docs := make(map[string]string, 55)
+	docList := make([]board.Document, 0, 55)
+	for i := 1; i <= 55; i++ {
+		ref := fmt.Sprintf("r-%02d", i)
+		id := fmt.Sprintf("m%02d", i)
+		docs[ref] = fmt.Sprintf("Full body for %02d\nSecond line %02d", i, i)
+		docList = append(docList, board.Document{Ref: ref, Kind: "result", Path: "/tmp/" + ref + ".md", Title: "Res " + id})
+		chat = append(chat, board.ChatMessage{
+			ID: id, Seq: int64(i), Kind: "result", Sender: "w1", SenderName: "worker",
+			Title: "Task " + id, Summary: "Summary " + id, DocRef: ref,
+		})
+	}
+	snap := board.Snapshot{
+		Team:      board.Summary{ID: "g1", TeamTitle: "Cache Boundary Jump", Version: 1, Total: 55, Done: 55},
+		Documents: docList,
+		Chat:      chat,
+	}
+	client := &chatClient{snap: snap, bodies: docs}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.send(tea.WindowSizeMsg{Width: 100, Height: 22})
+	drainCmd(m, m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap}))
+	if m.streamSelected != "m55" {
+		t.Fatalf("expected initial selection m55, got %q", m.streamSelected)
+	}
+
+	// Press 48K to jump across the 48-doc cache boundary from m55 to m07.
+	m.key('4')
+	m.key('8')
+	jumpCmd := m.key('K')
+
+	// Even BEFORE async chatDocMsg replies arrive, m07 must be the visible top anchor!
+	if got := m.currentStreamAnchor(); got.id != "m07" {
+		t.Fatalf("before replies: currentStreamAnchor() = %+v, want m07 (scroll=%d)", got, m.scroll)
+	}
+	viewBefore := ansi.Strip(m.View())
+	if !strings.Contains(viewBefore, "Summary m07") {
+		t.Fatalf("before replies: m07 must be visible in viewport:\n%s", viewBefore)
+	}
+
+	// Drain all preview load waves: m07 must stay selected, render its full body, and Enter must open r-07!
+	drainAllChatWaves(t, m, jumpCmd, 20)
+	if m.streamSelected != "m07" {
+		t.Fatalf("after draining loads: streamSelected = %q, want m07", m.streamSelected)
+	}
+	viewAfter := ansi.Strip(m.View())
+	if !strings.Contains(viewAfter, "Full body for 07") {
+		t.Fatalf("after draining loads: m07 full body must be visible in viewport:\n%s", viewAfter)
+	}
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.panel != previewPanel || m.previewDoc.Ref != "r-07" {
+		t.Fatalf("Enter after 48K opened panel=%d doc=%+v, want preview r-07", m.panel, m.previewDoc)
+	}
+}
+
 func TestStreamTabRoundTripRestoresSelectedMessageAndTruncatedInlinePreview(t *testing.T) {
 	snap := streamFixtureSnapshot()
 	snap.Chat[2].Truncated = true

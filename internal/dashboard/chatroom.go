@@ -260,8 +260,7 @@ func (m *model) onChatScrolled(prevFocus string) tea.Cmd {
 	if m.chatVisibleFocusKey() == prevFocus {
 		return nil
 	}
-	clear(m.chatDeferred)
-	return m.loadChatDocs()
+	return m.scheduleChatDocs(true, false)
 }
 
 // chatPriorityRefs returns the viewport-centered working set of refs for d,
@@ -427,15 +426,12 @@ func (m *model) storeChatBody(ref, body string) {
 
 func (m *model) retryChatDocs() tea.Cmd {
 	hadWork := len(m.chatErrors) > 0 || len(m.chatDeferred) > 0
-	clear(m.chatErrors)
-	clear(m.chatDeferred)
 	if !hadWork {
 		m.notice = "No failed previews to retry"
 		return nil
 	}
-	m.chatBodyVersion++
 	m.notice = "Retrying previews"
-	return m.loadChatDocs()
+	return m.scheduleChatDocs(true, true)
 }
 
 func (m *model) activeChatDiscussion() board.Discussion {
@@ -477,6 +473,10 @@ func (m *model) activePriorityRefs() []string {
 }
 
 func (m *model) loadChatDocs() tea.Cmd {
+	return m.scheduleChatDocs(false, false)
+}
+
+func (m *model) scheduleChatDocs(clearDeferred, clearErrors bool) tea.Cmd {
 	if m.team == "" || (m.panel != discussionChatPanel && m.panel != chatPanel) {
 		return nil
 	}
@@ -490,6 +490,31 @@ func (m *model) loadChatDocs() tea.Cmd {
 		m.chatPending = make(map[string]bool)
 	}
 
+	// Capture the logical anchor BEFORE any preview-state mutation (deferred
+	// notices, error notices, chatWorkSet, or chatPending) can change card
+	// heights above the viewport.
+	var anchor chatAnchor
+	prevScroll := m.scroll
+	preserveChat := m.panel == discussionChatPanel && !m.chatFollow
+	preserveStream := m.panel == chatPanel && !m.streamFollow
+	if preserveChat {
+		anchor = m.currentChatAnchor()
+	} else if preserveStream {
+		anchor = m.currentStreamAnchor()
+	}
+
+	layoutChanged := false
+	if clearErrors && len(m.chatErrors) > 0 {
+		clear(m.chatErrors)
+		m.chatBodyVersion++
+		layoutChanged = true
+	}
+	if clearDeferred && len(m.chatDeferred) > 0 {
+		clear(m.chatDeferred)
+		m.chatBodyVersion++
+		layoutChanged = true
+	}
+
 	desired := m.activePriorityRefs()
 	nextWorkSet := make(map[string]bool, len(desired))
 	for _, ref := range desired {
@@ -500,46 +525,64 @@ func (m *model) loadChatDocs() tea.Cmd {
 	if !maps.Equal(m.chatWorkSet, nextWorkSet) {
 		m.chatWorkSet = nextWorkSet
 		m.chatBodyVersion++
+		layoutChanged = true
 	}
 
+	var cmds []tea.Cmd
 	slots := maxChatInFlight - len(m.chatPending)
-	if slots <= 0 {
-		return nil
+	if slots > 0 {
+		var refs []string
+		for _, ref := range desired {
+			if len(refs) >= slots {
+				break
+			}
+			if !nextWorkSet[ref] || m.chatPending[ref] || m.chatDeferred[ref] {
+				continue
+			}
+			if _, loaded := m.chatBodies[ref]; loaded {
+				continue
+			}
+			if _, failed := m.chatErrors[ref]; failed {
+				continue
+			}
+			refs = append(refs, ref)
+		}
+		if len(refs) > 0 {
+			client, team := m.client, m.team
+			cmds = make([]tea.Cmd, 0, len(refs))
+			for _, ref := range refs {
+				doc, ok := m.findDocument(ref)
+				if !ok {
+					continue
+				}
+				m.chatPending[ref] = true
+				layoutChanged = true
+				dCopy := doc
+				cmds = append(cmds, func() tea.Msg {
+					body, err := client.Preview(dCopy)
+					return chatDocMsg{team: team, ref: dCopy.Ref, body: body, err: err}
+				})
+			}
+		}
 	}
 
-	var refs []string
-	for _, ref := range desired {
-		if len(refs) >= slots {
-			break
+	if layoutChanged {
+		if m.panel == discussionChatPanel {
+			if preserveChat {
+				m.restoreChatAnchor(anchor, prevScroll)
+			} else {
+				m.clampOrSnapChatScroll()
+			}
+		} else if m.panel == chatPanel {
+			if preserveStream {
+				m.restoreStreamAnchor(anchor, prevScroll)
+				m.ensureStreamSelectionVisible()
+			} else {
+				m.clampOrSnapStreamScroll()
+			}
 		}
-		if !nextWorkSet[ref] || m.chatPending[ref] || m.chatDeferred[ref] {
-			continue
-		}
-		if _, loaded := m.chatBodies[ref]; loaded {
-			continue
-		}
-		if _, failed := m.chatErrors[ref]; failed {
-			continue
-		}
-		refs = append(refs, ref)
 	}
-	if len(refs) == 0 {
-		return nil
-	}
-	client, team := m.client, m.team
-	cmds := make([]tea.Cmd, 0, len(refs))
-	for _, ref := range refs {
-		doc, ok := m.findDocument(ref)
-		if !ok {
-			continue
-		}
-		m.chatPending[ref] = true
-		dCopy := doc
-		cmds = append(cmds, func() tea.Msg {
-			body, err := client.Preview(dCopy)
-			return chatDocMsg{team: team, ref: dCopy.Ref, body: body, err: err}
-		})
-	}
+
 	if len(cmds) == 0 {
 		return nil
 	}

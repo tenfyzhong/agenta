@@ -801,8 +801,7 @@ func (m *model) onStreamScrolled(prevFocus string, dir int) tea.Cmd {
 		}
 	}
 	if m.streamVisibleFocusKey() != prevFocus {
-		clear(m.chatDeferred)
-		if cmd := m.loadChatDocs(); cmd != nil {
+		if cmd := m.scheduleChatDocs(true, false); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	}
