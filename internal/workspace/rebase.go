@@ -15,10 +15,19 @@ import (
 
 // Integration records the exact commits in the resulting target history.
 type Integration struct {
-	Head     string
-	Applied  map[string]string
-	Conflict *Conflict
+	Verification *Verification
+	Head         string
+	Applied      map[string]string
+	Conflict     *Conflict
 }
+
+// Verification is the exact detached checkout waiting for combined checks.
+type Verification struct {
+	Head string `json:"head"`
+	Dir  string `json:"dir"`
+}
+
+var ErrVerificationRequired = errors.New("verify the combined checkout before integration")
 
 // Conflict identifies the only paths that may be resolved in a worktree.
 type Conflict struct {
@@ -57,6 +66,16 @@ type rebaseBatch struct {
 // Rebase prepares a linear chain of approved worker changes in a private
 // detached worktree, then fast-forwards the original checkout once.
 func Rebase(ctx context.Context, dir, branch, base string, commits []string) (Integration, error) {
+	return rebase(ctx, dir, branch, base, commits, nil)
+}
+
+// RebaseVerified uses the same checkpoint and repository lock as Rebase.
+// A target advance changes the proposed tip and invalidates prior evidence.
+func RebaseVerified(ctx context.Context, dir, branch, base string, commits []string, approved string) (Integration, error) {
+	return rebase(ctx, dir, branch, base, commits, &approved)
+}
+
+func rebase(ctx context.Context, dir, branch, base string, commits []string, approved *string) (Integration, error) {
 	if err := checkWorkingBranch(branch); err != nil {
 		return Integration{}, err
 	}
@@ -86,12 +105,12 @@ func Rebase(ctx context.Context, dir, branch, base string, commits []string) (In
 		return Integration{}, err
 	}
 	if initial.state.Published != nil {
-		return initial.publishedResult(ctx, branch, head, commits)
+		return initial.publishedResult(ctx, branch, head, commits, approved)
 	}
-	return initial.publish(ctx, branch, base, head)
+	return initial.publish(ctx, branch, base, head, approved)
 }
 
-func (initial *rebaseBatch) publish(ctx context.Context, branch, base, head string) (Integration, error) {
+func (initial *rebaseBatch) publish(ctx context.Context, branch, base, head string, approved *string) (Integration, error) {
 	batch := initial
 	var applied map[string]string
 	var cleanup []rebaseCleanup
@@ -139,6 +158,11 @@ func (initial *rebaseBatch) publish(ctx context.Context, branch, base, head stri
 		present, err := isAncestor(ctx, batch.source.root, batch.state.Head, head)
 		if err != nil {
 			return Integration{}, err
+		}
+		if approved != nil && (present || head == batch.state.Start) {
+			if result, err := batch.verifyCandidate(ctx, *approved); err != nil {
+				return result, err
+			}
 		}
 		switch {
 		case present:
@@ -253,7 +277,7 @@ func (b *rebaseBatch) key() string {
 	return filepath.Base(filepath.Dir(b.dir))
 }
 
-func (b *rebaseBatch) publishedResult(ctx context.Context, branch, head string, commits []string) (Integration, error) {
+func (b *rebaseBatch) publishedResult(ctx context.Context, branch, head string, commits []string, approved *string) (Integration, error) {
 	pub := b.state.Published
 	if !commitID(pub.Start) || !commitID(pub.Head) || len(pub.Start) != len(head) || len(pub.Head) != len(head) {
 		return Integration{}, errors.New("invalid Agenta rebase publication")
@@ -288,20 +312,56 @@ func (b *rebaseBatch) publishedResult(ctx context.Context, branch, head string, 
 	if err := checkTarget(ctx, b.source.root, branch, head); err != nil {
 		return Integration{}, err
 	}
+	// An existing publication can come from outside this gated request.
+	// Recover its exact final checkout even if cleanup has already run.
+	if approved != nil {
+		if len(pub.Cleanup) == 0 || pub.Cleanup[len(pub.Cleanup)-1].Head != pub.Head {
+			return Integration{}, errors.New("missing final rebase checkout")
+		}
+		last, err := pub.Cleanup[len(pub.Cleanup)-1].batch(b.source)
+		if err != nil {
+			return Integration{}, err
+		}
+		if result, err := last.verifyCandidate(ctx, *approved); err != nil {
+			return result, err
+		}
+	}
 	return pub.result(ctx, b.source), nil
+}
+
+func (b *rebaseBatch) verifyCandidate(ctx context.Context, approved string) (Integration, error) {
+	tree, err := b.worktree(ctx)
+	if err != nil {
+		return Integration{}, err
+	}
+	if err := checkTarget(ctx, tree.root, "", b.state.Head); err != nil {
+		return Integration{}, err
+	}
+	if err := cleanRebaseCheckout(ctx, tree); err != nil {
+		return Integration{}, err
+	}
+	if approved != b.state.Head {
+		return Integration{Verification: &Verification{Head: b.state.Head, Dir: tree.root}}, ErrVerificationRequired
+	}
+	return Integration{}, nil
+}
+
+func (item rebaseCleanup) batch(source checkout) (*rebaseBatch, error) {
+	if !commitID(item.Key) || len(item.Key) != sha256.Size*2 || !commitID(item.Head) {
+		return nil, errors.New("invalid rebase checkout")
+	}
+	dir, err := privateRebasePath(source.common, "agenta-rebases", item.Key)
+	if err != nil {
+		return nil, err
+	}
+	return &rebaseBatch{source: source, dir: filepath.Join(dir, "worktree"), state: rebaseState{Head: item.Head}}, nil
 }
 
 func (pub *rebasePublication) result(ctx context.Context, source checkout) Integration {
 	for _, item := range pub.Cleanup {
-		if !commitID(item.Key) || len(item.Key) != sha256.Size*2 || !commitID(item.Head) {
-			continue
+		if cleaner, err := item.batch(source); err == nil {
+			cleaner.cleanup(ctx)
 		}
-		cleaner := &rebaseBatch{
-			source: source,
-			dir:    filepath.Join(source.common, "agenta-rebases", item.Key, "worktree"),
-			state:  rebaseState{Head: item.Head},
-		}
-		cleaner.cleanup(ctx)
 	}
 	return Integration{Head: pub.Head, Applied: maps.Clone(pub.Applied)}
 }

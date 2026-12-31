@@ -267,7 +267,7 @@ func TestRootWakeSuppressedByActiveWatcher(t *testing.T) {
 	teamID := resp["team"].(string)
 	root.tick()
 
-	release := root.b.WatchTeam(teamID)
+	release := root.b.watchRoot(rootWatch{teamID: teamID})
 	w := root.worker(h.launches[0])
 	w.call("receive", nil)
 	w.call("complete", obj{"summary": "Done"})
@@ -277,7 +277,7 @@ func TestRootWakeSuppressedByActiveWatcher(t *testing.T) {
 		t.Fatalf("expected Push wake to be suppressed while watcher is active, got %#v", h.wakes())
 	}
 
-	release()
+	release(false)
 	root.tick()
 	if len(h.wakes()) != 1 {
 		t.Fatalf("expected Push wake after watcher disconnects, got %#v", h.wakes())

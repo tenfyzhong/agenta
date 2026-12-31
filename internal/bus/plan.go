@@ -13,17 +13,18 @@ import (
 // A plan ID is stable. Only its first version shares that ID as its ref.
 // Later refs always name a single immutable version, never a moving head.
 type planVersion struct {
-	Sources    []string          `json:"sources,omitempty"`
-	Title      string            `json:"title,omitempty"`
-	Files      map[string]string `json:"files"`
-	ID         string            `json:"plan_id"`
-	Ref        string            `json:"plan_ref"`
-	Version    int               `json:"version"`
-	State      string            `json:"state"`
-	Author     string            `json:"author,omitempty"`
-	CreatedAt  int64             `json:"created_at,omitempty"`
-	ApprovedBy string            `json:"approved_by,omitempty"`
-	ApprovedAt int64             `json:"approved_at,omitempty"`
+	DiscussionSummary string            `json:"discussion_summary_ref,omitempty"`
+	Sources           []string          `json:"sources,omitempty"`
+	Title             string            `json:"title,omitempty"`
+	Files             map[string]string `json:"files"`
+	ID                string            `json:"plan_id"`
+	Ref               string            `json:"plan_ref"`
+	Version           int               `json:"version"`
+	State             string            `json:"state"`
+	Author            string            `json:"author,omitempty"`
+	CreatedAt         int64             `json:"created_at,omitempty"`
+	ApprovedBy        string            `json:"approved_by,omitempty"`
+	ApprovedAt        int64             `json:"approved_at,omitempty"`
 }
 
 func (tx *transaction) stagePlan(draftID string, previous *planVersion) (*planVersion, error) {

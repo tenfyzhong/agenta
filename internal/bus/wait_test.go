@@ -7,6 +7,65 @@ import (
 	"time"
 )
 
+func (c client) waitFor(team string) WaitRequest {
+	return WaitRequest{Team: team, Root: c.r.Root, Directory: c.r.Directory, MainAgent: c.r.MainAgent, MainSession: c.r.MainSession}
+}
+
+func TestWaitRequiresControllerBeforeAnyTransfer(t *testing.T) {
+	r, h, _ := setup(t)
+	a := sessionClient(r, "Pi", "origin", t.TempDir())
+	b := sessionClient(r, "OMP", "peer", t.TempDir())
+	job := a.call("delegate", obj{"agent": "pi", "task": "check"})
+	team := job["team"].(string)
+	r.tick()
+	w := r.worker(h.launches[0])
+	w.take()
+	w.call("complete", obj{"summary": "owner-only result"})
+	for _, register := range []bool{false, true} {
+		if register {
+			a.call("session.register", nil)
+		}
+		mismatch := a.waitFor(team)
+		mismatch.MainSession = "different"
+		for _, req := range []WaitRequest{{Team: team}, b.waitFor(team), mismatch} {
+			if reply, err := r.b.WaitEvents(t.Context(), req); err == nil || len(reply.Events) > 0 {
+				t.Fatalf("non-owner subscribed to a team inbox (registered=%v): %v", register, reply)
+			}
+		}
+	}
+	if res, err := r.b.WaitEvents(t.Context(), a.waitFor(team)); err != nil || len(res.Events) != 1 || res.Events[0].Text != "owner-only result" {
+		t.Fatal(res, err)
+	}
+}
+
+func TestSessionStreamOutlivesCompletedTasksUntilOffline(t *testing.T) {
+	for _, tasks := range []bool{false, true} {
+		r, h, _ := setup(t)
+		a := sessionClient(r, "Pi", "origin", t.TempDir())
+		if tasks {
+			a.call("delegate", obj{"agent": "pi", "task": "inspect"})
+			r.tick()
+			w := r.worker(h.launches[0])
+			w.take()
+			w.call("complete", obj{"summary": "done"})
+			a.take()
+		}
+		team := a.call("session.register", nil)["team"].(string)
+		req := a.waitFor(team)
+		req.Stream = true
+		if res, err := r.b.WaitEvents(t.Context(), req); err != nil || res.AllDone {
+			t.Errorf("registered stream ended (tasks=%v): %+v, %v", tasks, res, err)
+		}
+		if res, err := r.b.WaitEvents(t.Context(), a.waitFor(team)); err != nil || res.AllDone != tasks {
+			t.Errorf("task-only status changed: %+v, %v", res, err)
+		}
+		a.call("session.register", obj{"offline": true})
+		if res, err := r.b.WaitEvents(t.Context(), req); err != nil || !res.AllDone {
+			t.Errorf("offline stream stayed open (tasks=%v): %+v, %v", tasks, res, err)
+		}
+	}
+}
+
 func TestWaitEventsBlocksUntilNewEventWithoutAcknowledging(t *testing.T) {
 	root, h := setupRootWake(t, "Antigravity", "9e1d606c-700b-4845-a935-748ad55dfff8")
 	resp := root.call("delegate", obj{
@@ -28,12 +87,9 @@ func TestWaitEventsBlocksUntilNewEventWithoutAcknowledging(t *testing.T) {
 	done := make(chan WaitResult, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		res, err := root.b.WaitEvents(context.Background(), WaitRequest{
-			Team:  teamID,
-			After: 0,
-			Until: "any",
-			Wait:  5 * time.Second,
-		})
+		request := root.waitFor(teamID)
+		request.Wait = 5 * time.Second
+		res, err := root.b.WaitEvents(context.Background(), request)
 		if err != nil {
 			errCh <- err
 			return
@@ -74,10 +130,9 @@ func TestWaitEventsSuppressesPushWithGracePeriod(t *testing.T) {
 	root.tick()
 
 	// A short WaitEvents poll that expires should keep the watcher grace window alive.
-	res, err := root.b.WaitEvents(context.Background(), WaitRequest{
-		Team: teamID,
-		Wait: 20 * time.Millisecond,
-	})
+	request := root.waitFor(teamID)
+	request.Wait = 20 * time.Millisecond
+	res, err := root.b.WaitEvents(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,5 +298,25 @@ func TestDelegateProbesCanWakeRootOutsideDBTransaction(t *testing.T) {
 	}
 	if resp["wake_mode"] != "push" {
 		t.Fatalf("wake_mode = %v, want push", resp["wake_mode"])
+	}
+}
+
+func TestWaitRejectsARevokedWorkerTokenBeforePreview(t *testing.T) {
+	r, h, _ := setup(t)
+	job := r.call("delegate", obj{"agent": "pi", "task": "work"})
+	r.tick()
+	w := r.worker(h.launches[0])
+	req := WaitRequest{Token: w.r.Token}
+	target, err := r.b.resolveWaitTarget(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.b.db.Exec("DELETE FROM identities WHERE key=?", workerKey(w.r.Token)); err != nil {
+		t.Fatal(err)
+	}
+	// A reassignment can address the same member with a new credential.
+	r.call("send", obj{"to": job["agent"], "text": "For the newly managed worker"})
+	if got, err := r.b.inspectWait(t.Context(), target, req); err == nil {
+		t.Fatalf("revoked token still returned events: %v", got.Events)
 	}
 }

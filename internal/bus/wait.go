@@ -11,12 +11,13 @@ import (
 
 // WaitRequest waits for unread team events without acknowledging them.
 type WaitRequest struct {
-	Team   string        `json:"team,omitempty"`
-	Token  string        `json:"-"`
-	After  int64         `json:"after,omitempty"`
-	Until  string        `json:"until,omitempty"`
-	Stream bool          `json:"stream,omitempty"`
-	Wait   time.Duration `json:"wait_ns,omitempty"`
+	Root, Directory, MainAgent, MainSession string
+	Team                                    string        `json:"team,omitempty"`
+	Token                                   string        `json:"-"`
+	After                                   int64         `json:"after,omitempty"`
+	Until                                   string        `json:"until,omitempty"`
+	Stream                                  bool          `json:"stream,omitempty"`
+	Wait                                    time.Duration `json:"wait_ns,omitempty"`
 }
 
 // WaitEvent is a compact read-only summary of a queued event.
@@ -59,24 +60,25 @@ func (b *Broker) WaitEvents(ctx context.Context, req WaitRequest) (WaitResult, e
 	if until != "any" && until != "all_done" {
 		return WaitResult{}, errors.New("until must be any or all_done")
 	}
-	teamID, actorID, err := b.resolveWaitTarget(ctx, req)
+	target, err := b.resolveWaitTarget(ctx, req)
 	if err != nil {
 		return WaitResult{}, err
 	}
+	handOff := false
 	if req.Token == "" {
-		release := b.WatchTeam(teamID)
-		defer func() {
-			if ctx.Err() == nil {
-				b.ExtendWatcher(teamID, watcherGraceWindow)
-			}
-			release()
-		}()
+		finish := b.watchRoot(target.scope)
+		defer func() { finish(handOff && ctx.Err() == nil) }()
 	}
 
 	deadline := time.Now().Add(req.Wait)
+	inspect := func() (WaitResult, error) {
+		res, err := b.inspectWait(ctx, target, req)
+		handOff = err == nil
+		return res, err
+	}
 	for {
 		changed := b.watch()
-		res, err := b.inspectWait(ctx, teamID, actorID, req.After)
+		res, err := inspect()
 		if err != nil {
 			return WaitResult{}, err
 		}
@@ -94,54 +96,89 @@ func (b *Broker) WaitEvents(ctx context.Context, req WaitRequest) (WaitResult, e
 			timer.Stop()
 			return WaitResult{}, ctx.Err()
 		case <-timer.C:
-			return b.inspectWait(ctx, teamID, actorID, req.After)
+			return inspect()
 		case <-changed:
 			timer.Stop()
 		}
 	}
 }
 
-func (b *Broker) resolveWaitTarget(ctx context.Context, req WaitRequest) (teamID, actorID string, err error) {
-	if req.Token != "" {
-		err = b.db.QueryRowContext(ctx, "SELECT team,actor FROM identities WHERE key=?", workerKey(req.Token)).Scan(&teamID, &actorID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", errors.New("unknown worker identity")
-		}
-		return teamID, actorID, err
+type waitTarget struct {
+	scope   rootWatch
+	actorID string
+}
+
+func workerWaitTarget(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, token string) (waitTarget, error) {
+	var target waitTarget
+	err := db.QueryRowContext(ctx, "SELECT team,actor FROM identities WHERE key=?", workerKey(token)).
+		Scan(&target.scope.teamID, &target.actorID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return waitTarget{}, errors.New("unknown worker identity")
 	}
-	teamID = strings.TrimSpace(req.Team)
+	return target, err
+}
+
+func (b *Broker) resolveWaitTarget(ctx context.Context, req WaitRequest) (waitTarget, error) {
+	if req.Token != "" {
+		return workerWaitTarget(ctx, b.db, req.Token)
+	}
+	teamID := strings.TrimSpace(req.Team)
 	if teamID == "" {
-		return "", "", errors.New("specify --team or run inside a managed worker")
+		return waitTarget{}, errors.New("specify --team or run inside a managed worker")
 	}
 	db, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return "", "", err
+		return waitTarget{}, err
 	}
 	defer func() { _ = db.Rollback() }()
 	tx := &transaction{db: db}
 	if err := tx.loadTeam(teamID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", errors.New("unknown team")
+			return waitTarget{}, errors.New("unknown team")
 		}
-		return "", "", err
+		return waitTarget{}, err
+	}
+	if err := tx.checkWaitController(req); err != nil {
+		return waitTarget{}, err
 	}
 	root := tx.rootMember()
 	if root == nil {
-		return "", "", errors.New("team has no root member")
+		return waitTarget{}, errors.New("team has no root member")
 	}
-	return teamID, root.ID, nil
+	return waitTarget{scope: tx.rootWatch(), actorID: root.ID}, nil
 }
 
-func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after int64) (WaitResult, error) {
+func (b *Broker) inspectWait(ctx context.Context, target waitTarget, req WaitRequest) (WaitResult, error) {
 	db, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return WaitResult{}, err
 	}
 	defer func() { _ = db.Rollback() }()
+	teamID, actorID := target.scope.teamID, target.actorID
+	if req.Token != "" {
+		current, err := workerWaitTarget(ctx, db, req.Token)
+		if err != nil {
+			return WaitResult{}, err
+		}
+		if current != target {
+			return WaitResult{}, errors.New("worker identity changed during watch")
+		}
+	}
 	tx := &transaction{db: db}
 	if err := tx.loadTeam(teamID); err != nil {
 		return WaitResult{}, err
 	}
+	if req.Token == "" {
+		if tx.rootWatch() != target.scope {
+			return WaitResult{}, errors.New("this session does not control the selected team")
+		}
+		if err := tx.checkWaitController(req); err != nil {
+			return WaitResult{}, err
+		}
+	}
+	after := req.After
 	msgs, err := tx.pendingEvents(ctx, actorID, after, wakePageSize+1)
 	if err != nil {
 		return WaitResult{}, err
@@ -174,10 +211,9 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 					text += " — " + dev.Reason
 				}
 			}
-		} else if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
+		} else if referencesResult(m.Kind) {
 			ev.Ref = m.Text
-			var body string
-			if db.QueryRowContext(ctx, "SELECT body FROM results WHERE team=? AND ref=?", teamID, m.Text).Scan(&body) == nil {
+			if body, e := tx.resultNoticeBody(m.Text); e == nil {
 				text = body
 			}
 		}
@@ -192,6 +228,17 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 		AllDone:   actorTasksAllDone(tx.team, actorID),
 		More:      more,
 		Events:    outEvents,
+	}
+	// Plugin watchers also listen for peer mail after the last task. Listing
+	// expiry affects discovery only. Existing links survive until disconnect.
+	if req.Stream && req.Token == "" && (res.AllDone || len(tx.Tasks) == 0) {
+		var enabled bool
+		err := tx.db.QueryRowContext(ctx, "SELECT enabled FROM session_endpoints WHERE team=? AND actor=? ORDER BY enabled DESC LIMIT 1", tx.ID, actorID).Scan(&enabled)
+		if err == nil {
+			res.AllDone = !enabled
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return WaitResult{}, err
+		}
 	}
 	if len(msgs) > 0 {
 		res.Prompt = rootWakePrompt(tx.team, msgs)

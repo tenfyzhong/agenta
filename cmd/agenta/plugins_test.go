@@ -57,7 +57,7 @@ func TestInstallDesktopClients(t *testing.T) {
 	if err != nil || len(data) > 950 {
 		t.Fatalf("missing or long skill: %v %s", err, data)
 	}
-	for _, want := range []string{"name: agenta", "agenta help delegate", "agenta help plan", "agenta help discuss", "agenta help receive", "agenta help collect", "agenta call receive"} {
+	for _, want := range []string{"name: agenta", "agenta help delegate", "agenta help plan", "agenta help discuss", "agenta help receive", "agenta help collect", "agenta call receive", "agenta help collaborate", "agenta help review.start"} {
 		if !bytes.Contains(data, []byte(want)) {
 			t.Errorf("missing %s", want)
 		}

@@ -29,6 +29,9 @@ func (m *model) frame(width, height int) (header, footer []string, table teamTab
 		title = "Agenta / " + shortID(m.team)
 		if m.loaded {
 			title = "Agenta / " + m.snapshot.Team.DisplayTitle()
+			if stop := m.snapshot.BudgetStop; stop != "" {
+				title = "Budget reached (" + stop + ") / " + title
+			}
 		}
 	}
 	status := m.connection()
@@ -117,6 +120,8 @@ func (m *model) View() string {
 			if m.problem != nil {
 				body = append(body, CleanText(m.problem.Error()))
 			}
+		case m.action != nil:
+			body = m.action.view(width, room)
 		case m.panel == chatPanel:
 			body = m.streamView(width, room)
 		case m.panel == tasksPanel || m.panel == workersPanel:
@@ -187,6 +192,7 @@ func (m *model) progress(width int) string {
 		{team.Waiting, "waiting", muted},
 		{team.Failed, "failed", danger},
 		{team.Cancelled, "cancelled", muted},
+		{team.SessionInbox, "unread session messages", accent},
 	} {
 		if entry.count > 0 {
 			totals = append(totals, entry.style.Render(fmt.Sprintf("%d %s", entry.count, entry.label)))
@@ -199,6 +205,9 @@ func (m *model) progress(width int) string {
 }
 
 func (m *model) controls() string {
+	if m.action != nil {
+		return m.action.controls()
+	}
 	if m.pendingG != nil {
 		if m.pendingG.count > 0 {
 			return fmt.Sprintf("%dg   g Go to row %d   Esc Cancel", m.pendingG.count, m.pendingG.count)
@@ -233,7 +242,7 @@ func (m *model) controls() string {
 			mode = "Full"
 		}
 		keys = "q Teams   j/k Scroll   J/K Msg   Enter Open"
-		hints = []string{"Tab Tasks", search, "f " + mode, "G Tail", "p Docs", "r Results", "c Discuss", "? Help"}
+		hints = []string{"x Actions", "Tab Tasks", search, "f " + mode, "G Tail", "p Docs", "r Results", "c Discuss", "? Help"}
 		if m.streamHasMore {
 			hints = append([]string{"O Older"}, hints...)
 		}
@@ -242,16 +251,16 @@ func (m *model) controls() string {
 		}
 	case m.panel == m.list:
 		keys = "h/Esc/q Back   j/k Move   l Details   Tab Switch"
-		hints = []string{"p Docs", "r Results", "c Discussions", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+		hints = []string{"x Actions", "p Docs", "r Results", "c Discussions", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
 	case m.panel == discussionsPanel:
-		keys = "q Back   j/k Move   Enter Chatroom   / Search   p Docs   r Results"
+		keys = "q Back   j/k Move   Enter Chatroom   x Actions   / Search   p Docs   r Results"
 	case m.panel == discussionChatPanel:
 		mode := "Compact"
 		if m.chatCompact {
 			mode = "Full"
 		}
 		keys = "q Back   r Results   p Doc   s Summary"
-		hints = []string{"f " + mode, "j/k Scroll", "G Tail"}
+		hints = []string{"x Actions", "f " + mode, "j/k Scroll", "G Tail"}
 		if len(m.chatErrors) > 0 || len(m.chatDeferred) > 0 {
 			hints = append([]string{"R Retry"}, hints...)
 		}
@@ -261,7 +270,7 @@ func (m *model) controls() string {
 		keys = "q Back   j/k Scroll   p Editor   Ctrl+F/B Page"
 	case m.panel == detailsPanel:
 		keys = "h/Esc/q Back   j/k Scroll   p Docs   r Results   Enter Focus"
-		hints = []string{"gg/G Top/End", "Ctrl+F/B Page", "? Help", "a Teams", "g Graph", "e Events"}
+		hints = []string{"x Actions", "gg/G Top/End", "Ctrl+F/B Page", "? Help", "a Teams", "g Graph", "e Events"}
 	default:
 		keys = "h/Esc/q Back   j/k Scroll   gg/G Top/End"
 		hints = []string{"Ctrl+F/B Page", "? Help", "a Teams", "d Details", "g Graph", "e Events"}
@@ -644,7 +653,7 @@ func (m *model) workerRow(worker board.Worker, width int) string {
 	active := worker.ID == m.worker && m.list == workersPanel
 	activity := worker.Activity()
 	status := workerStyle(activity).Render(activity)
-	if worker.Online && m.terminalStates[worker.Block] == "blocked" {
+	if worker.Online && !worker.NeedsInput && m.terminalStates[worker.Block] == "blocked" {
 		status = notice.Render("Rex blocked") + " · " + status
 	}
 	label := m.workerName(worker)
@@ -715,7 +724,7 @@ func workerStyle(activity string) lipgloss.Style {
 	switch activity {
 	case "Working":
 		return good
-	case "Held":
+	case "Held", "Needs Input", "Human Control":
 		return notice
 	case "Starting":
 		return accent
@@ -734,6 +743,8 @@ func stateLabel(state string) string {
 		return "Waiting for Result"
 	case "awaiting_plan":
 		return "Waiting for Plan"
+	case "waiting_reply", "awaiting_reply":
+		return "Waiting for Reply"
 	case "review":
 		return "Pending Review"
 	case "stale":

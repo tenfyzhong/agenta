@@ -30,6 +30,7 @@ export function attach(api, provider, invoke = run, {
     let session;
     let active;
     let last;
+    let manualTurn;
     let offered;
     let submitted;
     let blockedInput = false;
@@ -40,23 +41,32 @@ export function attach(api, provider, invoke = run, {
     const report = lifecycleReport(invoke, notify);
 
     function ready() {
-        return !stopped && (last || blockedInput) && !active && !submitted
+        return !stopped && (last || blockedInput) && !active && !manualTurn && !submitted
             && context?.isIdle?.() === true
             && context.hasPendingMessages?.() === false
             && context.ui?.getEditorText?.() === '';
     }
 
-    async function poll() {
+    async function withdrawOffer() {
+        const id = deliveryID(offered) ?? submitted;
+        offered = undefined;
+        submitted = undefined;
+        if (id) await report('delivery_failed', session, id, 'worker taken over before confirmation');
+    }
+
+    async function poll(manual = false) {
         if (waiting) return;
         waiting = true;
         try {
-            if (managed && last && !active && !submitted && context?.ui?.getEditorText?.()) {
+            if (managed && last && !active && !manualTurn && !submitted && context?.ui?.getEditorText?.()) {
                 await reportTakeover(report, session, last);
+                await withdrawOffer();
                 return;
             }
             if (!ready()) return;
+            if (last) last.takenOver = false;
             if (!offered) {
-                const next = await invoke(['call', 'next'], {});
+                const next = await invoke(['call', 'next'], manual ? { manual: true } : {});
                 if (deliveryID(next?.prompt)) offered = next.prompt;
             }
             if (!offered || !ready()) return;
@@ -128,8 +138,17 @@ export function attach(api, provider, invoke = run, {
             active = undefined;
             await report('interrupt', session, previous.turn);
         }
+        if (manualTurn) {
+            const previous = manualTurn;
+            manualTurn = undefined;
+            await report('stop', session, previous);
+        }
         if (!delivery) {
-            if (managed) await reportTakeover(report, session, last);
+            if (managed && last) {
+                await withdrawOffer();
+                manualTurn = randomUUID();
+                await report('start', session, manualTurn);
+            }
             return;
         }
         if (delivery === submitted) submitted = undefined;
@@ -146,7 +165,14 @@ export function attach(api, provider, invoke = run, {
         if (text) active.reply = publicReply(text);
     });
     api.on(provider === 'pi' ? 'agent_settled' : 'agent_end', async (event) => {
-        if (!active || (provider === 'omp' && (event.willContinue === true || event.isTerminal === false))) return;
+        if (provider === 'omp' && (event.willContinue === true || event.isTerminal === false)) return;
+        if (manualTurn) {
+            const turn = manualTurn;
+            manualTurn = undefined;
+            await report('stop', session, turn);
+            return;
+        }
+        if (!active) return;
         last = active;
         active = undefined;
         const interrupted = event.aborted || last.aborted || last.failed;
@@ -155,13 +181,13 @@ export function attach(api, provider, invoke = run, {
     api.on('session_shutdown', async () => {
         stopped = true;
         clearInterval(timer);
-        if (session && (active || last)) {
-            await report('exit', session, (active ?? last).turn);
+        if (session && (active || manualTurn || last)) {
+            await report('exit', session, active?.turn ?? manualTurn ?? last.turn);
         }
     });
     api.registerCommand?.('agenta-inbox', {
         description: 'Check for an Agenta message when the editor is idle and empty',
-        handler: poll,
+        handler: () => poll(true),
     });
     api.registerTool({
         name: 'agenta',
@@ -242,7 +268,7 @@ export function attachRoot(api, provider, {
         if (receipt) watchers.start(receipt, context, (team, prompt) => {
             pending.set(team, prompt);
             void flush();
-        });
+        }, { agent: provider, session: context?.sessionManager?.getSessionId?.() });
     });
     api.on(provider === 'pi' ? 'agent_settled' : 'agent_end', () => {
         void flush();

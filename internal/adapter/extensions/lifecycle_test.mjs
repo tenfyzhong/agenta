@@ -255,7 +255,14 @@ for (const provider of ['pi', 'omp']) {
         await host.emit('message_start', { message: { role: 'user', content: 'Agenta delivery task1. Read.' } });
         await host.emit(provider === 'pi' ? 'agent_settled' : 'agent_end', {});
         await host.emit('message_start', { message: { role: 'user', content: 'private question' } });
-        assert.deepEqual(host.reported.at(-1), { ...host.reported[1], kind: 'takeover', text: '' });
+        const manual = host.reported.at(-1);
+        assert.notEqual(manual.turn, host.reported[1].turn);
+        assert.equal(manual.kind, 'start');
+        assert.equal(manual.text, '');
+        await host.worker.poll();
+        assert.deepEqual(host.sent, []);
+        await host.emit(provider === 'pi' ? 'agent_settled' : 'agent_end', {});
+        assert.deepEqual(host.reported.at(-1), { ...manual, kind: 'stop' });
     });
 
     test(provider + ' retains interrupted active turn on manual prompt for takeover and retry polling', async () => {
@@ -265,13 +272,16 @@ for (const provider of ['pi', 'omp']) {
         await host.emit('message_start', { message: { role: 'user', content: 'Agenta delivery task1. Read.' } });
         const firstTurn = host.reported[0].turn;
         await host.emit('message_start', { message: { role: 'user', content: 'human interruption on turn 1' } });
+        const manual1 = host.reported.at(-1).turn;
+        assert.notEqual(manual1, firstTurn);
         assert.deepEqual(host.reported.map(event => [event.kind, event.turn]), [
             ['start', firstTurn],
             ['interrupt', firstTurn],
-            ['takeover', firstTurn],
+            ['start', manual1],
         ]);
-        // Retry polling must NOT be stranded after a first-turn interruption.
-        await host.worker.poll();
+        // The user may run the explicit inbox command after the manual turn.
+        await host.emit(provider === 'pi' ? 'agent_settled' : 'agent_end', {});
+        await host.worker.poll(true);
         assert.deepEqual(host.sent, ['Validate access checks\nAgenta delivery next2. Read the task.']);
 
         // Case 2: subsequent active turn interrupted must report the second turn, not stale firstTurn.
@@ -280,11 +290,14 @@ for (const provider of ['pi', 'omp']) {
         const secondTurn = host.reported[0].turn;
         assert.notEqual(secondTurn, firstTurn);
         await host.emit('message_start', { message: { role: 'user', content: 'human interruption on turn 2' } });
-        assert.deepEqual(host.reported.map(event => [event.kind, event.turn]), [
+        const manual2 = host.reported.at(-1).turn;
+        assert.notEqual(manual2, secondTurn);
+        assert.deepEqual(host.reported.filter(event => event.kind !== 'delivery_failed').map(event => [event.kind, event.turn]), [
             ['start', secondTurn],
             ['interrupt', secondTurn],
-            ['takeover', secondTurn],
+            ['start', manual2],
         ]);
+        assert.deepEqual(host.reported.filter(event => event.kind === 'delivery_failed').map(event => event.turn), ['next2']);
     });
 
     test(provider + ' names a managed session for each titled assignment', async () => {
@@ -334,7 +347,7 @@ test('Pi interrupts an aborted delivery and ignores human prompts', async () => 
     assert.deepEqual(host.reported.map(event => event.kind), ['start', 'interrupt', 'exit']);
 });
 
-test('OpenCode reports only a matching delivered user message and native execution', async () => {
+test('OpenCode reports the matching delivery and manual turn without private text', async () => {
     const events = new Map();
     const reported = [];
     const names = [];
@@ -363,12 +376,12 @@ test('OpenCode reports only a matching delivered user message and native executi
     assert.deepEqual(reported.map(event => [event.kind, event.session, event.turn, event.text]), [
         ['start', 'session', 'message', original],
         ['stop', 'session', 'message', 'Public result'],
-        ['takeover', 'session', 'message', ''],
-        ['exit', 'session', 'message', ''],
+        ['start', 'session', 'manual', ''],
+        ['exit', 'session', 'manual', ''],
     ]);
 });
 
-test('OpenCode reports interrupt and takeover for the active turn on manual prompt', async () => {
+test('OpenCode reports the interrupted delivery before a manual turn', async () => {
     const events = new Map();
     const reported = [];
     const pending = { type: 'user', text: 'Build source index\nAgenta delivery task1. Read the task.' };
@@ -390,8 +403,10 @@ test('OpenCode reports interrupt and takeover for the active turn on manual prom
     assert.deepEqual(reported.map(event => [event.kind, event.session, event.turn, event.text]), [
         ['start', 'session', 'msg1', firstText],
         ['interrupt', 'session', 'msg1', ''],
-        ['takeover', 'session', 'msg1', ''],
+        ['start', 'session', 'manual1', ''],
     ]);
+    await events.get('session.execution.succeeded')({ data: { sessionID: 'session' } });
+    assert.deepEqual(reported.at(-1), { kind: 'stop', session: 'session', turn: 'manual1', text: '' });
 
     // Case 2: manual message interrupts a subsequent active turn (must report msg2, not stale msg1).
     reported.length = 0;
@@ -403,7 +418,7 @@ test('OpenCode reports interrupt and takeover for the active turn on manual prom
     assert.deepEqual(reported.map(event => [event.kind, event.session, event.turn, event.text]), [
         ['start', 'session', 'msg2', secondText],
         ['interrupt', 'session', 'msg2', ''],
-        ['takeover', 'session', 'msg2', ''],
+        ['start', 'session', 'manual2', ''],
     ]);
     await close();
 });
@@ -444,11 +459,12 @@ test('OpenCode fetches a follow-up only after an explicit idle-session command w
     await close();
 });
 
-test('OpenCode auto-polls follow-up turns when idle and stops auto-polling after manual takeover', async () => {
+test('OpenCode waits for explicit handback before auto-polling after manual takeover', async () => {
     const events = new Map();
     const prompts = [];
     let running = true;
     let requested = 0;
+    let brokerTakenOver = true;
     const pending = { type: 'user', text: 'Agenta delivery first. Read the task.' };
     const context = {
         ui: { router: { current: () => ({ type: 'session', sessionID: 'session' }) } },
@@ -462,6 +478,9 @@ test('OpenCode auto-polls follow-up turns when idle and stops auto-polling after
         client: { session: { async prompt(params) { prompts.push(params); } } },
     };
     const close = openCodeLifecycle(context, async (args) => {
+        if (args[0] === 'call' && args[1] === 'read') {
+            return { taken_over: brokerTakenOver };
+        }
         if (args[0] === 'call' && args[1] === 'next') {
             requested++;
             if (requested === 1) {
@@ -491,6 +510,10 @@ test('OpenCode auto-polls follow-up turns when idle and stops auto-polling after
     const before = requested;
     await new Promise(resolve => setTimeout(resolve, 60));
     assert.equal(requested, before, 'auto-polling must stop after manual takeover');
+    await events.get('session.execution.succeeded')({ data: { sessionID: 'session' } });
+    brokerTakenOver = false;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.ok(requested > before, 'explicit handback should restore automatic follow-ups');
     await close();
 });
 
@@ -830,8 +853,8 @@ test('Pi and OMP root extensions watch delegated teams and wake only when idle a
             registerTool() { registeredTool = true; },
             async sendUserMessage(prompt) { sent.push(prompt); },
         };
-        const watch = (team, after, onEvent) => {
-            const entry = { team, after, onEvent };
+        const watch = (team, after, onEvent, onError, origin) => {
+            const entry = { team, after, onEvent, origin };
             watches.push(entry);
             return { stop() { stopped++; } };
         };
@@ -850,6 +873,7 @@ test('Pi and OMP root extensions watch delegated teams and wake only when idle a
         assert.equal(watches.length, 1);
         assert.equal(watches[0].team, 'gteam1');
         assert.equal(watches[0].after, 3);
+        assert.deepEqual(watches[0].origin, { agent: provider, session: 'root-session' });
 
         // Emit event while busy and editor has draft -> must wait.
         watches[0].onEvent({ team: 'gteam1', cursor: 5, prompt: 'Agenta update for team gteam1. Call receive.', events: [{ seq: 5 }], all_done: true });

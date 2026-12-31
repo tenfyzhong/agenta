@@ -17,6 +17,18 @@ type helpTopic struct {
 }
 
 var helpTopics = map[string]helpTopic{
+	"collaborate": {
+		guide:   true,
+		summary: "Choose a collaboration workflow. Use agenta help METHOD for fields and limits.",
+		guidance: []string{
+			"Review existing commits with review.start, review.submit, review.status and review.close. For managed writes, choose reviewers and review_loop on delegate.",
+			"Connect existing sessions with session.register, session.list, session.connect and session.accept. Use session.send to chat. Transfer control with team.transfer and team.claim.",
+			"Set pause on a question with send. Inspect question.status and use question.resolve or reply. Use handback after manual intervention.",
+			"Save progress with task.checkpoint before task.handoff. Use task.update to change queued dependencies, priorities, queues or write paths. Share intermediate inputs with artifact.publish.",
+			"Select a decision in discuss.conclude. Import it with plan.prepare from_discussion and obtain plan approval.",
+			"Use budget.set and budget.status to limit assignments, reported spend or time. Report measured counters with usage.report or complete.usage. Enable combined tests with integration.policy and attest the candidate with integration.verify.",
+		},
+	},
 	"help": {
 		summary: "Discover a guide, a callable method, or one field.",
 		fields: map[string]string{
@@ -55,6 +67,7 @@ var helpTopics = map[string]helpTopic{
 			"model":            "Optional model ID override for a new queue. Uses the worker setting or native default when omitted.",
 			"effort":           "Optional reasoning effort override for a new queue. See workers.list for the CLI's accepted levels.",
 			"reviewer":         "Optional read-only reviewer for writes with sources. Choose agent, worker or role, with optional model and effort. Fixed per write queue.",
+			"reviewers":        "Optional ordered panel of up to five read-only reviewers for writes with sources. Use reviewer or reviewers. All must pass the current candidate.",
 			"review_loop":      "For writes with sources use {\"mode\":\"until_pass\"} to return gaps automatically. Optional positive max_rounds limits a window. Inspect review_history on the write and resume after pauses. Omit for manual retry.",
 			"review":           "Boolean. Require parent acceptance as well as any automatic independent review.",
 			"queue":            "Reuse a queue you own. Omit count. Any specified worker, agent, role, model, effort and mode must match the original queue.",
@@ -70,7 +83,7 @@ var helpTopics = map[string]helpTopic{
 			"Save the verbatim request in sources/<key>.md for everyone, excerpts citing report keys and finding IDs in sources/scoped/<key>.md and full audits or supporting material in sources/reference/<key>.md. Use unique keys. Never dump the session.",
 			"Map each requirement in task YAML, e.g. checks: [{id: R1, source: request, requirement: Stable order, acceptance: Test ties}]. Use plan-wide unique IDs. Cover every task and every global or scoped source.",
 			"Tasks must read global files, check sources and any extra keys in uses: [contract]. Other sources appear in references for on-demand reads.",
-			"Writes with sources require plan.check before coding and evidence per ID in complete. Reserve one of six worker slots per write queue for an independent read-only reviewer who must read all sources and pass the write before integration.",
+			"Writes with sources require plan.check before coding and evidence per ID in complete. Reserve one of six worker slots per independent reviewer on each write queue. Each reviewer must read all sources and pass the same candidate before integration.",
 		},
 		example: json.RawMessage(`{"method":"plan.prepare","params":{"title":"Implement CLI help"}}`),
 	},
@@ -149,6 +162,7 @@ var helpTopics = map[string]helpTopic{
 			"Verify the work. For substantial reports reserve a file with result.prepare and pass its result_ref to complete. Report blockers with block or fail.",
 			"For proposal discussion turns, read every required file (topic, plan and previous rounds) and include stance (propose/agree/concerns/object in Round 1; agree/concerns/object in Round 2+) in complete.",
 			"Pass the received event id as delivery with complete, block, or fail. Keep that ID with the work it identifies.",
+			"Include measured usage in complete.usage or usage.report when available. Omit unknown counters.",
 		},
 		example: json.RawMessage(`{"method":"receive","params":{}}`),
 	},
@@ -256,7 +270,7 @@ var helpTopics = map[string]helpTopic{
 		fields: map[string]string{
 			"summary":         "Required short conclusion up to 2048 bytes.",
 			"evidence":        "For writes with sources and independent reviews, supply a JSON object mapping each assignment.check_ids entry to specific checks, outcomes and limitations (1–1024 bytes each).",
-			"reviewed_commit": "Required for until_pass reviews. Echo the exact review_commit inspected from the assignment.",
+			"reviewed_commit": "Required for reviewer panels, until_pass loops and branch reviews. Echo the exact review_commit from the assignment.",
 			"verdict":         "Only for independent reviews: pass or gaps. Report uncovered requirements and skipped checks.",
 			"stance":          "Only for proposal discussion turns: propose, agree, concerns, or object in Round 1; agree, concerns, or object in Round 2+.",
 			"result_ref":      "Optional result.prepare reference bound to the current delivery.",
@@ -269,7 +283,7 @@ var helpTopics = map[string]helpTopic{
 	"block":   workerReportHelp("Report an obstacle to the active task."),
 	"fail":    workerReportHelp("Report the active task as failed."),
 	"hold":    {summary: "Suspend automatic deliveries and keep the worker open after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
-	"release": {summary: "Resume automatic deliveries and automatic exit when idle after completion.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
+	"release": {summary: "Lift an explicit hold. Use handback to return control after a manual turn.", fields: map[string]string{"agent": "An owned worker ID. Defaults to yourself for workers."}},
 }
 
 const planMarkdownHelp = "Private Markdown draft ID from plan.prepare. Limit 8 MiB per file, 32 MiB total."

@@ -12,14 +12,17 @@ import (
 )
 
 type report struct {
-	ReviewedCommit string `json:"reviewed_commit,omitempty"`
-	Evidence       map[string]string
-	Verdict        string
-	Stance         string
-	Delivery       string
-	Summary        string
-	ResultRef      string `json:"result_ref"`
-	Verification   string
+	Usage            *usageReport      `json:"usage,omitempty"`
+	ReviewedCommit   string            `json:"reviewed_commit,omitempty"`
+	Findings         map[string]string `json:"findings,omitempty"`
+	ResolvedFindings map[string]string `json:"resolved_findings,omitempty"`
+	Evidence         map[string]string
+	Verdict          string
+	Stance           string
+	Delivery         string
+	Summary          string
+	ResultRef        string `json:"result_ref"`
+	Verification     string
 }
 
 func (tx *transaction) stageReport(j *task, text string, p report) (string, error) {

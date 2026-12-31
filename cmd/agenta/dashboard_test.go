@@ -53,7 +53,7 @@ func TestAutomaticDashboardDoesNotStartOrReplaceDaemon(t *testing.T) {
 }
 
 func TestDashboardOwnerOnly(t *testing.T) {
-	for _, method := range []string{"dashboard.list", "dashboard.watch_list", "dashboard.snapshot", "dashboard.watch", "dashboard.message", "dashboard.chat"} {
+	for _, method := range []string{"dashboard.list", "dashboard.watch_list", "dashboard.snapshot", "dashboard.watch", "dashboard.message", "dashboard.chat", "dashboard.action"} {
 		if !ownerMethod(method) {
 			t.Errorf("%s exposed to generic calls", method)
 		}
@@ -67,6 +67,16 @@ func TestDashboardOwnerOnly(t *testing.T) {
 		if err := run(t.Context(), []string{cmd, "--all"}, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "worker") {
 			t.Errorf("managed worker %s: %v", cmd, err)
 		}
+	}
+}
+
+func TestDashboardActionRequiresConfirmation(t *testing.T) {
+	_, err := dashboardRequest(t.Context(), nil, transport.Request{
+		Method: "dashboard.action",
+		Params: json.RawMessage(`{"team":"g1","target":"t1","kind":"pause","revision":"old","request_id":"one"}`),
+	})
+	if err == nil || !strings.Contains(err.Error(), "confirm") {
+		t.Fatalf("dashboard accepted an unconfirmed action or returned the wrong error: %v", err)
 	}
 }
 
@@ -157,6 +167,27 @@ func TestDashboardCLI(t *testing.T) {
 	}
 	if got := call("status", "--team", snap.Team.ID); !strings.Contains(got, "Explore status") || !strings.Contains(got, "waiting") || !strings.Contains(got, "codex") {
 		t.Fatal(got)
+	}
+	pause := board.Action{
+		Team: snap.Team.ID, Target: snap.Tasks[0].ID, Revision: snap.Tasks[0].ActionRevision,
+		Kind: "pause", RequestID: "pause-in-dashboard", Confirmed: true,
+	}
+	applied, err := c.Act(ctx, pause)
+	if err != nil || applied.Event == "" {
+		t.Fatalf("dashboard action: %+v, %v", applied, err)
+	}
+	paused, err := c.Watch(ctx, snap.Team.ID, -1)
+	if err != nil || paused.Tasks[0].State != "paused" {
+		t.Fatalf("paused snapshot: %+v, %v", paused, err)
+	}
+	resume := pause
+	resume.Kind, resume.RequestID, resume.Revision = "resume", "resume-in-dashboard", paused.Tasks[0].ActionRevision
+	if _, err := c.Act(ctx, resume); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = c.Watch(ctx, snap.Team.ID, -1)
+	if err != nil || snap.Tasks[0].State != "waiting" {
+		t.Fatalf("resumed snapshot: %+v, %v", snap, err)
 	}
 	add("two")
 	// A change between requests must not wait for another notification.

@@ -5,6 +5,10 @@ work and lists the workers that can take it. One worker can serve several
 roles. Each new queue gets its own members and starts their native sessions
 in Rex as tasks become ready.
 
+Use a [checkpoint and handoff](transfer.md) to keep an existing task while
+changing its worker. To connect two already running conversations, see
+[session discovery](sessions.md).
+
 ## Configure a team
 
 For a complete starting point, see the [six-role example](../examples/team).

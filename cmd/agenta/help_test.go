@@ -14,6 +14,7 @@ func TestTopicHelpShowsOnlyTheRequestedLevel(t *testing.T) {
 		avoid string
 	}{
 		{[]string{"delegate"}, []string{"approved plan", "agenta call delegate", "agenta help delegate --field"}, "Wait up to"},
+		{[]string{"collaborate"}, []string{"review.start", "task.handoff", "artifact.publish", "session.register", "question.status", "budget.set", "integration.policy"}, "Application launch options"},
 		{[]string{"plan"}, []string{"agenta call plan.prepare", "plan.approve", "tasks/<key>.md"}, "Queue a team message"},
 		{[]string{"discuss"}, []string{"agenta call discuss.start", "stance", "discuss.continue"}, "Queue a team message"},
 		{[]string{"discuss.start", "--field", "mode"}, []string{"parallel", "sequential"}, "approved plan"},

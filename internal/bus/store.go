@@ -29,6 +29,8 @@ import (
 type object = map[string]any
 
 type Request struct {
+	receiveBinding                                    *rootWatch
+	Team                                              string
 	CodexThread, ClaudeSession                        string
 	Token, Root, Directory, Anchor, Method, RequestID string
 	MainAgent, MainSession                            string
@@ -38,6 +40,7 @@ type Request struct {
 }
 
 type Launch struct {
+	Transfer                                                             *workspace.Transfer
 	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
 	PaneProof, ResumeSession                                             string
 	Model, Effort, Profile                                               string
@@ -76,8 +79,8 @@ type Broker struct {
 	signal        chan struct{}
 	signalVersion int64
 	waiting       map[string]string
-	watchers      map[string]int
-	watcherGrace  map[string]time.Time
+	watchers      map[rootWatch]int
+	watcherGrace  map[rootWatch]time.Time
 	wakeDebounce  map[string]wakeWindow
 	wakeTimers    map[string]*time.Timer
 	closed        bool
@@ -86,19 +89,24 @@ type Broker struct {
 }
 
 type team struct {
+	Budget                        *teamBudget `json:",omitempty"`
+	VerifyIntegration             bool        `json:",omitempty"`
 	ID, Root, Anchor, OriginBlock string
 	TeamTitle                     string `json:",omitempty"`
 	SessionTitle, RexSession      string
 	PendingCloses                 map[string]workerClose `json:",omitempty"`
 	SessionCleanupAt              int64                  `json:",omitempty"`
 	MainAgent, MainSession        string
-	RootWakeSeq                   int64 `json:",omitempty"`
-	RootWakeAt                    int64 `json:",omitempty"`
-	RootWakeFailedSeq             int64 `json:",omitempty"`
-	RootWakeFailures              int   `json:",omitempty"`
+	ControlKey                    string `json:",omitempty"`
+	ControlGeneration             int    `json:",omitempty"`
+	RootWakeSeq                   int64  `json:",omitempty"`
+	RootWakeAt                    int64  `json:",omitempty"`
+	RootWakeFailedSeq             int64  `json:",omitempty"`
+	RootWakeFailures              int    `json:",omitempty"`
 	Members                       []*member
 	Tasks                         []*task
-	Discussions                   []*discussion `json:",omitempty"`
+	Discussions                   []*discussion   `json:",omitempty"`
+	BranchReviews                 []*branchReview `json:",omitempty"`
 	Documents                     map[string]document
 	Drafts                        map[string]draft
 	PlanVersions                  map[string]*planVersion `json:",omitempty"`
@@ -107,6 +115,7 @@ type team struct {
 	DiscussionSeq                                                           int64 `json:",omitempty"`
 }
 type member struct {
+	InputWait                                                *inputWait      `json:",omitempty"`
 	ReviewsQueue                                             string          `json:",omitempty"`
 	LaunchUncertain                                          bool            `json:",omitempty"`
 	PaneProofHash                                            string          `json:",omitempty"`
@@ -130,16 +139,25 @@ type member struct {
 	ExitAfter                                                int64  `json:",omitempty"`
 	Index, Depth                                             int
 	DashboardUpdated                                         int64
+	DashboardRevision                                        int64               `json:",omitempty"`
 	PlanReads                                                map[string]planRead `json:",omitempty"`
 }
 type task struct {
-	Loop                                                            *reviewLoop `json:",omitempty"`
-	Round                                                           int         `json:",omitempty"`
-	Feedback                                                        string      `json:",omitempty"`
-	Discussion, ParticipantKey, Stance                              string      `json:",omitempty"`
-	DiscussionRound                                                 int         `json:",omitempty"`
-	ReviewerQueue, ReviewOf, ReviewTask, ReviewRef                  string      `json:",omitempty"`
-	Assessment, Verdict                                             string      `json:",omitempty"`
+	Gate                                                            *verificationGate `json:",omitempty"`
+	CheckpointRef, HandoffRef                                       string            `json:",omitempty"`
+	HandoffCompleted                                                bool              `json:",omitempty"`
+	BranchReview                                                    string            `json:",omitempty"`
+	BranchReviewRound, BranchReviewer                               int               `json:",omitempty"`
+	BranchFindings, BranchResolved                                  map[string]string `json:",omitempty"`
+	ReplyWait                                                       string            `json:",omitempty"`
+	Loop                                                            *reviewLoop       `json:",omitempty"`
+	Round                                                           int               `json:",omitempty"`
+	Feedback                                                        string            `json:",omitempty"`
+	Discussion, ParticipantKey, Stance                              string            `json:",omitempty"`
+	DiscussionRound                                                 int               `json:",omitempty"`
+	ReviewerQueue, ReviewOf, ReviewTask, ReviewRef                  string            `json:",omitempty"`
+	ReviewerQueues, ReviewTasks, PanelFeedback                      []string          `json:",omitempty"`
+	Assessment, Verdict                                             string            `json:",omitempty"`
 	InputRevision                                                   int
 	ReadEvidence                                                    map[string]string `json:",omitempty"`
 	AssignmentRefs                                                  map[string]string `json:",omitempty"`
@@ -153,6 +171,10 @@ type task struct {
 	Title                                                           string
 	PlanRef                                                         string `json:",omitempty"`
 	Dependencies                                                    []string
+	ArtifactInputs                                                  []artifactInput    `json:",omitempty"`
+	Artifacts                                                       map[string]version `json:",omitempty"`
+	WritePaths                                                      []string           `json:",omitempty"`
+	SchedulingRevision                                              int                `json:",omitempty"`
 	Snapshot                                                        []version
 	Execution, Base, Message                                        string
 	Result                                                          version
@@ -162,12 +184,15 @@ type task struct {
 	DashboardCreated, DashboardAssigned, DashboardStarted, DashboardFinished int64
 }
 type version struct {
-	ResultPath   string `json:"result_path,omitempty"`
-	Verification string `json:"verification,omitempty"`
-	Task         string `json:"task"`
-	Ref          string `json:"ref"`
-	Summary      string `json:"summary"`
-	Commit       string `json:"commit,omitempty"`
+	ResultPath      string `json:"result_path,omitempty"`
+	Verification    string `json:"verification,omitempty"`
+	Task            string `json:"task"`
+	Ref             string `json:"ref"`
+	Summary         string `json:"summary"`
+	Commit          string `json:"commit,omitempty"`
+	Artifact        string `json:"artifact,omitempty"`
+	ArtifactVersion int    `json:"artifact_version,omitempty"`
+	Stale           bool   `json:"stale,omitempty"`
 }
 type transaction struct {
 	*team
@@ -227,13 +252,17 @@ func Open(path string, host Host) (*Broker, error) {
  CREATE INDEX IF NOT EXISTS thread_messages ON messages(team,thread,seq);
  CREATE INDEX IF NOT EXISTS task_messages ON messages(team,task,seq);
  CREATE INDEX IF NOT EXISTS team_messages ON messages(team,seq);
+ CREATE TABLE IF NOT EXISTS assignment_usage(
+ seq INTEGER PRIMARY KEY REFERENCES messages(seq),input INTEGER,output INTEGER,cache_read INTEGER,cost INTEGER);
  CREATE TABLE IF NOT EXISTS deliveries(
  seq INTEGER PRIMARY KEY REFERENCES messages(seq),actor TEXT,state TEXT,changed INTEGER);
  CREATE INDEX IF NOT EXISTS inbox ON deliveries(actor,state,seq);
  CREATE TABLE IF NOT EXISTS receipts(actor TEXT,key TEXT,digest TEXT,result BLOB,PRIMARY KEY(actor,key));
  CREATE TABLE IF NOT EXISTS results(ref TEXT PRIMARY KEY, team TEXT, task TEXT, execution TEXT, author TEXT, body TEXT, git_sha TEXT, created INTEGER);
  CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,team TEXT,task TEXT,worker TEXT,snapshot BLOB,base TEXT,created INTEGER);
- UPDATE deliveries SET state='uncertain' WHERE state='delivering';`)
+ CREATE TABLE IF NOT EXISTS question_waits(ref TEXT PRIMARY KEY REFERENCES messages(id),team TEXT NOT NULL,task TEXT NOT NULL,
+ execution TEXT NOT NULL,state TEXT NOT NULL,deadline INTEGER NOT NULL,answer TEXT NOT NULL);
+ UPDATE deliveries SET state='uncertain' WHERE state='delivering';` + sessionSchema)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -265,48 +294,63 @@ func (b *Broker) notify() {
 }
 func (b *Broker) watch() <-chan struct{} { b.mu.Lock(); defer b.mu.Unlock(); return b.signal }
 
-// WatchTeam registers an active event watcher for teamID so server-side root
-// push notifications are suppressed while the watcher is connected.
-func (b *Broker) WatchTeam(teamID string) func() {
-	if teamID == "" {
-		return func() {}
-	}
+// A watcher suppresses push for the controller generation that created it.
+// Older receives and their grace intervals cannot suppress a new controller.
+type rootWatch struct {
+	teamID     string
+	generation int
+}
+
+func (t *team) rootWatch() rootWatch {
+	return rootWatch{teamID: t.ID, generation: t.ControlGeneration}
+}
+
+func (b *Broker) watchRoot(scope rootWatch) func(bool) {
 	b.mu.Lock()
 	if b.watchers == nil {
-		b.watchers = make(map[string]int)
+		b.watchers = make(map[rootWatch]int)
 	}
-	b.watchers[teamID]++
+	b.watchers[scope]++
 	b.mu.Unlock()
 	var once sync.Once
-	return func() {
+	return func(extend bool) {
 		once.Do(func() {
 			b.mu.Lock()
-			if b.watchers[teamID] <= 1 {
-				delete(b.watchers, teamID)
+			defer b.mu.Unlock()
+			if b.watchers[scope] <= 1 {
+				delete(b.watchers, scope)
 			} else {
-				b.watchers[teamID]--
+				b.watchers[scope]--
 			}
-			b.mu.Unlock()
+			if !extend {
+				return
+			}
+			until := time.Now().Add(watcherGraceWindow)
+			if b.watcherGrace == nil {
+				b.watcherGrace = make(map[rootWatch]time.Time)
+			}
+			if until.After(b.watcherGrace[scope]) {
+				b.watcherGrace[scope] = until
+			}
 		})
 	}
 }
 
-func (b *Broker) hasWatcher(teamID string) bool {
-	active, _ := b.watcherRemaining(teamID)
-	return active
-}
-
-func (b *Broker) watcherRemaining(teamID string) (bool, time.Duration) {
+func (b *Broker) watcherRemaining(scope rootWatch) (bool, time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.watchers[teamID] > 0 {
+	if b.watchers[scope] > 0 {
 		return true, 0
 	}
-	if until, ok := b.watcherGrace[teamID]; ok {
-		if rem := time.Until(until); rem > 0 {
-			return true, rem
+	until := b.watcherGrace[scope]
+	now := time.Now()
+	for key, deadline := range b.watcherGrace {
+		if !deadline.After(now) {
+			delete(b.watcherGrace, key)
 		}
-		delete(b.watcherGrace, teamID)
+	}
+	if rem := until.Sub(now); rem > 0 {
+		return true, rem
 	}
 	return false, 0
 }
@@ -385,23 +429,6 @@ func (b *Broker) lookupRootTeam(ctx context.Context, root, directory string) str
 	return teamID
 }
 
-// ExtendWatcher keeps push suppression active briefly between segmented wait
-// polls or right as a one-shot watcher hands control back to the main agent.
-func (b *Broker) ExtendWatcher(teamID string, d time.Duration) {
-	if teamID == "" || d <= 0 {
-		return
-	}
-	b.mu.Lock()
-	if b.watcherGrace == nil {
-		b.watcherGrace = make(map[string]time.Time)
-	}
-	until := time.Now().Add(d)
-	if until.After(b.watcherGrace[teamID]) {
-		b.watcherGrace[teamID] = until
-	}
-	b.mu.Unlock()
-}
-
 func (t *team) member(key string) *member {
 	for _, m := range t.Members {
 		if m.ID == key {
@@ -441,6 +468,28 @@ func (tx *transaction) identify(r Request) error {
 	} else {
 		return errors.New("missing session identity")
 	}
+	selectedTeam := r.Team
+	if r.receiveBinding != nil && r.receiveBinding.teamID != "" {
+		selectedTeam = r.receiveBinding.teamID
+	}
+	if selectedTeam != "" {
+		if r.Token != "" {
+			return errors.New("workers cannot select a different team")
+		}
+		if err := tx.loadTeam(selectedTeam); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return errors.New("unknown team")
+			}
+			return err
+		}
+		if err := tx.checkSelectedController(r); err != nil {
+			return err
+		}
+		tx.me = tx.rootMember()
+		tx.rememberMainIdentity(r)
+		tx.adoptAnchor(r.Anchor)
+		return nil
+	}
 	err := tx.db.QueryRow("SELECT team,actor FROM identities WHERE key=?", key).Scan(&teamID, &actor)
 	if errors.Is(err, sql.ErrNoRows) && r.Token == "" {
 		tx.me = &member{ID: id("a"), Online: true, Dir: r.Directory}
@@ -465,44 +514,32 @@ func (tx *transaction) identify(r Request) error {
 	}
 	if r.Token == "" {
 		tx.rememberMainIdentity(r)
-		// A CLI thread may have resumed in a different pane after planning.
-		if !tx.mainConflict && tx.RexSession == "" && r.Anchor != "" && r.Anchor != tx.Anchor {
-			for _, a := range tx.Members {
-				if a.Parent != "" && (a.Starting || a.Online) {
-					return nil
-				}
-			}
-			tx.Anchor, tx.OriginBlock = r.Anchor, r.Anchor
-			tx.dirty = true
-		}
+		tx.adoptAnchor(r.Anchor)
 	}
 	return nil
+}
+
+// A CLI thread can resume in another pane before the team launches workers.
+func (tx *transaction) adoptAnchor(anchor string) {
+	if tx.mainConflict || tx.RexSession != "" || anchor == "" || anchor == tx.Anchor {
+		return
+	}
+	for _, a := range tx.Members {
+		if a.Parent != "" && (a.Starting || a.Online) {
+			return
+		}
+	}
+	tx.Anchor, tx.OriginBlock = anchor, anchor
+	tx.dirty = true
 }
 
 // rememberMainIdentity is called only for the authenticated root. Requests
 // from managed workers cannot alter the metadata of the team they join.
 func (tx *transaction) rememberMainIdentity(r Request) {
-	agent := mainIdentityLabel(r.MainAgent)
-	session := mainIdentityLabel(r.MainSession)
-	kind, value, _ := strings.Cut(r.Root, ":")
-	var fallback string
-	switch kind {
-	case "thread":
-		if session == "" {
-			session = mainIdentityLabel(value)
-		}
-	case "session", "rex":
-		// A shell call can arrive before the native extension in the same pane.
-		// Prefer the native ID whenever it becomes available.
-		fallback = mainIdentityLabel(value)
-		if session == fallback {
-			session = ""
-		}
-	}
+	agent, session, fallback := requestMainIdentity(r)
 	// Preserve the original agent/session pair and fill missing metadata on
 	// subsequent calls only if the values we do know agree.
-	if agent != "" && tx.MainAgent != "" && tx.MainAgent != agent ||
-		session != "" && tx.MainSession != "" && tx.MainSession != fallback && tx.MainSession != session {
+	if !tx.team.matchesMainIdentity(r) {
 		tx.mainConflict = true
 		return
 	}
@@ -523,20 +560,51 @@ func (tx *transaction) rememberMainIdentity(r Request) {
 	}
 }
 
+func (t *team) matchesMainIdentity(r Request) bool {
+	agent, session, fallback := requestMainIdentity(r)
+	return (agent == "" || t.MainAgent == "" || t.MainAgent == agent) &&
+		(session == "" || t.MainSession == "" || t.MainSession == fallback || t.MainSession == session)
+}
+
+func requestMainIdentity(r Request) (agent, session, fallback string) {
+	agent = mainIdentityLabel(r.MainAgent)
+	session = mainIdentityLabel(r.MainSession)
+	kind, value, _ := strings.Cut(r.Root, ":")
+	switch kind {
+	case "thread":
+		if session == "" {
+			session = mainIdentityLabel(value)
+		}
+	case "session", "rex":
+		// A shell call can arrive before the native extension in the same pane.
+		// Prefer the native ID whenever it becomes available.
+		fallback = mainIdentityLabel(value)
+		if session == fallback {
+			session = ""
+		}
+	}
+	return agent, session, fallback
+}
+
 func mainIdentityLabel(value string) string {
 	return origin.DisplayText(value)
 }
 
+func (tx *transaction) saveTeamState() error {
+	if err := tx.recordDashboardChanges(); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(tx.team)
+	if err != nil {
+		return err
+	}
+	_, err = tx.db.Exec("INSERT INTO teams VALUES(?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state", tx.ID, raw)
+	return err
+}
+
 func (tx *transaction) commit(b *Broker) error {
 	if tx.dirty {
-		if err := tx.recordDashboardChanges(); err != nil {
-			return err
-		}
-		raw, err := json.Marshal(tx.team)
-		if err != nil {
-			return err
-		}
-		if _, err = tx.db.Exec("INSERT INTO teams VALUES(?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state", tx.ID, raw); err != nil {
+		if err := tx.saveTeamState(); err != nil {
 			return err
 		}
 	}
@@ -577,6 +645,14 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 		return b.registerWorkerPane(ctx, r)
 	}
 	var p receiveParams
+	var finishWatch func(bool)
+	success := false
+	watchIfUnfiltered := func() {
+		if finishWatch == nil && r.receiveBinding != nil && r.receiveBinding.teamID != "" &&
+			p.Reply == "" && p.Task == "" && p.Type == "" && p.From == "" && p.After == 0 {
+			finishWatch = b.watchRoot(*r.receiveBinding)
+		}
+	}
 	if r.Method == "receive" {
 		if err := decode(r.Params, &p); err != nil {
 			return nil, err
@@ -584,28 +660,41 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 		if p.Wait < 0 || p.Wait > 30000 {
 			return nil, errors.New("wait_ms must be between 0 and 30000")
 		}
-		// Filtered readers cannot take responsibility for the whole inbox.
-		if p.Wait > 0 && r.Token == "" && p.Reply == "" && p.Task == "" && p.Type == "" && p.From == "" && p.After == 0 {
-			if teamID := b.lookupRootTeam(ctx, r.Root, r.Directory); teamID != "" {
-				release := b.WatchTeam(teamID)
-				defer func() {
-					if ctx.Err() == nil {
-						b.ExtendWatcher(teamID, watcherGraceWindow)
-					}
-					release()
-				}()
+		if p.Wait > 0 && r.Token == "" {
+			scope, err := b.resolveRootWatch(ctx, r)
+			if err != nil {
+				return nil, err
 			}
+			r.receiveBinding = &scope
+			watchIfUnfiltered()
+			defer func() {
+				if finishWatch != nil {
+					finishWatch(success && ctx.Err() == nil)
+				}
+			}()
 		}
 	}
+	if r.Method == "team.claim" {
+		// Transfer after any in-flight scheduler wake or integration finishes.
+		b.tick.Lock()
+		defer b.tick.Unlock()
+	}
 	pushReady := false
-	if (r.Method == "delegate" || r.Method == "discuss.start" || r.Method == "discuss.continue") && r.Token == "" {
-		pushReady = b.probeRootPush(ctx, r)
+	switch r.Method {
+	case "delegate", "discuss.start", "discuss.continue", "review.start", "review.submit":
+		if r.Token == "" {
+			pushReady = b.probeRootPush(ctx, r)
+		}
 	}
 	registered := false
 	until := time.Now().Add(time.Duration(p.Wait) * time.Millisecond)
 	for {
 		changed := b.watch()
 		v, empty, err := b.attempt(ctx, r, p, pushReady)
+		success = err == nil
+		if err == nil {
+			watchIfUnfiltered()
+		}
 		if err != nil || !empty || p.Wait == 0 {
 			return v, err
 		}
@@ -625,7 +714,7 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(remaining):
-			return v, nil
+			// Revalidate authority if timeout races with a transfer or revocation.
 		case <-changed:
 		}
 	}
@@ -641,11 +730,18 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams, pushRe
 	if err := tx.identify(r); err != nil {
 		return nil, false, err
 	}
+	if r.receiveBinding != nil && r.receiveBinding.teamID == "" {
+		*r.receiveBinding = tx.rootWatch()
+	}
+	receiptActor := tx.me.ID
+	if tx.me.Parent == "" && tx.ControlGeneration != 0 {
+		receiptActor = fmt.Sprintf("%s:%d", receiptActor, tx.ControlGeneration)
+	}
 	digest := hash(r.Method + "\x00" + string(r.Params))
 	if r.RequestID != "" {
 		var prev string
 		var result []byte
-		err = db.QueryRow("SELECT digest,result FROM receipts WHERE actor=? AND key=?", tx.me.ID, r.RequestID).Scan(&prev, &result)
+		err = db.QueryRow("SELECT digest,result FROM receipts WHERE actor=? AND key=?", receiptActor, r.RequestID).Scan(&prev, &result)
 		if err == nil {
 			if prev != digest {
 				return nil, false, errors.New("request ID already used with different input")
@@ -659,10 +755,22 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams, pushRe
 	var v any
 	empty := false
 	switch r.Method {
+	case "budget.set", "budget.status", "usage.report":
+		v, err = tx.budgetCall(r.Method, r.Params)
+	case "integration.policy", "integration.verify":
+		v, err = tx.verificationCall(r.Method, r.Params)
 	case "roles.list", "workers.list":
 		v, err = tx.listTemplates(r.Method, r.Params)
+	case "session.register", "session.list", "session.connect", "session.accept", "session.disconnect", "session.send", "team.transfer", "team.claim":
+		v, err = tx.sessions(r)
 	case "delegate":
 		v, err = tx.delegate(ctx, r.Params)
+	case "task.update":
+		v, err = tx.updateTask(r.Params)
+	case "artifact.publish":
+		v, err = tx.publishArtifact(r.Params)
+	case "review.start", "review.submit", "review.status", "review.close":
+		v, err = tx.manageBranchReview(ctx, r.Method, r.Params)
 	case "discuss.start", "discuss.continue", "discuss.conclude", "discuss.cancel", "discuss.list":
 		v, err = tx.manageDiscussion(ctx, r.Method, r.Params)
 	case "plan.check":
@@ -675,15 +783,23 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams, pushRe
 		v, err = tx.collect(r.Method, r.Params)
 	case "plan.prepare", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply":
 		v, err = tx.managePlan(r.Method, r.Params)
+	case "question.status", "question.resolve":
+		v, err = tx.question(r.Method, r.Params)
+	case "task.checkpoint":
+		v, err = tx.checkpoint(ctx, r.Params)
+	case "task.handoff":
+		v, err = tx.handoff(r.Params)
 	case "send":
-		v, err = tx.send(r.Params)
+		b.mu.Lock()
+		v, err = tx.send(r.Params, b.waiting)
+		b.mu.Unlock()
 	case "receive":
 		v, empty, err = tx.receive(p, r.workerSession(tx.me.Provider))
 	case "read":
 		v, err = tx.read(r.Params)
 	case "publish", "pause", "resume", "retry", "cancel", "accept", "refresh", "integrate":
 		v, err = tx.control(ctx, r.Method, r.Params)
-	case "next", "event", "complete", "block", "fail", "hold", "release", "offline":
+	case "next", "event", "complete", "block", "fail", "hold", "release", "handback", "offline":
 		v, err = tx.worker(ctx, r.Method, r.Params)
 	default:
 		err = errors.New("unknown method. Call help for available operations")
@@ -698,7 +814,7 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams, pushRe
 		if e != nil {
 			return nil, false, e
 		}
-		if _, e = db.Exec("INSERT INTO receipts VALUES(?,?,?,?)", tx.me.ID, r.RequestID, digest, result); e != nil {
+		if _, e = db.Exec("INSERT INTO receipts VALUES(?,?,?,?)", receiptActor, r.RequestID, digest, result); e != nil {
 			return nil, false, e
 		}
 	}
@@ -725,8 +841,12 @@ func (b *Broker) recover() error {
 			for _, a := range tx.Members {
 				if j := tx.task(a.Active); j != nil && j.State == "preparing" {
 					j.State = "waiting"
-					j.Worker = ""
-					j.Snapshot = nil
+					if j.retainedReplyWorker() == "" {
+						j.Worker = ""
+						if !j.activeHandoff() {
+							j.Snapshot = nil
+						}
+					}
 					a.Active = ""
 					tx.dirty = true
 				}

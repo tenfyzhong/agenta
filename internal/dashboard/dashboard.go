@@ -134,6 +134,7 @@ type model struct {
 	editing        bool
 	query          []rune
 	notice         string
+	action         *actionDialog
 	focusPending   bool
 	openingPlan    bool
 	terminalStates map[string]string
@@ -209,6 +210,7 @@ func (m *model) setTeam(team string) {
 	m.team, m.version = team, -1
 	m.retries, m.loaded, m.problem, m.lastGood = 0, false, nil, time.Time{}
 	m.snapshot = board.Snapshot{}
+	m.action = nil
 	m.workerNames = nil
 	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, chatPanel
@@ -332,7 +334,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		return m, m.handleKey(msg)
 	case tea.MouseMsg:
+		if m.action != nil {
+			break
+		}
 		return m, m.handleMouse(msg)
+	case actionMsg:
+		m.applyActionResult(msg)
 	case *graphDelay:
 		if msg != nil && m.pendingG == msg {
 			m.pendingG = nil
@@ -581,6 +588,12 @@ func (m *model) quit() tea.Cmd {
 }
 
 func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
+	if m.action != nil {
+		if key.String() == "ctrl+c" || key.String() == "ctrl+d" {
+			return m.quit()
+		}
+		return m.handleActionKey(key)
+	}
 	// Bubble Tea can deliver quick sequences such as gg or 12j in one event.
 	if key.Type == tea.KeyRunes && len(key.Runes) > 1 && !key.Paste && !key.Alt && !m.editing {
 		var cmds []tea.Cmd
@@ -627,6 +640,8 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		return m.handlePicker(k)
 	}
 	switch k {
+	case "x":
+		m.openActions()
 	case "p", "r":
 		if k == "p" && m.panel == previewPanel {
 			return m.openPlan(m.previewDoc.Path)

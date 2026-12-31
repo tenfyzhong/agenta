@@ -47,7 +47,7 @@ export function openCodeRootLifecycle(context, { managed = !!process.env.AGENTA_
             if (!pending.has(sessionID)) pending.set(sessionID, new Map());
             pending.get(sessionID).set(team, prompt);
             void flush(sessionID);
-        });
+        }, { agent: 'opencode', session: sessionID });
     });
     on('session.execution.succeeded', ({ sessionID }) => { void flush(sessionID); });
     on('session.execution.failed', ({ sessionID }) => { void flush(sessionID); });

@@ -1,4 +1,4 @@
-import { deliveryID, lifecycleReport, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle } from '../../process.mjs';
+import { deliveryID, lifecycleReport, parseDelivery, publicReply, run, setDeliveryTitle } from '../../process.mjs';
 
 export function openCodeLifecycle(context, invoke = run, {
     managed = !!process.env.AGENTA_TOKEN,
@@ -15,6 +15,8 @@ export function openCodeLifecycle(context, invoke = run, {
     let closed = false;
     let inFlight;
     let takenOver = false;
+    let manualTurn;
+    let manualEpoch = 0;
     let offered;
     let pending;
     let timer;
@@ -44,7 +46,7 @@ export function openCodeLifecycle(context, invoke = run, {
     };
 
     function startPolling() {
-        if (!polling || closed || takenOver || timer) return;
+        if (!polling || closed || timer) return;
         timer = setInterval(() => { void receiveNext(false); }, pollIntervalMs);
         timer.unref?.();
     }
@@ -115,11 +117,21 @@ export function openCodeLifecycle(context, invoke = run, {
             active = undefined;
             await report('interrupt', session, previous.turn);
         }
+        if (manualTurn) {
+            const previous = manualTurn;
+            manualTurn = undefined;
+            await report('stop', session, previous);
+        }
         if (!assignment) {
-            takenOver = true;
-            stopPolling();
             if (pending) await failDelivery(pending, 'worker taken over before confirmation');
-            if (managed) await reportTakeover(report, session, last);
+            if (managed && session) {
+                takenOver = true;
+                manualEpoch++;
+                manualTurn = inboxID;
+                acknowledged.add(inboxID);
+                if (acknowledged.size > 128) acknowledged.delete(acknowledged.values().next().value);
+                await report('start', session, manualTurn);
+            }
             return;
         }
         if (pending && pending.id === assignment.id) {
@@ -149,6 +161,12 @@ export function openCodeLifecycle(context, invoke = run, {
         }
     });
     async function finish(kind) {
+        if (manualTurn) {
+            const turn = manualTurn;
+            manualTurn = undefined;
+            await report('stop', session, turn);
+            return;
+        }
         if (!active) return;
         last = active;
         active = undefined;
@@ -164,19 +182,28 @@ export function openCodeLifecycle(context, invoke = run, {
 
     function ready() {
         const route = context.ui.router.current();
-        return !!session && !closed && !active && !pending && !inFlight
+        return !!session && !closed && !active && !manualTurn && !pending && !inFlight
             && route.type === 'session' && route.sessionID === session
             && context.data.session.status?.(session) === 'idle';
     }
 
     async function receiveNext(manual = true) {
-        if (inFlight || (!manual && takenOver) || !ready()) return;
+        if (inFlight || !ready()) return;
         const attempt = {};
         inFlight = attempt;
         let entry;
         try {
+            if (!manual && takenOver) {
+                const epoch = manualEpoch;
+                const status = await invoke(['call', 'read'], { ref: 'self' });
+                if (status?.taken_over !== false || epoch !== manualEpoch || active || manualTurn || closed) {
+                    releaseAttempt(attempt);
+                    return;
+                }
+                takenOver = false;
+            }
             if (!offered) {
-                const next = await invoke(['call', 'next'], {});
+                const next = await invoke(['call', 'next'], manual ? { manual: true } : {});
                 if (deliveryID(next?.prompt)) offered = next.prompt;
             }
             if (!offered) {
@@ -185,7 +212,7 @@ export function openCodeLifecycle(context, invoke = run, {
             }
             const claimedID = deliveryID(offered);
             const route = context.ui.router.current();
-            const available = !!session && !closed && !active && !pending
+            const available = !!session && !closed && !active && !manualTurn && !pending
                 && route.type === 'session' && route.sessionID === session
                 && context.data.session.status?.(session) === 'idle';
             if ((!manual && takenOver) || !available) {
@@ -244,7 +271,7 @@ export function openCodeLifecycle(context, invoke = run, {
         clearPending(pending);
         inFlight = undefined;
         for (const dispose of disposers) if (typeof dispose === 'function') dispose();
-        if (session && (active || last)) await report('exit', session, (active ?? last).turn);
+        if (session && (active || manualTurn || last)) await report('exit', session, active?.turn ?? manualTurn ?? last.turn);
     };
     on('session.deleted', close);
     return close;

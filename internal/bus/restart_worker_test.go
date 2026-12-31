@@ -288,7 +288,7 @@ func TestLiveWorkerRecoversOwnedPaneAfterInterruptedLaunch(t *testing.T) {
 	host.paneTeam = "session:other"
 	worker.bad("worker.pane", registration)
 	host.paneTeam = paneTeam
-	if got, err := root.b.WaitEvents(t.Context(), WaitRequest{Team: host.launches[1].Team}); err != nil || len(got.Events) != 1 || got.Events[0].Kind != "task.blocked" {
+	if got, err := root.b.WaitEvents(t.Context(), root.waitFor(host.launches[1].Team)); err != nil || len(got.Events) != 1 || got.Events[0].Kind != "task.blocked" {
 		t.Fatalf("missing interruption before verified registration: %+v, %v", got, err)
 	}
 	worker.call("worker.pane", registration)

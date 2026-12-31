@@ -75,6 +75,13 @@ func TestCollaborationEndToEnd(t *testing.T) {
 	run("nestedWrites", testE2ENestedWrites)
 	run("cancelTree", testE2ECancelTree)
 	run("discussion", testE2EDiscussion)
+	run("limits", testE2ELimits)
+	run("jointVerification", testE2EJointVerification)
+	run("branchReviews", testE2EBranchReviews)
+	run("orchestration", testE2EOrchestration)
+	run("sessions", testE2ESessions)
+	run("transfer", testE2ETransfer)
+	run("questions", testE2EQuestions)
 	if ran == scheduled {
 		for _, method := range bus.PublicMethods() {
 			if !called[method] {

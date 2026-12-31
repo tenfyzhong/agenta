@@ -285,8 +285,11 @@ func TestInterruptAndHuman(t *testing.T) {
 	if len(events(r.call("receive", nil))) > 0 {
 		t.Fatal("manual reply leaked")
 	}
-	if a.call("next", nil)["prompt"] == "" {
-		t.Fatal("no idle delivery")
+	if next := a.call("next", nil); next["prompt"] != "" || next["taken_over"] != true {
+		t.Fatal("automatic delivery after a manual turn", next)
+	}
+	if a.call("next", obj{"manual": true})["prompt"] == "" {
+		t.Fatal("no explicit idle delivery during takeover")
 	}
 }
 func TestConcurrentWait(t *testing.T) {

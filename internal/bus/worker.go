@@ -30,6 +30,9 @@ func (j *task) finished() bool {
 }
 
 func (tx *transaction) failTask(j *task, a *member, state, reason string) error {
+	if err := tx.withdrawQuestionWait(j); err != nil {
+		return err
+	}
 	if err := tx.cancelChildren(j); err != nil {
 		return err
 	}
@@ -70,38 +73,7 @@ func (tx *transaction) publish(j *task, text, commit string, p report) error {
 	}
 	j.Result = version{Task: j.ID, Ref: ref, Summary: short(text, 480), Verification: p.Verification, Commit: commit}
 	tx.dirty = true
-	// Never rewrite a running task's inputs behind its back.
-	changed := map[string]bool{j.ID: true}
-	for more := true; more; {
-		more = false
-		for _, t := range tx.Tasks {
-			if changed[t.ID] || t.State == "cancelled" || t.State == "waiting" || t.State == "preparing" {
-				continue
-			}
-			for _, in := range t.Snapshot {
-				if !changed[in.Task] {
-					continue
-				}
-				if t.inFrozenBatch() {
-					return errors.New("wait for dependent work to finish integrating before revising its input")
-				}
-				changed[t.ID] = true
-				more = true
-				t.Hold = true
-				t.Reason = staleDependencyReason
-				if t.Worker != "" {
-					if _, err = tx.emit(message{From: tx.me.ID, To: t.Worker, Kind: "context.updated", Task: t.ID, Execution: t.Execution, Text: ref}); err != nil {
-						return err
-					}
-				}
-				if _, err = tx.emit(message{From: t.Worker, To: t.Owner, Kind: "task.blocked", Task: t.ID, Execution: t.Execution, Text: t.Reason}); err != nil {
-					return err
-				}
-				break
-			}
-		}
-	}
-	return nil
+	return tx.holdDependents(j.ID, ref, func(v version) bool { return v.Artifact == "" })
 }
 func (tx *transaction) finish(ctx context.Context, text string, p report) (any, error) {
 	a := tx.me
@@ -125,7 +97,12 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 		a.releaseDelivery()
 		tx.dirty = true
 		if m.Kind == "message.question" || m.Kind == "decision.request" {
-			_, err = tx.emit(message{From: a.ID, To: m.From, Task: m.Task, Kind: m.replyKind(), Reply: m.ID, Thread: m.Thread, Text: text, Depth: m.Depth + 1})
+			var answer message
+			answer, err = tx.emit(message{From: a.ID, To: m.From, Task: m.Task, Execution: m.Execution,
+				Kind: m.replyKind(), Reply: m.ID, Thread: m.Thread, Text: text, Depth: m.Depth + 1})
+			if err == nil {
+				err = tx.answerQuestion(answer, false)
+			}
 		}
 		return object{"status": "answered"}, err
 	}
@@ -161,6 +138,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	if err = tx.publish(j, text, commit, p); err != nil {
 		return nil, err
 	}
+	j.ReplyWait = ""
 	if j.State != "running" {
 		if err := tx.retireFailureNotices(j); err != nil {
 			return nil, err
@@ -176,6 +154,9 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	}
 	j.State = j.acceptedState()
 	j.Verdict = p.Verdict
+	if j.BranchReview != "" {
+		j.BranchFindings, j.BranchResolved = p.Findings, p.ResolvedFindings
+	}
 	j.Stance = p.Stance
 	// A worker can produce several pending results in one batch. Only its
 	// latest verified tip may be moved when the checkout is reused.
@@ -184,6 +165,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	if j.Review {
 		j.State = "review"
 	}
+	j.finishHandoff()
 	a.Active = ""
 	a.UnclaimedLaunch = false
 	a.releaseDelivery()
@@ -211,6 +193,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 
 type hookEvent struct {
 	ContinuationActive                  bool `json:"continuation_active,omitempty"`
+	Manual                              bool `json:"manual,omitempty"`
 	Kind, Session, Turn, Text, Delivery string
 }
 
@@ -233,7 +216,7 @@ func (a *member) checkReportDelivery(id, resultRef string) error {
 
 func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	a := tx.me
-	if method == "hold" || method == "release" {
+	if method == "hold" || method == "release" || method == "handback" {
 		var args struct{ Agent string }
 		if err := decode(raw, &args); err != nil {
 			return nil, err
@@ -241,11 +224,14 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		if args.Agent != "" {
 			a = tx.member(args.Agent)
 			if a == nil || a.Parent != tx.me.ID {
-				return nil, errors.New("only the parent can hold another member")
+				return nil, errors.New("only the parent can control another worker")
 			}
 		}
 		if a.Parent == "" {
 			return nil, errors.New("specify a worker")
+		}
+		if method == "handback" {
+			return tx.handback(a)
 		}
 		a.Held = method == "hold"
 		a.ExitAfter = 0
@@ -266,6 +252,11 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		if err := a.checkReportDelivery(result.Delivery, result.ResultRef); err != nil {
 			return nil, err
 		}
+		if result.Usage != nil {
+			if err := tx.recordUsage(a.Current, *result.Usage); err != nil {
+				return nil, err
+			}
+		}
 		return tx.finish(ctx, result.Summary, result)
 	}
 	var p hookEvent
@@ -278,6 +269,9 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 	ok := object{"status": "ok"}
 	switch method {
 	case "next":
+		if a.TakenOver && !p.Manual {
+			return object{"prompt": "", "taken_over": true}, nil
+		}
 		m, err := tx.pending(a)
 		if errors.Is(err, sql.ErrNoRows) {
 			return object{"prompt": ""}, nil
@@ -533,6 +527,12 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			}
 		}
 		if j := tx.task(a.Active); j != nil {
+			if p.Kind == "interrupt" && j.State == awaitingPeerReply {
+				if a.Current != "" {
+					return tx.unreportedEnd(a, "interrupted while waiting for a reply")
+				}
+				return ok, nil
+			}
 			if p.Kind == "interrupt" && j.State == "assigned" && j.Message != a.Current {
 				// An interrupted old turn cannot cancel its queued replacement.
 				if a.Current != "" {
@@ -584,6 +584,7 @@ func (tx *transaction) markOffline(a *member) error {
 	a.UnclaimedLaunch = false
 	a.LaunchUncertain, a.PaneProofHash = false, ""
 	a.TakenOver = false
+	a.InputWait = nil
 	a.TurnEndAfter = 0
 	a.EndedTurns = nil
 	a.PlanReads = nil
@@ -599,6 +600,11 @@ func (tx *transaction) revokeWorker(a *member) error {
 // Redelivery keeps the execution, worktree, Git base and dependency snapshot.
 // Retire the old message so a late native stop cannot publish the wrong turn.
 func (tx *transaction) redeliver(j *task) error {
+	if allowed, err := tx.dispatchAllowed(); err != nil {
+		return err
+	} else if !allowed {
+		return errors.New("team budget exhausted, check budget.status before retrying")
+	}
 	a := tx.member(j.Worker)
 	if a == nil || a.Active != j.ID {
 		return errors.New("inactive execution")
@@ -633,9 +639,11 @@ func (tx *transaction) redeliver(j *task) error {
 }
 
 func (tx *transaction) cancelChildren(parent *task) error {
-	if review := tx.task(parent.ReviewTask); review != nil && review.State != "done" && review.State != "cancelled" {
-		if err := tx.cancelTask(review); err != nil {
-			return err
+	for _, reviewID := range parent.reviewTaskIDs() {
+		if review := tx.task(reviewID); review != nil && review.State != "done" && review.State != "cancelled" {
+			if err := tx.cancelTask(review); err != nil {
+				return err
+			}
 		}
 	}
 	for _, child := range tx.Tasks {
@@ -651,7 +659,7 @@ func (tx *transaction) cancelChildren(parent *task) error {
 // Both retry and supersession release the old blocked delivery. The normal
 // grace period still protects a busy worker or a human takeover.
 func (j *task) releaseBlockedSession(a *member) {
-	if (j.Loop != nil || j.Round > 0) && (j.State == "blocked" || j.State == "failed") &&
+	if (j.Loop != nil || j.Round > 0 || j.BranchReview != "") && (j.State == "blocked" || j.State == "failed") &&
 		a != nil && a.Online && a.manualInbox() && !a.TakenOver && a.Active == "" && a.Current == "" {
 		a.ExitTask = j.ID
 	}
@@ -660,6 +668,13 @@ func (j *task) releaseBlockedSession(a *member) {
 func (tx *transaction) cancelTask(j *task) error {
 	if j.State == "done" || j.State == "cancelled" || j.State == "integrating" || j.State == "pending_integration" && j.IntegrationBatch != "" {
 		return errors.New("task is closed or integrating")
+	}
+	waitingReply := j.State == awaitingPeerReply
+	if err := tx.withdrawQuestionWait(j); err != nil {
+		return err
+	}
+	if err := tx.invalidateArtifacts(j); err != nil {
+		return err
 	}
 	if err := tx.cancelChildren(j); err != nil {
 		return err
@@ -707,6 +722,12 @@ func (tx *transaction) cancelTask(j *task) error {
 			return err
 		}
 	}
+	if waitingReply {
+		a.ExitTask = j.ID
+		if !a.Busy || a.TurnDelivery != j.Message {
+			return nil
+		}
+	}
 	if queued {
 		// Nothing reached the worker. A stop request would target its next turn.
 		return nil
@@ -736,6 +757,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 	a := tx.member(j.Worker)
 	switch method {
 	case "cancel":
+		if j.BranchReview != "" {
+			return nil, errors.New("use review.close to stop a branch review")
+		}
 		if j.ReviewOf != "" {
 			return nil, errors.New("cancel the implementation task to cancel its review")
 		}
@@ -754,11 +778,14 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			}
 		}
 	case "retry":
+		if err := tx.invalidateArtifacts(j); err != nil {
+			return nil, err
+		}
 		j.releaseBlockedSession(a)
 		if j.Loop != nil && j.Loop.Paused && j.State == "review" {
 			return nil, errors.New("resume the paused review loop")
 		}
-		if j.State == "review" && j.ReviewTask != "" {
+		if j.State == "review" && len(j.reviewTaskIDs()) != 0 {
 			if err := tx.retryGaps(j, a); err != nil {
 				return nil, err
 			}
@@ -780,6 +807,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 				if err := tx.retireFailureNotices(j); err != nil {
 					return nil, err
 				}
+				if err := tx.withdrawQuestionWait(j); err != nil {
+					return nil, err
+				}
 				if a.Active == j.ID {
 					a.Active = ""
 				}
@@ -798,7 +828,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 				j.Worker = ""
 				j.Message = ""
 				j.Hold = false
-				j.Snapshot = nil
+				if !j.activeHandoff() {
+					j.Snapshot = nil
+				}
 				if j.Discussion != "" {
 					tx.onDiscussionTurnRetried(j)
 				}
@@ -843,7 +875,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		j.Worker = ""
 		j.Message = ""
 		j.Hold = false
-		j.Snapshot = nil
+		if !j.activeHandoff() {
+			j.Snapshot = nil
+		}
 		if j.Discussion != "" {
 			tx.onDiscussionTurnRetried(j)
 		}
@@ -852,7 +886,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		}
 	case "pause":
 		if j.Loop != nil && (j.State == "review" || j.State == "running" || j.State == "assigned" || j.State == "preparing") {
-			if rev := tx.task(j.ReviewTask); rev != nil && rev.State == "done" {
+			if verdict, _ := tx.settledReview(j); verdict != "" {
 				return nil, errors.New("review already settled")
 			}
 			j.Loop.Paused, j.Loop.OwnerPaused = true, true
@@ -874,19 +908,10 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		}
 		j.State = "waiting"
 	case "accept":
-		if j.Loop != nil && j.Loop.Paused {
-			return nil, errors.New("resume the paused review loop")
+		if err := tx.reviewAcceptError(j); err != nil {
+			return nil, err
 		}
-		if j.ReviewerQueue != "" {
-			rev := tx.task(j.ReviewTask)
-			if rev == nil || rev.State != "done" || rev.Verdict != "pass" || rev.ReviewRef != j.Result.Ref {
-				return nil, errors.New("independent review must pass before acceptance")
-			}
-		}
-		if j.State != "review" || j.Hold {
-			return nil, errors.New("task is not ready for acceptance")
-		}
-		if j.Loop != nil {
+		if j.Loop != nil || len(j.ReviewTasks) > 1 {
 			if err := tx.verifyCandidate(ctx, j); err != nil {
 				return nil, err
 			}
@@ -895,12 +920,26 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, err
 		}
 		j.State = j.acceptedState()
+		j.finishHandoff()
 	case "refresh":
 		if err := tx.updateQueuedNotice(j, j.Owner, "task.blocked", staleDependencyReason, "cancelled"); err != nil {
 			return nil, err
 		}
 		if err := tx.updateQueuedNotice(j, j.Worker, "context.updated", "", "cancelled"); err != nil {
 			return nil, err
+		}
+		if j.Hold && j.queuedHandoff() {
+			if j.State == "preparing" {
+				return nil, errors.New("wait for handoff preparation to finish before refreshing")
+			}
+			updated, err := tx.refreshedInputs(j)
+			if err != nil {
+				return nil, err
+			}
+			j.Snapshot = updated
+			j.renewInputs()
+			j.Hold, j.Reason = false, ""
+			break
 		}
 		if j.Hold && (j.State == "done" || j.State == "review" || j.State == "integration_blocked" || j.State == "pending_integration") {
 			if err := tx.requeueCandidate(j); err != nil {
@@ -911,9 +950,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if !j.Hold || a == nil || a.Active != j.ID {
 			return nil, errors.New("no active stale task")
 		}
-		updated, ready := tx.inputs(j)
-		if !ready {
-			return nil, errors.New("dependencies are not ready")
+		updated, err := tx.refreshedInputs(j)
+		if err != nil {
+			return nil, err
 		}
 		dir, head, e := tx.host.Prepare(ctx, Launch{Root: tx.Root, Member: a.ID, Team: tx.ID, Mode: j.Mode}, commits(updated))
 		if e != nil {
@@ -936,7 +975,10 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		j.Assessment = ""
 		j.Hold = false
 		j.Reason = ""
-		if j.State == "stale" {
+		if j.State == "stale" || j.State == awaitingPeerReply {
+			if err := tx.withdrawQuestionWait(j); err != nil {
+				return nil, err
+			}
 			if e := tx.redeliver(j); e != nil {
 				return nil, e
 			}
@@ -964,6 +1006,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, err
 		}
 	case "publish":
+		if j.BranchReview != "" {
+			return nil, errors.New("branch review reports are immutable")
+		}
 		if j.Discussion != "" {
 			return nil, errors.New("discussion turns are immutable; use discuss.continue with guidance instead")
 		}
@@ -1004,6 +1049,14 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 // Retire notices and superseded review work together. Unintegrated candidates
 // stay on the same checkout so the next review still covers the full diff.
 func (tx *transaction) requeueCandidate(j *task) error {
+	j.finishHandoff()
+	if j.activeHandoff() && j.Hold {
+		updated, err := tx.refreshedInputs(j)
+		if err != nil {
+			return err
+		}
+		j.Snapshot = updated
+	}
 	if err := tx.retireResultNotices(j); err != nil {
 		return err
 	}
@@ -1036,6 +1089,8 @@ func (tx *transaction) requeueCandidate(j *task) error {
 	j.Reason = ""
 	j.Worker = ""
 	j.Message = ""
-	j.Snapshot = nil
+	if !j.activeHandoff() {
+		j.Snapshot = nil
+	}
 	return nil
 }

@@ -170,7 +170,7 @@ export function teamWatchers(watch, notify) {
         active.delete(team);
         entry?.handle?.stop();
     }
-    function start({ team, cursor }, session, onPrompt) {
+    function start({ team, cursor }, session, onPrompt, origin) {
         const previous = active.get(team);
         if (previous) {
             if (previous.session === session) previous.recheck = Math.max(previous.recheck, cursor);
@@ -185,14 +185,14 @@ export function teamWatchers(watch, notify) {
                 stop(team);
                 // A terminal page may predate a second delegation. Recheck
                 // once from the last emitted cursor, never the receipt cursor.
-                if (entry.after <= entry.recheck) start({ team, cursor: entry.after }, session, onPrompt);
+                if (entry.after <= entry.recheck) start({ team, cursor: entry.after }, session, onPrompt, origin);
             }
             if (typeof event?.prompt === 'string' && event.prompt.trim()) onPrompt(team, event.prompt);
         }, error => {
             if (active.get(team) !== entry) return;
             stop(team);
             notify(error);
-        });
+        }, origin);
     }
     return {
         start,
@@ -204,10 +204,15 @@ export function teamWatchers(watch, notify) {
     };
 }
 
-export function watchTeam(team, after, onEvent, onError) {
+export function watchTeam(team, after, onEvent, onError, origin) {
     const args = ['wait', '--team', team, '--after', String(after || 0), '--stream'];
     const child = spawn(process.env.AGENTA_BIN || 'agenta', args, {
         stdio: ['ignore', 'pipe', 'ignore'],
+        env: origin && {
+            ...process.env,
+            AGENTA_MAIN_AGENT: origin.agent,
+            AGENTA_MAIN_SESSION: sessionEnvValue(origin.session),
+        },
     });
     const rl = createInterface({ input: child.stdout });
     let closed = false;

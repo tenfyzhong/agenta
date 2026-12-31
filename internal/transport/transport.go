@@ -33,6 +33,7 @@ const (
 var ErrUnavailable = errors.New("agenta transport unavailable")
 
 type Request struct {
+	Team          string          `json:"team,omitempty"`
 	Token         string          `json:"token,omitempty"`
 	CodexThread   string          `json:"codex_thread,omitempty"`
 	ClaudeSession string          `json:"claude_session,omitempty"`

@@ -29,12 +29,19 @@ func TestHelpIndexIsCompactAndOmitsInternalMethods(t *testing.T) {
 		Usage  string
 	}
 	raw := decodeHelp(t, `{}`, &reply)
-	if len(raw) > 640 || reply.Usage == "" {
+	// Keep per-topic overhead fixed as the catalog grows. The index carries
+	// names only. No method descriptions or examples belong on this path.
+	if len(raw) > 112+len(strings.Join(reply.Topics, ""))+3*len(reply.Topics) || len(raw) > 1024 || reply.Usage == "" {
 		t.Fatalf("unexpected help index: %s", raw)
 	}
 	for _, name := range []string{"help", "delegate", "discuss", "discuss.start", "discuss.continue", "discuss.conclude", "discuss.cancel", "discuss.list", "roles.list", "workers.list", "send", "receive", "read", "complete", "integrate", "release", "team", "worker", "plan", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply"} {
 		if !slices.Contains(reply.Topics, name) {
 			t.Errorf("help index is missing %q", name)
+		}
+	}
+	for _, name := range []string{"collaborate", "review.start", "handback", "task.update", "task.handoff", "question.status", "artifact.publish", "session.list", "integration.verify", "budget.set"} {
+		if !slices.Contains(reply.Topics, name) {
+			t.Errorf("missing collaboration topic %q", name)
 		}
 	}
 	for _, name := range []string{"event", "next", "offline"} {

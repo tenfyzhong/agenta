@@ -1067,7 +1067,9 @@ func TestDiscussionBlockedCapacityAndSequentialFailWatcherLiveness(t *testing.T)
 	})
 
 	// H7: WaitEvents must report AllDone == false and dashboard Summary.Active() == true while blocked!
-	waitRes, err := r.b.WaitEvents(context.Background(), WaitRequest{Team: teamID, After: cursor, Wait: 0})
+	request := r.waitFor(teamID)
+	request.After = cursor
+	waitRes, err := r.b.WaitEvents(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1115,7 +1117,7 @@ func TestDiscussionBlockedCapacityAndSequentialFailWatcherLiveness(t *testing.T)
 	if info["state"] != "converged" {
 		t.Fatalf("expected converged, got %+v", info)
 	}
-	waitDone, err := r.b.WaitEvents(context.Background(), WaitRequest{Team: teamID, After: cursor, Wait: 0})
+	waitDone, err := r.b.WaitEvents(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}

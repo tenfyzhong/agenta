@@ -17,9 +17,11 @@ type rootWakeProbe interface {
 }
 
 const (
-	wakeKindsSQL = `'task.result','task.review','task.rebase_conflict','task.integration_blocked','task.blocked','task.failed',
+	wakeKindsSQL = `'budget.exhausted','task.result','task.review','task.rebase_conflict','task.integration_blocked','task.blocked','task.failed',
 		'task.cancel','context.updated','decision.request','decision.response','message.question','message.send','message.reply',
-		'discussion.turn_ready','discussion.converged','discussion.max_rounds','discussion.blocked'`
+		'discussion.turn_ready','discussion.converged','discussion.max_rounds','discussion.blocked',
+		'session.invited','session.connected','session.message','session.reply','team.transfer_requested','dashboard.action',
+		'task.reply_required','worker.needs_input','task.overlap','artifact.published'`
 	wakePageSize   = 50
 	maxWakeRetries = 3
 )
@@ -44,7 +46,7 @@ func (b *Broker) probeRootPush(ctx context.Context, r Request) bool {
 	agent := strings.TrimSpace(r.MainAgent)
 	session := strings.TrimSpace(r.MainSession)
 	if agent == "" || session == "" {
-		if savedAgent, savedSession := b.lookupRootIdentity(ctx, r.Root, r.Directory); savedAgent != "" || savedSession != "" {
+		if savedAgent, savedSession := b.lookupRootIdentity(ctx, r); savedAgent != "" || savedSession != "" {
 			if agent == "" {
 				agent = savedAgent
 			}
@@ -63,8 +65,12 @@ func (b *Broker) probeRootPush(ctx context.Context, r Request) bool {
 	return ok
 }
 
-func (b *Broker) lookupRootIdentity(ctx context.Context, root, directory string) (string, string) {
-	teamID := b.lookupRootTeam(ctx, root, directory)
+func (b *Broker) lookupRootIdentity(ctx context.Context, r Request) (string, string) {
+	scope, err := b.resolveRootWatch(ctx, r)
+	if err != nil {
+		return "", ""
+	}
+	teamID := scope.teamID
 	if teamID == "" {
 		return "", ""
 	}
@@ -98,8 +104,8 @@ func (tx *transaction) rootWakeMode() string {
 	}
 }
 
-func (tx *transaction) rootMember() *member {
-	for _, a := range tx.Members {
+func (t *team) rootMember() *member {
+	for _, a := range t.Members {
 		if a.Parent == "" {
 			return a
 		}
@@ -151,7 +157,7 @@ func (tx *transaction) rootPending(ctx context.Context, after int64) ([]message,
 
 func (tx *transaction) pendingEvents(ctx context.Context, actor string, after int64, limit int) ([]message, error) {
 	rows, err := tx.db.QueryContext(ctx,
-		selectMsg+` AND d.actor=? AND d.state='queued' AND m.seq>? AND m.kind IN (`+wakeKindsSQL+`) ORDER BY m.seq LIMIT ?`,
+		selectMsg+` AND d.actor=? AND d.state='queued' AND m.seq>? AND m.kind IN (`+wakeKindsSQL+`)`+availableInvitations+` ORDER BY m.seq LIMIT ?`,
 		tx.ID, actor, after, limit,
 	)
 	if err != nil {
@@ -202,6 +208,12 @@ func rootWakePrompt(t *team, msgs []message) string {
 		noun = "events"
 	}
 	summary := rootWakeSummary(t, msgs)
+	if t.ControlKey != "" {
+		return fmt.Sprintf(
+			"%s: %d new %s ready (%s). Run AGENTA_TEAM=%s agenta call receive in this session until the inbox is empty. Team workspace: %q.",
+			header, len(msgs), noun, summary, t.ID, t.Root,
+		)
+	}
 	return fmt.Sprintf(
 		"%s: %d new %s ready (%s). In workspace %q, run agenta call receive in this session until the inbox is empty. Then use agenta help collect for results.",
 		header, len(msgs), noun, summary, t.Root,
@@ -215,6 +227,7 @@ func (b *Broker) wakeRoot(ctx context.Context, k string) error {
 	}
 	var agent, session, prompt, summary, rootID string
 	var maxSeq int64
+	var watch rootWatch
 	now := time.Now().Unix()
 
 	err := b.update(ctx, k, func(tx *transaction) error {
@@ -242,6 +255,7 @@ func (b *Broker) wakeRoot(ctx context.Context, k string) error {
 		agent = tx.MainAgent
 		session = tx.MainSession
 		rootID = root.ID
+		watch = tx.rootWatch()
 		maxSeq = lastSeq
 		summary = rootWakeSummary(tx.team, msgs)
 		prompt = rootWakePrompt(tx.team, msgs)
@@ -251,7 +265,7 @@ func (b *Broker) wakeRoot(ctx context.Context, k string) error {
 		b.clearWakeDebounce(k)
 		return err
 	}
-	if active, rem := b.watcherRemaining(k); active {
+	if active, rem := b.watcherRemaining(watch); active {
 		if rem > 0 {
 			b.scheduleWake(k, rem+50*time.Millisecond)
 		}

@@ -22,8 +22,19 @@ const (
 
 // Look up the root key only to distinguish a stored fallback label from a
 // native session ID, including teams created by previous service versions.
-const dashboardTeams = `SELECT t.state, coalesce(i.key,'') FROM teams t
-    LEFT JOIN identities i ON i.team=t.id AND i.key LIKE 'root:%'`
+const dashboardTeamFrom = ` FROM teams t LEFT JOIN identities i ON i.team=t.id AND i.key LIKE 'root:%'`
+
+const dashboardSessionKinds = `'session.invited','session.connected','session.message','session.reply','session.sent','team.transfer_requested'`
+
+const dashboardTeamVisible = `(json_array_length(CAST(t.state AS TEXT),'$.Tasks') > 0
+	OR json_array_length(CAST(t.state AS TEXT),'$.Discussions') > 0
+	OR EXISTS(SELECT 1 FROM json_each(CAST(t.state AS TEXT),'$.PlanVersions'))
+	OR EXISTS(SELECT 1 FROM messages m WHERE m.team=t.id AND m.kind IN (` + dashboardSessionKinds + `)))`
+
+const dashboardTeams = `SELECT t.state, coalesce(i.key,''),
+	(SELECT count(*) FROM messages m JOIN deliveries d USING(seq)
+	 WHERE m.team=t.id AND m.kind IN (` + dashboardSessionKinds + `) AND d.state IN (` + unreadStates + `)` +
+	availableInvitations + `)` + dashboardTeamFrom + ` WHERE ` + dashboardTeamVisible
 
 type originRef struct{ task, queue, key string }
 
@@ -49,7 +60,7 @@ func (b *Broker) WatchDashboardList(ctx context.Context, after int64) ([]board.S
 	return teams, version, err
 }
 
-// ListDashboard returns teams with plans or tasks, ordered by most recent
+// ListDashboard returns collaboration teams, ordered by most recent
 // activity. It deliberately avoids actor resolution, which can create a team.
 func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 	rows, err := b.db.QueryContext(ctx, dashboardTeams)
@@ -62,7 +73,8 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 	for rows.Next() {
 		var raw []byte
 		var key string
-		if err := rows.Scan(&raw, &key); err != nil {
+		var inbox int
+		if err := rows.Scan(&raw, &key, &inbox); err != nil {
 			return nil, err
 		}
 		var t struct {
@@ -82,9 +94,6 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 		if err := json.Unmarshal(raw, &t); err != nil {
 			return nil, err
 		}
-		if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 && len(t.Discussions) == 0 {
-			continue
-		}
 		activeDiscussions := 0
 		for _, d := range t.Discussions {
 			if discussionStateLive(d.State) {
@@ -96,6 +105,7 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 			Plans: len(t.PlanVersions), Discussions: len(t.Discussions), ActiveDiscussions: activeDiscussions,
 			TeamTitle: t.TeamTitle, MainAgent: t.MainAgent, MainSession: t.MainSession,
 			Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
+			SessionInbox: inbox,
 		}
 		for _, j := range t.Tasks {
 			countDashboardTask(&summary, j.State, j.Hold || j.Loop != nil && j.Loop.Paused)
@@ -158,8 +168,8 @@ func (b *Broker) WatchDashboard(ctx context.Context, teamID string, afterRevisio
 		// Subscribe before the read so a commit racing with it cannot be lost.
 		changed := b.watch()
 		var version int64
-		err := b.db.QueryRowContext(ctx, `SELECT coalesce(json_extract(CAST(state AS TEXT), '$.DashboardVersion'), 0)
-			FROM teams WHERE id=? AND json_array_length(CAST(state AS TEXT), '$.Tasks') > 0`, teamID).Scan(&version)
+		err := b.db.QueryRowContext(ctx, `SELECT coalesce(json_extract(CAST(t.state AS TEXT), '$.DashboardVersion'), 0)
+			FROM teams t WHERE t.id=? AND `+dashboardTeamVisible, teamID).Scan(&version)
 		if errors.Is(err, sql.ErrNoRows) {
 			return board.Snapshot{}, errors.New("unknown dashboard team")
 		}
@@ -188,7 +198,8 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	defer func() { _ = db.Rollback() }()
 	var raw []byte
 	var key string
-	if err := db.QueryRowContext(ctx, dashboardTeams+" WHERE t.id=?", teamID).Scan(&raw, &key); err != nil {
+	var inbox int
+	if err := db.QueryRowContext(ctx, dashboardTeams+" AND t.id=?", teamID).Scan(&raw, &key, &inbox); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return board.Snapshot{}, errors.New("unknown dashboard team")
 		}
@@ -198,11 +209,21 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := json.Unmarshal(raw, &t); err != nil {
 		return board.Snapshot{}, err
 	}
-	if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 && len(t.Discussions) == 0 {
-		return board.Snapshot{}, errors.New("dashboard team has no tasks or plans")
-	}
-
 	snapshot := t.dashboardSnapshot(b.home)
+	snapshot.Team.SessionInbox = inbox
+	usage, err := (&transaction{team: &t, db: db}).budgetStatus()
+	if err != nil {
+		return board.Snapshot{}, err
+	}
+	snapshot.Usage, snapshot.BudgetStop = usage.Usage, usage.Exhausted
+	byID := make(map[string]board.Usage, len(usage.Workers))
+	for _, item := range usage.Workers {
+		byID[item.Agent] = item.Usage
+	}
+	for i := range snapshot.Workers {
+		w := &snapshot.Workers[i]
+		w.Usage = byID[w.ID]
+	}
 	rows, err := db.QueryContext(ctx, `SELECT happened, task, worker, kind, detail
 		FROM dashboard_events WHERE team=? ORDER BY seq DESC LIMIT ?`, teamID, dashboardEventLimit)
 	if err != nil {
@@ -246,7 +267,7 @@ func (b *Broker) ReadDashboardMessage(ctx context.Context, teamID, messageID str
 	var body string
 	err := b.db.QueryRowContext(ctx, `SELECT body FROM messages
 		WHERE team=? AND id=?
-		  AND kind IN ('task.assign','message.question','message.send','message.reply','decision.request','decision.response')`,
+		  AND kind IN ('task.assign','message.question','message.send','message.reply','decision.request','decision.response','task.overlap',`+dashboardSessionKinds+`)`,
 		teamID, messageID).Scan(&body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", errors.New("unknown dashboard message")
@@ -271,8 +292,7 @@ func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before, afte
 	}
 	defer func() { _ = db.Rollback() }()
 	var raw []byte
-	var key string
-	if err := db.QueryRowContext(ctx, dashboardTeams+" WHERE t.id=?", teamID).Scan(&raw, &key); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT t.state FROM teams t WHERE t.id=? AND `+dashboardTeamVisible, teamID).Scan(&raw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return board.ChatPage{}, errors.New("unknown dashboard team")
 		}
@@ -301,6 +321,7 @@ func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before, afte
 }
 
 func (t *team) dashboardSnapshot(home string) board.Snapshot {
+	root := t.rootMember()
 	activeDiscussions := 0
 	for _, d := range t.Discussions {
 		if d.live() {
@@ -321,7 +342,8 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 	for _, d := range t.Discussions {
 		discIndex[d.ID] = d
 		bd := board.Discussion{
-			ID: d.ID, Title: d.Title, State: d.State, Reason: d.Reason, Mode: d.Mode,
+			ActionRevision: t.discussionActionRevision(root, d),
+			ID:             d.ID, Title: d.Title, State: d.State, Reason: d.Reason, Mode: d.Mode,
 			Round: d.CurrentRound, MaxRounds: d.MaxRounds, PlanRef: d.PlanRef,
 			TopicRef: d.TopicRef, SummaryRef: d.SummaryRef,
 			Created: d.CreatedAt, Updated: d.UpdatedAt, Finished: d.FinishedAt,
@@ -374,6 +396,14 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 			if d.Kind == "result" && j.Result.Ref != d.Ref {
 				item.State = "superseded"
 			}
+			if d.Kind == "artifact" {
+				v := j.Artifacts[d.Key]
+				item.State = "superseded"
+				item.Version = d.ArtifactVersion
+				if v.Ref == d.Ref && !v.Stale {
+					item.State = "published"
+				}
+			}
 			item.Acknowledged = j.AckedRef == d.Ref
 		}
 		snapshot.Documents = append(snapshot.Documents, item)
@@ -388,11 +418,16 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 			completed[j.Worker]++
 		}
 		item := board.Task{
-			ID: j.ID, Key: j.Key, Title: j.dashboardTitle(), State: j.State, Worker: j.Worker, Reason: j.Reason,
+			ActionRevision: t.taskActionRevision(root, j),
+			CanAccept:      root != nil && j.Owner == root.ID && j.State == "review" && t.reviewAcceptError(j) == nil,
+			ID:             j.ID, Key: j.Key, Title: j.dashboardTitle(), State: j.State, Worker: j.Worker, Reason: j.Reason,
 			Parent: j.ParentTask, Execution: j.Execution, Branch: j.TargetBranch,
 			Discussion: j.Discussion, DiscussionRound: j.DiscussionRound, Participant: j.ParticipantKey, Stance: j.Stance,
 			Hold: j.Hold, Dependencies: j.Dependencies,
 			Created: j.DashboardCreated, Assigned: j.DashboardAssigned, Started: j.DashboardStarted, Finished: j.DashboardFinished,
+		}
+		if j.State == awaitingPeerReply {
+			item.AwaitingReply = j.ReplyWait
 		}
 		if l := j.Loop; l != nil {
 			item.ReviewRound, item.ReviewPaused, item.ReviewHistory = j.reviewRound(), l.Paused, l.History
@@ -424,6 +459,10 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 				item.WaitingFor = append(item.WaitingFor, dep)
 			}
 		}
+		for _, input := range j.ArtifactInputs {
+			_, ready := t.artifactVersion(input)
+			item.ArtifactInputs = append(item.ArtifactInputs, board.ArtifactInput{Task: input.Task, Key: input.Key, Ready: ready})
+		}
 		snapshot.Tasks = append(snapshot.Tasks, item)
 	}
 	for _, a := range t.Members {
@@ -431,10 +470,12 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 			continue
 		}
 		snapshot.Workers = append(snapshot.Workers, board.Worker{
-			ID: a.ID, Title: a.Title, Provider: a.Provider, Role: a.Role, Model: a.Model,
+			ActionRevision: t.workerActionRevision(root, a),
+			CanControl:     root != nil && a.Parent == root.ID,
+			ID:             a.ID, Title: a.Title, Provider: a.Provider, Role: a.Role, Model: a.Model,
 			Effort: a.Effort, Mode: a.Mode, Directory: a.Dir, Block: a.Block, Active: a.Active,
 			Name: a.Worker, Online: a.Online, Starting: a.Starting, Busy: a.Busy, Held: a.Held,
-			Completed: completed[a.ID], Updated: a.DashboardUpdated,
+			Completed: completed[a.ID], Updated: a.DashboardUpdated, TakenOver: a.TakenOver, NeedsInput: t.needsInput(a),
 		})
 	}
 	return snapshot

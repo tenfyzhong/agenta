@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
@@ -153,8 +154,30 @@ func (m *model) teamDetails(width int) []string {
 	if m.showHistory || !team.Active() {
 		add("Finished", fullTime(team.Finished))
 	}
+	if m.snapshot.Usage.Assignments > 0 {
+		add("Reported usage", usageText(m.snapshot.Usage))
+	}
 	flush()
 	return rows
+}
+
+func usageText(u board.Usage) string {
+	format := func(value, missing int64, cost bool) string {
+		if missing == u.Assignments {
+			return "unknown"
+		}
+		s := fmt.Sprint(value)
+		if cost {
+			s = fmt.Sprintf("$%d.%06d", value/1_000_000, value%1_000_000)
+		}
+		if missing > 0 {
+			s += fmt.Sprintf(" (+%d unknown)", missing)
+		}
+		return s
+	}
+	return fmt.Sprintf("%d assignments · input %s · output %s · cache read %s · cost %s", u.Assignments,
+		format(u.Input, u.MissingInput, false), format(u.Output, u.MissingOutput, false),
+		format(u.CacheRead, u.MissingCacheRead, false), format(u.Cost, u.MissingCost, true))
 }
 
 func (m *model) taskDetailLines(task board.Task) []docLine {
@@ -187,6 +210,9 @@ func (m *model) taskDetailLines(task board.Task) []docLine {
 	if task.Reason != "" {
 		rows = append(rows, docLine{text: detail("Reason", task.Reason)})
 	}
+	if task.AwaitingReply != "" {
+		rows = append(rows, docLine{text: detail("Waiting for question", task.AwaitingReply)})
+	}
 	if task.Discussion != "" {
 		rows = append(rows,
 			docLine{text: detail("Discussion", task.Discussion)},
@@ -216,6 +242,13 @@ func (m *model) taskDetailLines(task board.Task) []docLine {
 	}
 	if len(task.WaitingFor) > 0 {
 		rows = append(rows, docLine{text: detail("Waiting for", m.taskLabels(task.WaitingFor))})
+	}
+	for _, input := range task.ArtifactInputs {
+		status := "Waiting for artifact"
+		if input.Ready {
+			status = "Artifact available"
+		}
+		rows = append(rows, docLine{text: detail(status, input.Key+" from "+m.taskLabel(input.Task))})
 	}
 	rows = append(rows,
 		docLine{text: detail("Created", fullTime(task.Created))},
@@ -263,6 +296,9 @@ func (m *model) workerDetailLines(worker board.Worker) []docLine {
 	if worker.Held && worker.Activity() != "Held" {
 		rows = append(rows, docLine{text: detail("Delivery", "Held")})
 	}
+	if worker.Usage.Assignments > 0 {
+		rows = append(rows, docLine{text: detail("Reported usage", usageText(worker.Usage))})
+	}
 	return rows
 }
 
@@ -274,6 +310,16 @@ func (m *model) taskLabels(ids []string) string {
 	return strings.Join(labels, " · ")
 }
 
+func graphDependencies(task board.Task) []string {
+	deps := slices.Clone(task.Dependencies)
+	for _, input := range task.ArtifactInputs {
+		if !slices.Contains(deps, input.Task) {
+			deps = append(deps, input.Task)
+		}
+	}
+	return deps
+}
+
 func (m *model) graph() []string {
 	selected := m.selectedTask()
 	if selected.ID == "" {
@@ -283,7 +329,7 @@ func (m *model) graph() []string {
 	children := make(map[string][]string, len(m.snapshot.Tasks))
 	for _, task := range m.snapshot.Tasks {
 		tasks[task.ID] = task
-		for _, dependency := range task.Dependencies {
+		for _, dependency := range graphDependencies(task) {
 			children[dependency] = append(children[dependency], task.ID)
 		}
 	}
@@ -291,10 +337,15 @@ func (m *model) graph() []string {
 	for _, id := range selected.WaitingFor {
 		blocking[id] = true
 	}
+	for _, input := range selected.ArtifactInputs {
+		if !input.Ready {
+			blocking[input.Task] = true
+		}
+	}
 	rows := []string{primary.Render("› "+CleanText(m.taskLabel(selected.ID))) + "  " + taskStyle(selected).Render(CleanText(stateLabel(selected.State)))}
 	rows = append(rows, "", accent.Render("Upstream · Depends on"))
 	rows = append(rows, m.graphTree(selected.ID, tasks, func(id string) []string {
-		return tasks[id].Dependencies
+		return graphDependencies(tasks[id])
 	}, blocking)...)
 	rows = append(rows, "", accent.Render("Downstream · Required by"))
 	rows = append(rows, m.graphTree(selected.ID, tasks, func(id string) []string {
@@ -391,6 +442,7 @@ func helpRows() []string {
 		detail("Tab / Shift+Tab", "Cycle between Chat (IM stream), Tasks and Workers"),
 		detail("J / K or ] / [", "Jump to next or previous message in Chat"),
 		detail("Enter", "Open full message preview in Chat, or focus worker terminal in Tasks/Workers"),
+		detail("x", "Open actions for the current selection. Review the target and press y to confirm"),
 		detail("p / r", "Browse documents or results. Press Enter or click a file to preview it"),
 		detail("c", "Show proposal discussions, stance matrix and Enter for single-discussion chatroom"),
 		detail("f / G / O / R in chat", "Toggle full/compact (f), follow live tail (G), load older history (O), or retry failed previews (R)"),
