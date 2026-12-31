@@ -39,6 +39,13 @@ func (a *member) needsFreshLaunchForFollowUp() bool {
 	return a.manualInbox() || (a.Provider == "codex" && a.Session == "")
 }
 
+// unconfirmedFirstNativeDelivery reports whether a native-hook worker
+// (codex or claude) has never bound a session or confirmed its first delivery
+// via a prompt hook or receive.
+func (a *member) unconfirmedFirstNativeDelivery() bool {
+	return a != nil && a.nativeHooks() && a.Session == "" && a.TurnDelivery == ""
+}
+
 // A manual inbox will never drain itself after the worker's last turn.
 // Only the owner's still-queued questions from this assignment can expire,
 // and only after the owner explicitly acknowledges the submitted result.
@@ -119,12 +126,13 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		}
 	}
 	// Only a cancellation of this process's unclaimed launch (or a queued
-	// handoff on a Codex pane whose session was never bound) can skip turn
-	// confirmation and grace. Refresh can clear or replace j.Message.
+	// handoff on a native pane whose first delivery was never confirmed) can
+	// skip turn confirmation. Successor handoffs still wait for the 3-second
+	// grace window below and honor Held, TakenOver, and unread mail.
 	cancelledLaunch := j.State == "cancelled" && j.Worker == a.ID &&
 		j.Message != "" && j.Message == a.FirstDelivery && a.TurnDelivery == ""
-	unclaimedCodexHandoff := a.Provider == "codex" && a.Session == "" && a.TurnDelivery == "" && a.Active != ""
-	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch && !unclaimedCodexHandoff {
+	unclaimedNativeHandoff := a.unconfirmedFirstNativeDelivery() && a.Active != ""
+	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch && !unclaimedNativeHandoff {
 		if j.State == "cancelled" {
 			if !a.firstClaudeDelivery() {
 				return nil

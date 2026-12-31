@@ -308,6 +308,16 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 	if p.Kind == "start" {
 		id, _ := delivery.Parse(p.Text)
 		if native && !a.acceptsNativeStart(p, id) {
+			if a.Session == "" && id == "" && !a.EndedTurns[p.Turn] {
+				// Protect an unbound native pane on evidence of manual user
+				// input without binding an unverified session or granting
+				// delivery authority.
+				if !a.TakenOver || a.ExitTask != "" || a.ExitAfter != 0 {
+					a.TakenOver = true
+					a.cancelExit()
+					tx.dirty = true
+				}
+			}
 			return ignored, nil
 		}
 		if id != "" && a.Current == "" && a.ExitTask != "" {
@@ -678,11 +688,11 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		}
 		if j.State == "awaiting_result" || j.State == "awaiting_plan" || j.State == "awaiting_children" {
 			if a != nil && a.needsFreshLaunchForFollowUp() && j.State != "awaiting_children" &&
-				(j.Discussion != "" || (a.Provider == "codex" && a.Session == "")) {
+				(j.Discussion != "" || a.unconfirmedFirstNativeDelivery()) {
 				// Workers that cannot auto-wake (manualInbox discussion turns
-				// or an unbound Codex first launch) hand off retried work by
-				// cancelling the old delivery and recycling the idle pane
-				// cleanly (honoring Held, TakenOver, and unread mail).
+				// or an unconfirmed first native launch on Codex/Claude) hand
+				// off retried work by cancelling the old delivery and recycling
+				// the idle pane cleanly (honoring Held, TakenOver, and unread mail).
 				if err := tx.setState(j.Message, "cancelled"); err != nil {
 					return nil, err
 				}

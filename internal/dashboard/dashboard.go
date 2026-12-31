@@ -60,6 +60,7 @@ type model struct {
 	chatTruncated   map[string]bool
 	chatBodyOrder   []string
 	chatBodyBytes   int
+	chatWorkSet     map[string]bool
 	chatDeferred    map[string]bool
 	chatErrors      map[string]string
 	chatPending     map[string]bool
@@ -176,7 +177,7 @@ func (m *model) setTeam(team string) {
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
 	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
 	m.chatBodies, m.chatTruncated, m.chatBodyOrder, m.chatBodyBytes = nil, nil, nil, 0
-	m.chatDeferred, m.chatErrors, m.chatPending = nil, nil, nil
+	m.chatWorkSet, m.chatDeferred, m.chatErrors, m.chatPending = nil, nil, nil, nil
 	m.chatBodyVersion, m.chatCacheKey, m.chatCachedLines = 0, chatLayoutKey{}, nil
 	m.panel, m.list, m.scroll = tasksPanel, tasksPanel, 0
 	m.task, m.worker, m.notice = "", "", ""
@@ -267,6 +268,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.clampOrSnapChatScroll()
 			}
+			return m, m.loadChatDocs()
 		} else if m.team != "" && m.loaded && !m.browsing() && m.panel != m.list && m.panel != discussionsPanel {
 			m.scroll = min(m.scroll, max(0, len(m.documentLines())-m.pageSize()))
 		}

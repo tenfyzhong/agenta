@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"testing"
+	"unicode/utf8"
+	"unsafe"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -18,6 +21,12 @@ type chatClient struct {
 	bodies       map[string]string
 	errs         map[string]error
 	previewCalls []string
+	openedPaths  []string
+}
+
+func (c *chatClient) OpenPlan(path, _ string) (*exec.Cmd, func(), error) {
+	c.openedPaths = append(c.openedPaths, path)
+	return nil, nil, nil
 }
 
 func (c *chatClient) Watch(ctx context.Context, _ string, _ int64) (board.Snapshot, error) {
@@ -1019,21 +1028,223 @@ func TestChatroomTallViewportEightMiBMiddleTurnAndNewlineBoundedLayout(t *testin
 		}
 	})
 
-	t.Run("deferred_turn_shows_explicit_notice_in_full_mode", func(t *testing.T) {
-		snap := discussionSnapshot()
-		snap.Discussions[0].Guidance = nil
-		client := &chatClient{snap: snap, bodies: map[string]string{"f-topic-1": "# Debate\n\n## Topic\nDeferred test"}}
+	t.Run("over_capacity_9x6_real_waves_and_whitespace_truncation", func(t *testing.T) {
+		snap := fixtureSnapshot()
+		participants := make([]board.DiscussionParticipant, 6)
+		for i := range participants {
+			participants[i] = board.DiscussionParticipant{
+				Key: fmt.Sprintf("p%d", i+1), Member: fmt.Sprintf("m%d", i+1), Provider: "codex", LatestStance: "agree",
+			}
+		}
+		bodies := map[string]string{
+			"f-topic-big": "# Big Debate\n\n## Topic\nBIG_TOPIC_TEXT",
+		}
+		snap.Documents = append(snap.Documents, board.Document{
+			Ref: "f-topic-big", Name: "topic.md", Kind: "discussion_topic",
+			Path: "/tmp/agenta/discussions/g1/dc-big/topic.md", Digest: "dig-topic",
+			Title: "Big Debate", State: "converged", Discussion: "dc-big",
+		})
+		rounds := make([]board.DiscussionRound, 9)
+		seq := 0
+		for r := range rounds {
+			turns := make([]board.DiscussionTurn, 6)
+			for p := range turns {
+				seq++
+				ref := fmt.Sprintf("r-big-%02d", seq)
+				taskID := fmt.Sprintf("tb-%02d", seq)
+				turns[p] = board.DiscussionTurn{
+					Participant:    participants[p].Key,
+					Task:           taskID,
+					State:          "done",
+					Stance:         "agree",
+					Summary:        fmt.Sprintf("SUMMARY_%02d", seq),
+					ResultRef:      ref,
+					CompletedAt:    int64(1700000000 + seq),
+					CompletedOrder: p + 1,
+				}
+				snap.Documents = append(snap.Documents, board.Document{
+					Ref: ref, Name: "result.md", Kind: "result",
+					Path: fmt.Sprintf("/tmp/agenta/results/g1/%s/x1/result.md", taskID), Digest: "dig-" + ref,
+					Title: taskID, Task: taskID,
+				})
+				if seq == 54 {
+					// Valid result starting with >64 KiB of whitespace followed by real text.
+					bodies[ref] = strings.Repeat(" \n", maxChatBodyBytes/2+8) + "AFTER_64K_WHITESPACE"
+				} else {
+					bodies[ref] = fmt.Sprintf("FULL_BODY_%02d", seq)
+				}
+			}
+			rounds[r] = board.DiscussionRound{Round: r + 1, Turns: turns}
+		}
+		snap.Discussions = []board.Discussion{{
+			ID: "dc-big", Title: "Big Debate", State: "converged", Mode: "parallel",
+			Round: 9, MaxRounds: 9, TopicRef: "f-topic-big",
+			Participants: participants, Rounds: rounds,
+		}}
+
+		client := &chatClient{snap: snap, bodies: bodies}
 		m := newModel(t.Context(), client, "g1", false)
 		t.Cleanup(m.cancel)
-		m.width, m.height = 100, 30
+		m.width, m.height = 100, 300
 		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
 		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
-		m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
-		m.deferChatRef("r-turn-1")
-		m.chatBodyVersion++
-		m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
-		if !strings.Contains(ansi.Strip(m.View()), "deferred by cache budget") {
-			t.Fatalf("deferred turn silently showed summary without deferred indicator:\n%s", ansi.Strip(m.View()))
+		cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+		// Drain real load waves (48 docs / 4 in-flight = 12 waves, plus headroom).
+		drainAllChatWaves(t, m, cmd, 30)
+
+		allLines := m.chatLines()
+		stripped := make([]string, len(allLines))
+		for i, l := range allLines {
+			stripped[i] = ansi.Strip(l.text)
+		}
+		full := strings.Join(stripped, "\n")
+
+		// Excluded topic must NOT sit in "Loading topic…" forever; it must show deferred notice.
+		if strings.Contains(full, "Loading topic") {
+			t.Fatalf("excluded topic stayed in Loading state after draining all load waves:\n%s", full)
+		}
+		if !strings.Contains(full, "Topic deferred by cache budget") {
+			t.Fatalf("excluded topic missing deferred indicator:\n%s", full)
+		}
+		// Turns 1..6 (outside the 48-doc working set) must explicitly show deferred indicator alongside summary.
+		if count := strings.Count(full, "Full body deferred by cache budget"); count < 6 {
+			t.Fatalf("expected at least 6 excluded turns to show deferred notice, got %d", count)
+		}
+		// Turn 54 (64 KiB whitespace prefix + text) must preserve truncation indicator.
+		if !strings.Contains(full, "preview truncated in chatroom") {
+			t.Fatalf("whitespace-prefixed >64 KiB turn lost truncation indicator")
 		}
 	})
+}
+
+func TestClipChatBodyIndependentStorageAndUTF8Offsets(t *testing.T) {
+	runes := []string{"a", "\u00e9", "\u2603", "\U0001f680"} // 1, 2, 3, 4-byte UTF-8 runes
+	for _, r := range runes {
+		rLen := len(r)
+		for offset := 0; offset < rLen; offset++ {
+			prefixLen := maxChatBodyBytes - offset
+			raw := strings.Repeat("x", prefixLen) + r + strings.Repeat("y", 4096)
+			clipped, truncated := clipChatBody(raw)
+			if !truncated {
+				t.Fatalf("rLen=%d offset=%d: expected truncated=true", rLen, offset)
+			}
+			if !utf8.ValidString(clipped) {
+				t.Fatalf("rLen=%d offset=%d: clipped string is invalid UTF-8", rLen, offset)
+			}
+			if len(clipped) > maxChatBodyBytes {
+				t.Fatalf("rLen=%d offset=%d: len=%d exceeds %d", rLen, offset, len(clipped), maxChatBodyBytes)
+			}
+			if unsafe.StringData(clipped) == unsafe.StringData(raw) {
+				t.Fatalf("rLen=%d offset=%d: clipped string shares backing storage with full document", rLen, offset)
+			}
+			if offset == 0 {
+				if len(clipped) != maxChatBodyBytes {
+					t.Fatalf("rLen=%d offset=0: expected exact cut %d, got %d", rLen, maxChatBodyBytes, len(clipped))
+				}
+			} else if len(clipped) != prefixLen {
+				t.Fatalf("rLen=%d offset=%d: expected rune-aligned cut %d, got %d", rLen, offset, prefixLen, len(clipped))
+			}
+		}
+	}
+}
+
+func TestChatroomEditorTargetMatchesAnchoredDocument(t *testing.T) {
+	openPath := func(t *testing.T, m *model, client *chatClient) string {
+		t.Helper()
+		before := len(client.openedPaths)
+		cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+		drainCmd(m, cmd)
+		m.openingPlan = false
+		if len(client.openedPaths) != before+1 {
+			t.Fatalf("expected OpenPlan call, got paths=%v notice=%q", client.openedPaths, m.notice)
+		}
+		return client.openedPaths[len(client.openedPaths)-1]
+	}
+
+	scrollToAnchor := func(t *testing.T, m *model, anchor string) {
+		t.Helper()
+		m.chatFollow = false
+		for i, l := range m.chatLines() {
+			if l.anchor == anchor {
+				m.scroll = i
+				return
+			}
+		}
+		t.Fatalf("anchor %q not found in chatLines", anchor)
+	}
+
+	// Case 1: During Round 1 (turn 1 completed, no compiled round/summary yet).
+	snapR1 := discussionSnapshot()
+	snapR1.Discussions[0].State = "running"
+	snapR1.Discussions[0].Round = 1
+	snapR1.Discussions[0].SummaryRef = ""
+	snapR1.Discussions[0].Guidance = nil
+	snapR1.Discussions[0].Rounds = []board.DiscussionRound{
+		{
+			Round: 1,
+			Turns: []board.DiscussionTurn{
+				{Participant: "arch", Task: "t1", State: "done", Stance: "propose", Summary: "R1 proposal", ResultRef: "r-turn-1", CompletedAt: 1700000100, CompletedOrder: 1},
+				{Participant: "backend", Task: "t2", State: "running"},
+			},
+		},
+	}
+	clientR1 := &chatClient{
+		snap: snapR1,
+		bodies: map[string]string{
+			"f-topic-1": "# Debate\n\n## Topic\nRound one topic",
+			"r-turn-1":  strings.Repeat("R1 line\n", 260),
+		},
+	}
+	mR1 := newModel(t.Context(), clientR1, "g1", false)
+	t.Cleanup(mR1.cancel)
+	mR1.width, mR1.height = 100, 30
+	mR1.send(snapshotMsg{team: "g1", generation: mR1.generation, snapshot: snapR1})
+	mR1.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	drainAllChatWaves(t, mR1, mR1.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
+
+	// Default live-tail view during Round 1 with truncated turn 1 must open turn 1's result file, NOT topic.md.
+	if got := openPath(t, mR1, clientR1); got != "/tmp/agenta/results/g1/t1/x1/result.md" {
+		t.Fatalf("Round 1 live tail p opened %q, want turn 1 result path", got)
+	}
+	// Scrolling explicitly onto topic opens topic.md.
+	scrollToAnchor(t, mR1, "topic")
+	if got := openPath(t, mR1, clientR1); got != "/tmp/agenta/discussions/g1/dc1/topic.md" {
+		t.Fatalf("topic anchor p opened %q, want topic.md", got)
+	}
+
+	// Case 2: After convergence with guidance and compiled summary.
+	snapDone := discussionSnapshot()
+	snapDone.Discussions[0].State = "converged"
+	clientDone := &chatClient{
+		snap: snapDone,
+		bodies: map[string]string{
+			"f-topic-1": "# Debate\n\n## Topic\nConverged topic",
+			"f-guide-2": "# Guidance\n\n## Guidance\nFocus on latency",
+			"r-turn-1":  "Turn 1 body",
+			"r-turn-2":  "Turn 2 body",
+			"r-turn-3":  strings.Repeat("Turn 3 long body\n", 260),
+		},
+	}
+	mDone := newModel(t.Context(), clientDone, "g1", false)
+	t.Cleanup(mDone.cancel)
+	mDone.width, mDone.height = 100, 30
+	mDone.send(snapshotMsg{team: "g1", generation: mDone.generation, snapshot: snapDone})
+	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	drainAllChatWaves(t, mDone, mDone.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
+
+	// Anchored on guidance opens guidance-r2.md.
+	scrollToAnchor(t, mDone, "guide:f-guide-2")
+	if got := openPath(t, mDone, clientDone); got != "/tmp/agenta/discussions/g1/dc1/guidance-r2.md" {
+		t.Fatalf("guidance anchor p opened %q, want guidance-r2.md", got)
+	}
+	// Anchored on turn 3 opens turn 3's exact result file.
+	scrollToAnchor(t, mDone, "turn:t3")
+	if got := openPath(t, mDone, clientDone); got != "/tmp/agenta/results/g1/t3/x1/result.md" {
+		t.Fatalf("turn 3 anchor p opened %q, want turn 3 result path", got)
+	}
+	// Anchored on header or footer opens compiled summary-r2.md.
+	scrollToAnchor(t, mDone, "footer")
+	if got := openPath(t, mDone, clientDone); got != "/tmp/agenta/discussions/g1/dc1/summary-r2.md" {
+		t.Fatalf("footer anchor p opened %q, want summary-r2.md", got)
+	}
 }

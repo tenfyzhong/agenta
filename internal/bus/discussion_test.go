@@ -2210,141 +2210,198 @@ func TestDiscussionRejectsInvalidRawUTF8JSONAndPreservesLegitimateReplacementCha
 	}
 }
 
-func TestCodexUnboundFirstDeliveryRestartRecoveryAndRetry(t *testing.T) {
-	for _, mode := range []string{"late_receipt", "retry_fresh_launch", "retry_honors_hold", "retry_honors_takeover"} {
-		t.Run(mode, func(t *testing.T) {
-			d := t.TempDir()
-			dbPath := filepath.Join(d, "state.db")
-			h1 := &crashBeforeWakeHost{}
-			b1, err := Open(dbPath, h1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r1 := client{t, b1, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
-			started := r1.call("discuss.start", obj{
-				"title":      "Codex Unbound First Launch",
-				"topic":      "First Codex pane without bound Session must recover on restart and retry.",
-				"max_rounds": 2,
-				"participants": []obj{
-					{"key": "cx", "agent": "codex"},
-					{"key": "peer", "agent": "pi"},
-				},
+func TestNativeUnboundFirstDeliveryRestartRecoveryAndRetry(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, mode := range []string{
+			"late_receipt",
+			"retry_fresh_launch",
+			"retry_honors_hold",
+			"manual_start_before_retry",
+			"manual_start_during_grace",
+		} {
+			t.Run(provider+"/"+mode, func(t *testing.T) {
+				d := t.TempDir()
+				dbPath := filepath.Join(d, "state.db")
+				h1 := &crashBeforeWakeHost{}
+				b1, err := Open(dbPath, h1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r1 := client{t, b1, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+				started := r1.call("discuss.start", obj{
+					"title":      "Native Unbound First Launch",
+					"topic":      "First native pane without bound Session must recover on restart and retry.",
+					"max_rounds": 2,
+					"participants": []obj{
+						{"key": "nat", "agent": provider},
+						{"key": "peer", "agent": "pi"},
+					},
+				})
+				teamID := started["team"].(string)
+				discID := started["discussion"].(string)
+				// Tick launches both workers; peer accepts its delivery cleanly while the
+				// native worker stays in 'delivering' with empty Session before restart.
+				r1.tick()
+				var natLaunch, peerLaunch Launch
+				for _, l := range h1.launches {
+					if l.Provider == provider {
+						natLaunch = l
+					} else {
+						peerLaunch = l
+					}
+				}
+				r1.worker(peerLaunch).take()
+				if err := b1.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				// Reopen daemon: Open() turns delivering -> uncertain, recover() marks awaiting_result & blocks discussion.
+				h2 := &crashBeforeWakeHost{}
+				b2, err := Open(dbPath, h2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = b2.Close() })
+				r2 := client{t, b2, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+				wNat := r2.worker(natLaunch)
+				wPeer := r2.worker(peerLaunch)
+
+				before := r2.call("read", obj{"ref": natLaunch.Task})
+				if before["state"] != "awaiting_result" || before["delivery"] != "uncertain" {
+					t.Fatalf("expected awaiting_result/uncertain on unbound first %s restart, got %+v", provider, before)
+				}
+				if info := r2.call("read", obj{"ref": discID}); info["state"] != "blocked" {
+					t.Fatalf("expected discussion blocked after restart, got %+v", info)
+				}
+
+				assertPaneProtectedAndUnbound := func() {
+					t.Helper()
+					// Advance any timer past the 3-second grace window and tick repeatedly.
+					if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
+						m := tx.member(natLaunch.Member)
+						if m.Session != "" {
+							t.Fatalf("manual unmarked start must not bind unrelated session, got %q", m.Session)
+						}
+						if m.ExitAfter != 0 {
+							m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+							tx.dirty = true
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					r2.tick()
+					r2.tick()
+					if len(h2.closed) != 0 {
+						t.Fatalf("manual interactive %s pane was closed past grace expiry: %v", provider, h2.closed)
+					}
+					if len(h2.launches) != 0 {
+						t.Fatalf("manual interactive %s pane should not spawn replacement launch: %d", provider, len(h2.launches))
+					}
+					// The unrelated manual session must NOT gain delivery authority to complete the task via stop.
+					wNat.call("event", obj{"kind": "stop", "session": "user-manual", "turn": "manual-1", "text": "manual answer"})
+					if got := r2.call("read", obj{"ref": natLaunch.Task}); got["state"] == "done" {
+						t.Fatalf("manual session gained delivery authority and completed task: %+v", got)
+					}
+				}
+
+				switch mode {
+				case "late_receipt":
+					if provider == "codex" {
+						wNat.r.CodexThread = "cx-late-thread"
+					} else {
+						wNat.r.ClaudeSession = "cl-late-session"
+					}
+					evNat := wNat.take()
+					if info := r2.call("read", obj{"ref": discID}); info["state"] != "running" {
+						t.Fatalf("expected discussion running after late receipt, got %+v", info)
+					}
+					confirmAllRequired(wNat, evNat)
+					wNat.call("complete", obj{"delivery": evNat["id"], "summary": "Late R1", "stance": "propose"})
+				case "retry_fresh_launch":
+					r2.call("retry", obj{"task": natLaunch.Task})
+					// Old delivery must be fenced.
+					wNat.bad("complete", obj{"delivery": before["message"], "summary": "stale", "stance": "propose"})
+					r2.tick()
+					// Advance idle handoff timer and verify fresh pane launches!
+					if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
+						m := tx.member(natLaunch.Member)
+						if m.ExitAfter == 0 {
+							t.Fatalf("expected ExitAfter armed for unbound %s retry (ExitTask=%q State=%q)", provider, m.ExitTask, tx.task(natLaunch.Task).State)
+						}
+						m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+						tx.dirty = true
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					r2.tick()
+					r2.tick()
+					if len(h2.launches) != 1 || h2.launches[0].Provider != provider {
+						t.Fatalf("expected fresh %s launch after unbound retry, got launches=%+v", provider, h2.launches)
+					}
+					wFresh := r2.worker(h2.launches[0])
+					evFresh := wFresh.take()
+					confirmAllRequired(wFresh, evFresh)
+					wFresh.call("complete", obj{"delivery": evFresh["id"], "summary": "Fresh R1", "stance": "propose"})
+				case "retry_honors_hold":
+					r2.call("hold", obj{"agent": natLaunch.Member})
+					r2.call("retry", obj{"task": natLaunch.Task})
+					r2.tick()
+					if len(h2.closed) != 0 || len(h2.launches) != 0 {
+						t.Fatalf("held unbound %s pane should not recycle: closed=%v launches=%d", provider, h2.closed, len(h2.launches))
+					}
+					r2.call("release", obj{"agent": natLaunch.Member})
+					r2.tick()
+					if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
+						m := tx.member(natLaunch.Member)
+						if m.ExitAfter == 0 {
+							t.Fatalf("expected ExitAfter armed after releasing hold on unbound %s", provider)
+						}
+						m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+						tx.dirty = true
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					r2.tick()
+					r2.tick()
+					if len(h2.launches) != 1 {
+						t.Fatalf("expected fresh launch after releasing hold, got %d", len(h2.launches))
+					}
+				case "manual_start_before_retry":
+					// Real unmarked native start hook before retry must protect the pane without binding Session.
+					wNat.call("event", obj{"kind": "start", "session": "user-manual", "turn": "manual-1", "text": "help me debug this"})
+					r2.call("retry", obj{"task": natLaunch.Task})
+					r2.tick()
+					assertPaneProtectedAndUnbound()
+				case "manual_start_during_grace":
+					// Retry arms the 3s close timer; real unmarked native start hook during grace must cancel closure.
+					r2.call("retry", obj{"task": natLaunch.Task})
+					r2.tick()
+					if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
+						if tx.member(natLaunch.Member).ExitAfter == 0 {
+							t.Fatalf("expected ExitAfter armed for %s before manual prompt during grace", provider)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					wNat.call("event", obj{"kind": "start", "session": "user-manual", "turn": "manual-1", "text": "wait stop closing my pane"})
+					if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
+						m := tx.member(natLaunch.Member)
+						if m.ExitAfter != 0 || m.ExitTask != "" || !m.TakenOver {
+							t.Fatalf("manual start during grace did not cancel closure: TakenOver=%v ExitTask=%q ExitAfter=%d", m.TakenOver, m.ExitTask, m.ExitAfter)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					assertPaneProtectedAndUnbound()
+				}
+				_ = wPeer
 			})
-			teamID := started["team"].(string)
-			discID := started["discussion"].(string)
-			// Tick launches both workers; peer accepts its delivery cleanly while Codex
-			// stays in 'delivering' with an empty Session before the daemon restarts.
-			r1.tick()
-			var cxLaunch, peerLaunch Launch
-			for _, l := range h1.launches {
-				if l.Provider == "codex" {
-					cxLaunch = l
-				} else {
-					peerLaunch = l
-				}
-			}
-			r1.worker(peerLaunch).take()
-			if err := b1.Close(); err != nil {
-				t.Fatal(err)
-			}
-
-			// Reopen daemon: Open() turns delivering -> uncertain, recover() marks awaiting_result & blocks discussion.
-			h2 := &crashBeforeWakeHost{}
-			b2, err := Open(dbPath, h2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = b2.Close() })
-			r2 := client{t, b2, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
-			wCx := r2.worker(cxLaunch)
-			wPeer := r2.worker(peerLaunch)
-
-			before := r2.call("read", obj{"ref": cxLaunch.Task})
-			if before["state"] != "awaiting_result" || before["delivery"] != "uncertain" {
-				t.Fatalf("expected awaiting_result/uncertain on unbound first Codex restart, got %+v", before)
-			}
-			if info := r2.call("read", obj{"ref": discID}); info["state"] != "blocked" {
-				t.Fatalf("expected discussion blocked after restart, got %+v", info)
-			}
-
-			switch mode {
-			case "late_receipt":
-				wCx.r.CodexThread = "cx-late-thread"
-				evCx := wCx.take()
-				if info := r2.call("read", obj{"ref": discID}); info["state"] != "running" {
-					t.Fatalf("expected discussion running after late receipt, got %+v", info)
-				}
-				confirmAllRequired(wCx, evCx)
-				wCx.call("complete", obj{"delivery": evCx["id"], "summary": "Late R1", "stance": "propose"})
-			case "retry_fresh_launch":
-				r2.call("retry", obj{"task": cxLaunch.Task})
-				// Old delivery must be fenced.
-				wCx.bad("complete", obj{"delivery": before["message"], "summary": "stale", "stance": "propose"})
-				r2.tick()
-				// Advance idle handoff timer and verify fresh Codex pane launches!
-				if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
-					m := tx.member(cxLaunch.Member)
-					if m.ExitAfter == 0 {
-						t.Fatalf("expected ExitAfter armed for unbound Codex retry (ExitTask=%q State=%q)", m.ExitTask, tx.task(cxLaunch.Task).State)
-					}
-					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
-					tx.dirty = true
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				r2.tick()
-				r2.tick()
-				if len(h2.launches) != 1 || h2.launches[0].Provider != "codex" {
-					t.Fatalf("expected fresh Codex launch after unbound retry, got launches=%+v", h2.launches)
-				}
-				wFresh := r2.worker(h2.launches[0])
-				evFresh := wFresh.take()
-				confirmAllRequired(wFresh, evFresh)
-				wFresh.call("complete", obj{"delivery": evFresh["id"], "summary": "Fresh R1", "stance": "propose"})
-			case "retry_honors_hold":
-				r2.call("hold", obj{"agent": cxLaunch.Member})
-				r2.call("retry", obj{"task": cxLaunch.Task})
-				r2.tick()
-				if len(h2.closed) != 0 || len(h2.launches) != 0 {
-					t.Fatalf("held unbound Codex pane should not recycle: closed=%v launches=%d", h2.closed, len(h2.launches))
-				}
-				r2.call("release", obj{"agent": cxLaunch.Member})
-				r2.tick()
-				if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
-					m := tx.member(cxLaunch.Member)
-					if m.ExitAfter == 0 {
-						t.Fatalf("expected ExitAfter armed after releasing hold on unbound Codex")
-					}
-					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
-					tx.dirty = true
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				r2.tick()
-				r2.tick()
-				if len(h2.launches) != 1 {
-					t.Fatalf("expected fresh launch after releasing hold, got %d", len(h2.launches))
-				}
-			case "retry_honors_takeover":
-				// Simulate user takeover on the unbound Codex pane (via manual start or TakenOver).
-				if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
-					tx.member(cxLaunch.Member).TakenOver = true
-					tx.dirty = true
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				r2.call("retry", obj{"task": cxLaunch.Task})
-				r2.tick()
-				r2.tick()
-				if len(h2.closed) != 0 {
-					t.Fatalf("taken-over unbound Codex pane was closed: %v", h2.closed)
-				}
-			}
-			_ = wPeer
-		})
+		}
 	}
 }
 

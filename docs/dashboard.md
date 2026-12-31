@@ -203,10 +203,13 @@ task instructions, sections, drafts and historical approvals. Press `r` for Resu
 Press `c` for Discussions to inspect multi-agent proposal debates, round progress,
 and participant stance matrices; press Enter on a discussion to open its live
 **Discussion Chatroom** timeline (press `f` to toggle full/compact bodies, `s`
-for the compiled summary preview, `p` for editor, `G` for live tail, and `R`
-to retry failed or deferred previews). Long messages in the timeline show a
-bounded inline excerpt; open `r` (Results) or press `p` to inspect the full
-untruncated document.
+for the compiled summary preview, `p` to open the full document at the current
+scroll position in your editor—topic, guidance, or participant result, falling
+back to the compiled summary/round/topic at the header or footer—`G` for live
+tail, and `R` to retry failed or deferred previews). Long messages in the
+timeline show a bounded inline excerpt; press `p` on that message, switch to `r`
+(Results), or press `q` then `p` (Documents) to inspect the full untruncated
+document.
 Published reports remain available after workers exit.
 Use `/` to filter by title, filename, reference, batch or status. Select
 a file with `j` and `k`, then press Enter or click the file to preview it.
