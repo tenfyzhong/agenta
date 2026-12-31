@@ -233,9 +233,10 @@ func (m *model) controls() string {
 		if m.chatCompact {
 			mode = "Full"
 		}
-		keys = "q Back   j/k Scroll   f " + mode + "   s Summary   p Doc   r Results   G Tail"
+		keys = "q Back   r Results   p Doc   s Summary"
+		hints = []string{"f " + mode, "j/k Scroll", "G Tail"}
 		if len(m.chatErrors) > 0 || len(m.chatDeferred) > 0 {
-			keys += "   R Retry"
+			hints = append([]string{"R Retry"}, hints...)
 		}
 	case m.browsing():
 		keys = "q Back   j/k Move   Enter Preview   / Search   p Docs   r Results"

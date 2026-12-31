@@ -1191,8 +1191,8 @@ func TestChatroomRealNavigationEditorAndResultsHints(t *testing.T) {
 	drainAllChatWaves(t, mR1, mR1.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
 
 	viewR1 := ansi.Strip(mR1.View())
-	if !strings.Contains(viewR1, "open Results [r] for full result") || strings.Contains(viewR1, "press p here") {
-		t.Fatalf("Round 1 truncated turn hint must direct to Results [r], not unreachable p:\n%s", viewR1)
+	if !strings.Contains(viewR1, "r Results") || !strings.Contains(viewR1, "preview truncated in chatroom") || strings.Contains(viewR1, "press p here") {
+		t.Fatalf("Round 1 truncated turn hint must direct to r Results, not unreachable p:\n%s", viewR1)
 	}
 	if got := openPath(t, mR1, clientR1); got != "/tmp/agenta/discussions/g1/dc1/topic.md" {
 		t.Fatalf("Round 1 p opened %q, want latest discussion doc topic.md", got)
@@ -1233,27 +1233,36 @@ func TestChatroomRealNavigationEditorAndResultsHints(t *testing.T) {
 	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
 	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	viewTail := ansi.Strip(mDone.View())
-	if !strings.Contains(viewTail, "open Results [r] for full result") || strings.Contains(viewTail, "press p here") {
-		t.Fatalf("converged truncated final turn hint must direct to Results [r]:\n%s", viewTail)
+	if !strings.Contains(viewTail, "r Results") || !strings.Contains(viewTail, "preview truncated in chatroom") || strings.Contains(viewTail, "press p here") {
+		t.Fatalf("converged truncated final turn hint must direct to r Results:\n%s", viewTail)
 	}
 	if got := openPath(t, mDone, clientDone); got != "/tmp/agenta/discussions/g1/dc1/summary-r2.md" {
 		t.Fatalf("converged tail p opened %q, want summary-r2.md", got)
 	}
-	// Real Home navigation to truncated topic shows reachable q-then-p Documents hint and p still opens summary-r2.md.
+
+	// Narrow 48-column terminal must preserve r Results in both the truncated turn hint and footer,
+	// and preserve q then p Docs in the wrapped truncated topic hint.
+	mDone.send(tea.WindowSizeMsg{Width: 48, Height: 30})
+	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	narrowTail := ansi.Strip(mDone.View())
+	if strings.Count(narrowTail, "r Results") < 2 {
+		t.Fatalf("48-col tail View lost r Results in truncation hint or footer:\n%s", narrowTail)
+	}
 	mDone.handleKey(tea.KeyMsg{Type: tea.KeyHome})
 	if got := openPath(t, mDone, clientDone); got != "/tmp/agenta/discussions/g1/dc1/summary-r2.md" {
 		t.Fatalf("converged top p opened %q, want summary-r2.md", got)
 	}
-	allText := strings.Join(func() []string {
+	// Check wrapped topic truncation hint at 48 columns stays within 48 cols and retains q then p Docs.
+	narrowAll := strings.Join(func() []string {
 		ls := mDone.chatLines()
 		out := make([]string, len(ls))
 		for i, l := range ls {
-			out[i] = ansi.Strip(l.text)
+			out[i] = ansi.Truncate(ansi.Strip(l.text), 48, "…")
 		}
 		return out
 	}(), "\n")
-	if !strings.Contains(allText, "leave chat [q] then open Documents [p] for full topic") {
-		t.Fatalf("truncated topic hint must direct to q then p Documents:\n%s", allText)
+	if !strings.Contains(narrowAll, "q then p Docs") {
+		t.Fatalf("48-col truncated topic hint lost q then p Docs:\n%s", narrowAll)
 	}
 	// Pressing q then p navigates cleanly to Documents panel.
 	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})

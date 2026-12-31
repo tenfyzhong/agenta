@@ -110,7 +110,7 @@ type member struct {
 	LaunchUncertain                                          bool            `json:",omitempty"`
 	PaneProofHash                                            string          `json:",omitempty"`
 	FirstDelivery                                            string          `json:",omitempty"`
-	FirstDeliveryAcked                                       bool            `json:",omitempty"`
+	UnclaimedLaunch                                          bool            `json:",omitempty"`
 	TurnEndAfter                                             int64           `json:",omitempty"`
 	EndedTurns                                               map[string]bool `json:",omitempty"`
 	RetryDelivery                                            string
