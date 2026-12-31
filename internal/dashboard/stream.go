@@ -41,15 +41,13 @@ func (m *model) inTeamChat() bool {
 	return m.team != "" && m.panel == chatPanel
 }
 
-func (m *model) streamIsSplit(width, room int) bool {
-	return width >= 104 && room >= 7
+func (m *model) streamIsSplit(width, height int) bool {
+	return width >= 104 && height >= 14
 }
 
 func (m *model) streamViewportWidth() int {
 	width, height := max(1, m.width), max(1, m.height)
-	header, footer, _ := m.frame(width, height)
-	room := max(1, height-len(header)-len(footer))
-	if m.streamIsSplit(width, room) {
+	if m.streamIsSplit(width, height) {
 		return max(24, width-streamSidebarWidth-streamDividerWidth)
 	}
 	return max(24, width)
@@ -1174,7 +1172,7 @@ func (m *model) streamView(width, room int) []string {
 	if room <= 0 {
 		return nil
 	}
-	split := m.streamIsSplit(width, room)
+	split := m.streamIsSplit(width, max(m.height, room))
 	streamWidth := width
 	if split {
 		streamWidth = max(24, width-streamSidebarWidth-streamDividerWidth)

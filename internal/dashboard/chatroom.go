@@ -428,10 +428,13 @@ func (m *model) retryChatDocs() tea.Cmd {
 	hadWork := len(m.chatErrors) > 0 || len(m.chatDeferred) > 0
 	if !hadWork {
 		m.notice = "No failed previews to retry"
+		if m.inTeamChat() {
+			m.clampOrSnapStreamScroll()
+			m.ensureStreamSelectionVisible()
+		}
 		return nil
 	}
-	m.notice = "Retrying previews"
-	return m.scheduleChatDocs(true, true)
+	return m.scheduleChatDocsWithNotice(true, true, "Retrying previews")
 }
 
 func (m *model) activeChatDiscussion() board.Discussion {
@@ -477,6 +480,10 @@ func (m *model) loadChatDocs() tea.Cmd {
 }
 
 func (m *model) scheduleChatDocs(clearDeferred, clearErrors bool) tea.Cmd {
+	return m.scheduleChatDocsWithNotice(clearDeferred, clearErrors, "")
+}
+
+func (m *model) scheduleChatDocsWithNotice(clearDeferred, clearErrors bool, noticeText string) tea.Cmd {
 	if m.team == "" || (m.panel != discussionChatPanel && m.panel != chatPanel) {
 		return nil
 	}
@@ -490,9 +497,8 @@ func (m *model) scheduleChatDocs(clearDeferred, clearErrors bool) tea.Cmd {
 		m.chatPending = make(map[string]bool)
 	}
 
-	// Capture the logical anchor BEFORE any preview-state mutation (deferred
-	// notices, error notices, chatWorkSet, or chatPending) can change card
-	// heights above the viewport.
+	// Capture the logical anchor BEFORE any preview-state or notice mutation
+	// can change card heights or footer room.
 	var anchor chatAnchor
 	prevScroll := m.scroll
 	preserveChat := m.panel == discussionChatPanel && !m.chatFollow
@@ -504,6 +510,10 @@ func (m *model) scheduleChatDocs(clearDeferred, clearErrors bool) tea.Cmd {
 	}
 
 	layoutChanged := false
+	if noticeText != "" && m.notice != noticeText {
+		m.notice = noticeText
+		layoutChanged = true
+	}
 	if clearErrors && len(m.chatErrors) > 0 {
 		clear(m.chatErrors)
 		m.chatBodyVersion++

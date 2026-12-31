@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -377,6 +378,69 @@ func TestStreamCountedKJumpAcross48DocCacheBoundaryPreservesAnchorAndSelection(t
 	m.send(tea.KeyMsg{Type: tea.KeyEnter})
 	if m.panel != previewPanel || m.previewDoc.Ref != "r-07" {
 		t.Fatalf("Enter after 48K opened panel=%d doc=%+v, want preview r-07", m.panel, m.previewDoc)
+	}
+}
+
+func TestStreamRetryNoticeAtSplitThresholdPreservesGeometryAnchorAndSelection(t *testing.T) {
+	chat := make([]board.ChatMessage, 0, 15)
+	docs := make(map[string]string, 15)
+	docList := make([]board.Document, 0, 15)
+	line90 := strings.Repeat("x", 90)
+	for i := 1; i <= 15; i++ {
+		ref := fmt.Sprintf("r-%02d", i)
+		id := fmt.Sprintf("m%02d", i)
+		docs[ref] = fmt.Sprintf("b%02d-%s", i, line90[4:])
+		docList = append(docList, board.Document{Ref: ref, Kind: "result", Path: "/tmp/" + ref + ".md", Title: "Res " + id})
+		chat = append(chat, board.ChatMessage{
+			ID: id, Seq: int64(i), Kind: "result", Sender: "w1", SenderName: "worker",
+			Title: "Task " + id, Summary: "Summary " + id, DocRef: ref,
+		})
+	}
+	snap := board.Snapshot{
+		Team:      board.Summary{ID: "g1", TeamTitle: "Split Threshold", Version: 1, Total: 15, Done: 15},
+		Documents: docList,
+		Chat:      chat,
+	}
+	client := &chatClient{
+		snap:   snap,
+		bodies: docs,
+		errs:   map[string]error{"r-15": errors.New("temporary preview failure")},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.send(tea.WindowSizeMsg{Width: 104, Height: 14})
+	drainAllChatWaves(t, m, m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap}), 20)
+	if m.streamSelected != "m15" {
+		t.Fatalf("expected initial selection m15, got %q", m.streamSelected)
+	}
+
+	// Jump 8K from m15 -> m07.
+	m.key('8')
+	drainAllChatWaves(t, m, m.key('K'), 20)
+	if m.streamSelected != "m07" {
+		t.Fatalf("after 8K expected m07 selected, got %q", m.streamSelected)
+	}
+	widthBefore := m.streamViewportWidth()
+
+	// Clear transient preview error on server, then press R at exact 104x14 split threshold!
+	delete(client.errs, "r-15")
+	retryCmd := m.key('R')
+	if m.streamViewportWidth() != widthBefore {
+		t.Fatalf("pressing R notice changed streamViewportWidth from %d to %d", widthBefore, m.streamViewportWidth())
+	}
+	if m.streamSelected != "m07" || m.currentStreamAnchor().id != "m07" {
+		t.Fatalf("before retry replies: selected=%q anchor=%+v, want m07", m.streamSelected, m.currentStreamAnchor())
+	}
+
+	drainAllChatWaves(t, m, retryCmd, 20)
+	if m.streamSelected != "m07" || m.currentStreamAnchor().id != "m07" {
+		t.Fatalf("after retry replies: selected=%q anchor=%+v, want m07", m.streamSelected, m.currentStreamAnchor())
+	}
+
+	// Pressing Enter clears m.notice and must open r-07 (NOT r-09!).
+	m.send(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.panel != previewPanel || m.previewDoc.Ref != "r-07" {
+		t.Fatalf("Enter after R at 104x14 opened panel=%d doc=%+v, want preview r-07", m.panel, m.previewDoc)
 	}
 }
 

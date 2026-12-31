@@ -601,7 +601,14 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 	k := key.String()
-	m.notice = ""
+	if m.notice != "" {
+		m.notice = ""
+		if m.inTeamChat() {
+			m.clampOrSnapStreamScroll()
+		} else if m.team != "" && m.panel == discussionChatPanel {
+			m.clampOrSnapChatScroll()
+		}
+	}
 	if k == "ctrl+c" || k == "ctrl+d" {
 		return m.quit()
 	}
