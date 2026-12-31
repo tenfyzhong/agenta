@@ -566,11 +566,28 @@ func TestMermaidOversizedCartesianDiagramBoundedInAllModes(t *testing.T) {
 		if maxLines > 0 && len(lines) > maxLines {
 			t.Fatalf("maxLines=%d: exceeded cap with %d lines", maxLines, len(lines))
 		}
-		if maxLines == 0 && len(lines) > maxMermaidRenderedLines+4 {
-			t.Fatalf("unlimited preview produced unbounded %d lines", len(lines))
+		if maxLines == 0 {
+			if len(lines) > maxMermaidRenderedLines+4 {
+				t.Fatalf("unlimited preview produced unbounded %d lines", len(lines))
+			}
+			if !strings.Contains(stripLines(lines), "truncated") {
+				t.Fatalf("unlimited preview wrapped layout overflow omitted explicit truncation marker")
+			}
 		}
 		assertWidthAndSafety(t, fmt.Sprintf("long-label-self-edges-%d", maxLines), lines, 80)
 	}
+
+	// H6: Layout overflow (within parser caps: 2 nodes, 255 edges) that fills
+	// exactly at a 512-line fallback boundary must STILL emit explicit truncation notice!
+	exactBoundary := "```mermaid\nflowchart TD\nA[abcdefghijklmno]\n" + strings.Repeat("A-->A\n%%\n", 255) + "Z[ENDMARK]\n```"
+	ebLines, _ := renderMarkdownLines(exactBoundary, 24, 0)
+	if len(ebLines) > maxMermaidRenderedLines+2 {
+		t.Fatalf("exact-boundary layout overflow exceeded budget: %d lines", len(ebLines))
+	}
+	if !strings.Contains(stripLines(ebLines), "truncated") {
+		t.Fatalf("exact-boundary layout overflow silently dropped Z[ENDMARK] without truncation notice")
+	}
+	assertWidthAndSafety(t, "exact-boundary-layout-overflow", ebLines, 24)
 
 	// Compact sequence diagram with 30KB participant alias and 256 messages must stay fast & bounded.
 	// Use width=30 (inner=26, colW=13 < 14) so renderSequenceCompact is strictly exercised!

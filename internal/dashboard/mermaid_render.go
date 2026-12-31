@@ -240,7 +240,7 @@ func renderMermaidDiagram(src string, width, maxLines int) []string {
 	}
 	finishDiagram := func(label, fallbackKind string, body []string, overflow bool) []string {
 		if overflow && maxLines <= 0 {
-			return renderMermaidFallback(fallbackKind, lines, width, maxMermaidRenderedLines)
+			return renderMermaidFallback(fallbackKind, lines, width, maxLines)
 		}
 		return frameMermaidDiagram(label, body, width, maxLines)
 	}
@@ -403,7 +403,11 @@ func renderMermaidFallback(kind string, lines []string, width, maxLines int) []s
 	if len(body) == 0 {
 		body = []string{muted.Render("(empty diagram)")}
 	} else if maxLines <= 0 && dropped {
-		noticeLine := muted.Render(clampRenderedLine("… (diagram source truncated at render limit)", inner))
+		noticeText := "… (truncated at render limit)"
+		if ansi.StringWidth(noticeText) > inner {
+			noticeText = "… (truncated)"
+		}
+		noticeLine := muted.Render(clampRenderedLine(noticeText, inner))
 		if len(body) >= bodyLimit {
 			body[len(body)-1] = noticeLine
 		} else {

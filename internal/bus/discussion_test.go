@@ -3301,6 +3301,20 @@ func TestDiscussionParallelRoundHidesPeerBlockReasonAndTaskThreads(t *testing.T)
 			}
 			wB.bad("read", obj{"ref": msgID})
 
+			// 2b. When A also sends a direct message to B linked to A's hidden task,
+			// B CAN list its own message via read(aTaskID, view="threads") while
+			// A's unrelated question to root remains strictly hidden!
+			bID := wB.call("read", obj{"ref": "self"})["self"].(string)
+			wA.call("send", obj{"to": bID, "kind": "question", "task": aTaskID, "text": "DIRECT_MSG_TO_B"})
+			bThreads := wB.call("read", obj{"ref": aTaskID, "view": "threads"})
+			rawBThreads, _ := json.Marshal(bThreads)
+			if !strings.Contains(string(rawBThreads), "DIRECT_MSG_TO_B") {
+				t.Fatalf("peer B could not read its own direct message on A's task via view=threads: %s", rawBThreads)
+			}
+			if strings.Contains(string(rawBThreads), "SECRET_QUESTION_PROPOSAL") {
+				t.Fatalf("peer B view=threads leaked A-to-root question alongside B's direct message: %s", rawBThreads)
+			}
+
 			// 3. Root STILL sees full block reason and A's question!
 			rootDisc := r.call("read", obj{"ref": discID})
 			if rawR, _ := json.Marshal(rootDisc); !strings.Contains(string(rawR), "SECRET_BLOCK_PROPOSAL") {

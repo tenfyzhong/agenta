@@ -2832,15 +2832,18 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 	// At tail of concluded discussion with 1-2 body rows, only footer is visible -> Space/z must be a no-op!
 	mTiny.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
 	mTiny.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	if len(mTiny.chatCollapsed) != 0 || mTiny.chatCollapseVer != 0 {
+		t.Fatalf("Space folded an invisible card when only footer was visible: collapsed=%v ver=%d", mTiny.chatCollapsed, mTiny.chatCollapseVer)
+	}
 	mTiny.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
-	if len(mTiny.chatCollapsed) != 0 {
-		t.Fatalf("Space/z folded an invisible card when only footer was visible: %v", mTiny.chatCollapsed)
+	if len(mTiny.chatCollapsed) != 0 || mTiny.chatCollapseVer != 0 {
+		t.Fatalf("z folded an invisible card when only footer was visible: collapsed=%v ver=%d", mTiny.chatCollapsed, mTiny.chatCollapseVer)
 	}
 	// At Home with 1-2 body rows showing only header metadata -> Space/z must also be a no-op!
 	mTiny.handleKey(tea.KeyMsg{Type: tea.KeyHome})
 	mTiny.handleKey(tea.KeyMsg{Type: tea.KeySpace})
-	if len(mTiny.chatCollapsed) != 0 {
-		t.Fatalf("Space folded an invisible card when only header metadata was visible: %v", mTiny.chatCollapsed)
+	if len(mTiny.chatCollapsed) != 0 || mTiny.chatCollapseVer != 0 {
+		t.Fatalf("Space folded an invisible card when only header metadata was visible: collapsed=%v ver=%d", mTiny.chatCollapsed, mTiny.chatCollapseVer)
 	}
 
 	// M10: At 100x5 on a running discussion (0 actual body rows fit — only frame,
@@ -2857,9 +2860,12 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 	}
 	mZero.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
 	mZero.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	if len(mZero.chatCollapsed) != 0 || mZero.chatCollapseVer != 0 {
+		t.Fatalf("Space folded a hidden card with 0 body rows at 100x5: collapsed=%v ver=%d", mZero.chatCollapsed, mZero.chatCollapseVer)
+	}
 	mZero.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
-	if len(mZero.chatCollapsed) != 0 {
-		t.Fatalf("Space/z folded a hidden card with 0 body rows at 100x5: %v", mZero.chatCollapsed)
+	if len(mZero.chatCollapsed) != 0 || mZero.chatCollapseVer != 0 {
+		t.Fatalf("z folded a hidden card with 0 body rows at 100x5: collapsed=%v ver=%d", mZero.chatCollapsed, mZero.chatCollapseVer)
 	}
 
 	// 2. chatPanel: clicking an earlier visible card in live-tail mode must keep it selected for Space/Enter!

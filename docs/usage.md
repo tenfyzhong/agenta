@@ -189,10 +189,14 @@ agenta call read '{"ref":"<result-id>","view":"full"}'
 ```
 
 A question and reply retain their thread. Only the recipient gets a delivery.
-Task-linked peer discussion is visible to team members on demand. Omit
-`task` for a discussion restricted to the participants. Use `kind: "decision"`
-to escalate to your parent. Results and blockers go to the delegating member.
-A reply to a question cannot complete an unrelated task.
+Task-linked peer discussion is visible to team members on demand, except during
+an in-progress parallel discussion round where hidden peer turns (their task
+details, results, block reasons, and third-party task-linked threads) stay
+concealed from same-round participants while actual senders and recipients can
+still read their own messages. Omit `task` for a discussion restricted to the
+participants. Use `kind: "decision"` to escalate to your parent. Results and
+blockers go to the delegating member. A reply to a question cannot complete an
+unrelated task.
 
 The default receive page has up to ten events. Use the same filters when
 continuing with `after`, or omit the cursor to get all remaining unread events.
