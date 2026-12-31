@@ -339,6 +339,46 @@ test('OpenCode reports only a matching delivered user message and native executi
     ]);
 });
 
+test('OpenCode reports interrupt and takeover for the active turn on manual prompt', async () => {
+    const events = new Map();
+    const reported = [];
+    const pending = { type: 'user', text: 'Build source index\nAgenta delivery task1. Read the task.' };
+    const context = {
+        ui: { router: { current: () => ({ type: 'session', sessionID: 'session' }) } },
+        data: {
+            on(name, handler) { events.set(name, handler); return () => events.delete(name); },
+            session: { message: { get: () => pending } },
+        },
+        client: { session: { async update() {} } },
+    };
+    const close = openCodeLifecycle(context, async (_args, event) => { reported.push(event); }, { managed: true });
+
+    // Case 1: manual message interrupts the very first active turn (last was undefined).
+    const firstText = pending.text;
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'msg1' } });
+    pending.text = 'human takeover during first turn';
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'manual1' } });
+    assert.deepEqual(reported.map(event => [event.kind, event.session, event.turn, event.text]), [
+        ['start', 'session', 'msg1', firstText],
+        ['interrupt', 'session', 'msg1', ''],
+        ['takeover', 'session', 'msg1', ''],
+    ]);
+
+    // Case 2: manual message interrupts a subsequent active turn (must report msg2, not stale msg1).
+    reported.length = 0;
+    const secondText = 'Follow up\nAgenta delivery task2. Read the task.';
+    pending.text = secondText;
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'msg2' } });
+    pending.text = 'human takeover during second turn';
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'manual2' } });
+    assert.deepEqual(reported.map(event => [event.kind, event.session, event.turn, event.text]), [
+        ['start', 'session', 'msg2', secondText],
+        ['interrupt', 'session', 'msg2', ''],
+        ['takeover', 'session', 'msg2', ''],
+    ]);
+    await close();
+});
+
 test('OpenCode fetches a follow-up only after an explicit idle-session command', async () => {
     const events = new Map();
     const prompts = [];

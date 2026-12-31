@@ -1787,3 +1787,275 @@ func TestDiscussionCancelAfterConvergenceClearsSummaryAndRejectsSummaryNUL(t *te
 		}
 	}
 }
+
+func TestManualStartDuringAwaitingPlanOrResultSetsTakenOver(t *testing.T) {
+	for _, provider := range []string{"claude", "agy"} {
+		for _, mode := range []string{"awaiting_plan", "awaiting_result"} {
+			t.Run(provider+"/"+mode, func(t *testing.T) {
+				r, h, _ := setupDiscussion(t)
+				started := r.call("discuss.start", obj{
+					"title":      "Manual Takeover While Awaiting",
+					"topic":      "Manual start during " + mode + " must protect pane from recycle.",
+					"max_rounds": 2,
+					"participants": []obj{
+						{"key": "manual", "agent": provider},
+						{"key": "peer", "agent": "pi"},
+					},
+				})
+				teamID := started["team"].(string)
+				r.tick()
+				var targetLaunch Launch
+				for _, l := range h.launches {
+					if l.Provider == provider {
+						targetLaunch = l
+					}
+				}
+				w := r.worker(targetLaunch)
+				w.call("event", obj{"kind": "start", "session": "s1", "turn": "t1", "text": targetLaunch.Prompt})
+				ev := w.take()
+				confirmAllRequired(w, ev)
+				if mode == "awaiting_plan" {
+					w.call("event", obj{"kind": "stop", "session": "s1", "turn": "t1", "text": "Forgot stance"})
+				} else {
+					w.call("event", obj{"kind": "stop", "session": "s1", "turn": "t1", "text": ""})
+					if provider == "agy" {
+						// agy requests one continuation before entering awaiting_result.
+						w.call("event", obj{"kind": "stop", "session": "s1", "turn": "t1", "text": ""})
+					}
+				}
+				taskInfo := r.call("read", obj{"ref": ev["task"]})
+				if taskInfo["state"] != mode {
+					t.Fatalf("expected task state %s, got %+v", mode, taskInfo)
+				}
+
+				// User sends a manual prompt (no Agenta delivery marker) while task is in awaiting_plan/awaiting_result.
+				w.call("event", obj{"kind": "start", "session": "s1", "turn": "manual-1", "text": "User taking over manually"})
+				w.call("event", obj{"kind": "stop", "session": "s1", "turn": "manual-1", "text": "Manual answer"})
+
+				// Parent retries the task; because the user took over the pane, it must NOT be recycled/closed.
+				r.call("retry", obj{"task": ev["task"]})
+				r.tick()
+				if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+					m := tx.member(targetLaunch.Member)
+					if m.ExitAfter != 0 {
+						m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+					}
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				r.tick()
+				r.tick()
+				if len(h.closed) != 0 {
+					t.Fatalf("%s/%s: taken-over pane was closed on retry: %v", provider, mode, h.closed)
+				}
+				w.call("read", obj{"ref": "self"})
+			})
+		}
+	}
+}
+
+type crashBeforeWakeHost struct {
+	discussionHost
+	wakeErr   error
+	wakeCount int
+}
+
+func (h *crashBeforeWakeHost) Wake(ctx context.Context, provider, session, prompt string) error {
+	h.wakeCount++
+	if h.wakeErr != nil {
+		return h.wakeErr
+	}
+	return h.discussionHost.Wake(ctx, provider, session, prompt)
+}
+
+func TestCodexUncertainDeliveryCrashRecovery(t *testing.T) {
+	for _, recovery := range []string{"late_receipt", "retry"} {
+		t.Run(recovery, func(t *testing.T) {
+			d := t.TempDir()
+			dbPath := filepath.Join(d, "state.db")
+			h1 := &crashBeforeWakeHost{}
+			b1, err := Open(dbPath, h1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r1 := client{t, b1, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+			started := r1.call("discuss.start", obj{
+				"title":      "Codex Crash Recovery",
+				"topic":      "Daemon crash while Round 2 delivery is delivering must recover cleanly.",
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "cx", "agent": "codex"},
+					{"key": "peer", "agent": "pi"},
+				},
+			})
+			teamID := started["team"].(string)
+			discID := started["discussion"].(string)
+			r1.tick()
+			var cxLaunch, peerLaunch Launch
+			for _, l := range h1.launches {
+				if l.Provider == "codex" {
+					cxLaunch = l
+				} else {
+					peerLaunch = l
+				}
+			}
+			wCx1 := r1.worker(cxLaunch)
+			wPeer1 := r1.worker(peerLaunch)
+			wCx1.call("event", obj{"kind": "start", "session": "cx-thread", "turn": "r1", "text": cxLaunch.Prompt})
+			evCx1 := wCx1.take()
+			confirmAllRequired(wCx1, evCx1)
+			wCx1.call("complete", obj{"delivery": evCx1["id"], "summary": "R1 cx", "stance": "propose"})
+			wCx1.call("event", obj{"kind": "stop", "session": "cx-thread", "turn": "r1"})
+
+			evPeer1 := wPeer1.take()
+			confirmAllRequired(wPeer1, evPeer1)
+			wPeer1.call("complete", obj{"delivery": evPeer1["id"], "summary": "R1 peer", "stance": "concerns"})
+
+			// Tick assigns Round 2 and commits delivery state='delivering' with a.Current=m.ID;
+			// closing the broker before Codex reports start/receive simulates a daemon crash
+			// between wake()'s DB commit and Codex confirming queue delivery.
+			r1.tick()
+			var r2TaskID, r2MsgID string
+			if err := b1.update(context.Background(), teamID, func(tx *transaction) error {
+				a := tx.member(cxLaunch.Member)
+				if a.Active == "" || a.Current == "" {
+					t.Fatalf("expected Codex assigned to Round 2 in delivering state, got Active=%q Current=%q", a.Active, a.Current)
+				}
+				m, err := tx.message(a.Current)
+				if err != nil {
+					return err
+				}
+				if m.State != "delivering" {
+					t.Fatalf("expected Round 2 delivery in delivering state before crash, got %q", m.State)
+				}
+				r2TaskID = a.Active
+				r2MsgID = m.ID
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := b1.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Reopen broker: Open() converts delivering -> uncertain and recover() must unblock/surface it.
+			h2 := &crashBeforeWakeHost{}
+			b2, err := Open(dbPath, h2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = b2.Close() })
+			r2 := client{t, b2, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+			wCx2 := r2.worker(cxLaunch)
+			wCx2.r.CodexThread = "cx-thread"
+			wPeer2 := r2.worker(peerLaunch)
+
+			taskBefore := r2.call("read", obj{"ref": r2TaskID})
+			if taskBefore["state"] != "awaiting_result" || taskBefore["delivery"] != "uncertain" {
+				t.Fatalf("expected recovered task in awaiting_result/uncertain, got %+v", taskBefore)
+			}
+			discBefore := r2.call("read", obj{"ref": discID})
+			if discBefore["state"] != "blocked" {
+				t.Fatalf("expected discussion blocked after uncertain crash recovery, got %+v", discBefore)
+			}
+			// Ticking must NOT auto-replay Wake while uncertain.
+			r2.tick()
+			if h2.wakeCount != 0 {
+				t.Fatalf("expected zero auto-replayed wakes for uncertain delivery, got %d", h2.wakeCount)
+			}
+
+			if recovery == "retry" {
+				blockedEv := r2.take()
+				if blockedEv["type"] != "discussion.blocked" {
+					t.Fatalf("expected discussion.blocked notice, got %+v", blockedEv)
+				}
+				r2.call("retry", obj{"task": r2TaskID})
+				r2.tick()
+				if h2.wakeCount != 1 {
+					t.Fatalf("expected explicit retry to wake Codex once, got %d", h2.wakeCount)
+				}
+				evCx2 := wCx2.take()
+				if evCx2["id"] == r2MsgID {
+					t.Fatalf("retry should issue a fresh delivery, got old %s", r2MsgID)
+				}
+				confirmAllRequired(wCx2, evCx2)
+				wCx2.call("complete", obj{"delivery": evCx2["id"], "summary": "R2 retried", "stance": "agree"})
+			} else {
+				// Late receipt of original delivery recovers without retry and retires discussion.blocked.
+				evCx2 := wCx2.take()
+				if evCx2["id"] != r2MsgID {
+					t.Fatalf("expected original delivery %s on late receipt, got %v", r2MsgID, evCx2["id"])
+				}
+				if info := r2.call("read", obj{"ref": discID}); info["state"] != "running" {
+					t.Fatalf("expected discussion running after late receipt, got %+v", info)
+				}
+				confirmAllRequired(wCx2, evCx2)
+				wCx2.call("complete", obj{"delivery": evCx2["id"], "summary": "R2 late", "stance": "agree"})
+			}
+
+			wPeer2.call("next", nil)
+			evPeer2 := wPeer2.take()
+			confirmAllRequired(wPeer2, evPeer2)
+			wPeer2.call("complete", obj{"delivery": evPeer2["id"], "summary": "R2 peer", "stance": "agree"})
+
+			evs := events(r2.call("receive", nil))
+			if len(evs) != 1 || evs[0].(obj)["type"] != "discussion.converged" {
+				t.Fatalf("%s: expected only discussion.converged, got %+v", recovery, evs)
+			}
+		})
+	}
+}
+
+func TestDiscussionRejectsNULAndInvalidUTF8InInputsAndRole(t *testing.T) {
+	r, _, _ := setupDiscussion(t)
+	r.bad("discuss.start", obj{
+		"title": "NUL Role Test",
+		"topic": "Clean topic",
+		"participants": []obj{
+			{"key": "a", "agent": "pi", "role": "bad\x00role"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	r.bad("discuss.start", obj{
+		"title": "NUL Focus Test",
+		"topic": "Clean topic",
+		"participants": []obj{
+			{"key": "a", "agent": "pi", "focus": "bad\x00focus"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	r.bad("discuss.start", obj{
+		"title": "NUL Topic Test",
+		"topic": "bad\x00topic",
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	// Direct choke-point check for raw invalid UTF-8, NUL, empty, and oversized bodies.
+	tx := &transaction{team: &team{Documents: map[string]document{}}, files: map[string]string{}}
+	for _, badBody := range []string{"", "   \n", "has\x00nul", string([]byte{0xff, 0xfe})} {
+		if err := tx.stageDiscussionDoc(document{Ref: "f1", Path: "discussions/t/d/f1/topic.md"}, badBody); err == nil {
+			t.Fatalf("stageDiscussionDoc accepted invalid body %q", badBody)
+		}
+	}
+	started := r.call("discuss.start", obj{
+		"title": "Valid Discussion",
+		"topic": "Clean topic",
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	// Verify valid discussion's topic is readable via markdown.Read without error.
+	readFull := r.call("read", obj{"ref": started["discussion"], "view": "full"})
+	if text, ok := readFull["text"].(string); !ok || !strings.Contains(text, "Clean topic") {
+		t.Fatalf("unexpected topic body: %+v", readFull)
+	}
+	list := r.call("discuss.list", nil)["discussions"].([]any)
+	if len(list) != 1 {
+		t.Fatalf("expected only 1 valid discussion persisted, got %d", len(list))
+	}
+}

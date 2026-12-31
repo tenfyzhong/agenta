@@ -747,6 +747,22 @@ func (b *Broker) recover() error {
 					if e := tx.revokeWorker(a); e != nil {
 						return e
 					}
+				} else if a.Current != "" && !a.LaunchUncertain {
+					// Open() marks in-flight 'delivering' rows as 'uncertain'. Move
+					// any assigned task stuck on an uncertain delivery to
+					// awaiting_result so late receipt or explicit retry can recover.
+					if j := tx.task(a.Active); j != nil && j.State == "assigned" && j.Message == a.Current {
+						if m, err := tx.message(j.Message); err == nil && m.Kind == "task.assign" && m.State == "uncertain" {
+							reason := uncertainDeliveryReason
+							if a.Provider == "codex" {
+								reason = uncertainWakeReason
+							}
+							if _, e := tx.awaitResult(j, reason); e != nil {
+								return e
+							}
+							tx.dirty = true
+						}
+					}
 				}
 			}
 			return nil

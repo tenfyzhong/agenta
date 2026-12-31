@@ -657,3 +657,157 @@ func TestChatroomManualScrollAnchorsToMessageAcrossAsyncExpansionAndResize(t *te
 		t.Fatalf("s->resize->async->q lost message anchor to turn 3:\n%s", ansi.Strip(m.View()))
 	}
 }
+
+func TestChatroomEightMiBVisibleTurnEvictsTopicAndQuiesces(t *testing.T) {
+	snap := discussionSnapshot()
+	marker := "EIGHT_MIB_VISIBLE_TAIL_MARKER"
+	eightMiB := strings.Repeat("X", maxChatCacheBytes-len(marker)) + marker
+	snap.Discussions[0].Guidance = nil
+	snap.Discussions[0].Rounds = []board.DiscussionRound{
+		{
+			Round: 1,
+			Turns: []board.DiscussionTurn{
+				{Participant: "arch", Task: "t1", State: "done", Stance: "propose", Summary: "Huge summary", ResultRef: "r-turn-1", CompletedAt: 1700000100, CompletedOrder: 1},
+			},
+		},
+	}
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "# Eight MiB Debate\n\n## Topic\nSingle max-size turn must render",
+			"r-turn-1":  eightMiB,
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 30
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	drainAllChatWaves(t, m, cmd, 10)
+	if _, ok := m.chatBodies["r-turn-1"]; !ok {
+		t.Fatalf("8 MiB visible turn was not cached (deferred=%v, bytes=%d)", m.chatDeferred, m.chatBodyBytes)
+	}
+	if m.chatBodyBytes > maxChatCacheBytes {
+		t.Fatalf("cache bytes %d exceeded budget %d", m.chatBodyBytes, maxChatCacheBytes)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), marker) {
+		t.Fatalf("8 MiB visible turn did not render in viewport:\n%s", ansi.Strip(m.View()))
+	}
+}
+
+func TestChatroomScrollingWithinSameMessageDoesNotRefetchDeferredPeer(t *testing.T) {
+	snap := discussionSnapshot()
+	fiveMiB1 := "TURN1_HEAD_MARKER\n" + strings.Repeat("A line of 5 MiB turn one content.\n", 150000)
+	fiveMiB2 := "TURN2_HEAD_MARKER\n" + strings.Repeat("B line of 5 MiB turn two content.\n", 150000)
+	snap.Discussions[0].Guidance = nil
+	snap.Discussions[0].Rounds = []board.DiscussionRound{
+		{
+			Round: 1,
+			Turns: []board.DiscussionTurn{
+				{Participant: "arch", Task: "t1", State: "done", Stance: "propose", Summary: "First 5MiB turn", ResultRef: "r-turn-1", CompletedAt: 1700000100, CompletedOrder: 1},
+				{Participant: "backend", Task: "t2", State: "done", Stance: "concerns", Summary: "Second 5MiB turn", ResultRef: "r-turn-2", CompletedAt: 1700000101, CompletedOrder: 2},
+			},
+		},
+	}
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "# Scroll Budget\n\n## Topic\nNo per-line thrash",
+			"r-turn-1":  fiveMiB1,
+			"r-turn-2":  fiveMiB2,
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 30
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	drainAllChatWaves(t, m, cmd, 10)
+	if !m.chatDeferred["r-turn-1"] {
+		t.Fatalf("expected r-turn-1 to be deferred behind visible r-turn-2, deferred=%v", m.chatDeferred)
+	}
+
+	callsBefore := len(client.previewCalls)
+	// Scroll up line-by-line and with mouse wheel strictly inside the 150k-line r-turn-2 body.
+	for range 5 {
+		if c := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}}); c != nil {
+			drainAllChatWaves(t, m, c, 5)
+		}
+	}
+	for range 2 {
+		if c := m.handleMouse(tea.MouseMsg{Button: tea.MouseButtonWheelUp}); c != nil {
+			drainAllChatWaves(t, m, c, 5)
+		}
+	}
+	if len(client.previewCalls) != callsBefore {
+		t.Fatalf("scrolling inside same message re-fetched deferred peer: calls grew from %d to %d (%v)",
+			callsBefore, len(client.previewCalls), client.previewCalls[callsBefore:])
+	}
+
+	// Jumping to top brings r-turn-1 into the viewport -> must clear deferral and load r-turn-1.
+	homeCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+	drainAllChatWaves(t, m, homeCmd, 10)
+	if _, ok := m.chatBodies["r-turn-1"]; !ok {
+		t.Fatalf("scrolling onto deferred r-turn-1 did not load it")
+	}
+}
+
+func TestChatroomSnapshotUpdatePreservesManualAnchor(t *testing.T) {
+	snap := discussionSnapshot()
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "# Debate\n\n## Topic\nSnapshot anchor test",
+			"f-guide-2": "# Guidance\n\n## Guidance\nStay anchored on snapshot",
+			"r-turn-1":  strings.Repeat("Turn 1 line.\n", 20),
+			"r-turn-2":  strings.Repeat("Turn 2 line.\n", 20),
+			"r-turn-3":  "SNAP_ANCHOR_TURN_3\n" + strings.Repeat("Turn 3 body line.\n", 25),
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 20
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	drainAllChatWaves(t, m, cmd, 10)
+
+	lines := m.chatLines()
+	turn3Line := -1
+	for i, l := range lines {
+		if strings.Contains(ansi.Strip(l.text), "SNAP_ANCHOR_TURN_3") {
+			turn3Line = i
+			break
+		}
+	}
+	if turn3Line < 0 {
+		t.Fatal("could not locate SNAP_ANCHOR_TURN_3")
+	}
+	m.chatFollow = false
+	m.scroll = turn3Line
+
+	// Deliver a new snapshot that adds >20 lines above turn 3 (blocked Reason + extra turns in Round 1).
+	nextSnap := discussionSnapshot()
+	nextSnap.Team.Version = snap.Team.Version + 1
+	nextSnap.Discussions[0].State = "blocked"
+	nextSnap.Discussions[0].Reason = "Blocked due to worker failure"
+	for i := range 8 {
+		nextSnap.Discussions[0].Rounds[0].Turns = append(nextSnap.Discussions[0].Rounds[0].Turns, board.DiscussionTurn{
+			Participant: "reviewer", Task: fmt.Sprintf("t-extra-%d", i), State: "blocked",
+			Reason: "Extra blocker line pushing subsequent rounds well below the old scroll offset.",
+		})
+	}
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: nextSnap})
+
+	if m.chatFollow {
+		t.Fatal("snapshotMsg should not re-enable chatFollow")
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "SNAP_ANCHOR_TURN_3") {
+		t.Fatalf("snapshotMsg shifted manual viewport away from turn 3:\n%s", ansi.Strip(m.View()))
+	}
+}

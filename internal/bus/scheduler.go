@@ -670,15 +670,23 @@ func (t *team) prompt(m message) string {
 	return instructions
 }
 
-const uncertainWakeReason = "Codex did not confirm queue delivery. Inspect the worker and retry only if the prompt was not received."
+const (
+	uncertainWakeReason     = "Codex did not confirm queue delivery. Inspect the worker and retry only if the prompt was not received."
+	uncertainDeliveryReason = "Worker did not confirm prompt delivery before daemon restart. Inspect the worker and retry only if the prompt was not received."
+)
+
+func isUncertainDeliveryReason(reason string) bool {
+	return reason == uncertainWakeReason || reason == uncertainDeliveryReason
+}
 
 func (tx *transaction) confirmDelivery(j *task) error {
-	if j.State != "awaiting_result" || j.Reason != uncertainWakeReason {
+	if j.State != "awaiting_result" || !isUncertainDeliveryReason(j.Reason) {
 		return tx.confirmLaunch(j)
 	}
+	reason := j.Reason
 	j.State, j.Reason = "assigned", ""
 	tx.dirty = true
-	if err := tx.updateQueuedNotice(j, j.Owner, "task.blocked", uncertainWakeReason, "cancelled"); err != nil {
+	if err := tx.updateQueuedNotice(j, j.Owner, "task.blocked", reason, "cancelled"); err != nil {
 		return err
 	}
 	if j.Discussion != "" {

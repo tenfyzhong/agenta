@@ -317,8 +317,9 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			}
 		}
 		a.ExitAfter = 0
-		if a.Current == "" {
-			// A manual turn takes ownership of the interactive session.
+		if a.Current == "" || id == "" {
+			// A manual turn takes ownership of the interactive session, even
+			// while a previous assignment sits in awaiting_plan/awaiting_result.
 			a.TakenOver = true
 			a.cancelExit()
 		}

@@ -290,16 +290,26 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.failed(msg.err)
 		}
+		var anchor chatAnchor
+		prevScroll := m.scroll
+		preserveAnchor := m.panel == discussionChatPanel && !m.chatFollow
+		if preserveAnchor {
+			anchor = m.currentChatAnchor()
+		}
 		m.snapshot, m.version = msg.snapshot, msg.snapshot.Team.Version
 		m.indexLabels()
 		m.connected()
 		m.syncSelection()
 		cmds := []tea.Cmd{m.refresh(), m.readTerminals()}
 		if m.panel == discussionChatPanel {
+			if preserveAnchor {
+				m.restoreChatAnchor(anchor, prevScroll)
+			} else {
+				m.snapChatScroll()
+			}
 			if cmd := m.loadChatDocs(); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
-			m.snapChatScroll()
 		}
 		return m, tea.Batch(cmds...)
 	case listMsg:
@@ -559,21 +569,21 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	switch msg.Button {
 	case tea.MouseButtonWheelUp:
 		if !m.editing {
-			prev := m.scroll
-			m.moveBy(-3)
-			if m.panel == discussionChatPanel && m.scroll != prev {
-				clear(m.chatDeferred)
-				return m.loadChatDocs()
+			prevFocus := ""
+			if m.panel == discussionChatPanel {
+				prevFocus = m.chatVisibleFocusKey()
 			}
+			m.moveBy(-3)
+			return m.onChatScrolled(prevFocus)
 		}
 	case tea.MouseButtonWheelDown:
 		if !m.editing {
-			prev := m.scroll
-			m.moveBy(3)
-			if m.panel == discussionChatPanel && m.scroll != prev {
-				clear(m.chatDeferred)
-				return m.loadChatDocs()
+			prevFocus := ""
+			if m.panel == discussionChatPanel {
+				prevFocus = m.chatVisibleFocusKey()
 			}
+			m.moveBy(3)
+			return m.onChatScrolled(prevFocus)
 		}
 	case tea.MouseButtonLeft:
 		if msg.Action == tea.MouseActionPress && m.team != "" && m.loaded && !m.editing {

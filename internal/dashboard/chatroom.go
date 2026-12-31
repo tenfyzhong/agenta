@@ -139,9 +139,70 @@ func orderedTurns(rd board.DiscussionRound) []board.DiscussionTurn {
 	return turns
 }
 
+func (m *model) chatVisibleAnchors() (visible map[string]bool, visStart, totalLines int) {
+	lines := m.chatLines()
+	totalLines = len(lines)
+	if totalLines == 0 {
+		return nil, 0, 0
+	}
+	page := max(1, m.pageSize())
+	if m.chatFollow {
+		visStart = max(0, totalLines-page)
+	} else {
+		visStart = max(0, min(m.scroll, totalLines-1))
+	}
+	visEnd := min(totalLines, visStart+page)
+	visible = make(map[string]bool)
+	for _, line := range lines[visStart:visEnd] {
+		if line.anchor != "" {
+			visible[line.anchor] = true
+		}
+	}
+	return visible, visStart, totalLines
+}
+
+// chatVisibleFocusKey identifies the ordered set of document-backed anchors
+// currently intersecting the chatroom viewport. Scrolling strictly within the
+// same visible message leaves this key unchanged so deferred peers are not
+// re-fetched on every line scroll.
+func (m *model) chatVisibleFocusKey() string {
+	lines := m.chatLines()
+	if len(lines) == 0 {
+		return ""
+	}
+	page := max(1, m.pageSize())
+	var visStart int
+	if m.chatFollow {
+		visStart = max(0, len(lines)-page)
+	} else {
+		visStart = max(0, min(m.scroll, len(lines)-1))
+	}
+	visEnd := min(len(lines), visStart+page)
+	var anchors []string
+	for _, line := range lines[visStart:visEnd] {
+		if line.anchor == "topic" || strings.HasPrefix(line.anchor, "guide:") || strings.HasPrefix(line.anchor, "turn:") {
+			if len(anchors) == 0 || anchors[len(anchors)-1] != line.anchor {
+				anchors = append(anchors, line.anchor)
+			}
+		}
+	}
+	return strings.Join(anchors, ",")
+}
+
+func (m *model) onChatScrolled(prevFocus string) tea.Cmd {
+	if m.panel != discussionChatPanel {
+		return nil
+	}
+	if m.chatVisibleFocusKey() == prevFocus {
+		return nil
+	}
+	clear(m.chatDeferred)
+	return m.loadChatDocs()
+}
+
 // chatPriorityRefs returns the viewport-centered working set of refs for d,
-// capped at maxChatCacheDocs. Topic and guidance come first, followed by
-// completed turn results ordered by proximity to the visible viewport.
+// capped at maxChatCacheDocs. Visible items always outrank off-screen items so
+// a single legal 8 MiB visible turn can evict off-screen topic/guidance docs.
 func (m *model) chatPriorityRefs(d board.Discussion) []string {
 	var desired []string
 	add := func(ref string) {
@@ -150,11 +211,28 @@ func (m *model) chatPriorityRefs(d board.Discussion) []string {
 		}
 		desired = append(desired, ref)
 	}
-	add(d.TopicRef)
-	for _, g := range d.Guidance {
-		add(g.Ref)
+	visible, visStart, totalLines := m.chatVisibleAnchors()
+
+	addVisibleMeta := func() {
+		if visible["topic"] {
+			add(d.TopicRef)
+		}
+		for _, g := range d.Guidance {
+			if visible["guide:"+g.Ref] {
+				add(g.Ref)
+			}
+		}
 	}
+	addAllMeta := func() {
+		add(d.TopicRef)
+		for _, g := range d.Guidance {
+			add(g.Ref)
+		}
+	}
+
 	if m.chatCompact {
+		addVisibleMeta()
+		addAllMeta()
 		return desired
 	}
 
@@ -171,49 +249,53 @@ func (m *model) chatPriorityRefs(d board.Discussion) []string {
 		}
 	}
 	if len(all) == 0 {
+		addVisibleMeta()
+		addAllMeta()
 		return desired
 	}
 
-	// Determine the viewport focus index range in `all`.
-	focusStart, focusEnd := len(all)-1, len(all)-1
-	if !m.chatFollow {
-		lines := m.chatLines()
-		if len(lines) > 0 {
-			visStart := max(0, min(m.scroll, len(lines)-1))
-			visEnd := min(len(lines), visStart+max(1, m.pageSize()))
-			visible := make(map[string]bool)
-			for _, line := range lines[visStart:visEnd] {
-				if strings.HasPrefix(line.anchor, "turn:") {
-					visible[line.anchor] = true
-				}
+	firstVis, lastVis := -1, -1
+	for i, tr := range all {
+		if visible[tr.anchor] {
+			if firstVis < 0 {
+				firstVis = i
 			}
-			firstVis, lastVis := -1, -1
-			for i, tr := range all {
-				if visible[tr.anchor] {
-					if firstVis < 0 {
-						firstVis = i
-					}
-					lastVis = i
-				}
-			}
-			if firstVis >= 0 {
-				focusStart, focusEnd = firstVis, lastVis
-			} else if visStart < len(lines)/2 {
-				focusStart, focusEnd = 0, 0
-			}
+			lastVis = i
 		}
 	}
 
-	// Add turns inside the visible focus first (newest-first when tailing,
-	// top-to-bottom when reading manually), then expand outward symmetrically.
 	if m.chatFollow {
+		// In live tail mode, prioritize the visible tail turns first (newest
+		// first), then visible metadata, then older turns, then off-screen metadata.
+		if firstVis >= 0 {
+			for i := lastVis; i >= firstVis && len(desired) < maxChatCacheDocs; i-- {
+				add(all[i].ref)
+			}
+		} else {
+			add(all[len(all)-1].ref)
+		}
+		addVisibleMeta()
 		for i := len(all) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
 			add(all[i].ref)
 		}
+		addAllMeta()
 		return desired
 	}
-	for i := focusStart; i <= focusEnd && len(desired) < maxChatCacheDocs; i++ {
-		add(all[i].ref)
+
+	// In manual mode, prioritize visible turns top-to-bottom, then visible
+	// metadata, then turns expanding outward from the viewport, then off-screen metadata.
+	focusStart, focusEnd := len(all)-1, len(all)-1
+	if firstVis >= 0 {
+		focusStart, focusEnd = firstVis, lastVis
+		for i := focusStart; i <= focusEnd && len(desired) < maxChatCacheDocs; i++ {
+			add(all[i].ref)
+		}
+	} else if visStart < totalLines/2 {
+		focusStart, focusEnd = 0, 0
+	}
+	addVisibleMeta()
+	if firstVis < 0 {
+		add(all[focusStart].ref)
 	}
 	for dist := 1; len(desired) < maxChatCacheDocs && (focusStart-dist >= 0 || focusEnd+dist < len(all)); dist++ {
 		if focusEnd+dist < len(all) {
@@ -223,6 +305,7 @@ func (m *model) chatPriorityRefs(d board.Discussion) []string {
 			add(all[focusStart-dist].ref)
 		}
 	}
+	addAllMeta()
 	return desired
 }
 
@@ -540,6 +623,8 @@ func (m *model) chatLines() []docLine {
 		}
 	} else if errMsg := m.chatErrors[d.TopicRef]; errMsg != "" {
 		addText(notice.Render("┃ Topic preview error: " + CleanText(errMsg) + " (press R to retry)"))
+	} else if m.chatDeferred[d.TopicRef] {
+		addText(muted.Render("┃ Topic deferred by cache budget (scroll here or press R to load)"))
 	} else if d.TopicRef != "" {
 		addText(muted.Render("┃ Loading topic…"))
 	}
@@ -566,6 +651,8 @@ func (m *model) chatLines() []docLine {
 				addWrappedBlock("┃ ", extractMarkdownSection(gBody, "Guidance"), notice)
 			} else if errMsg := m.chatErrors[g.Ref]; errMsg != "" {
 				addText(notice.Render("┃ Guidance preview error: " + CleanText(errMsg) + " (press R to retry)"))
+			} else if m.chatDeferred[g.Ref] {
+				addText(muted.Render("┃ Guidance deferred by cache budget (scroll here or press R to load)"))
 			} else {
 				addText(muted.Render("┃ Loading guidance…"))
 			}

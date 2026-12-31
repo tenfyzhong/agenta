@@ -443,7 +443,7 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 			return nil, err
 		}
 	}
-	if strings.ContainsRune(p.Topic, 0) || len(p.Topic) > maxDiscussionTopicBytes {
+	if !utf8.ValidString(p.Topic) || strings.ContainsRune(p.Topic, 0) || len(p.Topic) > maxDiscussionTopicBytes {
 		return nil, errors.New("topic must be valid UTF-8 up to 32768 bytes")
 	}
 	if p.PlanRef == "" && strings.TrimSpace(p.Topic) == "" {
@@ -476,13 +476,19 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		if spec.Mode != "" && spec.Mode != "read" {
 			return nil, fmt.Errorf("participant %q must run in read mode", spec.Key)
 		}
-		if strings.ContainsRune(spec.Focus, 0) || len(spec.Focus) > maxDiscussionFocusBytes {
-			return nil, fmt.Errorf("participant %q focus must be at most %d bytes", spec.Key, maxDiscussionFocusBytes)
+		if !utf8.ValidString(spec.Focus) || strings.ContainsRune(spec.Focus, 0) || len(spec.Focus) > maxDiscussionFocusBytes {
+			return nil, fmt.Errorf("participant %q focus must be valid UTF-8 at most %d bytes", spec.Key, maxDiscussionFocusBytes)
+		}
+		if !utf8.ValidString(spec.Role) || strings.ContainsRune(spec.Role, 0) {
+			return nil, fmt.Errorf("participant %q role must be valid UTF-8 without NUL bytes", spec.Key)
 		}
 		spec.workerRequest.Mode = "read"
 		m, err := spec.workerRequest.resolve(tx.Root)
 		if err != nil {
 			return nil, workerSelectionError(err)
+		}
+		if !utf8.ValidString(m.Role) || strings.ContainsRune(m.Role, 0) {
+			return nil, fmt.Errorf("participant %q role must be valid UTF-8 without NUL bytes", spec.Key)
 		}
 		m.Mode = "read"
 		if m.Role == "" {
@@ -536,14 +542,16 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		UpdatedAt:    now,
 	}
 	topicBody := tx.formatDiscussionTopic(d, strings.TrimSpace(p.Topic))
-	tx.stage(document{
+	if err := tx.stageDiscussionDoc(document{
 		Ref:        topicRef,
 		Kind:       "discussion_topic",
 		Key:        "topic",
 		Title:      d.Title,
 		Discussion: d.ID,
 		Path:       filepath.Join("discussions", tx.ID, d.ID, topicRef, "topic.md"),
-	}, topicBody)
+	}, topicBody); err != nil {
+		return nil, err
+	}
 
 	tx.Discussions = append(tx.Discussions, d)
 	if err := tx.queueDiscussionRound(d, 1); err != nil {
@@ -573,7 +581,7 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 	if d.State != discussionStateMaxRounds && d.State != discussionStateConverged {
 		return nil, errors.New("continue requires a discussion in max_rounds or converged state")
 	}
-	if strings.TrimSpace(p.Guidance) == "" || strings.ContainsRune(p.Guidance, 0) || len(p.Guidance) > maxDiscussionTopicBytes {
+	if strings.TrimSpace(p.Guidance) == "" || !utf8.ValidString(p.Guidance) || strings.ContainsRune(p.Guidance, 0) || len(p.Guidance) > maxDiscussionTopicBytes {
 		return nil, errors.New("guidance must be 1 to 32768 bytes of UTF-8 text")
 	}
 	rounds := p.Rounds
@@ -594,14 +602,16 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 	nextRound := d.CurrentRound + 1
 	guidanceRef := id("f")
 	guidanceBody := tx.formatDiscussionGuidance(d, nextRound, strings.TrimSpace(p.Guidance), p.PlanRef)
-	tx.stage(document{
+	if err := tx.stageDiscussionDoc(document{
 		Ref:        guidanceRef,
 		Kind:       "discussion_guidance",
 		Key:        fmt.Sprintf("guidance-r%d", nextRound),
 		Title:      fmt.Sprintf("%s — Guidance before Round %d", d.Title, nextRound),
 		Discussion: d.ID,
 		Path:       filepath.Join("discussions", tx.ID, d.ID, guidanceRef, fmt.Sprintf("guidance-r%d.md", nextRound)),
-	}, guidanceBody)
+	}, guidanceBody); err != nil {
+		return nil, err
+	}
 
 	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds"); err != nil {
 		return nil, err
@@ -1139,6 +1149,14 @@ func (tx *transaction) discussionDeliveryMeta(j *task) *discussionDelivery {
 	}
 }
 
+func (tx *transaction) stageDiscussionDoc(d document, body string) error {
+	if err := markdown.ValidateString(body); err != nil {
+		return err
+	}
+	tx.stage(d, body)
+	return nil
+}
+
 func (tx *transaction) readDocBody(ref string) (string, error) {
 	doc, ok := tx.Documents[ref]
 	if !ok {
@@ -1231,14 +1249,16 @@ func (tx *transaction) stageDiscussionRoundDoc(d *discussion, rd *discussionRoun
 		b.WriteString(strings.TrimRight(body, "\n") + "\n")
 	}
 	ref := id("f")
-	tx.stage(document{
+	if err := tx.stageDiscussionDoc(document{
 		Ref:        ref,
 		Kind:       "discussion_round",
 		Key:        fmt.Sprintf("round-%d", rd.Round),
 		Title:      fmt.Sprintf("%s — Round %d", d.Title, rd.Round),
 		Discussion: d.ID,
 		Path:       filepath.Join("discussions", tx.ID, d.ID, ref, fmt.Sprintf("round-%d.md", rd.Round)),
-	}, b.String())
+	}, b.String()); err != nil {
+		return "", err
+	}
 	return ref, nil
 }
 
@@ -1329,7 +1349,7 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 	}
 
 	ref := id("f")
-	tx.stage(document{
+	if err := tx.stageDiscussionDoc(document{
 		Ref:        ref,
 		Kind:       "discussion_summary",
 		State:      d.State,
@@ -1337,7 +1357,9 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 		Title:      d.Title + " — Summary",
 		Discussion: d.ID,
 		Path:       filepath.Join("discussions", tx.ID, d.ID, ref, filename),
-	}, b.String())
+	}, b.String()); err != nil {
+		return "", err
+	}
 	return ref, nil
 }
 

@@ -30,8 +30,9 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
         const text = user.text || '';
         if (active) {
             const previous = active;
+            last = previous;
             active = undefined;
-            void report('interrupt', session, previous.turn);
+            await report('interrupt', session, previous.turn);
         }
         const assignment = parseDelivery(text);
         if (!assignment) {
