@@ -1412,3 +1412,378 @@ func TestDiscussionManualInboxRetryPreservesHoldAndUnreadMail(t *testing.T) {
 		t.Fatalf("hold should have prevented recycle, closed=%v", h.closed)
 	}
 }
+
+func TestOpenCodeTakeoverBeforeAndAfterRetryNeverClosesPane(t *testing.T) {
+	for _, kind := range []string{"discussion", "delegate"} {
+		for _, order := range []string{"before_retry", "after_retry"} {
+			t.Run(kind+"/"+order, func(t *testing.T) {
+				r, h, _ := setupDiscussion(t)
+				var teamID string
+				var taskID string
+				var ocLaunch Launch
+				if kind == "discussion" {
+					started := r.call("discuss.start", obj{
+						"title":      "OpenCode Takeover Guard",
+						"topic":      "Takeover must survive retry.",
+						"max_rounds": 2,
+						"participants": []obj{
+							{"key": "oc", "agent": "opencode"},
+							{"key": "peer", "agent": "pi"},
+						},
+					})
+					teamID = started["team"].(string)
+					r.tick()
+					for _, l := range h.launches {
+						if l.Provider == "opencode" {
+							ocLaunch = l
+						}
+					}
+					taskID = ocLaunch.Task
+				} else {
+					del := r.call("delegate", obj{"agent": "opencode", "task": "inspect repo"})
+					teamID = del["team"].(string)
+					r.tick()
+					ocLaunch = h.launches[0]
+					taskID = ocLaunch.Task
+				}
+				wOC := r.worker(ocLaunch)
+				wOC.call("event", obj{"kind": "start", "session": "oc-s1", "turn": "oc-t1", "text": ocLaunch.Prompt})
+				ev := wOC.take()
+				wOC.call("block", obj{"delivery": ev["id"], "text": "need user input"})
+				wOC.call("event", obj{"kind": "stop", "session": "oc-s1", "turn": "oc-t1"})
+
+				if order == "before_retry" {
+					// User takes over OpenCode pane BEFORE root retries.
+					wOC.call("event", obj{"kind": "takeover", "session": "oc-s1", "turn": "oc-t1"})
+					r.call("retry", obj{"task": taskID})
+				} else {
+					r.call("retry", obj{"task": taskID})
+					r.tick()
+					// User takes over OpenCode pane AFTER retry queued replacement.
+					wOC.call("event", obj{"kind": "takeover", "session": "oc-s1", "turn": "oc-t1"})
+				}
+				r.tick()
+				if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+					m := tx.member(ocLaunch.Member)
+					if m.ExitAfter != 0 {
+						m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+					}
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				r.tick()
+				r.tick()
+				if len(h.closed) != 0 {
+					t.Fatalf("%s/%s: taken-over OpenCode pane was closed: %v", kind, order, h.closed)
+				}
+				// Worker identity must remain alive.
+				wOC.call("read", obj{"ref": "self"})
+			})
+		}
+	}
+}
+
+func TestDiscussionManualInboxStopAwaitingRetryAndHoldReleaseHandoff(t *testing.T) {
+	t.Run("stop_awaiting_plan_and_result_retry", func(t *testing.T) {
+		for _, mode := range []string{"awaiting_plan", "awaiting_result"} {
+			t.Run(mode, func(t *testing.T) {
+				r, h, _ := setupDiscussion(t)
+				started := r.call("discuss.start", obj{
+					"title":      "Manual Stop Retry",
+					"topic":      "Verify manualInbox retry after " + mode,
+					"max_rounds": 2,
+					"participants": []obj{
+						{"key": "cl", "agent": "claude"},
+						{"key": "peer", "agent": "pi"},
+					},
+				})
+				teamID := started["team"].(string)
+				discID := started["discussion"].(string)
+				r.tick()
+				var clLaunch, peerLaunch Launch
+				for _, l := range h.launches {
+					if l.Provider == "claude" {
+						clLaunch = l
+					} else {
+						peerLaunch = l
+					}
+				}
+				wCl := r.worker(clLaunch)
+				wPeer := r.worker(peerLaunch)
+				wCl.call("event", obj{"kind": "start", "session": "cl-1", "turn": "t1", "text": clLaunch.Prompt})
+				evCl := wCl.take()
+				evPeer := wPeer.take()
+				confirmAllRequired(wCl, evCl)
+				if mode == "awaiting_plan" {
+					wCl.call("event", obj{"kind": "stop", "session": "cl-1", "turn": "t1", "text": "Forgot stance"})
+				} else {
+					wCl.call("event", obj{"kind": "stop", "session": "cl-1", "turn": "t1", "text": ""})
+				}
+				confirmAllRequired(wPeer, evPeer)
+				wPeer.call("complete", obj{"delivery": evPeer["id"], "summary": "Peer ready", "stance": "propose"})
+
+				// Retry should schedule recycle & fresh launch for manualInbox Claude.
+				r.call("retry", obj{"task": evCl["task"]})
+				r.tick()
+				if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+					m := tx.member(clLaunch.Member)
+					if m.ExitAfter == 0 {
+						t.Fatalf("%s: expected ExitAfter armed on manualInbox retry (ExitTask=%q State=%q)", mode, m.ExitTask, tx.task(evCl["task"].(string)).State)
+					}
+					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				r.tick()
+				r.tick()
+				if len(h.launches) != 3 {
+					t.Fatalf("%s: expected fresh launch for retried manualInbox worker, got %d launches", mode, len(h.launches))
+				}
+				wFresh := r.worker(h.launches[2])
+				evFresh := wFresh.take()
+				confirmAllRequired(wFresh, evFresh)
+				wFresh.call("complete", obj{"delivery": evFresh["id"], "summary": "Fresh recovery", "stance": "propose"})
+				info := r.call("read", obj{"ref": discID})
+				if int(info["round"].(float64)) != 2 || info["state"] != "running" {
+					t.Fatalf("%s: expected round 2 running, got %+v", mode, info)
+				}
+			})
+		}
+	})
+
+	t.Run("block_hold_retry_release_handoff", func(t *testing.T) {
+		r, h, _ := setupDiscussion(t)
+		started := r.call("discuss.start", obj{
+			"title":      "Hold Retry Release",
+			"topic":      "block -> hold -> retry -> release must recycle cleanly.",
+			"max_rounds": 2,
+			"participants": []obj{
+				{"key": "agy", "agent": "agy"},
+				{"key": "peer", "agent": "pi"},
+			},
+		})
+		teamID := started["team"].(string)
+		r.tick()
+		var agyLaunch Launch
+		for _, l := range h.launches {
+			if l.Provider == "agy" {
+				agyLaunch = l
+			}
+		}
+		wAgy := r.worker(agyLaunch)
+		wAgy.call("event", obj{"kind": "start", "session": "a1", "turn": "t1", "text": agyLaunch.Prompt})
+		evAgy := wAgy.take()
+		wAgy.call("block", obj{"delivery": evAgy["id"], "text": "paused"})
+		wAgy.call("event", obj{"kind": "stop", "session": "a1", "turn": "t1"})
+
+		// Hold BEFORE retry -> retry -> pane stays open while held -> release -> recycles!
+		r.call("hold", obj{"agent": agyLaunch.Member})
+		r.call("retry", obj{"task": evAgy["task"]})
+		r.tick()
+		if len(h.closed) != 0 {
+			t.Fatalf("closed held worker: %v", h.closed)
+		}
+		r.call("release", obj{"agent": agyLaunch.Member})
+		r.tick()
+		if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+			m := tx.member(agyLaunch.Member)
+			if m.ExitAfter == 0 {
+				t.Fatalf("expected ExitAfter armed after release (ExitTask=%q)", m.ExitTask)
+			}
+			m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+			tx.dirty = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.tick()
+		r.tick()
+		if len(h.launches) != 3 {
+			t.Fatalf("expected fresh launch after release, got %d launches", len(h.launches))
+		}
+	})
+}
+
+type failingWakeHost struct {
+	discussionHost
+	failWake bool
+}
+
+func (h *failingWakeHost) Wake(ctx context.Context, provider, session, prompt string) error {
+	if h.failWake {
+		return errors.New("codex queue busy")
+	}
+	return h.discussionHost.Wake(ctx, provider, session, prompt)
+}
+
+func TestDiscussionCodexLateWakeReceiptClearsBlockedAndDualBlockReasonUpdates(t *testing.T) {
+	t.Run("codex_late_wake_receipt", func(t *testing.T) {
+		d := t.TempDir()
+		h := &failingWakeHost{}
+		b, err := Open(filepath.Join(d, "state.db"), h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		r := client{t, b, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+		started := r.call("discuss.start", obj{
+			"title":      "Codex Late Receipt",
+			"topic":      "Verify late wake confirmation clears discussion.blocked.",
+			"max_rounds": 2,
+			"participants": []obj{
+				{"key": "cx", "agent": "codex"},
+				{"key": "peer", "agent": "pi"},
+			},
+		})
+		discID := started["discussion"].(string)
+		r.tick()
+		var cxLaunch, peerLaunch Launch
+		for _, l := range h.launches {
+			if l.Provider == "codex" {
+				cxLaunch = l
+			} else {
+				peerLaunch = l
+			}
+		}
+		wCx := r.worker(cxLaunch)
+		wPeer := r.worker(peerLaunch)
+		wCx.call("event", obj{"kind": "start", "session": "cx-thread", "turn": "r1", "text": cxLaunch.Prompt})
+		evCx1 := wCx.take()
+		confirmAllRequired(wCx, evCx1)
+		wCx.call("complete", obj{"delivery": evCx1["id"], "summary": "R1 cx", "stance": "propose"})
+		wCx.call("event", obj{"kind": "stop", "session": "cx-thread", "turn": "r1"})
+
+		evPeer1 := wPeer.take()
+		confirmAllRequired(wPeer, evPeer1)
+		// Fail Codex wake for Round 2!
+		h.failWake = true
+		wPeer.call("complete", obj{"delivery": evPeer1["id"], "summary": "R1 peer", "stance": "concerns"})
+
+		// Tick queues R2, Wake fails -> awaits result -> discussion blocked!
+		r.tick()
+		r.tick()
+		if info := r.call("read", obj{"ref": discID}); info["state"] != "blocked" {
+			t.Fatalf("expected blocked after Codex wake failure, got %+v", info)
+		}
+
+		// Codex receives the original delivery late (without retry) -> confirmDelivery must clear blocked & retire discussion.blocked!
+		wCx.r.CodexThread = "cx-thread"
+		evCx2 := wCx.take()
+		if info := r.call("read", obj{"ref": discID}); info["state"] != "running" {
+			t.Fatalf("expected running after late receipt confirmDelivery, got %+v", info)
+		}
+		confirmAllRequired(wCx, evCx2)
+		wCx.call("complete", obj{"delivery": evCx2["id"], "summary": "R2 cx agree", "stance": "agree"})
+		wPeer.call("next", nil)
+		evPeer2 := wPeer.take()
+		confirmAllRequired(wPeer, evPeer2)
+		wPeer.call("complete", obj{"delivery": evPeer2["id"], "summary": "R2 peer agree", "stance": "agree"})
+
+		evs := events(r.call("receive", nil))
+		if len(evs) != 1 || evs[0].(obj)["type"] != "discussion.converged" {
+			t.Fatalf("expected only discussion.converged (no stale discussion.blocked), got %+v", evs)
+		}
+	})
+
+	t.Run("parallel_dual_block_updates_reason_in_both_orders", func(t *testing.T) {
+		for _, recoverFirst := range []string{"a", "b"} {
+			t.Run("recover_"+recoverFirst, func(t *testing.T) {
+				r, h, _ := setupDiscussion(t)
+				started := r.call("discuss.start", obj{
+					"title":      "Dual Block Reason",
+					"topic":      "Reason must track remaining blocked participant.",
+					"max_rounds": 2,
+					"participants": []obj{
+						{"key": "a", "agent": "pi"},
+						{"key": "b", "agent": "pi"},
+					},
+				})
+				discID := started["discussion"].(string)
+				r.tick()
+				wA, wB := r.worker(h.launches[0]), r.worker(h.launches[1])
+				evA, evB := wA.take(), wB.take()
+				wA.call("block", obj{"delivery": evA["id"], "text": "alpha issue"})
+				wB.call("block", obj{"delivery": evB["id"], "text": "beta issue"})
+
+				if recoverFirst == "b" {
+					r.call("retry", obj{"task": evB["task"]})
+					info := r.call("read", obj{"ref": discID})
+					if info["state"] != "blocked" || !strings.Contains(info["reason"].(string), "alpha issue") {
+						t.Fatalf("after retrying b, reason should point to still-blocked a: %+v", info)
+					}
+				} else {
+					r.call("retry", obj{"task": evA["task"]})
+					info := r.call("read", obj{"ref": discID})
+					if info["state"] != "blocked" || !strings.Contains(info["reason"].(string), "beta issue") {
+						t.Fatalf("after retrying a, reason should point to still-blocked b: %+v", info)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestDiscussionCancelAfterConvergenceClearsSummaryAndRejectsSummaryNUL(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "Cancel Summary And NUL",
+		"topic":      "Verify cancel clears SummaryRef and summary rejects NUL.",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+	teamID := started["team"].(string)
+	r.tick()
+	w1, w2 := r.worker(h.launches[0]), r.worker(h.launches[1])
+	ev1, ev2 := w1.take(), w2.take()
+
+	// #7: summary containing NUL byte alongside valid result_ref must be rejected!
+	draft := w1.call("result.prepare", nil)
+	if err := os.WriteFile(draft["path"].(string), []byte("Clean valid markdown body.\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	confirmAllRequired(w1, ev1)
+	r.t.Log("testing NUL summary rejection with valid result_ref")
+	w1.bad("complete", obj{"delivery": ev1["id"], "summary": "bad\x00summary", "result_ref": draft["result_ref"], "stance": "propose"})
+
+	// Complete cleanly so Round 1 & Round 2 converge.
+	w1.call("complete", obj{"delivery": ev1["id"], "summary": "Clean summary", "result_ref": draft["result_ref"], "stance": "propose"})
+	confirmAllRequired(w2, ev2)
+	w2.call("complete", obj{"delivery": ev2["id"], "summary": "Peer R1", "stance": "propose"})
+	r.tick()
+	for _, w := range []client{w1, w2} {
+		w.call("next", nil)
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "Agree", "stance": "agree"})
+	}
+	convInfo := r.call("read", obj{"ref": discID})
+	oldSumRef := convInfo["summary_ref"].(string)
+
+	// #6: Cancel after convergence must clear SummaryRef (moving it to summary_history) and keep historical doc state "converged".
+	r.call("discuss.cancel", obj{"discussion": discID})
+	afterCancel := r.call("read", obj{"ref": discID})
+	if afterCancel["summary_ref"] != nil && afterCancel["summary_ref"] != "" {
+		t.Fatalf("expected summary_ref cleared after cancel, got %+v", afterCancel["summary_ref"])
+	}
+	fullCancelled := r.call("read", obj{"ref": discID, "view": "full"})
+	if fullCancelled["ref"] == oldSumRef {
+		t.Fatalf("read(full) after cancel served stale converged summary %s", oldSumRef)
+	}
+	snap, err := r.b.WatchDashboard(context.Background(), teamID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range snap.Documents {
+		if doc.Ref == oldSumRef && doc.State != "converged" {
+			t.Fatalf("historical summary doc state overwritten to %q, want converged", doc.State)
+		}
+	}
+}

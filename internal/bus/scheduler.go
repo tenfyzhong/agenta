@@ -678,7 +678,16 @@ func (tx *transaction) confirmDelivery(j *task) error {
 	}
 	j.State, j.Reason = "assigned", ""
 	tx.dirty = true
-	return tx.updateQueuedNotice(j, j.Owner, "task.blocked", uncertainWakeReason, "cancelled")
+	if err := tx.updateQueuedNotice(j, j.Owner, "task.blocked", uncertainWakeReason, "cancelled"); err != nil {
+		return err
+	}
+	if j.Discussion != "" {
+		if err := tx.updateQueuedNotice(j, j.Owner, "discussion.blocked", "", "cancelled"); err != nil {
+			return err
+		}
+		tx.syncDiscussionState(tx.discussion(j.Discussion))
+	}
+	return nil
 }
 
 func (b *Broker) wake(ctx context.Context, k string) error {

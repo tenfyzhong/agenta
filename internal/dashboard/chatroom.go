@@ -28,6 +28,11 @@ type chatLayoutKey struct {
 	follow       bool
 }
 
+type chatAnchor struct {
+	id     string
+	offset int
+}
+
 type chatDocMsg struct {
 	team, ref, body string
 	err             error
@@ -41,10 +46,49 @@ func (m *model) openDiscussionChat() tea.Cmd {
 	m.chatDiscID = d.ID
 	m.chatFollow = true
 	m.chatHasSaved = false
+	clear(m.chatDeferred)
 	m.switchView(discussionChatPanel)
 	cmd := m.loadChatDocs()
 	m.snapChatScroll()
 	return cmd
+}
+
+func (m *model) currentChatAnchor() chatAnchor {
+	lines := m.chatLines()
+	if len(lines) == 0 {
+		return chatAnchor{}
+	}
+	idx := max(0, min(m.scroll, len(lines)-1))
+	anchor := lines[idx].anchor
+	if anchor == "" {
+		return chatAnchor{}
+	}
+	start := idx
+	for start > 0 && lines[start-1].anchor == anchor {
+		start--
+	}
+	return chatAnchor{id: anchor, offset: idx - start}
+}
+
+func (m *model) restoreChatAnchor(a chatAnchor, fallbackScroll int) {
+	if a.id == "" {
+		m.clampChatScroll(fallbackScroll)
+		return
+	}
+	lines := m.chatLines()
+	for i, line := range lines {
+		if line.anchor != a.id {
+			continue
+		}
+		end := i
+		for end+1 < len(lines) && lines[end+1].anchor == a.id {
+			end++
+		}
+		off := min(a.offset, max(0, end-i))
+		m.clampChatScroll(i + off)
+		return
+	}
+	m.clampChatScroll(fallbackScroll)
 }
 
 func (m *model) returnToDiscussionChat() tea.Cmd {
@@ -55,12 +99,131 @@ func (m *model) returnToDiscussionChat() tea.Cmd {
 		if m.chatFollow {
 			m.snapChatScroll()
 		} else {
-			m.clampChatScroll(m.chatSavedScroll)
+			m.restoreChatAnchor(m.chatSavedAnchor, m.chatSavedScroll)
 		}
 	} else {
 		m.snapChatScroll()
 	}
 	return m.loadChatDocs()
+}
+
+func (m *model) deferChatRef(ref string) {
+	if m.chatDeferred == nil {
+		m.chatDeferred = make(map[string]bool)
+	}
+	m.chatDeferred[ref] = true
+}
+
+// orderedTurns returns the discussion round's turns in the same display order
+// used by chatLines (Single Source of Truth for rendering and viewport loading).
+func orderedTurns(rd board.DiscussionRound) []board.DiscussionTurn {
+	turns := slices.Clone(rd.Turns)
+	slices.SortStableFunc(turns, func(a, b board.DiscussionTurn) int {
+		aDone, bDone := a.State == "done", b.State == "done"
+		if aDone != bDone {
+			if aDone {
+				return -1
+			}
+			return 1
+		}
+		if aDone && bDone {
+			if a.CompletedOrder > 0 && b.CompletedOrder > 0 {
+				if c := cmp.Compare(a.CompletedOrder, b.CompletedOrder); c != 0 {
+					return c
+				}
+			}
+			return cmp.Compare(a.CompletedAt, b.CompletedAt)
+		}
+		return 0
+	})
+	return turns
+}
+
+// chatPriorityRefs returns the viewport-centered working set of refs for d,
+// capped at maxChatCacheDocs. Topic and guidance come first, followed by
+// completed turn results ordered by proximity to the visible viewport.
+func (m *model) chatPriorityRefs(d board.Discussion) []string {
+	var desired []string
+	add := func(ref string) {
+		if ref == "" || len(desired) >= maxChatCacheDocs || slices.Contains(desired, ref) {
+			return
+		}
+		desired = append(desired, ref)
+	}
+	add(d.TopicRef)
+	for _, g := range d.Guidance {
+		add(g.Ref)
+	}
+	if m.chatCompact {
+		return desired
+	}
+
+	type turnRef struct {
+		anchor string
+		ref    string
+	}
+	var all []turnRef
+	for _, rd := range d.Rounds {
+		for _, turn := range orderedTurns(rd) {
+			if turn.State == "done" && turn.ResultRef != "" {
+				all = append(all, turnRef{anchor: "turn:" + turn.Task, ref: turn.ResultRef})
+			}
+		}
+	}
+	if len(all) == 0 {
+		return desired
+	}
+
+	// Determine the viewport focus index range in `all`.
+	focusStart, focusEnd := len(all)-1, len(all)-1
+	if !m.chatFollow {
+		lines := m.chatLines()
+		if len(lines) > 0 {
+			visStart := max(0, min(m.scroll, len(lines)-1))
+			visEnd := min(len(lines), visStart+max(1, m.pageSize()))
+			visible := make(map[string]bool)
+			for _, line := range lines[visStart:visEnd] {
+				if strings.HasPrefix(line.anchor, "turn:") {
+					visible[line.anchor] = true
+				}
+			}
+			firstVis, lastVis := -1, -1
+			for i, tr := range all {
+				if visible[tr.anchor] {
+					if firstVis < 0 {
+						firstVis = i
+					}
+					lastVis = i
+				}
+			}
+			if firstVis >= 0 {
+				focusStart, focusEnd = firstVis, lastVis
+			} else if visStart < len(lines)/2 {
+				focusStart, focusEnd = 0, 0
+			}
+		}
+	}
+
+	// Add turns inside the visible focus first (newest-first when tailing,
+	// top-to-bottom when reading manually), then expand outward symmetrically.
+	if m.chatFollow {
+		for i := len(all) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
+			add(all[i].ref)
+		}
+		return desired
+	}
+	for i := focusStart; i <= focusEnd && len(desired) < maxChatCacheDocs; i++ {
+		add(all[i].ref)
+	}
+	for dist := 1; len(desired) < maxChatCacheDocs && (focusStart-dist >= 0 || focusEnd+dist < len(all)); dist++ {
+		if focusEnd+dist < len(all) {
+			add(all[focusEnd+dist].ref)
+		}
+		if focusStart-dist >= 0 {
+			add(all[focusStart-dist].ref)
+		}
+	}
+	return desired
 }
 
 func (m *model) storeChatBody(ref, body string) {
@@ -72,28 +235,72 @@ func (m *model) storeChatBody(ref, body string) {
 		if idx := slices.Index(m.chatBodyOrder, ref); idx >= 0 {
 			m.chatBodyOrder = slices.Delete(m.chatBodyOrder, idx, idx+1)
 		}
+		delete(m.chatBodies, ref)
 	}
-	m.chatBodies[ref] = body
-	m.chatBodyOrder = append(m.chatBodyOrder, ref)
-	m.chatBodyBytes += len(body)
-	for len(m.chatBodyOrder) > maxChatCacheDocs || (len(m.chatBodyOrder) > 1 && m.chatBodyBytes > maxChatCacheBytes) {
-		evict := m.chatBodyOrder[0]
-		m.chatBodyOrder = m.chatBodyOrder[1:]
+
+	// Build priority ranks from the current viewport working set so eviction
+	// never displaces a higher-priority visible doc in favor of a lower-priority one.
+	desired := m.chatPriorityRefs(m.activeChatDiscussion())
+	rank := make(map[string]int, len(desired))
+	for i, r := range desired {
+		rank[r] = i
+	}
+	refRank := func(r string) int {
+		if idx, ok := rank[r]; ok {
+			return idx
+		}
+		return len(desired) + 1
+	}
+	newRank := refRank(ref)
+
+	// Evict strictly lower-priority cached entries until the new entry fits within
+	// both count and byte budgets (unless cache is empty, in which case store it).
+	needEvict := func() bool {
+		if len(m.chatBodyOrder) == 0 {
+			return false
+		}
+		return len(m.chatBodyOrder)+1 > maxChatCacheDocs || m.chatBodyBytes+len(body) > maxChatCacheBytes
+	}
+	for needEvict() {
+		worstIdx := -1
+		worstRank := newRank
+		for i, candidate := range m.chatBodyOrder {
+			if r := refRank(candidate); r > worstRank {
+				worstRank = r
+				worstIdx = i
+			}
+		}
+		if worstIdx < 0 {
+			// Every cached entry has higher or equal priority than ref and
+			// adding ref would overflow the budget: defer ref without thrashing.
+			m.deferChatRef(ref)
+			return
+		}
+		evict := m.chatBodyOrder[worstIdx]
+		m.chatBodyOrder = slices.Delete(m.chatBodyOrder, worstIdx, worstIdx+1)
 		if old, ok := m.chatBodies[evict]; ok {
 			m.chatBodyBytes -= len(old)
 			delete(m.chatBodies, evict)
 		}
+		m.deferChatRef(evict)
 	}
+
+	delete(m.chatDeferred, ref)
+	m.chatBodies[ref] = body
+	m.chatBodyOrder = append(m.chatBodyOrder, ref)
+	m.chatBodyBytes += len(body)
 }
 
 func (m *model) retryChatDocs() tea.Cmd {
-	if len(m.chatErrors) == 0 {
+	hadWork := len(m.chatErrors) > 0 || len(m.chatDeferred) > 0
+	clear(m.chatErrors)
+	clear(m.chatDeferred)
+	if !hadWork {
 		m.notice = "No failed previews to retry"
 		return nil
 	}
-	clear(m.chatErrors)
 	m.chatBodyVersion++
-	m.notice = "Retrying failed previews"
+	m.notice = "Retrying previews"
 	return m.loadChatDocs()
 }
 
@@ -137,36 +344,14 @@ func (m *model) loadChatDocs() tea.Cmd {
 		return nil
 	}
 
-	// Build a bounded working set: always include topic and guidance, and in
-	// full mode include turn results (newest first so live tail loads fastest).
-	var desired []string
-	addDesired := func(ref string) {
-		if ref == "" || len(desired) >= maxChatCacheDocs || slices.Contains(desired, ref) {
-			return
-		}
-		desired = append(desired, ref)
-	}
-	addDesired(d.TopicRef)
-	for _, g := range d.Guidance {
-		addDesired(g.Ref)
-	}
-	if !m.chatCompact && m.chatBodyBytes < maxChatCacheBytes {
-		for i := len(d.Rounds) - 1; i >= 0; i-- {
-			rd := d.Rounds[i]
-			for j := len(rd.Turns) - 1; j >= 0; j-- {
-				if rd.Turns[j].ResultRef != "" {
-					addDesired(rd.Turns[j].ResultRef)
-				}
-			}
-		}
-	}
+	desired := m.chatPriorityRefs(d)
 
 	var refs []string
 	for _, ref := range desired {
 		if len(refs) >= slots {
 			break
 		}
-		if m.chatPending[ref] {
+		if m.chatPending[ref] || m.chatDeferred[ref] {
 			continue
 		}
 		if _, loaded := m.chatBodies[ref]; loaded {
@@ -229,6 +414,7 @@ func (m *model) openChatSummaryPreview() tea.Cmd {
 	if d.ID == "" {
 		return nil
 	}
+	m.chatSavedAnchor = m.currentChatAnchor()
 	m.chatSavedScroll = m.scroll
 	m.chatSavedFollow = m.chatFollow
 	m.chatHasSaved = true
@@ -295,8 +481,9 @@ func (m *model) chatLines() []docLine {
 		return m.chatCachedLines
 	}
 	var rows []docLine
+	currentAnchor := "header"
 	addText := func(line string) {
-		rows = append(rows, docLine{text: line})
+		rows = append(rows, docLine{text: line, anchor: currentAnchor})
 	}
 	addWrappedBlock := func(prefix, body string, style lipgloss.Style) {
 		bodyWidth := max(12, width-ansi.StringWidth(prefix)-1)
@@ -343,6 +530,7 @@ func (m *model) chatLines() []docLine {
 	if d.Reason != "" {
 		addText(notice.Render(CleanText("Reason  " + d.Reason)))
 	}
+	currentAnchor = "topic"
 	if topicBody, ok := m.chatBodies[d.TopicRef]; ok && strings.TrimSpace(topicBody) != "" {
 		topic := extractMarkdownSection(topicBody, "Topic")
 		if topic != "" {
@@ -364,6 +552,7 @@ func (m *model) chatLines() []docLine {
 
 	for _, rd := range d.Rounds {
 		for _, g := range guidanceByRound[rd.Round] {
+			currentAnchor = "guide:" + g.Ref
 			addText("")
 			gHeader := notice.Render("★ Root Steering Guidance")
 			if g.PlanRef != "" {
@@ -382,6 +571,7 @@ func (m *model) chatLines() []docLine {
 			}
 		}
 
+		currentAnchor = fmt.Sprintf("round:%d", rd.Round)
 		addText("")
 		dividerLabel := fmt.Sprintf("── Round %d ", rd.Round)
 		fill := max(2, width-ansi.StringWidth(dividerLabel))
@@ -389,27 +579,10 @@ func (m *model) chatLines() []docLine {
 
 		// Show completed messages first in chronological completion order,
 		// followed by in-progress / pending / failed turns.
-		turns := slices.Clone(rd.Turns)
-		slices.SortStableFunc(turns, func(a, b board.DiscussionTurn) int {
-			aDone, bDone := a.State == "done", b.State == "done"
-			if aDone != bDone {
-				if aDone {
-					return -1
-				}
-				return 1
-			}
-			if aDone && bDone {
-				if a.CompletedOrder > 0 && b.CompletedOrder > 0 {
-					if c := cmp.Compare(a.CompletedOrder, b.CompletedOrder); c != 0 {
-						return c
-					}
-				}
-				return cmp.Compare(a.CompletedAt, b.CompletedAt)
-			}
-			return 0
-		})
+		turns := orderedTurns(rd)
 
 		for _, turn := range turns {
+			currentAnchor = "turn:" + turn.Task
 			p := participants[turn.Participant]
 			speaker := primary.Render(CleanText(turn.Participant))
 			var metaParts []string
@@ -483,6 +656,7 @@ func (m *model) chatLines() []docLine {
 	}
 
 	if d.State != "running" {
+		currentAnchor = "footer"
 		addText("")
 		footer := discussionStateStyle(d.State).Render("■ Discussion " + discussionStateLabel(d.State))
 		if d.SummaryRef != "" {

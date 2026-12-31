@@ -175,17 +175,36 @@ func isBlockingTurnState(state string) bool {
 	return false
 }
 
-func (t *team) hasBlockingTurn(rd *discussionRound, excludeTask string) bool {
-	for _, turn := range rd.Turns {
-		if excludeTask != "" && turn.Task == excludeTask {
-			continue
-		}
-		state, _ := t.liveTurnState(turn)
-		if isBlockingTurnState(state) {
-			return true
+// syncDiscussionState reconciles a live discussion's state and reason strictly
+// from its current round's live turn states (Single Source of Truth).
+func (tx *transaction) syncDiscussionState(d *discussion) {
+	if d == nil || !d.live() {
+		return
+	}
+	rd := d.roundEntry(d.CurrentRound)
+	if rd == nil {
+		return
+	}
+	var blockingReason string
+	for i := range rd.Turns {
+		state, reason := tx.liveTurnState(rd.Turns[i])
+		rd.Turns[i].State = state
+		if blockingReason == "" && isBlockingTurnState(state) {
+			blockingReason = short(fmt.Sprintf("participant %s (%s) %s: %s", rd.Turns[i].Participant, rd.Turns[i].Task, state, reason), 640)
 		}
 	}
-	return false
+	now := time.Now().Unix()
+	if blockingReason != "" {
+		d.State = discussionStateBlocked
+		d.Reason = blockingReason
+		d.UpdatedAt = now
+		return
+	}
+	if d.State == discussionStateBlocked {
+		d.State = discussionStateRunning
+		d.Reason = ""
+		d.UpdatedAt = now
+	}
 }
 
 func (d *discussion) participant(key string) *discussionParticipant {
@@ -679,6 +698,10 @@ func (tx *transaction) cancelDiscussion(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	now := time.Now().Unix()
+	if d.SummaryRef != "" {
+		d.SummaryHistory = append(d.SummaryHistory, d.SummaryRef)
+		d.SummaryRef = ""
+	}
 	d.State = discussionStateCancelled
 	d.Reason = ""
 	d.UpdatedAt = now
@@ -898,10 +921,7 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 	if err := tx.dashboardEvent(now, j.ID, j.Worker, "discussion.turn_done", fmt.Sprintf("R%d %s: %s", j.DiscussionRound, j.ParticipantKey, j.Stance)); err != nil {
 		return err
 	}
-	if d.State == discussionStateBlocked && j.DiscussionRound == d.CurrentRound && !tx.hasBlockingTurn(rd, "") {
-		d.State = discussionStateRunning
-		d.Reason = ""
-	}
+	tx.syncDiscussionState(d)
 	if d.State != discussionStateRunning || j.DiscussionRound != d.CurrentRound {
 		return nil
 	}
@@ -981,9 +1001,9 @@ func (tx *transaction) onDiscussionTurnFailed(j *task, state, reason string) err
 	if !d.live() || j.DiscussionRound != d.CurrentRound {
 		return nil
 	}
-	d.State = discussionStateBlocked
-	d.Reason = short(fmt.Sprintf("participant %s (%s) %s: %s", j.ParticipantKey, j.ID, state, reason), 640)
-	if err := tx.dashboardEvent(now, j.ID, j.Worker, "discussion.blocked", d.Reason); err != nil {
+	tx.syncDiscussionState(d)
+	turnReason := short(fmt.Sprintf("participant %s (%s) %s: %s", j.ParticipantKey, j.ID, state, reason), 640)
+	if err := tx.dashboardEvent(now, j.ID, j.Worker, "discussion.blocked", turnReason); err != nil {
 		return err
 	}
 	_, err := tx.emit(message{
@@ -992,31 +1012,13 @@ func (tx *transaction) onDiscussionTurnFailed(j *task, state, reason string) err
 		Task:      j.ID,
 		Execution: j.Execution,
 		Kind:      "discussion.blocked",
-		Text:      encodeDiscussionEvent(d, d.TopicRef, d.Reason),
+		Text:      encodeDiscussionEvent(d, d.TopicRef, turnReason),
 	})
 	return err
 }
 
 func (tx *transaction) onDiscussionTurnRetried(j *task) {
-	d := tx.discussion(j.Discussion)
-	if d == nil {
-		return
-	}
-	rd := d.roundEntry(j.DiscussionRound)
-	if rd == nil {
-		return
-	}
-	for i := range rd.Turns {
-		if rd.Turns[i].Task == j.ID {
-			rd.Turns[i].State = j.State
-			break
-		}
-	}
-	if d.State == discussionStateBlocked && !tx.hasBlockingTurn(rd, j.ID) && j.DiscussionRound == d.CurrentRound {
-		d.State = discussionStateRunning
-		d.Reason = ""
-		d.UpdatedAt = time.Now().Unix()
-	}
+	tx.syncDiscussionState(tx.discussion(j.Discussion))
 }
 
 func (t *team) discussionRequiredRefs(j *task) []string {
@@ -1330,6 +1332,7 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 	tx.stage(document{
 		Ref:        ref,
 		Kind:       "discussion_summary",
+		State:      d.State,
 		Key:        strings.TrimSuffix(filename, ".md"),
 		Title:      d.Title + " — Summary",
 		Discussion: d.ID,

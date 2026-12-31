@@ -54,10 +54,12 @@ type model struct {
 	chatFollow      bool
 	chatSavedScroll int
 	chatSavedFollow bool
+	chatSavedAnchor chatAnchor
 	chatHasSaved    bool
 	chatBodies      map[string]string
 	chatBodyOrder   []string
 	chatBodyBytes   int
+	chatDeferred    map[string]bool
 	chatErrors      map[string]string
 	chatPending     map[string]bool
 	chatBodyVersion int64
@@ -171,9 +173,9 @@ func (m *model) setTeam(team string) {
 	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, tasksPanel
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
-	m.chatSavedScroll, m.chatSavedFollow, m.chatHasSaved = 0, false, false
+	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
 	m.chatBodies, m.chatBodyOrder, m.chatBodyBytes = nil, nil, 0
-	m.chatErrors, m.chatPending = nil, nil
+	m.chatDeferred, m.chatErrors, m.chatPending = nil, nil, nil
 	m.chatBodyVersion, m.chatCacheKey, m.chatCachedLines = 0, chatLayoutKey{}, nil
 	m.panel, m.list, m.scroll = tasksPanel, tasksPanel, 0
 	m.task, m.worker, m.notice = "", "", ""
@@ -251,9 +253,19 @@ func (m *model) readTerminals() tea.Cmd {
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		var anchor chatAnchor
+		prevScroll := m.scroll
+		preserveAnchor := m.panel == discussionChatPanel && !m.chatFollow
+		if preserveAnchor {
+			anchor = m.currentChatAnchor()
+		}
 		m.width, m.height = msg.Width, msg.Height
 		if m.panel == discussionChatPanel {
-			m.clampOrSnapChatScroll()
+			if preserveAnchor {
+				m.restoreChatAnchor(anchor, prevScroll)
+			} else {
+				m.clampOrSnapChatScroll()
+			}
 		} else if m.team != "" && m.loaded && !m.browsing() && m.panel != m.list && m.panel != discussionsPanel {
 			m.scroll = min(m.scroll, max(0, len(m.documentLines())-m.pageSize()))
 		}
@@ -336,6 +348,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case chatDocMsg:
 		if msg.team == m.team {
+			var anchor chatAnchor
+			prevScroll := m.scroll
+			preserveAnchor := m.panel == discussionChatPanel && !m.chatFollow
+			if preserveAnchor {
+				anchor = m.currentChatAnchor()
+			}
 			delete(m.chatPending, msg.ref)
 			if msg.err != nil {
 				if m.chatErrors == nil {
@@ -347,7 +365,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.storeChatBody(msg.ref, msg.body)
 			}
 			m.chatBodyVersion++
-			m.clampOrSnapChatScroll()
+			if preserveAnchor {
+				m.restoreChatAnchor(anchor, prevScroll)
+			} else {
+				m.clampOrSnapChatScroll()
+			}
 			if m.panel == discussionChatPanel {
 				return m, m.loadChatDocs()
 			}
@@ -450,8 +472,15 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		}
 	case "f":
 		if m.panel == discussionChatPanel {
+			anchor := m.currentChatAnchor()
+			prevScroll := m.scroll
 			m.chatCompact = !m.chatCompact
-			m.clampOrSnapChatScroll()
+			clear(m.chatDeferred)
+			if m.chatFollow {
+				m.snapChatScroll()
+			} else {
+				m.restoreChatAnchor(anchor, prevScroll)
+			}
 			if !m.chatCompact {
 				return m.loadChatDocs()
 			}
@@ -530,11 +559,21 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	switch msg.Button {
 	case tea.MouseButtonWheelUp:
 		if !m.editing {
+			prev := m.scroll
 			m.moveBy(-3)
+			if m.panel == discussionChatPanel && m.scroll != prev {
+				clear(m.chatDeferred)
+				return m.loadChatDocs()
+			}
 		}
 	case tea.MouseButtonWheelDown:
 		if !m.editing {
+			prev := m.scroll
 			m.moveBy(3)
+			if m.panel == discussionChatPanel && m.scroll != prev {
+				clear(m.chatDeferred)
+				return m.loadChatDocs()
+			}
 		}
 	case tea.MouseButtonLeft:
 		if msg.Action == tea.MouseActionPress && m.team != "" && m.loaded && !m.editing {

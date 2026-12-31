@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/markdown"
 )
@@ -22,6 +23,9 @@ type report struct {
 }
 
 func (tx *transaction) stageReport(j *task, text string, p report) (string, error) {
+	if !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+		return "", errors.New("summary must be valid UTF-8 without NUL bytes")
+	}
 	body := text
 	ref := p.ResultRef
 	if ref != "" {

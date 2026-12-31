@@ -319,6 +319,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		a.ExitAfter = 0
 		if a.Current == "" {
 			// A manual turn takes ownership of the interactive session.
+			a.TakenOver = true
 			a.cancelExit()
 		}
 		if p.Session != "" && a.Session != p.Session && (!native || id != "") {
@@ -369,9 +370,10 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 	}
 	switch p.Kind {
 	case "takeover":
-		if p.Turn == "" || p.Turn != a.Turn || a.ExitTask == "" {
+		if p.Turn == "" || p.Turn != a.Turn {
 			return ignored, nil
 		}
+		a.TakenOver = true
 		a.cancelExit()
 		tx.dirty = true
 		return ok, nil
@@ -490,6 +492,7 @@ func (tx *transaction) markOffline(a *member) error {
 	}
 	a.Session, a.Turn, a.TurnDelivery = "", "", ""
 	a.LaunchUncertain, a.PaneProofHash = false, ""
+	a.TakenOver = false
 	a.TurnEndAfter = 0
 	a.EndedTurns = nil
 	a.PlanReads = nil
@@ -673,6 +676,40 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, errChildrenPending
 		}
 		if j.State == "awaiting_result" || j.State == "awaiting_plan" || j.State == "awaiting_children" {
+			if j.Discussion != "" && a != nil && a.manualInbox() && j.State != "awaiting_children" {
+				// Read-only discussion turns have no Git worktree state to preserve.
+				// Resetting to waiting lets manualInbox recycle cleanly unless held or taken over.
+				if err := tx.setState(j.Message, "cancelled"); err != nil {
+					return nil, err
+				}
+				if err := tx.retireFailureNotices(j); err != nil {
+					return nil, err
+				}
+				if a.Active == j.ID {
+					a.Active = ""
+				}
+				if a.Current == j.Message {
+					if j.State == "awaiting_result" && a.TurnDelivery == a.Current && a.TurnEndAfter != 0 {
+						a.settleUnconfirmedTurn()
+					}
+					a.Current = ""
+				}
+				if a.Online && !a.TakenOver {
+					a.ExitTask = j.ID
+				}
+				j.State = "waiting"
+				j.Assessment = ""
+				j.Reason = ""
+				j.Worker = ""
+				j.Message = ""
+				j.Hold = false
+				j.Snapshot = nil
+				tx.onDiscussionTurnRetried(j)
+				if tx.capacityUsed() > 6 {
+					return nil, errors.New("team limit is six workers")
+				}
+				break
+			}
 			if err := tx.redeliver(j); err != nil {
 				return nil, err
 			}
@@ -694,9 +731,10 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if err := tx.retireFailureNotices(j); err != nil {
 			return nil, err
 		}
-		if a != nil && a.Online && a.manualInbox() && a.Active == "" && !a.Held {
+		if a != nil && a.Online && a.manualInbox() && a.Active == "" && !a.TakenOver {
 			// Hand off retried work on a manual-inbox worker by recycling its
-			// idle pane once the replacement assignment is queued.
+			// idle pane once the replacement assignment is queued (retireIfIdle
+			// still honors Held and TakenOver).
 			a.ExitTask = j.ID
 		}
 		j.State = "waiting"

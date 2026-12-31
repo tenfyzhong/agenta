@@ -21,6 +21,7 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 		return nil, true
 	}
 	step := max(1, count)
+	prevScroll := m.scroll
 	switch key {
 	case "g":
 		if pending == nil {
@@ -47,6 +48,10 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 		m.nextMatch(-step)
 	default:
 		return nil, false
+	}
+	if m.panel == discussionChatPanel && m.scroll != prevScroll {
+		clear(m.chatDeferred)
+		return m.loadChatDocs(), true
 	}
 	return nil, true
 }

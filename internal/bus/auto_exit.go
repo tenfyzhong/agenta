@@ -79,7 +79,7 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	}
 	j := tx.task(a.ExitTask)
 	if j == nil || a.Parent == "" || !a.Online ||
-		a.Busy || a.Held || a.Starting || a.Current != "" ||
+		a.Busy || a.Held || a.TakenOver || a.Starting || a.Current != "" ||
 		a.Block == "" || a.Block == tx.OriginBlock || tx.RexSession == "" {
 		return nil
 	}

@@ -282,7 +282,7 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 	for _, d := range t.Documents {
 		item := board.Document{Ref: d.Ref, Name: filepath.Base(d.Path), Path: filepath.Join(home, d.Path), Kind: d.Kind, Title: d.Title, Digest: d.Digest, Discussion: d.Discussion, Task: d.Task, Verification: d.Verification}
 		if disc := discIndex[d.Discussion]; disc != nil {
-			item.State = disc.State
+			item.State = cmp.Or(d.State, disc.State)
 			item.Title = cmp.Or(d.Title, disc.Title)
 		}
 		if v := t.PlanVersions[d.PlanRef]; v != nil {

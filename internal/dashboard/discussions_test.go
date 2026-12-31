@@ -473,3 +473,187 @@ func TestChatroomPreservesScrollAcrossPreviewResizeAndMousePreviewFrom(t *testin
 		t.Fatalf("q after mouse-opened result preview returned to panel %d instead of resultsPanel (%d)", m.panel, resultsPanel)
 	}
 }
+
+func drainAllChatWaves(t *testing.T, m *model, cmd tea.Cmd, maxWaves int) int {
+	t.Helper()
+	waves := 0
+	for cmd != nil {
+		waves++
+		if waves > maxWaves {
+			t.Fatalf("chatroom preview command queue did not quiesce within %d waves (thrashing detected)", maxWaves)
+		}
+		next := cmd
+		cmd = nil
+		var deliver func(tea.Msg)
+		deliver = func(item tea.Msg) {
+			if batch, ok := item.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					if sub != nil {
+						deliver(sub())
+					}
+				}
+				return
+			}
+			if item != nil {
+				if c := m.send(item); c != nil {
+					if _, isChat := item.(chatDocMsg); isChat {
+						if cmd == nil {
+							cmd = c
+						} else {
+							cmd = tea.Batch(cmd, c)
+						}
+					}
+				}
+			}
+		}
+		deliver(next())
+	}
+	return waves
+}
+
+func TestChatroomByteBudgetQuiescesAndScrollLoadsOlderTurns(t *testing.T) {
+	t.Run("two_5MiB_bodies_do_not_thrash", func(t *testing.T) {
+		snap := discussionSnapshot()
+		fiveMiB := strings.Repeat("A", 5*1024*1024)
+		fiveMiB2 := strings.Repeat("B", 5*1024*1024)
+		snap.Discussions[0].Guidance = nil
+		snap.Discussions[0].Rounds = []board.DiscussionRound{
+			{
+				Round: 1,
+				Turns: []board.DiscussionTurn{
+					{Participant: "arch", Task: "t1", State: "done", Stance: "propose", Summary: "First huge turn", ResultRef: "r-turn-1", CompletedAt: 1700000100, CompletedOrder: 1},
+					{Participant: "backend", Task: "t2", State: "done", Stance: "concerns", Summary: "Second huge turn", ResultRef: "r-turn-2", CompletedAt: 1700000101, CompletedOrder: 2},
+				},
+			},
+		}
+		client := &chatClient{
+			snap: snap,
+			bodies: map[string]string{
+				"f-topic-1": "# Huge Debate\n\n## Topic\nBudget check",
+				"r-turn-1":  fiveMiB,
+				"r-turn-2":  fiveMiB2,
+			},
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.width, m.height = 100, 30
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+		// Must terminate cleanly without infinite eviction/re-fetch loop.
+		drainAllChatWaves(t, m, cmd, 10)
+		if len(client.previewCalls) > 6 {
+			t.Fatalf("too many preview calls (%d), expected bounded non-thrashing fetch: %v", len(client.previewCalls), client.previewCalls)
+		}
+		if m.chatBodyBytes > maxChatCacheBytes {
+			t.Fatalf("cache bytes %d exceeded budget %d", m.chatBodyBytes, maxChatCacheBytes)
+		}
+	})
+
+	t.Run("scroll_loads_turns_beyond_cache_limit", func(t *testing.T) {
+		snap := discussionSnapshot()
+		snap.Discussions[0].Guidance = nil
+		snap.Discussions[0].Rounds = nil
+		bodies := map[string]string{
+			"f-topic-1": "# Long Debate\n\n## Topic\nSixty turns",
+		}
+		for i := 1; i <= 60; i++ {
+			ref := fmt.Sprintf("r-long-%02d", i)
+			snap.Documents = append(snap.Documents, board.Document{
+				Ref: ref, Name: "result.md", Kind: "result", Path: "/tmp/" + ref + ".md",
+			})
+			bodies[ref] = fmt.Sprintf("FULL_BODY_TURN_%02d", i)
+			snap.Discussions[0].Rounds = append(snap.Discussions[0].Rounds, board.DiscussionRound{
+				Round: i,
+				Turns: []board.DiscussionTurn{
+					{
+						Participant: "arch", Task: fmt.Sprintf("t-long-%02d", i), State: "done",
+						Stance: "propose", Summary: fmt.Sprintf("Summary %02d", i),
+						ResultRef: ref, CompletedAt: int64(1700000000 + i), CompletedOrder: 1,
+					},
+				},
+			})
+		}
+		client := &chatClient{snap: snap, bodies: bodies}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.width, m.height = 100, 24
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+		drainAllChatWaves(t, m, cmd, 30)
+		// Tail turn 60 should be loaded.
+		if !strings.Contains(ansi.Strip(m.View()), "FULL_BODY_TURN_60") {
+			t.Fatalf("expected tail turn 60 loaded:\n%s", ansi.Strip(m.View()))
+		}
+		// Now scroll to top (gg) -> Turn 01 (outside initial 48) MUST load lazily and stabilize!
+		scrollCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+		drainAllChatWaves(t, m, scrollCmd, 30)
+		if !strings.Contains(ansi.Strip(m.View()), "FULL_BODY_TURN_01") {
+			t.Fatalf("scrolling to top did not lazily load older turn 01:\n%s", ansi.Strip(m.View()))
+		}
+	})
+}
+
+func TestChatroomManualScrollAnchorsToMessageAcrossAsyncExpansionAndResize(t *testing.T) {
+	snap := discussionSnapshot()
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "# Debate\n\n## Topic\nAnchor test",
+			"f-guide-2": "# Guidance\n\n## Guidance\nStay anchored",
+			"r-turn-1":  strings.Repeat("Expanded line in turn 1.\n", 30),
+			"r-turn-2":  strings.Repeat("Expanded line in turn 2.\n", 20),
+			"r-turn-3":  "TARGET_MESSAGE_TURN_3_BODY\n" + strings.Repeat("Trailing line in turn 3.\n", 20),
+			"f-sum-1":   "# Summary\n\nSummary body.",
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 100, 22
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	// Enter chatroom and ONLY load turn 3 + topic first (leave turn 1 & 2 unloaded as 1-line summaries).
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	m.send(chatDocMsg{team: "g1", ref: "f-topic-1", body: client.bodies["f-topic-1"]})
+	m.send(chatDocMsg{team: "g1", ref: "f-guide-2", body: client.bodies["f-guide-2"]})
+	m.send(chatDocMsg{team: "g1", ref: "r-turn-3", body: client.bodies["r-turn-3"]})
+
+	// Position manual scroll right on turn 3 (paused live tail).
+	lines := m.chatLines()
+	turn3Line := -1
+	for i, l := range lines {
+		if strings.Contains(ansi.Strip(l.text), "TARGET_MESSAGE_TURN_3_BODY") {
+			turn3Line = i
+			break
+		}
+	}
+	if turn3Line < 0 {
+		t.Fatal("could not find turn 3 line")
+	}
+	m.chatFollow = false
+	m.scroll = turn3Line
+
+	// Async expansion ABOVE viewport (turn 1 expands by 30 lines!) must keep viewport anchored on turn 3!
+	m.send(chatDocMsg{team: "g1", ref: "r-turn-1", body: client.bodies["r-turn-1"]})
+	if !strings.Contains(ansi.Strip(m.View()), "TARGET_MESSAGE_TURN_3_BODY") {
+		t.Fatalf("async expansion above viewport shifted user away from turn 3:\n%s", ansi.Strip(m.View()))
+	}
+
+	// Open 's' summary preview, resize window narrower while in preview, then press 'q' -> still on turn 3!
+	sumCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	drainCmd(m, sumCmd)
+	m.send(tea.WindowSizeMsg{Width: 64, Height: 18})
+	// Also deliver turn 2 body while in preview!
+	m.send(chatDocMsg{team: "g1", ref: "r-turn-2", body: client.bodies["r-turn-2"]})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	if m.panel != discussionChatPanel || m.chatFollow {
+		t.Fatalf("expected manual discussionChatPanel after s->resize->q, got panel=%d follow=%v", m.panel, m.chatFollow)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "TARGET_MESSAGE_TURN_3_BODY") {
+		t.Fatalf("s->resize->async->q lost message anchor to turn 3:\n%s", ansi.Strip(m.View()))
+	}
+}

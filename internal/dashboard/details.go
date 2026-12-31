@@ -13,6 +13,7 @@ import (
 type docLine struct {
 	text     string
 	planPath string
+	anchor   string
 }
 
 func panelName(p panel) string {
