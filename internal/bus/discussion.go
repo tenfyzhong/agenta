@@ -305,16 +305,29 @@ func (d *discussion) roundIsSequential(round int) bool {
 	return d.Mode == discussionModeSequential || (d.Mode == discussionModeDebate && round >= 2)
 }
 
-func (d *discussion) latestCompletedTurn(key string) *discussionTurn {
+func (d *discussion) latestCompletedTurnWithRound(key string) (int, *discussionTurn) {
 	for i := len(d.Rounds) - 1; i >= 0; i-- {
 		for j := range d.Rounds[i].Turns {
 			turn := &d.Rounds[i].Turns[j]
 			if turn.Participant == key && turn.State == "done" {
-				return turn
+				return d.Rounds[i].Round, turn
 			}
 		}
 	}
-	return nil
+	return 0, nil
+}
+
+func (d *discussion) latestCompletedTurn(key string) *discussionTurn {
+	_, turn := d.latestCompletedTurnWithRound(key)
+	return turn
+}
+
+func (d *discussion) isAcceptedSpeakerZeroRevise(round int, turn discussionTurn) bool {
+	if turn.Stance != "revise" || !d.roundIsSequential(round) || !d.isRoundConverged(round) {
+		return false
+	}
+	rd := d.roundEntry(round)
+	return rd != nil && len(rd.Turns) > 0 && rd.Turns[0].Participant == turn.Participant
 }
 
 func (d *discussion) latestStance(key string) string {
@@ -331,49 +344,109 @@ func (d *discussion) latestStance(key string) string {
 	return ""
 }
 
+// turnVisibleTo is the Single Source of Truth for peer-turn visibility across
+// prompt formatting, delivery metadata, discussion reads, and task/result reads.
+// A nil viewerTask grants full visibility (root or unrestricted caller).
+func (d *discussion) turnVisibleTo(turnRound int, turn discussionTurn, viewerTask *task) bool {
+	if viewerTask == nil || viewerTask.Discussion != d.ID {
+		return true
+	}
+	if viewerTask.Synthesis {
+		return turnRound <= viewerTask.DiscussionRound
+	}
+	if turn.Participant == viewerTask.ParticipantKey {
+		return true
+	}
+	if turnRound < viewerTask.DiscussionRound {
+		return true
+	}
+	if turnRound > viewerTask.DiscussionRound {
+		return false
+	}
+	// Same round: parallel rounds are strictly blind; sequential rounds reveal
+	// only strictly earlier speakers in the round's turn order.
+	if !d.roundIsSequential(viewerTask.DiscussionRound) {
+		return false
+	}
+	rd := d.roundEntry(viewerTask.DiscussionRound)
+	if rd == nil {
+		return false
+	}
+	for _, candidate := range rd.Turns {
+		if candidate.Task == viewerTask.ID {
+			return false
+		}
+		if (turn.Task != "" && candidate.Task == turn.Task) ||
+			(turn.Task == "" && candidate.Participant == turn.Participant) {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *discussion) visiblePeerTurn(peerKey string, j *task) *discussionTurn {
 	if j == nil {
 		return d.latestCompletedTurn(peerKey)
 	}
-	if j.Synthesis {
-		for i := len(d.Rounds) - 1; i >= 0; i-- {
-			if d.Rounds[i].Round > j.DiscussionRound {
-				continue
-			}
-			for k := range d.Rounds[i].Turns {
-				turn := &d.Rounds[i].Turns[k]
-				if turn.Participant == peerKey && turn.State == "done" {
-					return turn
-				}
-			}
-		}
-		return nil
-	}
-	if d.roundIsSequential(j.DiscussionRound) {
-		if rd := d.roundEntry(j.DiscussionRound); rd != nil {
-			for k := range rd.Turns {
-				turn := &rd.Turns[k]
-				if turn.Task == j.ID {
-					break
-				}
-				if turn.Participant == peerKey && turn.State == "done" {
-					return turn
-				}
-			}
-		}
-	}
 	for i := len(d.Rounds) - 1; i >= 0; i-- {
-		if d.Rounds[i].Round >= j.DiscussionRound {
-			continue
-		}
-		for k := range d.Rounds[i].Turns {
-			turn := &d.Rounds[i].Turns[k]
-			if turn.Participant == peerKey && turn.State == "done" {
+		rd := &d.Rounds[i]
+		for k := range rd.Turns {
+			turn := &rd.Turns[k]
+			if turn.Participant == peerKey && turn.State == "done" && d.turnVisibleTo(rd.Round, *turn, j) {
 				return turn
 			}
 		}
 	}
 	return nil
+}
+
+// callerDiscussionTask returns the active or unfinished current-round
+// discussion task for tx.me in discussion d, or nil when tx.me is root or has
+// no restricted turn in d.
+func (tx *transaction) callerDiscussionTask(d *discussion) *task {
+	if d == nil || tx.me == nil || tx.me.Parent == "" {
+		return nil
+	}
+	if j := tx.task(tx.me.Active); j != nil && j.Discussion == d.ID {
+		return j
+	}
+	if d.open() {
+		if rd := d.roundEntry(d.CurrentRound); rd != nil {
+			for _, turn := range rd.Turns {
+				p := d.participant(turn.Participant)
+				if p == nil || p.Member != tx.me.ID {
+					continue
+				}
+				if j := tx.task(turn.Task); j != nil && j.State != "done" && j.State != "cancelled" {
+					return j
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// canReadDiscussionTask reports whether tx.me is permitted to read target's
+// task metadata or result document under the discussion's visibility rules.
+func (tx *transaction) canReadDiscussionTask(target *task) bool {
+	if target == nil || target.Discussion == "" || tx.me == nil || tx.me.Parent == "" {
+		return true
+	}
+	if target.Worker == tx.me.ID {
+		return true
+	}
+	d := tx.discussion(target.Discussion)
+	viewer := tx.callerDiscussionTask(d)
+	if viewer == nil {
+		return true
+	}
+	if target.Synthesis {
+		return viewer.Synthesis || target.DiscussionRound < viewer.DiscussionRound
+	}
+	return d.turnVisibleTo(target.DiscussionRound, discussionTurn{
+		Participant: target.ParticipantKey,
+		Task:        target.ID,
+	}, viewer)
 }
 
 func (d *discussion) peerContextForTask(j *task) []discussionPeerInfo {
@@ -1047,10 +1120,11 @@ func (tx *transaction) cancelDiscussion(raw json.RawMessage) (any, error) {
 	return object{"discussion": d.ID, "state": d.State, "round": d.CurrentRound}, nil
 }
 
-// closeDiscussionMembers retires resume state and arms idle auto-exit for
-// workers belonging to a newly closed discussion (including workers that
-// previously blocked/failed and had ExitTask cleared), while preserving
-// ordinary held/busy/taken-over safety guards in retireIfIdle.
+// closeDiscussionMembers retires resume state and records retirement intent
+// for workers belonging to a newly closed discussion (including workers that
+// previously blocked/failed while still busy or held), while leaving actual
+// retirement gated by idle, hold, takeover, ownership, and unread-mail checks
+// in retireIfIdle.
 func (tx *transaction) closeDiscussionMembers(d *discussion) {
 	seen := make(map[string]bool)
 	closeOne := func(memberID string) {
@@ -1066,7 +1140,7 @@ func (tx *transaction) closeDiscussionMembers(d *discussion) {
 			m.SessionClosed = true
 		}
 		m.clearResume(!m.Online)
-		if !m.Online || m.Busy || m.Held || m.TakenOver || m.Starting || m.Active != "" || m.Current != "" || m.ExitTask != "" || tx.memberInOpenDiscussion(m.ID) {
+		if !m.Online || m.TakenOver || m.Active != "" || m.ExitTask != "" || tx.memberInOpenDiscussion(m.ID) {
 			return
 		}
 		if lastTask := tx.lastDiscussionTaskForMember(d, m.ID); lastTask != "" {
@@ -1967,22 +2041,15 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 	}
 
 	b.WriteString("\n## Latest Positions\n\n")
-	latestRoundConverged := false
-	for i := len(d.Rounds) - 1; i >= 0; i-- {
-		if d.Rounds[i].FinishedAt != 0 {
-			latestRoundConverged = d.isRoundConverged(d.Rounds[i].Round)
-			break
-		}
-	}
 	var unresolved []discussionTurn
 	for _, p := range d.Participants {
-		latest := d.latestCompletedTurn(p.Key)
+		latestRound, latest := d.latestCompletedTurnWithRound(p.Key)
 		if latest == nil {
 			fmt.Fprintf(&b, "- **%s**: no completed turn\n", p.Key)
 			continue
 		}
 		fmt.Fprintf(&b, "- **%s** (`%s`, ref `%s`): %s\n", p.Key, latest.Stance, latest.ResultRef, latest.Summary)
-		if latest.Stance != "agree" && !latestRoundConverged {
+		if latest.Stance != "agree" && !d.isAcceptedSpeakerZeroRevise(latestRound, *latest) {
 			unresolved = append(unresolved, *latest)
 		}
 	}
@@ -2059,11 +2126,19 @@ func (tx *transaction) readDiscussion(d *discussion, view string, after int64) (
 		}
 		return out, nil
 	}
+	viewer := tx.callerDiscussionTask(d)
 	participants := make([]object, 0, len(d.Participants))
 	for _, p := range d.Participants {
+		latestStance := d.latestStance(p.Key)
+		if viewer != nil {
+			latestStance = ""
+			if turn := d.visiblePeerTurn(p.Key, viewer); turn != nil {
+				latestStance = turn.Stance
+			}
+		}
 		item := object{
 			"key": p.Key, "agent": p.Member, "queue": p.Queue,
-			"latest_stance": d.latestStance(p.Key),
+			"latest_stance": latestStance,
 		}
 		if p.Focus != "" {
 			item["focus"] = p.Focus
@@ -2078,6 +2153,15 @@ func (tx *transaction) readDiscussion(d *discussion, view string, after int64) (
 		turns := make([]object, 0, len(rd.Turns))
 		for _, turn := range rd.Turns {
 			state, reason := tx.liveTurnState(turn)
+			visible := d.turnVisibleTo(rd.Round, turn, viewer)
+			if !visible {
+				if state == "done" {
+					state = "in_progress"
+				}
+				tItem := object{"participant": turn.Participant, "task": turn.Task, "state": state}
+				turns = append(turns, tItem)
+				continue
+			}
 			tItem := object{"participant": turn.Participant, "task": turn.Task, "state": state}
 			if reason != "" {
 				tItem["reason"] = reason

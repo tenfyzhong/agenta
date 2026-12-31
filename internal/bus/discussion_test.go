@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -3105,89 +3106,150 @@ func TestDiscussionFinalRoundFunnelStallDetectionAndSynthesizerArbiter(t *testin
 }
 
 func TestDiscussionParallelRoundNeverLeaksSameRoundPeerOnStaggeredReceiveOrRetry(t *testing.T) {
-	r, h, _ := setupDiscussion(t)
-	started := r.call("discuss.start", obj{
-		"title":      "Parallel Blindness Invariant",
-		"topic":      "Parallel peers must not see same-round answers on staggered receive or retry.",
-		"mode":       "parallel",
-		"max_rounds": 2,
-		"participants": []obj{
-			{"key": "arch", "agent": "pi"},
-			{"key": "backend", "agent": "pi"},
-		},
-	})
-	_ = started
-	r.tick()
-	if len(h.launches) != 2 {
-		t.Fatalf("expected 2 launches, got %d", len(h.launches))
-	}
+	for _, mode := range []string{"parallel", "debate"} {
+		t.Run(mode, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			started := r.call("discuss.start", obj{
+				"title":      "Parallel Blindness Invariant " + mode,
+				"topic":      "Parallel peers must not see same-round answers via delivery or read.",
+				"mode":       mode,
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "arch", "agent": "pi"},
+					{"key": "backend", "agent": "pi"},
+				},
+			})
+			discID := started["discussion"].(string)
+			r.tick()
+			if len(h.launches) != 2 {
+				t.Fatalf("expected 2 launches, got %d", len(h.launches))
+			}
 
-	// Identify arch and backend by launch prompt without calling receive on backend yet.
-	var launchArch, launchBack Launch
-	for _, l := range h.launches {
-		if strings.Contains(l.Prompt, "arch") {
-			launchArch = l
-		} else {
-			launchBack = l
-		}
-	}
-	if launchArch.Task == "" || launchBack.Task == "" {
-		launchArch, launchBack = h.launches[0], h.launches[1]
-	}
-	wA := r.worker(launchArch)
-	wB := r.worker(launchBack)
-
-	// Arch receives and completes R1 BEFORE backend ever calls receive!
-	evA1 := wA.take()
-	aKey := evA1["discussion"].(obj)["participant"].(string)
-	confirmAllRequired(wA, evA1)
-	wA.call("complete", obj{"delivery": evA1["id"], "summary": "SECRET_SAME_ROUND_THESIS", "stance": "propose"})
-
-	// Now backend finally calls receive in R1: MUST NOT see arch's R1 stance/summary!
-	evB1 := wB.take()
-	assertNoLeak := func(label string, ev obj) {
-		t.Helper()
-		txt := ev["text"].(string)
-		if strings.Contains(txt, "SECRET_SAME_ROUND_THESIS") {
-			t.Fatalf("%s leaked same-round peer summary into text:\n%s", label, txt)
-		}
-		peers := ev["discussion"].(obj)["peers"].([]any)
-		for _, raw := range peers {
-			pm := raw.(obj)
-			if pm["key"] == aKey {
-				if pm["latest_stance"] != nil && pm["latest_stance"] != "" {
-					t.Fatalf("%s leaked same-round peer stance %q into peers: %+v", label, pm["latest_stance"], pm)
-				}
-				if pm["latest_summary"] != nil && pm["latest_summary"] != "" {
-					t.Fatalf("%s leaked same-round peer summary %q into peers: %+v", label, pm["latest_summary"], pm)
+			var launchArch, launchBack Launch
+			for _, l := range h.launches {
+				if strings.Contains(l.Prompt, "arch") {
+					launchArch = l
+				} else {
+					launchBack = l
 				}
 			}
-		}
-	}
-	assertNoLeak("staggered R1 receive", evB1)
+			if launchArch.Task == "" || launchBack.Task == "" {
+				launchArch, launchBack = h.launches[0], h.launches[1]
+			}
+			wA := r.worker(launchArch)
+			wB := r.worker(launchBack)
 
-	// Retry backend's R1 task after arch completed R1: STILL must not leak arch's R1 answer!
-	wB.call("block", obj{"delivery": evB1["id"], "text": "transient"})
-	r.call("retry", obj{"task": evB1["task"]})
-	r.tick()
-	evB1Retry := wB.take()
-	assertNoLeak("retried R1 receive", evB1Retry)
+			// Arch receives and completes R1 BEFORE backend ever calls receive!
+			evA1 := wA.take()
+			aKey := evA1["discussion"].(obj)["participant"].(string)
+			aTaskID := evA1["task"].(string)
+			confirmAllRequired(wA, evA1)
+			resA1 := wA.call("complete", obj{"delivery": evA1["id"], "summary": "SECRET_SAME_ROUND_THESIS", "stance": "propose"})
+			aRef := resA1["ref"].(string)
 
-	confirmAllRequired(wB, evB1Retry)
-	wB.call("complete", obj{"delivery": evB1Retry["id"], "summary": "Backend independent R1", "stance": "concerns"})
+			assertReadBlockedForB := func(phase string) {
+				t.Helper()
+				// 1. read on discussion ID must hide arch's R1 stance, summary, result_ref, result_path.
+				discView := wB.call("read", obj{"ref": discID})
+				rawJSON, _ := json.Marshal(discView)
+				if strings.Contains(string(rawJSON), "SECRET_SAME_ROUND_THESIS") || strings.Contains(string(rawJSON), aRef) {
+					t.Fatalf("%s: worker B read(discID) leaked peer A R1 answer: %s", phase, rawJSON)
+				}
+				for _, rawP := range discView["participants"].([]any) {
+					pm := rawP.(obj)
+					if pm["key"] == aKey && pm["latest_stance"] != "" {
+						t.Fatalf("%s: worker B read(discID) leaked peer A latest_stance=%q", phase, pm["latest_stance"])
+					}
+				}
+				// 2. read on peer A's task ID and result ref must be denied to worker B!
+				wB.bad("read", obj{"ref": aTaskID})
+				wB.bad("read", obj{"ref": aRef})
+				// 3. Root STILL sees complete visibility!
+				rootView := r.call("read", obj{"ref": discID})
+				rootJSON, _ := json.Marshal(rootView)
+				if !strings.Contains(string(rootJSON), "SECRET_SAME_ROUND_THESIS") || !strings.Contains(string(rootJSON), aRef) {
+					t.Fatalf("%s: root lost visibility of peer A R1 answer: %s", phase, rootJSON)
+				}
+			}
 
-	// In R2, backend MUST now see arch's R1 stance/summary!
-	r.tick()
-	evB2 := wB.take()
-	sawArchR1 := false
-	for _, raw := range evB2["discussion"].(obj)["peers"].([]any) {
-		pm := raw.(obj)
-		if pm["key"] == aKey && pm["latest_stance"] == "propose" && pm["latest_summary"] == "SECRET_SAME_ROUND_THESIS" {
-			sawArchR1 = true
-		}
-	}
-	if !sawArchR1 {
-		t.Fatalf("expected R2 delivery to include arch's R1 stance/summary, got %+v", evB2["discussion"])
+			// Even BEFORE backend receives, backend cannot peek at arch's R1 answer via read!
+			assertReadBlockedForB("pre-receive R1")
+
+			evB1 := wB.take()
+			assertNoLeak := func(label string, ev obj) {
+				t.Helper()
+				txt := ev["text"].(string)
+				if strings.Contains(txt, "SECRET_SAME_ROUND_THESIS") {
+					t.Fatalf("%s leaked same-round peer summary into text:\n%s", label, txt)
+				}
+				peers := ev["discussion"].(obj)["peers"].([]any)
+				for _, raw := range peers {
+					pm := raw.(obj)
+					if pm["key"] == aKey {
+						if pm["latest_stance"] != nil && pm["latest_stance"] != "" {
+							t.Fatalf("%s leaked same-round peer stance %q into peers: %+v", label, pm["latest_stance"], pm)
+						}
+						if pm["latest_summary"] != nil && pm["latest_summary"] != "" {
+							t.Fatalf("%s leaked same-round peer summary %q into peers: %+v", label, pm["latest_summary"], pm)
+						}
+					}
+				}
+			}
+			assertNoLeak("staggered R1 receive", evB1)
+			assertReadBlockedForB("post-receive R1")
+
+			// Retry backend's R1 task after arch completed R1: STILL must not leak via delivery or read!
+			wB.call("block", obj{"delivery": evB1["id"], "text": "transient"})
+			r.call("retry", obj{"task": evB1["task"]})
+			assertReadBlockedForB("during retry before tick")
+			r.tick()
+			evB1Retry := wB.take()
+			assertNoLeak("retried R1 receive", evB1Retry)
+			assertReadBlockedForB("after retry receive")
+
+			confirmAllRequired(wB, evB1Retry)
+			wB.call("complete", obj{"delivery": evB1Retry["id"], "summary": "Backend independent R1", "stance": "concerns"})
+
+			// In R2, backend MUST now see arch's R1 answer via delivery AND read!
+			r.tick()
+			if mode == "debate" {
+				// Sequential R2: arch speaks first, then backend can see BOTH arch R1 and arch R2!
+				evA2 := wA.take()
+				confirmAllRequired(wA, evA2)
+				resA2 := wA.call("complete", obj{"delivery": evA2["id"], "summary": "ARCH_R2_REVISION", "stance": "revise"})
+				r.tick()
+				evB2 := wB.take()
+				sawArchR2 := false
+				for _, raw := range evB2["discussion"].(obj)["peers"].([]any) {
+					pm := raw.(obj)
+					if pm["key"] == aKey && pm["latest_stance"] == "revise" && pm["latest_summary"] == "ARCH_R2_REVISION" {
+						sawArchR2 = true
+					}
+				}
+				if !sawArchR2 {
+					t.Fatalf("expected sequential R2 delivery to include arch's R2 revision, got %+v", evB2["discussion"])
+				}
+				// Backend CAN read arch's R1 result AND arch's earlier sequential R2 result!
+				wB.call("read", obj{"ref": aRef})
+				wB.call("read", obj{"ref": resA2["ref"]})
+				return
+			}
+
+			evB2 := wB.take()
+			sawArchR1 := false
+			for _, raw := range evB2["discussion"].(obj)["peers"].([]any) {
+				pm := raw.(obj)
+				if pm["key"] == aKey && pm["latest_stance"] == "propose" && pm["latest_summary"] == "SECRET_SAME_ROUND_THESIS" {
+					sawArchR1 = true
+				}
+			}
+			if !sawArchR1 {
+				t.Fatalf("expected R2 delivery to include arch's R1 stance/summary, got %+v", evB2["discussion"])
+			}
+			// Backend CAN read arch's R1 task & result in R2!
+			wB.call("read", obj{"ref": aTaskID})
+			wB.call("read", obj{"ref": aRef})
+		})
 	}
 }
 
@@ -3380,7 +3442,151 @@ func TestDiscussionCloseAfterFailureRetiresIdleWorkersAndHonorsHoldTakeover(t *t
 		if len(h.closed) != 0 {
 			t.Fatalf("held/taken-over workers must not be retired on close, closed=%v", h.closed)
 		}
+
+		// Releasing held worker A AFTER close must now retire A cleanly while keeping taken-over B open!
+		r.call("release", obj{"agent": lA.Member})
+		r.tick()
+		if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+			m := tx.member(lA.Member)
+			if m.ExitAfter == 0 {
+				t.Fatalf("expected ExitAfter armed for released worker A after close (ExitTask=%q)", m.ExitTask)
+			}
+			m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+			tx.dirty = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.tick()
+		if len(h.closed) != 1 || h.closed[0] != "block"+lA.Member {
+			t.Fatalf("expected only released worker A closed after release, got closed=%v", h.closed)
+		}
 	})
+
+	// H3: Native worker receives start hook (Busy=true), blocks, root concludes/cancels BEFORE stop ->
+	// must NOT close while Busy, and MUST retire cleanly once stop arrives!
+	for _, closeMethod := range []string{"discuss.conclude", "discuss.cancel"} {
+		t.Run("block_before_stop_"+closeMethod, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			started := r.call("discuss.start", obj{
+				"title":      "Block Before Stop " + closeMethod,
+				"topic":      "Closing while blocked worker is still busy must retire after stop.",
+				"mode":       "parallel",
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "a", "agent": "codex"},
+					{"key": "b", "agent": "pi"},
+				},
+			})
+			teamID := started["team"].(string)
+			discID := started["discussion"].(string)
+			r.tick()
+			var lCodex, lPi Launch
+			for _, l := range h.launches {
+				if l.Provider == "codex" {
+					lCodex = l
+				} else {
+					lPi = l
+				}
+			}
+			wC, wP := r.worker(lCodex), r.worker(lPi)
+			wC.call("event", obj{"kind": "start", "session": "cx-blk-1", "turn": "t1", "text": lCodex.Prompt})
+			evC := wC.take()
+			evP := wP.take()
+			confirmAllRequired(wP, evP)
+			wP.call("complete", obj{"delivery": evP["id"], "summary": "P done", "stance": "propose"})
+			// Codex blocks BEFORE sending its stop hook (Busy stays true while Active/Current/ExitTask clear).
+			wC.call("block", obj{"delivery": evC["id"], "text": "codex blocked before stop"})
+
+			// Root closes discussion BEFORE codex stop hook arrives!
+			r.call(closeMethod, obj{"discussion": discID})
+			r.tick()
+			if slices.Contains(h.closed, "block"+lCodex.Member) {
+				t.Fatalf("%s: closed codex pane while still Busy before stop", closeMethod)
+			}
+
+			// Now codex stop hook arrives -> clears Busy, next tick arms grace -> expires -> retires!
+			wC.call("event", obj{"kind": "stop", "session": "cx-blk-1", "turn": "t1", "text": "stopped"})
+			r.tick()
+			if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+				for _, mid := range []string{lCodex.Member, lPi.Member} {
+					m := tx.member(mid)
+					if m == nil || !m.Online {
+						continue
+					}
+					if m.ExitAfter == 0 {
+						t.Fatalf("%s: expected ExitAfter armed on %s after stop (ExitTask=%q Busy=%v Turn=%q)", closeMethod, mid, m.ExitTask, m.Busy, m.Turn)
+					}
+					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+				}
+				tx.dirty = true
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r.tick()
+			if len(h.closed) != 2 {
+				t.Fatalf("%s: expected both codex and pi workers retired after stop, closed=%v", closeMethod, h.closed)
+			}
+		})
+	}
+}
+
+func TestDiscussionPartialContinuationObjectionNotHiddenByPriorConvergence(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "Partial Continue Objection",
+		"topic":      "New objection in partial continuation must not be hidden by prior round convergence.",
+		"mode":       "debate",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi"},
+			{"key": "backend", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+
+	// R1 (parallel)
+	r.tick()
+	workers := map[string]client{}
+	for _, l := range h.launches {
+		w := r.worker(l)
+		ev := w.take()
+		k := ev["discussion"].(obj)["participant"].(string)
+		workers[k] = w
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": k + " R1", "stance": "propose"})
+	}
+	// R2 (sequential): arch revises, backend agrees -> R2 converges!
+	r.tick()
+	evA2 := workers["arch"].take()
+	confirmAllRequired(workers["arch"], evA2)
+	workers["arch"].call("complete", obj{"delivery": evA2["id"], "summary": "Unified R2 proposal", "stance": "revise"})
+	r.tick()
+	evB2 := workers["backend"].take()
+	confirmAllRequired(workers["backend"], evB2)
+	workers["backend"].call("complete", obj{"delivery": evB2["id"], "summary": "Agree with R2", "stance": "agree"})
+
+	if st := r.call("read", obj{"ref": discID})["state"]; st != "converged" {
+		t.Fatalf("expected R2 converged, got %v", st)
+	}
+
+	// Continue into R3; arch raises a NEW objection in R3, and root concludes BEFORE backend finishes R3!
+	r.call("discuss.continue", obj{
+		"discussion": discID,
+		"guidance":   "Check edge case discovered after R2.",
+		"rounds":     1,
+	})
+	r.tick()
+	evA3 := workers["arch"].take()
+	confirmAllRequired(workers["arch"], evA3)
+	workers["arch"].call("complete", obj{"delivery": evA3["id"], "summary": "NEW_R3_BLOCKING_OBJECTION", "stance": "object"})
+
+	r.call("discuss.conclude", obj{"discussion": discID})
+	sumText := r.call("read", obj{"ref": discID, "view": "full"})["text"].(string)
+	if !strings.Contains(sumText, "## Unresolved Objections & Revisions") || !strings.Contains(sumText, "NEW_R3_BLOCKING_OBJECTION") {
+		t.Fatalf("partial continuation R3 objection was suppressed by prior R2 convergence:\n%s", sumText)
+	}
 }
 
 func TestDiscussionContinuePreservesPriorSynthesisInRequiredAndBoard(t *testing.T) {

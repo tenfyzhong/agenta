@@ -547,6 +547,52 @@ func TestMermaidOversizedCartesianDiagramBoundedInAllModes(t *testing.T) {
 		assertWidthAndSafety(t, fmt.Sprintf("cartesian-cap-%d", maxLines), lines, 80)
 	}
 
+	// H6: 60,000-byte single node label with 256 self-edges (at edge cap, <64 KiB)
+	// must NOT expand 30M+ chars in capped OR unlimited preview mode!
+	var selfB strings.Builder
+	selfB.WriteString("```mermaid\nflowchart TD\n  A[")
+	selfB.WriteString(strings.Repeat("X", 60000))
+	selfB.WriteString("]\n")
+	for i := 0; i < 256; i++ {
+		selfB.WriteString("  A --> A\n")
+	}
+	selfB.WriteString("```")
+	for _, maxLines := range []int{200, 12, 0} {
+		start := time.Now()
+		lines, _ := renderMarkdownLines(selfB.String(), 80, maxLines)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("maxLines=%d: 60KB label x 256 self-edges took %v", maxLines, elapsed)
+		}
+		if maxLines > 0 && len(lines) > maxLines {
+			t.Fatalf("maxLines=%d: exceeded cap with %d lines", maxLines, len(lines))
+		}
+		if maxLines == 0 && len(lines) > maxMermaidRenderedLines+4 {
+			t.Fatalf("unlimited preview produced unbounded %d lines", len(lines))
+		}
+		assertWidthAndSafety(t, fmt.Sprintf("long-label-self-edges-%d", maxLines), lines, 80)
+	}
+
+	// Compact sequence diagram with 30KB participant alias and 256 messages must stay fast & bounded.
+	var seqLong strings.Builder
+	seqLong.WriteString("```mermaid\nsequenceDiagram\n  participant A as ")
+	seqLong.WriteString(strings.Repeat("A", 30000))
+	seqLong.WriteString("\n  participant B as Bob\n")
+	for i := 0; i < 256; i++ {
+		seqLong.WriteString("  A->>B: ping\n")
+	}
+	seqLong.WriteString("```")
+	for _, maxLines := range []int{50, 0} {
+		start := time.Now()
+		lines, _ := renderMarkdownLines(seqLong.String(), 32, maxLines)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("maxLines=%d: compact sequence with 30KB alias took %v", maxLines, elapsed)
+		}
+		if maxLines > 0 && len(lines) > maxLines {
+			t.Fatalf("maxLines=%d: exceeded cap with %d lines", maxLines, len(lines))
+		}
+		assertWidthAndSafety(t, fmt.Sprintf("compact-seq-long-alias-%d", maxLines), lines, 32)
+	}
+
 	// Oversized sequence diagram (>256 events) must also bound cleanly.
 	var seqB strings.Builder
 	seqB.WriteString("```mermaid\nsequenceDiagram\n")
@@ -598,6 +644,38 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 	if !strings.Contains(mPlain, "fast") || !strings.Contains(mPlain, "slow") {
 		t.Fatalf("multi-edge between singleton layers lost a label:\n%s", mPlain)
 	}
+
+	// 4. Parallel independent edges in LR (A-->B and C-->D) must NOT invent a phantom midpoint arrow.
+	srcParallel := "```mermaid\nflowchart LR\n  A[Alpha] --> B[Beta]\n  C[Gamma] --> D[Delta]\n```"
+	pLines, _ := renderMarkdownLines(srcParallel, 80, 0)
+	pPlain := stripLines(pLines)
+	for _, line := range strings.Split(pPlain, "\n") {
+		if strings.Contains(line, "─▶") && !strings.Contains(line, "──▶") {
+			t.Fatalf("parallel LR graph drew phantom inline midpoint arrow:\n%s", pPlain)
+		}
+	}
+	if !strings.Contains(pPlain, "Alpha ──▶ Beta") || !strings.Contains(pPlain, "Gamma ──▶ Delta") {
+		t.Fatalf("parallel LR graph missing edge summaries:\n%s", pPlain)
+	}
+
+	// 5. Reversed RL undirected edge (A --- B) must draw an undirected connector, NOT a directed arrow!
+	srcRLUndir := "```mermaid\nflowchart RL\n  A[LeftNode] --- B[RightNode]\n```"
+	rlLines, _ := renderMarkdownLines(srcRLUndir, 80, 0)
+	rlPlain := stripLines(rlLines)
+	if strings.Contains(rlPlain, "◀") || strings.Contains(rlPlain, "▶") {
+		t.Fatalf("RL undirected edge invented directed arrowhead:\n%s", rlPlain)
+	}
+	if !strings.Contains(rlPlain, "───") {
+		t.Fatalf("RL undirected edge missing inline connector:\n%s", rlPlain)
+	}
+
+	// 6. Reversed RL directed edge (A --> B) must draw an inline ◀ arrow pointing right-to-left!
+	srcRLDir := "```mermaid\nflowchart RL\n  A[Origin] --> B[Target]\n```"
+	rlDirLines, _ := renderMarkdownLines(srcRLDir, 80, 0)
+	rlDirPlain := stripLines(rlDirLines)
+	if !strings.Contains(rlDirPlain, "◀") {
+		t.Fatalf("RL directed edge missing inline ◀ arrow:\n%s", rlDirPlain)
+	}
 }
 
 func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
@@ -617,12 +695,24 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		t.Fatalf("state transition overwrote explicit label 'Idle State':\n%s", stPlain)
 	}
 
-	// 3. Class diagram with quoted cardinality multiplicities.
-	classSrc := "```mermaid\nclassDiagram\n  Order \"1\" --> \"*\" LineItem : owns\n```"
+	// 3. Class diagram with quoted cardinality multiplicities, including "0..*" ranges on either side!
+	classSrc := strings.Join([]string{
+		"```mermaid",
+		"classDiagram",
+		"  Order \"1\" --> \"*\" LineItem : owns",
+		"  Order \"0..*\" --> \"1\" Customer : belongs",
+		"  Service \"1..*\" ..> \"0..*\" Repo : uses",
+		"```",
+	}, "\n")
 	clLines, _ := renderMarkdownLines(classSrc, 72, 0)
 	clPlain := stripLines(clLines)
-	if !strings.Contains(clPlain, "Order") || !strings.Contains(clPlain, "LineItem") || strings.Contains(clPlain, `│ "*" │`) {
-		t.Fatalf("class diagram multiplicity mis-parsed as class name:\n%s", clPlain)
+	for _, want := range []string{"Order", "LineItem", "Customer", "Service", "Repo", "Order --> Customer : belongs", "Service ..> Repo : uses"} {
+		if !strings.Contains(clPlain, want) {
+			t.Fatalf("class diagram missing %q:\n%s", want, clPlain)
+		}
+	}
+	if strings.Contains(clPlain, `│ "*" │`) || strings.Contains(clPlain, `│ "0 │`) {
+		t.Fatalf("class diagram multiplicity range mis-parsed as class name:\n%s", clPlain)
 	}
 
 	// 4. ER diagram with colon directly attached to entity name (`ORDER: places`).
@@ -656,6 +746,14 @@ func TestMarkdownNarrowTablePreservesWideCJK(t *testing.T) {
 }
 
 func TestMarkdownInlineAdversarialPerformanceAndNestingBound(t *testing.T) {
+	// Build descending unmatched backtick runs: k, k-1, ..., 1 separated by letters (~125 KiB).
+	var descTicks strings.Builder
+	descTicks.WriteString("prefix text ")
+	for k := 500; k >= 1; k-- {
+		descTicks.WriteString(strings.Repeat("`", k))
+		descTicks.WriteByte('x')
+	}
+
 	cases := []struct {
 		name string
 		src  string
@@ -663,6 +761,7 @@ func TestMarkdownInlineAdversarialPerformanceAndNestingBound(t *testing.T) {
 		{"unmatched_brackets", strings.Repeat("[", 256*1024)},
 		{"unmatched_brackets_tail_link", strings.Repeat("[", 128*1024) + "ok](https://example.com)"},
 		{"unmatched_backticks", strings.Repeat("`a ", 64*1024)},
+		{"descending_backtick_runs", descTicks.String()},
 		{"unmatched_stars", strings.Repeat("*a ", 64*1024)},
 		{"unmatched_underscores", strings.Repeat("_a ", 64*1024)},
 		{"unmatched_strike", strings.Repeat("~~a ", 64*1024)},
@@ -674,12 +773,16 @@ func TestMarkdownInlineAdversarialPerformanceAndNestingBound(t *testing.T) {
 			start := time.Now()
 			out := renderInlineMarkdown(tc.src)
 			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-				t.Fatalf("%s took %v (possible O(N^2) regression)", tc.name, elapsed)
+				t.Fatalf("%s took %v (possible O(N^2)/O(k^3) regression)", tc.name, elapsed)
 			}
 			if out == "" {
 				t.Fatalf("%s returned empty output", tc.name)
 			}
 		})
+	}
+	// Verify double-backtick span wrapping an inner single backtick still renders cleanly.
+	if got := ansi.Strip(renderInlineMarkdown("use ``a`b`` now")); got != "use a`b now" {
+		t.Fatalf("double-backtick span mismatch: got %q", got)
 	}
 }
 

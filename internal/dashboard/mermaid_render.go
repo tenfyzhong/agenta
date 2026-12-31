@@ -4,17 +4,140 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
 
 const (
-	maxMermaidNodes   = 128
-	maxMermaidEdges   = 256
-	maxMermaidEvents  = 256
-	maxMermaidBoxes   = 64
-	maxMermaidMembers = 256
+	maxMermaidNodes         = 128
+	maxMermaidEdges         = 256
+	maxMermaidEvents        = 256
+	maxMermaidBoxes         = 64
+	maxMermaidMembers       = 256
+	maxMermaidRenderedLines = 512
 )
+
+// clipMermaidBytes bounds s to at most maxBytes at a valid UTF-8 rune boundary.
+func clipMermaidBytes(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
+// clipMermaidText truncates s to at most maxCols display columns in O(maxCols)
+// time by pre-clipping UTF-8 bytes before measuring width.
+func clipMermaidText(s string, maxCols int) string {
+	maxCols = max(4, maxCols)
+	clipped, cut := clipMermaidBytes(s, maxCols*4)
+	if cut {
+		return ansi.Truncate(clipped, maxCols, "…")
+	}
+	if ansi.StringWidth(clipped) <= maxCols {
+		return clipped
+	}
+	return ansi.Truncate(clipped, maxCols, "…")
+}
+
+// wrapMermaidBounded wraps s to width (preferring word boundaries) while
+// stopping strictly within maxLines lines and pre-clipping pathological
+// multi-kilobyte labels before wrapping.
+func wrapMermaidBounded(s string, width, maxLines int) ([]string, bool) {
+	width = max(1, width)
+	if maxLines <= 0 {
+		maxLines = maxMermaidRenderedLines
+	}
+	preClipBytes := max(width*4, maxLines*width*4)
+	clipped, wasClipped := clipMermaidBytes(s, preClipBytes)
+	wordWrapped := ansi.Wordwrap(clipped, width, "")
+	var parts []string
+	truncated := wasClipped
+	for _, line := range strings.Split(wordWrapped, "\n") {
+		if len(parts) >= maxLines {
+			truncated = true
+			break
+		}
+		if ansi.StringWidth(line) <= width {
+			parts = append(parts, line)
+			continue
+		}
+		for _, hard := range strings.Split(ansi.Hardwrap(line, width, true), "\n") {
+			if len(parts) >= maxLines {
+				truncated = true
+				break
+			}
+			parts = append(parts, hard)
+		}
+	}
+	if len(parts) == 0 {
+		parts = []string{""}
+	}
+	if truncated && len(parts) > 0 {
+		parts[len(parts)-1] = clampRenderedLine(parts[len(parts)-1]+"…", width)
+	}
+	return parts, truncated
+}
+
+// indexUnquoted returns the first byte index of needle outside single- or
+// double-quoted segments in s.
+func indexUnquoted(s, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	inQuote := byte(0)
+	for i := 0; i <= len(s)-n; i++ {
+		ch := s[i]
+		if inQuote != 0 {
+			if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			inQuote = ch
+			continue
+		}
+		if s[i:i+n] == needle {
+			return i
+		}
+	}
+	return -1
+}
+
+type mermaidOut struct {
+	lines    []string
+	budget   int
+	overflow bool
+}
+
+func (o *mermaidOut) remaining() int {
+	if o.budget <= 0 {
+		return maxMermaidRenderedLines
+	}
+	return max(0, o.budget-len(o.lines))
+}
+
+func (o *mermaidOut) full() bool {
+	return o.budget > 0 && len(o.lines) >= o.budget
+}
+
+func (o *mermaidOut) add(line string) bool {
+	if o.full() {
+		o.overflow = true
+		return false
+	}
+	o.lines = append(o.lines, line)
+	return true
+}
 
 // indexFoldASCII returns the first byte index of ASCII needle in s using
 // ASCII-only case folding so the returned index is always valid in s even when
@@ -109,6 +232,19 @@ func renderMermaidDiagram(src string, width, maxLines int) []string {
 		innerWidth = width
 	}
 
+	// Compute a shared line budget applied inside layout and wrapping so huge
+	// labels or repeated edge summaries cannot expand unboundedly before framing.
+	bodyBudget := maxMermaidRenderedLines
+	if maxLines > 0 && maxLines+1 < bodyBudget {
+		bodyBudget = maxLines + 1
+	}
+	finishDiagram := func(label, fallbackKind string, body []string, overflow bool) []string {
+		if overflow && maxLines <= 0 {
+			return renderMermaidFallback(fallbackKind, lines, width, maxMermaidRenderedLines)
+		}
+		return frameMermaidDiagram(label, body, width, maxLines)
+	}
+
 	switch kind {
 	case "flowchart", "graph":
 		dir := "TD"
@@ -144,40 +280,40 @@ func renderMermaidDiagram(src string, width, maxLines int) []string {
 		if g.overflow || len(g.nodes) == 0 {
 			return renderMermaidFallback(kind, lines, width, maxLines)
 		}
-		body := renderMermaidGraph(g, innerWidth)
-		return frameMermaidDiagram("flowchart "+dir, body, width, maxLines)
+		body, overflow := renderMermaidGraph(g, innerWidth, bodyBudget)
+		return finishDiagram("flowchart "+dir, kind, body, overflow)
 
 	case "sequencediagram":
 		seq := parseSequenceDiagram(lines[headerIdx+1:])
 		if seq.overflow || (len(seq.participants) == 0 && len(seq.events) == 0) {
 			return renderMermaidFallback("sequence", lines, width, maxLines)
 		}
-		body := renderSequenceDiagram(seq, innerWidth)
-		return frameMermaidDiagram("sequence", body, width, maxLines)
+		body, overflow := renderSequenceDiagram(seq, innerWidth, bodyBudget)
+		return finishDiagram("sequence", "sequence", body, overflow)
 
 	case "statediagram", "statediagram-v2":
 		g := parseStateDiagram(lines[headerIdx+1:])
 		if g.overflow || len(g.nodes) == 0 {
 			return renderMermaidFallback("state", lines, width, maxLines)
 		}
-		body := renderMermaidGraph(g, innerWidth)
-		return frameMermaidDiagram("state", body, width, maxLines)
+		body, overflow := renderMermaidGraph(g, innerWidth, bodyBudget)
+		return finishDiagram("state", "state", body, overflow)
 
 	case "classdiagram":
 		cd := parseClassDiagram(lines[headerIdx+1:])
 		if cd.overflow || (len(cd.boxes) == 0 && len(cd.relations) == 0) {
 			return renderMermaidFallback("class", lines, width, maxLines)
 		}
-		body := renderBoxRelationDiagram(cd, innerWidth)
-		return frameMermaidDiagram("class", body, width, maxLines)
+		body, overflow := renderBoxRelationDiagram(cd, innerWidth, bodyBudget)
+		return finishDiagram("class", "class", body, overflow)
 
 	case "erdiagram":
 		er := parseERDiagram(lines[headerIdx+1:])
 		if er.overflow || (len(er.boxes) == 0 && len(er.relations) == 0) {
 			return renderMermaidFallback("er", lines, width, maxLines)
 		}
-		body := renderBoxRelationDiagram(er, innerWidth)
-		return frameMermaidDiagram("er", body, width, maxLines)
+		body, overflow := renderBoxRelationDiagram(er, innerWidth, bodyBudget)
+		return finishDiagram("er", "er", body, overflow)
 
 	default:
 		return renderMermaidFallback(kind, lines, width, maxLines)
@@ -229,21 +365,23 @@ func renderMermaidFallback(kind string, lines []string, width, maxLines int) []s
 	if width < 12 {
 		inner = width
 	}
-	bodyLimit := 0
-	if maxLines > 0 {
+	bodyLimit := maxMermaidRenderedLines
+	if maxLines > 0 && maxLines+1 < bodyLimit {
 		bodyLimit = maxLines + 1
 	}
 	var body []string
 	for _, l := range lines {
-		if bodyLimit > 0 && len(body) >= bodyLimit {
+		rem := bodyLimit - len(body)
+		if rem <= 0 {
 			break
 		}
 		if strings.TrimSpace(l) == "" && len(body) == 0 {
 			continue
 		}
-		for _, part := range strings.Split(ansi.Hardwrap(l, inner, true), "\n") {
+		parts, _ := wrapMermaidBounded(l, inner, rem)
+		for _, part := range parts {
 			body = append(body, mdCodeTextStyle.Render(part))
-			if bodyLimit > 0 && len(body) >= bodyLimit {
+			if len(body) >= bodyLimit {
 				break
 			}
 		}
@@ -845,28 +983,32 @@ func assignGraphLayers(g *mermaidGraph) (layers [][]*mermaidNode, nodeLayer map[
 	return layers, nodeLayer
 }
 
-func renderMermaidGraph(g *mermaidGraph, width int) []string {
+func renderMermaidGraph(g *mermaidGraph, width, budget int) ([]string, bool) {
 	layers, nodeLayer := assignGraphLayers(g)
 	// Try horizontal layout for LR/RL when there are no subgraphs and it fits comfortably.
 	if (g.dir == "LR" || g.dir == "RL") && len(g.subgraphs) == 0 && len(layers) > 1 {
-		if horiz, ok := tryRenderHorizontalGraph(g, layers, nodeLayer, width); ok {
-			return horiz
+		if horiz, overflow, ok := tryRenderHorizontalGraph(g, layers, nodeLayer, width, budget); ok {
+			return horiz, overflow
 		}
 	}
-	return renderVerticalGraph(g, layers, nodeLayer, width)
+	return renderVerticalGraph(g, layers, nodeLayer, width, budget)
 }
 
-func renderNodeBox(n *mermaidNode, maxW int) []string {
+func renderNodeBox(n *mermaidNode, maxW, maxLines int) ([]string, bool) {
 	maxW = max(6, maxW)
 	if n.shape == shapeStart {
-		return []string{mdDiagramNode.Render("● " + n.label)}
+		return []string{mdDiagramNode.Render("● " + clipMermaidText(n.label, maxW-2))}, false
 	}
 	if n.shape == shapeEnd {
-		return []string{mdDiagramNode.Render("◎ " + n.label)}
+		return []string{mdDiagramNode.Render("◎ " + clipMermaidText(n.label, maxW-2))}, false
 	}
 
 	innerMax := max(2, maxW-4)
-	wrapped := strings.Split(ansi.Hardwrap(n.label, innerMax, true), "\n")
+	contentBudget := max(1, maxLines-2)
+	if maxLines <= 0 {
+		contentBudget = maxMermaidRenderedLines
+	}
+	wrapped, overflow := wrapMermaidBounded(n.label, innerMax, contentBudget)
 	textW := 0
 	for _, line := range wrapped {
 		textW = max(textW, ansi.StringWidth(line))
@@ -910,10 +1052,10 @@ func renderNodeBox(n *mermaidNode, maxW int) []string {
 		lines = append(lines, mdDiagramNode.Render(v)+" "+strings.Repeat(" ", leftPad)+mdDiagramNode.Render(line)+strings.Repeat(" ", rightPad)+" "+mdDiagramNode.Render(v))
 	}
 	lines = append(lines, bot)
-	return lines
+	return lines, overflow
 }
 
-func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map[string]int, width int) ([]string, bool) {
+func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map[string]int, width, budget int) ([]string, bool, bool) {
 	// Only render horizontal when each layer has a manageable number of nodes.
 	colBoxes := make([][][]string, len(layers))
 	colWidths := make([]int, len(layers))
@@ -921,39 +1063,46 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 
 	for li, layer := range layers {
 		if len(layer) > 3 {
-			return nil, false
+			return nil, false, false
 		}
 		colBoxes[li] = make([][]string, len(layer))
 		for ni, node := range layer {
-			box := renderNodeBox(node, max(12, width/len(layers)))
+			box, overflow := renderNodeBox(node, max(12, width/len(layers)), budget)
+			if overflow {
+				return nil, false, false
+			}
 			colBoxes[li][ni] = box
 			colWidths[li] = max(colWidths[li], ansi.StringWidth(box[0]))
 		}
 	}
 
-	// Compute connector labels between adjacent layers. Only inline a single
-	// edge between adjacent singleton layers; multi-edges or branching edges
-	// are emitted via extraEdges so no label or direction is ever overwritten.
+	// Compute connector labels between adjacent layers. Normalize RL reversed
+	// layers and ONLY draw an inline connector for a real singleton edge; pad
+	// non-singleton or empty gaps with spaces so we never invent arrows.
+	gapHasInline := make([]bool, len(layers)-1)
 	gapLabels := make([]string, len(layers)-1)
 	gapStyles := make([]edgeStyle, len(layers)-1)
 	gapBidir := make([]bool, len(layers)-1)
 	gapEdges := make([][]*mermaidEdge, len(layers)-1)
 	var extraEdges []*mermaidEdge
+	reverse := g.dir == "RL"
 	for _, e := range g.edges {
 		fl, tl := nodeLayer[e.from], nodeLayer[e.to]
-		if !e.isBack && tl == fl+1 {
+		if !e.isBack && !reverse && tl == fl+1 {
 			gapEdges[fl] = append(gapEdges[fl], e)
+		} else if !e.isBack && reverse && tl == fl-1 {
+			gapEdges[tl] = append(gapEdges[tl], e)
 		} else {
 			extraEdges = append(extraEdges, e)
 		}
 	}
 	for li, edges := range gapEdges {
 		if len(edges) == 1 && len(layers[li]) == 1 && len(layers[li+1]) == 1 {
-			gapLabels[li] = edges[0].label
+			gapHasInline[li] = true
+			gapLabels[li] = clipMermaidText(edges[0].label, max(8, width/2))
 			gapStyles[li] = edges[0].style
 			gapBidir[li] = edges[0].bidir
 		} else if len(edges) > 0 {
-			gapStyles[li] = edges[0].style
 			extraEdges = append(extraEdges, edges...)
 		}
 	}
@@ -962,14 +1111,17 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 	for li, w := range colWidths {
 		totalW += w
 		if li < len(gapWidths) {
-			gw := 5
-			if gapBidir[li] {
-				gw = 6
-			}
-			if gapLabels[li] != "" {
-				gw = ansi.StringWidth(gapLabels[li]) + 6
+			gw := 3
+			if gapHasInline[li] {
+				gw = 5
 				if gapBidir[li] {
-					gw += 2
+					gw = 6
+				}
+				if gapLabels[li] != "" {
+					gw = ansi.StringWidth(gapLabels[li]) + 6
+					if gapBidir[li] {
+						gw += 2
+					}
 				}
 			}
 			gapWidths[li] = gw
@@ -977,7 +1129,7 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 		}
 	}
 	if totalW > width {
-		return nil, false
+		return nil, false, false
 	}
 
 	// Stack each column vertically into a single block of equal height.
@@ -1014,28 +1166,43 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 	}
 
 	midRow := maxH / 2
-	out := make([]string, 0, maxH+len(extraEdges)+1)
+	out := &mermaidOut{budget: budget}
 	for r := 0; r < maxH; r++ {
 		var row strings.Builder
 		for li := range layers {
 			row.WriteString(colLines[li][r])
 			if li < len(gapWidths) {
 				gw := gapWidths[li]
-				if r == midRow {
-					row.WriteString(renderHorizArrow(gapLabels[li], gapStyles[li], gapBidir[li], gw, g.dir == "RL"))
+				if r == midRow && gapHasInline[li] {
+					row.WriteString(renderHorizArrow(gapLabels[li], gapStyles[li], gapBidir[li], gw, reverse))
 				} else {
 					row.WriteString(strings.Repeat(" ", gw))
 				}
 			}
 		}
-		out = append(out, row.String())
+		if !out.add(row.String()) {
+			return out.lines, true, true
+		}
 	}
 
 	// Emit any non-adjacent, multi-edge, multi-branch, or cycle edges concisely underneath.
 	for _, e := range extraEdges {
-		out = append(out, formatEdgeSummary(g, e, width)...)
+		if out.full() {
+			out.overflow = true
+			return out.lines, true, true
+		}
+		elLines, ov := formatEdgeSummary(g, e, width, out.remaining())
+		for _, el := range elLines {
+			if !out.add(el) {
+				return out.lines, true, true
+			}
+		}
+		if ov {
+			out.overflow = true
+			return out.lines, true, true
+		}
 	}
-	return out, true
+	return out.lines, out.overflow, true
 }
 
 func renderHorizArrow(label string, style edgeStyle, bidir bool, width int, reverse bool) string {
@@ -1073,33 +1240,35 @@ func renderHorizArrow(label string, style edgeStyle, bidir bool, width int, reve
 	return mdDiagramEdge.Render(" " + ch + " " + label + " " + ch + arrow + " ")
 }
 
-func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map[string]int, width int) []string {
-	var out []string
+func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map[string]int, width, budget int) ([]string, bool) {
+	out := &mermaidOut{budget: budget}
 	// Track subgraph headers rendered so grouped nodes appear cleanly inside a container banner.
 	activeSub := ""
-	closeSub := func() {
+	closeSub := func() bool {
 		if activeSub == "" {
-			return
+			return true
 		}
-		out = append(out, mdDiagramFrame.Render("╰"+strings.Repeat("─", max(2, width-2))+"╯"))
 		activeSub = ""
+		return out.add(mdDiagramFrame.Render("╰" + strings.Repeat("─", max(2, width-2)) + "╯"))
 	}
-	openSub := func(subID string) {
+	openSub := func(subID string) bool {
 		if subID == activeSub {
-			return
+			return true
 		}
-		closeSub()
+		if !closeSub() {
+			return false
+		}
 		if subID == "" {
-			return
+			return true
 		}
 		title := subID
 		if sg, ok := g.subMap[subID]; ok {
 			title = sg.title
 		}
-		head := "╭─ " + title + " "
+		head := "╭─ " + clipMermaidText(title, max(4, width-5)) + " "
 		fill := max(0, width-ansi.StringWidth(head)-1)
-		out = append(out, mdDiagramFrame.Render(clampRenderedLine(head+strings.Repeat("─", fill)+"╮", width)))
 		activeSub = subID
+		return out.add(mdDiagramFrame.Render(clampRenderedLine(head+strings.Repeat("─", fill)+"╮", width)))
 	}
 
 	wrapInSub := func(line string) string {
@@ -1130,6 +1299,10 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 
 	layerCenter := make([]int, len(layers))
 	for li, layer := range layers {
+		if out.full() {
+			out.overflow = true
+			return out.lines, true
+		}
 		// Determine whether entire layer belongs to one subgraph.
 		layerSub := ""
 		if len(layer) > 0 && layer[0].subgraph != "" {
@@ -1144,7 +1317,9 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 				layerSub = layer[0].subgraph
 			}
 		}
-		openSub(layerSub)
+		if !openSub(layerSub) {
+			return out.lines, true
+		}
 
 		avail := width
 		if activeSub != "" && width >= 8 {
@@ -1159,8 +1334,13 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 		}
 		boxes := make([][]string, len(layer))
 		totalW := 0
+		boxOverflow := false
 		for ni, node := range layer {
-			boxes[ni] = renderNodeBox(node, perNodeMax)
+			var ov bool
+			boxes[ni], ov = renderNodeBox(node, perNodeMax, out.remaining())
+			if ov {
+				boxOverflow = true
+			}
 			if ni > 0 {
 				totalW += gap
 			}
@@ -1188,16 +1368,31 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 						row.WriteString(strings.Repeat(" ", bw))
 					}
 				}
-				out = append(out, wrapInSub(row.String()))
+				if !out.add(wrapInSub(row.String())) {
+					return out.lines, true
+				}
+			}
+			if boxOverflow {
+				out.overflow = true
+				return out.lines, true
 			}
 		} else {
 			layerCenter[li] = min(4, avail/2)
 			for ni, node := range layer {
 				if ni > 0 {
-					out = append(out, wrapInSub(""))
+					if !out.add(wrapInSub("")) {
+						return out.lines, true
+					}
 				}
-				for _, line := range renderNodeBox(node, avail) {
-					out = append(out, wrapInSub(line))
+				nodeBox, ov := renderNodeBox(node, avail, out.remaining())
+				for _, line := range nodeBox {
+					if !out.add(wrapInSub(line)) {
+						return out.lines, true
+					}
+				}
+				if ov {
+					out.overflow = true
+					return out.lines, true
 				}
 			}
 		}
@@ -1218,7 +1413,9 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 				}
 			}
 			if !nextSame {
-				closeSub()
+				if !closeSub() {
+					return out.lines, true
+				}
 			}
 		}
 
@@ -1238,49 +1435,85 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 			}
 			pad := strings.Repeat(" ", cx)
 			if e.bidir {
-				out = append(out, wrapInSub(pad+mdDiagramEdge.Render("▲")))
+				if !out.add(wrapInSub(pad + mdDiagramEdge.Render("▲"))) {
+					return out.lines, true
+				}
 			}
 			if e.label != "" {
-				out = append(out, wrapInSub(pad+mdDiagramEdge.Render(stem+" "+e.label)))
+				lbl := clipMermaidText(e.label, max(4, connAvail-cx-2))
+				if !out.add(wrapInSub(pad + mdDiagramEdge.Render(stem+" "+lbl))) {
+					return out.lines, true
+				}
 			} else {
-				out = append(out, wrapInSub(pad+mdDiagramEdge.Render(stem)))
+				if !out.add(wrapInSub(pad + mdDiagramEdge.Render(stem))) {
+					return out.lines, true
+				}
 			}
 			head := "▼"
 			if e.style == edgeUndirected && !e.bidir {
 				head = stem
 			}
-			out = append(out, wrapInSub(pad+mdDiagramEdge.Render(head)))
+			if !out.add(wrapInSub(pad + mdDiagramEdge.Render(head))) {
+				return out.lines, true
+			}
 		} else if len(directEdges) > 0 {
 			for _, e := range directEdges {
-				for _, el := range formatEdgeSummary(g, e, connAvail) {
-					out = append(out, wrapInSub(el))
+				if out.full() {
+					out.overflow = true
+					return out.lines, true
+				}
+				elLines, ov := formatEdgeSummary(g, e, connAvail, out.remaining())
+				for _, el := range elLines {
+					if !out.add(wrapInSub(el)) {
+						return out.lines, true
+					}
+				}
+				if ov {
+					out.overflow = true
+					return out.lines, true
 				}
 			}
 			if li+1 < len(layers) {
 				cx := min(layerCenter[li], max(0, connAvail-1))
-				out = append(out, wrapInSub(strings.Repeat(" ", cx)+mdDiagramEdge.Render("▼")))
+				if !out.add(wrapInSub(strings.Repeat(" ", cx) + mdDiagramEdge.Render("▼"))) {
+					return out.lines, true
+				}
 			}
 		}
 
 		for _, e := range sideEdges {
-			for _, el := range formatEdgeSummary(g, e, connAvail) {
-				out = append(out, wrapInSub(el))
+			if out.full() {
+				out.overflow = true
+				return out.lines, true
+			}
+			elLines, ov := formatEdgeSummary(g, e, connAvail, out.remaining())
+			for _, el := range elLines {
+				if !out.add(wrapInSub(el)) {
+					return out.lines, true
+				}
+			}
+			if ov {
+				out.overflow = true
+				return out.lines, true
 			}
 		}
 	}
 	closeSub()
-	return out
+	return out.lines, out.overflow
 }
 
-func formatEdgeSummary(g *mermaidGraph, e *mermaidEdge, width int) []string {
+func formatEdgeSummary(g *mermaidGraph, e *mermaidEdge, width, maxLines int) ([]string, bool) {
+	labelCap := min(max(16, width), 120)
 	srcLabel := e.from
 	if n := g.nodeMap[e.from]; n != nil {
 		srcLabel = n.label
 	}
+	srcLabel = clipMermaidText(srcLabel, labelCap)
 	dstLabel := e.to
 	if n := g.nodeMap[e.to]; n != nil {
 		dstLabel = n.label
 	}
+	dstLabel = clipMermaidText(dstLabel, labelCap)
 	op := "──▶"
 	switch e.style {
 	case edgeDashed:
@@ -1299,15 +1532,16 @@ func formatEdgeSummary(g *mermaidGraph, e *mermaidEdge, width int) []string {
 	}
 	var line string
 	if e.label != "" {
-		line = fmt.Sprintf("%s%s %s %s (%s)", prefix, srcLabel, op, dstLabel, e.label)
+		edgeLbl := clipMermaidText(e.label, labelCap)
+		line = fmt.Sprintf("%s%s %s %s (%s)", prefix, srcLabel, op, dstLabel, edgeLbl)
 	} else {
 		line = fmt.Sprintf("%s%s %s %s", prefix, srcLabel, op, dstLabel)
 	}
-	wrapped := strings.Split(ansi.Hardwrap(line, max(4, width), true), "\n")
+	wrapped, overflow := wrapMermaidBounded(line, max(4, width), maxLines)
 	for i, part := range wrapped {
 		wrapped[i] = mdDiagramEdge.Render(part)
 	}
-	return wrapped
+	return wrapped, overflow
 }
 
 // --- Sequence Diagram ---
@@ -1529,20 +1763,20 @@ func parseSeqMessage(sd *sequenceDiagram, line string) (seqEvent, bool) {
 	return seqEvent{kind: seqMsg, from: from, to: to, text: text, dashed: bestSpec.dashed, cross: bestSpec.cross}, true
 }
 
-func renderSequenceDiagram(sd *sequenceDiagram, width int) []string {
+func renderSequenceDiagram(sd *sequenceDiagram, width, budget int) ([]string, bool) {
 	n := len(sd.participants)
 	if n == 0 {
-		return []string{muted.Render("(empty sequence diagram)")}
+		return []string{muted.Render("(empty sequence diagram)")}, false
 	}
 	// Decide between wide lifeline layout and narrow structured timeline.
 	colW := width / n
 	if n <= 6 && colW >= 14 {
-		return renderSequenceLifelines(sd, width, colW)
+		return renderSequenceLifelines(sd, width, colW, budget)
 	}
-	return renderSequenceCompact(sd, width)
+	return renderSequenceCompact(sd, width, budget)
 }
 
-func renderSequenceLifelines(sd *sequenceDiagram, width, colW int) []string {
+func renderSequenceLifelines(sd *sequenceDiagram, width, colW, budget int) ([]string, bool) {
 	n := len(sd.participants)
 	idxMap := make(map[string]int, n)
 	centers := make([]int, n)
@@ -1555,7 +1789,7 @@ func renderSequenceLifelines(sd *sequenceDiagram, width, colW int) []string {
 	var topRow, midRow, botRow strings.Builder
 	for i, p := range sd.participants {
 		boxMax := max(6, colW-2)
-		lbl := ansi.Truncate(p.label, max(2, boxMax-4), "…")
+		lbl := clipMermaidText(p.label, max(2, boxMax-4))
 		innerW := ansi.StringWidth(lbl) + 2
 		boxW := innerW + 2
 		leftPad := max(0, (colW-boxW)/2)
@@ -1608,40 +1842,57 @@ func renderSequenceLifelines(sd *sequenceDiagram, width, colW int) []string {
 		return b.String()
 	}
 
-	out := []string{topRow.String(), midRow.String(), botRow.String()}
+	out := &mermaidOut{budget: budget}
+	for _, hdr := range []string{topRow.String(), midRow.String(), botRow.String()} {
+		if !out.add(hdr) {
+			return out.lines, true
+		}
+	}
 	for _, ev := range sd.events {
+		if out.full() {
+			out.overflow = true
+			return out.lines, true
+		}
 		switch ev.kind {
 		case seqBlockStart:
 			label := "[" + ev.tag + "]"
 			if ev.text != "" {
-				label += " " + ev.text
+				label += " " + clipMermaidText(ev.text, max(4, width-len(label)-6))
 			}
 			head := "┌─ " + label + " "
 			fill := max(0, width-ansi.StringWidth(head)-1)
-			out = append(out, mdDiagramFrame.Render(clampRenderedLine(head+strings.Repeat("─", fill)+"┐", width)))
+			if !out.add(mdDiagramFrame.Render(clampRenderedLine(head+strings.Repeat("─", fill)+"┐", width))) {
+				return out.lines, true
+			}
 
 		case seqBlockMid:
 			label := "[" + ev.tag + "]"
 			if ev.text != "" {
-				label += " " + ev.text
+				label += " " + clipMermaidText(ev.text, max(4, width-len(label)-6))
 			}
 			head := "├─ " + label + " "
 			fill := max(0, width-ansi.StringWidth(head)-1)
-			out = append(out, mdDiagramFrame.Render(clampRenderedLine(head+strings.Repeat("─", fill)+"┤", width)))
+			if !out.add(mdDiagramFrame.Render(clampRenderedLine(head+strings.Repeat("─", fill)+"┤", width))) {
+				return out.lines, true
+			}
 
 		case seqBlockEnd:
-			out = append(out, mdDiagramFrame.Render("└"+strings.Repeat("─", max(0, width-2))+"┘"))
+			if !out.add(mdDiagramFrame.Render("└" + strings.Repeat("─", max(0, width-2)) + "┘")) {
+				return out.lines, true
+			}
 
 		case seqNote:
 			fIdx, tIdx := idxMap[ev.from], idxMap[ev.to]
 			leftC, rightC := centers[min(fIdx, tIdx)], centers[max(fIdx, tIdx)]
-			note := "[Note: " + ev.text + "]"
+			note := "[Note: " + clipMermaidText(ev.text, max(4, width-8)) + "]"
 			noteW := ansi.StringWidth(note)
 			start := max(0, (leftC+rightC)/2-noteW/2)
 			if start+noteW > width {
 				start = max(0, width-noteW)
 			}
-			out = append(out, strings.Repeat(" ", start)+notice.Render(clampRenderedLine(note, width-start)))
+			if !out.add(strings.Repeat(" ", start) + notice.Render(clampRenderedLine(note, width-start))) {
+				return out.lines, true
+			}
 
 		case seqMsg:
 			fIdx, tIdx := idxMap[ev.from], idxMap[ev.to]
@@ -1657,7 +1908,7 @@ func renderSequenceLifelines(sd *sequenceDiagram, width, colW int) []string {
 				line1 := string(buf1)
 				if ev.text != "" && fc+4 < width {
 					avail := width - (fc + 4)
-					line1 = string(buf1[:fc+3]) + " " + mdDiagramEdge.Render(ansi.Truncate(ev.text, avail, "…"))
+					line1 = string(buf1[:fc+3]) + " " + mdDiagramEdge.Render(clipMermaidText(ev.text, avail))
 				}
 				buf2 := lifelineRow()
 				if fc+2 < width {
@@ -1665,7 +1916,9 @@ func renderSequenceLifelines(sd *sequenceDiagram, width, colW int) []string {
 					buf2[fc+1] = '─'
 					buf2[fc+2] = '┘'
 				}
-				out = append(out, line1, string(buf2))
+				if !out.add(line1) || !out.add(string(buf2)) {
+					return out.lines, true
+				}
 				continue
 			}
 
@@ -1673,10 +1926,12 @@ func renderSequenceLifelines(sd *sequenceDiagram, width, colW int) []string {
 			span := max(2, rightC-leftC)
 			if ev.text != "" {
 				lblBuf := lifelineRow()
-				lbl := ansi.Truncate(ev.text, max(2, span-2), "…")
+				lbl := clipMermaidText(ev.text, max(2, span-2))
 				start := leftC + max(1, (span-ansi.StringWidth(lbl))/2)
 				placeString(lblBuf, start, lbl)
-				out = append(out, mdDiagramEdge.Render(renderCells(lblBuf)))
+				if !out.add(mdDiagramEdge.Render(renderCells(lblBuf))) {
+					return out.lines, true
+				}
 			}
 			arrowBuf := lifelineRow()
 			stem := '─'
@@ -1701,58 +1956,84 @@ func renderSequenceLifelines(sd *sequenceDiagram, width, colW int) []string {
 				}
 				arrowBuf[leftC+1] = head
 			}
-			out = append(out, string(arrowBuf))
+			if !out.add(string(arrowBuf)) {
+				return out.lines, true
+			}
 		}
 	}
-	out = append(out, string(lifelineRow()))
-	return out
+	out.add(string(lifelineRow()))
+	return out.lines, out.overflow
 }
 
-func renderSequenceCompact(sd *sequenceDiagram, width int) []string {
-	var names []string
+func renderSequenceCompact(sd *sequenceDiagram, width, budget int) ([]string, bool) {
+	aliasCap := min(max(12, width), 80)
+	textCap := min(max(16, width*4), 512)
+	names := make([]string, 0, len(sd.participants))
 	for _, p := range sd.participants {
-		names = append(names, p.label)
+		names = append(names, clipMermaidText(p.label, aliasCap))
 	}
-	var out []string
-	for _, part := range wrapStyledLines(mdDiagramNode.Render("Participants: "+strings.Join(names, ", ")), width) {
-		out = append(out, part)
+	out := &mermaidOut{budget: budget}
+	hdrParts, ov := wrapMermaidBounded("Participants: "+strings.Join(names, ", "), width, out.remaining())
+	for _, part := range hdrParts {
+		if !out.add(mdDiagramNode.Render(part)) {
+			return out.lines, true
+		}
+	}
+	if ov {
+		return out.lines, true
 	}
 	nameOf := func(id string) string {
 		if p := sd.partMap[id]; p != nil {
-			return p.label
+			return clipMermaidText(p.label, aliasCap)
 		}
-		return id
+		return clipMermaidText(id, aliasCap)
 	}
 	indent := 0
 	for _, ev := range sd.events {
+		if out.full() {
+			out.overflow = true
+			return out.lines, true
+		}
 		pad := strings.Repeat("  ", min(indent, 3))
 		switch ev.kind {
 		case seqBlockStart:
 			label := "[" + ev.tag + "]"
 			if ev.text != "" {
-				label += " " + ev.text
+				label += " " + clipMermaidText(ev.text, textCap)
 			}
-			out = append(out, pad+mdDiagramFrame.Render("┌ "+label))
+			if !out.add(pad + mdDiagramFrame.Render("┌ "+label)) {
+				return out.lines, true
+			}
 			indent++
 		case seqBlockMid:
 			cur := strings.Repeat("  ", max(0, min(indent-1, 3)))
 			label := "[" + ev.tag + "]"
 			if ev.text != "" {
-				label += " " + ev.text
+				label += " " + clipMermaidText(ev.text, textCap)
 			}
-			out = append(out, cur+mdDiagramFrame.Render("├ "+label))
+			if !out.add(cur + mdDiagramFrame.Render("├ "+label)) {
+				return out.lines, true
+			}
 		case seqBlockEnd:
 			indent = max(0, indent-1)
 			cur := strings.Repeat("  ", min(indent, 3))
-			out = append(out, cur+mdDiagramFrame.Render("└ end"))
+			if !out.add(cur + mdDiagramFrame.Render("└ end")) {
+				return out.lines, true
+			}
 		case seqNote:
 			target := nameOf(ev.from)
 			if ev.to != "" && ev.to != ev.from {
 				target += ", " + nameOf(ev.to)
 			}
-			line := fmt.Sprintf("%s[Note %s] %s", pad, target, ev.text)
-			for _, part := range wrapStyledLines(notice.Render(line), width) {
-				out = append(out, part)
+			line := fmt.Sprintf("%s[Note %s] %s", pad, target, clipMermaidText(ev.text, textCap))
+			parts, cut := wrapMermaidBounded(line, width, out.remaining())
+			for _, part := range parts {
+				if !out.add(notice.Render(part)) {
+					return out.lines, true
+				}
+			}
+			if cut {
+				return out.lines, true
 			}
 		case seqMsg:
 			fromName := nameOf(ev.from)
@@ -1764,13 +2045,19 @@ func renderSequenceCompact(sd *sequenceDiagram, width int) []string {
 			if ev.cross {
 				op = "──✕"
 			}
-			line := fmt.Sprintf("%s%s %s %s: %s", pad, fromName, op, toName, ev.text)
-			for _, part := range wrapStyledLines(mdDiagramEdge.Render(line), width) {
-				out = append(out, part)
+			line := fmt.Sprintf("%s%s %s %s: %s", pad, fromName, op, toName, clipMermaidText(ev.text, textCap))
+			parts, cut := wrapMermaidBounded(line, width, out.remaining())
+			for _, part := range parts {
+				if !out.add(mdDiagramEdge.Render(part)) {
+					return out.lines, true
+				}
+			}
+			if cut {
+				return out.lines, true
 			}
 		}
 	}
-	return out
+	return out.lines, out.overflow
 }
 
 // --- State Diagram (compiles to shared mermaidGraph IR) ---
@@ -1979,17 +2266,18 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 			}
 			continue
 		}
-		// Split optional label at the first colon before matching relation
-		// operators so arrow-like tokens in the label don't hijack parsing.
+		// Split optional label at the first unquoted colon before matching
+		// relation operators outside quoted cardinality strings so ranges like
+		// "0..*" are never mistaken for the ".." relation operator.
 		header, label := t, ""
-		if colon := strings.IndexByte(t, ':'); colon >= 0 {
+		if colon := indexUnquoted(t, ":"); colon >= 0 {
 			header = strings.TrimSpace(t[:colon])
 			label = strings.TrimSpace(t[colon+1:])
 		}
 		bestIdx := -1
 		bestOp := ""
 		for _, op := range classOps {
-			if idx := strings.Index(header, op); idx > 0 {
+			if idx := indexUnquoted(header, op); idx > 0 {
 				if bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(op) > len(bestOp)) {
 					bestIdx = idx
 					bestOp = op
@@ -2059,48 +2347,94 @@ func parseERDiagram(lines []string) *boxRelationDiagram {
 	return d
 }
 
-func renderBoxRelationDiagram(d *boxRelationDiagram, width int) []string {
-	var out []string
+func renderBoxRelationDiagram(d *boxRelationDiagram, width, budget int) ([]string, bool) {
+	out := &mermaidOut{budget: budget}
+	labelCap := min(max(16, width), 120)
 	for i, b := range d.boxes {
+		if out.full() {
+			out.overflow = true
+			return out.lines, true
+		}
 		if i > 0 {
-			out = append(out, "")
+			if !out.add("") {
+				return out.lines, true
+			}
 		}
 		innerMax := max(4, width-4)
-		title := ansi.Truncate(b.name, innerMax, "…")
+		title := clipMermaidText(b.name, innerMax)
 		boxW := ansi.StringWidth(title)
 		var wrappedMembers []string
+		memberBudget := max(1, out.remaining()-3)
+		memberOverflow := false
 		for _, m := range b.members {
-			for _, part := range strings.Split(ansi.Hardwrap(m, innerMax, true), "\n") {
+			rem := memberBudget - len(wrappedMembers)
+			if rem <= 0 {
+				memberOverflow = true
+				break
+			}
+			parts, cut := wrapMermaidBounded(m, innerMax, rem)
+			for _, part := range parts {
 				wrappedMembers = append(wrappedMembers, part)
 				boxW = max(boxW, ansi.StringWidth(part))
 			}
+			if cut {
+				memberOverflow = true
+				break
+			}
 		}
 		innerW := boxW + 2
-		out = append(out, mdDiagramNode.Render("┌"+strings.Repeat("─", innerW)+"┐"))
+		if !out.add(mdDiagramNode.Render("┌" + strings.Repeat("─", innerW) + "┐")) {
+			return out.lines, true
+		}
 		tPad := max(0, boxW-ansi.StringWidth(title))
-		out = append(out, mdDiagramNode.Render("│ "+title+strings.Repeat(" ", tPad)+" │"))
+		if !out.add(mdDiagramNode.Render("│ " + title + strings.Repeat(" ", tPad) + " │")) {
+			return out.lines, true
+		}
 		if len(wrappedMembers) > 0 {
-			out = append(out, mdDiagramNode.Render("├"+strings.Repeat("─", innerW)+"┤"))
+			if !out.add(mdDiagramNode.Render("├" + strings.Repeat("─", innerW) + "┤")) {
+				return out.lines, true
+			}
 			for _, m := range wrappedMembers {
 				mPad := max(0, boxW-ansi.StringWidth(m))
-				out = append(out, mdDiagramNode.Render("│ ")+mdCodeTextStyle.Render(m)+strings.Repeat(" ", mPad)+mdDiagramNode.Render(" │"))
+				if !out.add(mdDiagramNode.Render("│ ") + mdCodeTextStyle.Render(m) + strings.Repeat(" ", mPad) + mdDiagramNode.Render(" │")) {
+					return out.lines, true
+				}
 			}
 		}
-		out = append(out, mdDiagramNode.Render("└"+strings.Repeat("─", innerW)+"┘"))
+		if !out.add(mdDiagramNode.Render("└" + strings.Repeat("─", innerW) + "┘")) {
+			return out.lines, true
+		}
+		if memberOverflow {
+			out.overflow = true
+			return out.lines, true
+		}
 	}
 	if len(d.relations) > 0 {
-		if len(out) > 0 {
-			out = append(out, "")
+		if len(out.lines) > 0 {
+			if !out.add("") {
+				return out.lines, true
+			}
 		}
 		for _, r := range d.relations {
-			line := fmt.Sprintf("  %s %s %s", r.left, r.op, r.right)
-			if r.label != "" {
-				line += " : " + r.label
+			if out.full() {
+				out.overflow = true
+				return out.lines, true
 			}
-			for _, part := range strings.Split(ansi.Hardwrap(line, max(4, width), true), "\n") {
-				out = append(out, mdDiagramEdge.Render(part))
+			line := fmt.Sprintf("  %s %s %s", clipMermaidText(r.left, labelCap), r.op, clipMermaidText(r.right, labelCap))
+			if r.label != "" {
+				line += " : " + clipMermaidText(r.label, labelCap)
+			}
+			parts, cut := wrapMermaidBounded(line, max(4, width), out.remaining())
+			for _, part := range parts {
+				if !out.add(mdDiagramEdge.Render(part)) {
+					return out.lines, true
+				}
+			}
+			if cut {
+				out.overflow = true
+				return out.lines, true
 			}
 		}
 	}
-	return out
+	return out.lines, out.overflow
 }

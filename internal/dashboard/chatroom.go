@@ -163,10 +163,6 @@ func (m *model) chatTargetAnchor() string {
 			return line.anchor
 		}
 	}
-	anchors := m.chatCollapsibleAnchors()
-	if len(anchors) > 0 {
-		return anchors[len(anchors)-1]
-	}
 	return ""
 }
 

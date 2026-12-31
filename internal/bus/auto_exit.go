@@ -191,7 +191,8 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	cancelledLaunch := j.State == "cancelled" && j.Worker == a.ID &&
 		j.Message != "" && j.Message == a.FirstDelivery && a.TurnDelivery == "" && a.UnclaimedLaunch
 	unclaimedNativeHandoff := a.unconfirmedFirstNativeDelivery() && a.Active != ""
-	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch && !unclaimedNativeHandoff {
+	closedDiscussionIdle := j.Discussion != "" && a.SessionClosed && !tx.memberInOpenDiscussion(a.ID) && a.Active == ""
+	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch && !unclaimedNativeHandoff && !closedDiscussionIdle {
 		if j.State == "cancelled" {
 			if !a.firstClaudeDelivery() {
 				return nil

@@ -493,6 +493,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		return tx.readDiscussion(d, p.View, p.After)
 	}
 	if t := tx.task(p.Ref); t != nil && p.View != "threads" {
+		if !tx.canReadDiscussionTask(t) {
+			return nil, errors.New("unknown reference")
+		}
 		var delivery string
 		if t.Message != "" {
 			m, e := tx.message(t.Message)
@@ -575,6 +578,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 	if strings.HasPrefix(p.Ref, "r") {
 		var text, sha, author, task string
 		if err := tx.db.QueryRow("SELECT body,git_sha,author,task FROM results WHERE team=? AND ref=?", tx.ID, p.Ref).Scan(&text, &sha, &author, &task); err != nil {
+			return nil, errors.New("unknown result")
+		}
+		if targetTask := tx.task(task); targetTask != nil && !tx.canReadDiscussionTask(targetTask) {
 			return nil, errors.New("unknown result")
 		}
 		out := object{"commit": sha, "from": author, "task": task}

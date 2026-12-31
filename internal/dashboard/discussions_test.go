@@ -2819,6 +2819,30 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 		t.Fatalf("Space at live tail should fold a visible tail card, collapsed=%v visible=%v", m.chatCollapsed, visible)
 	}
 
+	// M10: In a tiny 1-2 row viewport showing ONLY the concluded footer (or ONLY header metadata at Home),
+	// Space/z must leave fold state completely unchanged instead of folding an invisible card!
+	snapTiny := discussionSnapshot()
+	snapTiny.Discussions[0].State = "concluded"
+	mTiny := newModel(t.Context(), &chatClient{snap: snapTiny, bodies: client.bodies}, "g1", false)
+	t.Cleanup(mTiny.cancel)
+	mTiny.width, mTiny.height = 100, 7
+	mTiny.send(snapshotMsg{team: "g1", generation: mTiny.generation, snapshot: snapTiny})
+	mTiny.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	drainAllChatWaves(t, mTiny, mTiny.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
+	// At tail of concluded discussion with 1-2 body rows, only footer is visible -> Space/z must be a no-op!
+	mTiny.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	mTiny.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	mTiny.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	if len(mTiny.chatCollapsed) != 0 {
+		t.Fatalf("Space/z folded an invisible card when only footer was visible: %v", mTiny.chatCollapsed)
+	}
+	// At Home with 1-2 body rows showing only header metadata -> Space/z must also be a no-op!
+	mTiny.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+	mTiny.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	if len(mTiny.chatCollapsed) != 0 {
+		t.Fatalf("Space folded an invisible card when only header metadata was visible: %v", mTiny.chatCollapsed)
+	}
+
 	// 2. chatPanel: clicking an earlier visible card in live-tail mode must keep it selected for Space/Enter!
 	snap2 := board.Snapshot{
 		Team: board.Summary{ID: "g1", Title: "Click Live Tail", Version: 1, Total: 2, Done: 2},

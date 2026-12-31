@@ -996,6 +996,49 @@ func (idx *linkMatchIndex) parseAt(s string, start int) (label, url string, next
 	return label, url, closeParen + 1, true
 }
 
+// backtickRunIndex indexes contiguous backtick runs by length once in O(N) so
+// even descending unmatched run lengths (k, k-1, ..., 1) match in O(1) amortized.
+type backtickRunIndex struct {
+	built  bool
+	byLen  map[int][]int
+	cursor map[int]int
+}
+
+func (idx *backtickRunIndex) ensure(s string) {
+	if idx.built {
+		return
+	}
+	idx.built = true
+	idx.byLen = make(map[int][]int)
+	idx.cursor = make(map[int]int)
+	for i := 0; i < len(s); {
+		if s[i] != '`' {
+			i++
+			continue
+		}
+		start := i
+		for i < len(s) && s[i] == '`' {
+			i++
+		}
+		runLen := i - start
+		idx.byLen[runLen] = append(idx.byLen[runLen], start)
+	}
+}
+
+func (idx *backtickRunIndex) nextAfter(s string, pos, ticks int) int {
+	idx.ensure(s)
+	positions := idx.byLen[ticks]
+	c := idx.cursor[ticks]
+	for c < len(positions) && positions[c] <= pos {
+		c++
+	}
+	idx.cursor[ticks] = c
+	if c < len(positions) {
+		return positions[c]
+	}
+	return -1
+}
+
 func renderInlineWithBaseDepth(s string, base lipgloss.Style, depth int) string {
 	hasBase := base.GetBold() || base.GetItalic() || base.GetUnderline() || base.GetForeground() != (lipgloss.NoColor{})
 	emitPlain := func(b *strings.Builder, txt string) {
@@ -1025,15 +1068,15 @@ func renderInlineWithBaseDepth(s string, base lipgloss.Style, depth int) string 
 	}
 
 	var (
-		links          linkMatchIndex
-		minFailedTicks int
-		noAngleClose   bool
-		noStrike       bool
-		noBoldItalic   bool
-		noBoldStar     bool
-		noBoldUnder    bool
-		noItalicStar   bool
-		noItalicUnder  bool
+		links         linkMatchIndex
+		ticksIdx      backtickRunIndex
+		noAngleClose  bool
+		noStrike      bool
+		noBoldItalic  bool
+		noBoldStar    bool
+		noBoldUnder   bool
+		noItalicStar  bool
+		noItalicUnder bool
 	)
 
 	n := len(s)
@@ -1045,28 +1088,23 @@ func renderInlineWithBaseDepth(s string, base lipgloss.Style, depth int) string 
 			continue
 		}
 
-		// Inline code span: `...` or ``...``
+		// Inline code span: `...` or ``...`` (strictly O(N) via backtickRunIndex)
 		if s[i] == '`' {
 			ticks := 0
 			for i+ticks < n && s[i+ticks] == '`' {
 				ticks++
 			}
-			if minFailedTicks == 0 || ticks < minFailedTicks {
-				delim := s[i : i+ticks]
-				if end := strings.Index(s[i+ticks:], delim); end >= 0 {
-					code := s[i+ticks : i+ticks+end]
-					if len(code) >= 2 && strings.HasPrefix(code, " ") && strings.HasSuffix(code, " ") && strings.TrimSpace(code) != "" {
-						code = code[1 : len(code)-1]
-					}
-					flushPlain()
-					b.WriteString(mdInlineCodeStyle.Render(code))
-					i += ticks + end + ticks
-					continue
+			if closePos := ticksIdx.nextAfter(s, i, ticks); closePos >= 0 {
+				code := s[i+ticks : closePos]
+				if len(code) >= 2 && strings.HasPrefix(code, " ") && strings.HasSuffix(code, " ") && strings.TrimSpace(code) != "" {
+					code = code[1 : len(code)-1]
 				}
-				minFailedTicks = ticks
+				flushPlain()
+				b.WriteString(mdInlineCodeStyle.Render(code))
+				i = closePos + ticks
+				continue
 			}
-			// Emit the entire unmatched backtick run at once so nested suffixes
-			// are not re-evaluated.
+			// Emit the entire unmatched backtick run at once.
 			plain.WriteString(s[i : i+ticks])
 			i += ticks
 			continue
