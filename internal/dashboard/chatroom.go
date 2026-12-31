@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -16,7 +17,23 @@ const (
 	maxChatInFlight   = 4
 	maxChatCacheDocs  = 48
 	maxChatCacheBytes = 8 * 1024 * 1024
+	maxChatBodyBytes  = 64 * 1024
+	maxChatCardLines  = 200
 )
+
+// clipChatBody bounds a single chatroom preview body to maxChatBodyBytes at a
+// valid UTF-8 rune boundary so all working-set documents fit comfortably inside
+// the chatroom cache without starving metadata or middle turns.
+func clipChatBody(body string) (string, bool) {
+	if len(body) <= maxChatBodyBytes {
+		return body, false
+	}
+	cut := maxChatBodyBytes
+	for cut > 0 && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	return body[:cut], true
+}
 
 type chatLayoutKey struct {
 	discID       string
@@ -333,12 +350,17 @@ func (m *model) storeChatBody(ref, body string) {
 	if m.chatBodies == nil {
 		m.chatBodies = make(map[string]string)
 	}
+	if m.chatTruncated == nil {
+		m.chatTruncated = make(map[string]bool)
+	}
+	body, truncated := clipChatBody(body)
 	if prev, ok := m.chatBodies[ref]; ok {
 		m.chatBodyBytes -= len(prev)
 		if idx := slices.Index(m.chatBodyOrder, ref); idx >= 0 {
 			m.chatBodyOrder = slices.Delete(m.chatBodyOrder, idx, idx+1)
 		}
 		delete(m.chatBodies, ref)
+		delete(m.chatTruncated, ref)
 	}
 
 	// Build priority ranks from the current viewport working set so eviction
@@ -384,12 +406,18 @@ func (m *model) storeChatBody(ref, body string) {
 		if old, ok := m.chatBodies[evict]; ok {
 			m.chatBodyBytes -= len(old)
 			delete(m.chatBodies, evict)
+			delete(m.chatTruncated, evict)
 		}
 		m.deferChatRef(evict)
 	}
 
 	delete(m.chatDeferred, ref)
 	m.chatBodies[ref] = body
+	if truncated {
+		m.chatTruncated[ref] = true
+	} else {
+		delete(m.chatTruncated, ref)
+	}
 	m.chatBodyOrder = append(m.chatBodyOrder, ref)
 	m.chatBodyBytes += len(body)
 }
@@ -588,17 +616,63 @@ func (m *model) chatLines() []docLine {
 	addText := func(line string) {
 		rows = append(rows, docLine{text: line, anchor: currentAnchor})
 	}
-	addWrappedBlock := func(prefix, body string, style lipgloss.Style) {
+	addWrappedBlock := func(prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
 		bodyWidth := max(12, width-ansi.StringWidth(prefix)-1)
-		for _, rawLine := range strings.Split(strings.TrimRight(body, "\n"), "\n") {
+		rest := strings.TrimRight(body, "\n")
+		emitted := 0
+		for {
+			var rawLine string
+			hasMore := false
+			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+				rawLine = rest[:nl]
+				rest = rest[nl+1:]
+				hasMore = true
+			} else {
+				rawLine = rest
+				rest = ""
+			}
 			cleaned := CleanText(rawLine)
 			if cleaned == "" {
+				if maxLines > 0 && emitted >= maxLines {
+					truncated = true
+					break
+				}
 				addText(style.Render(prefix))
-				continue
+				emitted++
+			} else {
+				wrapped := ansi.Hardwrap(cleaned, bodyWidth, true)
+				for {
+					var part string
+					moreParts := false
+					if nl := strings.IndexByte(wrapped, '\n'); nl >= 0 {
+						part = wrapped[:nl]
+						wrapped = wrapped[nl+1:]
+						moreParts = true
+					} else {
+						part = wrapped
+						wrapped = ""
+					}
+					if maxLines > 0 && emitted >= maxLines {
+						truncated = true
+						break
+					}
+					addText(style.Render(prefix) + part)
+					emitted++
+					if !moreParts {
+						break
+					}
+				}
+				if maxLines > 0 && emitted >= maxLines && (hasMore || wrapped != "") {
+					truncated = true
+					break
+				}
 			}
-			for _, part := range strings.Split(ansi.Hardwrap(cleaned, bodyWidth, true), "\n") {
-				addText(style.Render(prefix) + part)
+			if !hasMore {
+				break
 			}
+		}
+		if truncated && fullHint != "" {
+			addText(style.Render(prefix) + muted.Render("… (preview truncated in chatroom; "+fullHint+")"))
 		}
 	}
 
@@ -639,7 +713,7 @@ func (m *model) chatLines() []docLine {
 		if topic != "" {
 			addText("")
 			addText(accent.Render("Topic"))
-			addWrappedBlock("┃ ", topic, accent)
+			addWrappedBlock("┃ ", topic, accent, maxChatCardLines, m.chatTruncated[d.TopicRef], "open Documents [p] for full file")
 		}
 	} else if errMsg := m.chatErrors[d.TopicRef]; errMsg != "" {
 		addText(notice.Render("┃ Topic preview error: " + CleanText(errMsg) + " (press R to retry)"))
@@ -668,7 +742,7 @@ func (m *model) chatLines() []docLine {
 			}
 			addText(gHeader)
 			if gBody, ok := m.chatBodies[g.Ref]; ok && strings.TrimSpace(gBody) != "" {
-				addWrappedBlock("┃ ", extractMarkdownSection(gBody, "Guidance"), notice)
+				addWrappedBlock("┃ ", extractMarkdownSection(gBody, "Guidance"), notice, maxChatCardLines, m.chatTruncated[g.Ref], "open Documents [p] for full file")
 			} else if errMsg := m.chatErrors[g.Ref]; errMsg != "" {
 				addText(notice.Render("┃ Guidance preview error: " + CleanText(errMsg) + " (press R to retry)"))
 			} else if m.chatDeferred[g.Ref] {
@@ -716,11 +790,16 @@ func (m *model) chatLines() []docLine {
 
 				body := strings.TrimSpace(turn.Summary)
 				var errMsg string
+				var deferredNotice bool
+				var bodyTruncated bool
 				if !m.chatCompact && turn.ResultRef != "" {
 					if loaded, ok := m.chatBodies[turn.ResultRef]; ok && strings.TrimSpace(loaded) != "" {
 						body = strings.TrimSpace(loaded)
+						bodyTruncated = m.chatTruncated[turn.ResultRef]
 					} else if msg, failed := m.chatErrors[turn.ResultRef]; failed {
 						errMsg = msg
+					} else if m.chatDeferred[turn.ResultRef] {
+						deferredNotice = true
 					} else if m.chatPending[turn.ResultRef] && body == "" {
 						body = "Loading message…"
 					}
@@ -729,10 +808,13 @@ func (m *model) chatLines() []docLine {
 					body = "(empty response)"
 				}
 				if body != "" {
-					addWrappedBlock("│ ", body, muted)
+					addWrappedBlock("│ ", body, muted, maxChatCardLines, bodyTruncated, "open Results [r] or press p for full document")
+				}
+				if deferredNotice {
+					addWrappedBlock("│ ", "Full body deferred by cache budget (scroll here, press R, or open Results [r])", muted, 4, false, "")
 				}
 				if errMsg != "" {
-					addWrappedBlock("│ ", "Preview error: "+errMsg+" (press R to retry)", notice)
+					addWrappedBlock("│ ", "Preview error: "+errMsg+" (press R to retry)", notice, 8, false, "")
 				}
 				continue
 			}
@@ -757,7 +839,7 @@ func (m *model) chatLines() []docLine {
 			}
 			addText("○ " + speaker + "  " + statusText)
 			if turn.Reason != "" {
-				addWrappedBlock("│ ", turn.Reason, notice)
+				addWrappedBlock("│ ", turn.Reason, notice, 16, false, "")
 			}
 		}
 	}

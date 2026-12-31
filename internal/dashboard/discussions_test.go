@@ -660,8 +660,8 @@ func TestChatroomManualScrollAnchorsToMessageAcrossAsyncExpansionAndResize(t *te
 
 func TestChatroomEightMiBVisibleTurnEvictsTopicAndQuiesces(t *testing.T) {
 	snap := discussionSnapshot()
-	marker := "EIGHT_MIB_VISIBLE_TAIL_MARKER"
-	eightMiB := strings.Repeat("X", maxChatCacheBytes-len(marker)) + marker
+	marker := "EIGHT_MIB_VISIBLE_HEAD_MARKER"
+	eightMiB := marker + "\n" + strings.Repeat("X", maxChatCacheBytes-len(marker)-1)
 	snap.Discussions[0].Guidance = nil
 	snap.Discussions[0].Rounds = []board.DiscussionRound{
 		{
@@ -692,47 +692,60 @@ func TestChatroomEightMiBVisibleTurnEvictsTopicAndQuiesces(t *testing.T) {
 	if m.chatBodyBytes > maxChatCacheBytes {
 		t.Fatalf("cache bytes %d exceeded budget %d", m.chatBodyBytes, maxChatCacheBytes)
 	}
+	if !strings.Contains(ansi.Strip(m.View()), "preview truncated in chatroom") {
+		t.Fatalf("8 MiB visible turn did not show truncation footer at tail:\n%s", ansi.Strip(m.View()))
+	}
+	m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
 	if !strings.Contains(ansi.Strip(m.View()), marker) {
-		t.Fatalf("8 MiB visible turn did not render in viewport:\n%s", ansi.Strip(m.View()))
+		t.Fatalf("8 MiB visible turn head marker missing:\n%s", ansi.Strip(m.View()))
 	}
 }
 
 func TestChatroomScrollingWithinSameMessageDoesNotRefetchDeferredPeer(t *testing.T) {
 	snap := discussionSnapshot()
-	fiveMiB1 := "TURN1_HEAD_MARKER\n" + strings.Repeat("A line of 5 MiB turn one content.\n", 150000)
-	fiveMiB2 := "TURN2_HEAD_MARKER\n" + strings.Repeat("B line of 5 MiB turn two content.\n", 150000)
 	snap.Discussions[0].Guidance = nil
-	snap.Discussions[0].Rounds = []board.DiscussionRound{
-		{
-			Round: 1,
+	snap.Discussions[0].Rounds = nil
+	bodies := map[string]string{
+		"f-topic-1": "# Scroll Budget\n\n## Topic\nNo per-line thrash",
+	}
+	// Create 52 turns (> maxChatCacheDocs=48) so oldest turns are deferred while
+	// scrolling line-by-line inside a tall 120-line newest turn.
+	for i := 1; i <= 52; i++ {
+		ref := fmt.Sprintf("r-scroll-%02d", i)
+		snap.Documents = append(snap.Documents, board.Document{
+			Ref: ref, Name: "result.md", Kind: "result", Path: "/tmp/" + ref + ".md",
+		})
+		if i == 52 {
+			bodies[ref] = "TURN52_HEAD\n" + strings.Repeat("Tail turn content line.\n", 120)
+		} else {
+			bodies[ref] = fmt.Sprintf("TURN_%02d_FULL_BODY", i)
+		}
+		snap.Discussions[0].Rounds = append(snap.Discussions[0].Rounds, board.DiscussionRound{
+			Round: i,
 			Turns: []board.DiscussionTurn{
-				{Participant: "arch", Task: "t1", State: "done", Stance: "propose", Summary: "First 5MiB turn", ResultRef: "r-turn-1", CompletedAt: 1700000100, CompletedOrder: 1},
-				{Participant: "backend", Task: "t2", State: "done", Stance: "concerns", Summary: "Second 5MiB turn", ResultRef: "r-turn-2", CompletedAt: 1700000101, CompletedOrder: 2},
+				{
+					Participant: "arch", Task: fmt.Sprintf("t-scroll-%02d", i), State: "done",
+					Stance: "propose", Summary: fmt.Sprintf("Summary %02d", i),
+					ResultRef: ref, CompletedAt: int64(1700000000 + i), CompletedOrder: 1,
+				},
 			},
-		},
+		})
 	}
-	client := &chatClient{
-		snap: snap,
-		bodies: map[string]string{
-			"f-topic-1": "# Scroll Budget\n\n## Topic\nNo per-line thrash",
-			"r-turn-1":  fiveMiB1,
-			"r-turn-2":  fiveMiB2,
-		},
-	}
+	client := &chatClient{snap: snap, bodies: bodies}
 	m := newModel(t.Context(), client, "g1", false)
 	t.Cleanup(m.cancel)
-	m.width, m.height = 100, 30
+	m.width, m.height = 100, 24
 	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
 
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
-	drainAllChatWaves(t, m, cmd, 10)
-	if !m.chatDeferred["r-turn-1"] {
-		t.Fatalf("expected r-turn-1 to be deferred behind visible r-turn-2, deferred=%v", m.chatDeferred)
+	drainAllChatWaves(t, m, cmd, 30)
+	if _, loaded := m.chatBodies["r-scroll-01"]; loaded {
+		t.Fatalf("expected oldest turn r-scroll-01 to be outside initial 48-doc cache")
 	}
 
 	callsBefore := len(client.previewCalls)
-	// Scroll up line-by-line and with mouse wheel strictly inside the 150k-line r-turn-2 body.
+	// Scroll up line-by-line and with mouse wheel strictly inside the 120-line r-scroll-52 body.
 	for range 5 {
 		if c := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}}); c != nil {
 			drainAllChatWaves(t, m, c, 5)
@@ -744,15 +757,15 @@ func TestChatroomScrollingWithinSameMessageDoesNotRefetchDeferredPeer(t *testing
 		}
 	}
 	if len(client.previewCalls) != callsBefore {
-		t.Fatalf("scrolling inside same message re-fetched deferred peer: calls grew from %d to %d (%v)",
+		t.Fatalf("scrolling inside same message re-fetched deferred peers: calls grew from %d to %d (%v)",
 			callsBefore, len(client.previewCalls), client.previewCalls[callsBefore:])
 	}
 
-	// Jumping to top brings r-turn-1 into the viewport -> must clear deferral and load r-turn-1.
+	// Jumping to top brings r-scroll-01 into the viewport -> must clear deferral and load r-scroll-01.
 	homeCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
-	drainAllChatWaves(t, m, homeCmd, 10)
-	if _, ok := m.chatBodies["r-turn-1"]; !ok {
-		t.Fatalf("scrolling onto deferred r-turn-1 did not load it")
+	drainAllChatWaves(t, m, homeCmd, 30)
+	if _, ok := m.chatBodies["r-scroll-01"]; !ok {
+		t.Fatalf("scrolling onto deferred r-scroll-01 did not load it")
 	}
 }
 
@@ -848,8 +861,7 @@ func TestChatroomCleansUnsafeRoleAndMetadata(t *testing.T) {
 
 func TestChatroomEightMiBReverseNavigationTailHomeRCompactTail(t *testing.T) {
 	snap := discussionSnapshot()
-	marker := "EIGHT_MIB_NAV_TAIL_MARKER"
-	eightMiB := strings.Repeat("Z", maxChatCacheBytes-len(marker)) + marker
+	eightMiB := "EIGHT_MIB_NAV_HEAD_MARKER\n" + strings.Repeat("Z", maxChatCacheBytes-64)
 	snap.Discussions[0].Guidance = nil
 	snap.Discussions[0].Rounds = []board.DiscussionRound{
 		{
@@ -871,46 +883,157 @@ func TestChatroomEightMiBReverseNavigationTailHomeRCompactTail(t *testing.T) {
 	m.width, m.height = 100, 30
 	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
 
-	// 1. Live tail loads 8 MiB turn and evicts topic.
+	// 1. Live tail loads 8 MiB turn excerpt and topic cleanly without starvation.
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
 	drainAllChatWaves(t, m, cmd, 10)
-	if !strings.Contains(ansi.Strip(m.View()), marker) {
-		t.Fatalf("expected 8 MiB turn rendered at tail")
+	if !strings.Contains(ansi.Strip(m.View()), "preview truncated in chatroom") {
+		t.Fatalf("expected 8 MiB turn truncation indicator at tail:\n%s", ansi.Strip(m.View()))
 	}
 
-	// 2. Home must bring topic to highest priority, evicting 8 MiB turn and rendering topic!
+	// 2. Home shows topic alongside 8 MiB turn head cleanly.
 	homeCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
 	drainAllChatWaves(t, m, homeCmd, 10)
 	if !strings.Contains(ansi.Strip(m.View()), "TOPIC_BODY_MUST_RELOAD") {
-		t.Fatalf("Home failed to reload evicted topic:\n%s", ansi.Strip(m.View()))
+		t.Fatalf("Home failed to display topic:\n%s", ansi.Strip(m.View()))
 	}
 
-	// 3. Pressing R at Home must quiesce cleanly and keep topic visible (not thrash).
+	// 3. Pressing R at Home quiesces cleanly and keeps topic visible.
 	retryCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
 	drainAllChatWaves(t, m, retryCmd, 10)
 	if !strings.Contains(ansi.Strip(m.View()), "TOPIC_BODY_MUST_RELOAD") {
 		t.Fatalf("R at Home lost topic:\n%s", ansi.Strip(m.View()))
 	}
 
-	// 4. Return to live tail (G) -> 8 MiB turn reloads and evicts topic again.
-	tailCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
-	drainAllChatWaves(t, m, tailCmd, 10)
-	if !strings.Contains(ansi.Strip(m.View()), marker) {
-		t.Fatalf("G failed to reload 8 MiB turn at tail:\n%s", ansi.Strip(m.View()))
-	}
-
-	// 5. Press 'f' to enter Compact mode while topic is evicted -> must reload topic immediately (no stuck Loading topic)!
+	// 4. Even if topic was evicted/deferred before entering Compact mode, pressing 'f' must reload topic!
+	delete(m.chatBodies, "f-topic-1")
+	m.deferChatRef("f-topic-1")
 	compactCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
 	drainAllChatWaves(t, m, compactCmd, 10)
 	if !strings.Contains(ansi.Strip(m.View()), "TOPIC_BODY_MUST_RELOAD") {
-		t.Fatalf("entering Compact mode did not reload evicted topic:\n%s", ansi.Strip(m.View()))
+		t.Fatalf("entering Compact mode did not reload deferred topic:\n%s", ansi.Strip(m.View()))
 	}
 
-	// 6. Press 'f' back to Full mode in live tail -> 8 MiB turn reloads and quiesces cleanly.
+	// 5. Return to Full mode + live tail (G) -> 8 MiB turn renders cleanly.
 	fullCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'f'}})
 	drainAllChatWaves(t, m, fullCmd, 10)
-	if !strings.Contains(ansi.Strip(m.View()), marker) {
-		t.Fatalf("returning to Full tail failed to reload 8 MiB turn:\n%s", ansi.Strip(m.View()))
+	tailCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	drainAllChatWaves(t, m, tailCmd, 10)
+	if !strings.Contains(ansi.Strip(m.View()), "preview truncated in chatroom") {
+		t.Fatalf("returning to Full tail failed to render 8 MiB turn:\n%s", ansi.Strip(m.View()))
 	}
+}
+
+func TestChatroomTallViewportEightMiBMiddleTurnAndNewlineBoundedLayout(t *testing.T) {
+	t.Run("tall_viewport_middle_8MiB_renders_alongside_topic_and_peer_in_both_orders", func(t *testing.T) {
+		for _, order := range [][]string{
+			{"f-topic-1", "r-turn-2", "r-turn-1"},
+			{"r-turn-1", "f-topic-1", "r-turn-2"},
+		} {
+			snap := discussionSnapshot()
+			snap.Discussions[0].Guidance = nil
+			snap.Discussions[0].Rounds = []board.DiscussionRound{
+				{
+					Round: 1,
+					Turns: []board.DiscussionTurn{
+						{Participant: "arch", Task: "t1", State: "done", Stance: "propose", Summary: "Short summary A", ResultRef: "r-turn-1", CompletedAt: 1700000100, CompletedOrder: 1},
+						{Participant: "backend", Task: "t2", State: "done", Stance: "agree", Summary: "Short summary B", ResultRef: "r-turn-2", CompletedAt: 1700000101, CompletedOrder: 2},
+					},
+				},
+			}
+			eightMiB := "MIDDLE_8MIB_HEAD_CONTENT\n" + strings.Repeat("A", maxChatCacheBytes-100)
+			bodies := map[string]string{
+				"f-topic-1": "# Debate\n\n## Topic\nTALL_VIEWPORT_TOPIC",
+				"r-turn-1":  eightMiB,
+				"r-turn-2":  "PEER_B_ONE_LINER",
+			}
+			client := &chatClient{snap: snap, bodies: bodies}
+			m := newModel(t.Context(), client, "g1", false)
+			t.Cleanup(m.cancel)
+			m.width, m.height = 100, 60
+			m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+			m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+			m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+			for _, ref := range order {
+				m.send(chatDocMsg{team: "g1", ref: ref, body: bodies[ref]})
+			}
+			// All three (topic, middle 8 MiB turn A excerpt, and peer B) must be visible with explicit truncation indicator!
+			m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+			viewTop := ansi.Strip(m.View())
+			if !strings.Contains(viewTop, "TALL_VIEWPORT_TOPIC") || !strings.Contains(viewTop, "MIDDLE_8MIB_HEAD_CONTENT") {
+				t.Fatalf("order=%v: expected topic and middle 8 MiB turn head visible:\n%s", order, viewTop)
+			}
+			if !strings.Contains(strings.Join(func() []string {
+				ls := m.chatLines()
+				out := make([]string, len(ls))
+				for i, l := range ls {
+					out[i] = ansi.Strip(l.text)
+				}
+				return out
+			}(), "\n"), "preview truncated in chatroom") {
+				t.Fatalf("order=%v: expected explicit truncation indicator for 8 MiB turn", order)
+			}
+			if _, ok := m.chatBodies["r-turn-2"]; !ok {
+				t.Fatalf("order=%v: expected peer B cached alongside topic and 8 MiB turn A", order)
+			}
+		}
+	})
+
+	t.Run("adversarial_8MiB_newlines_bounded_layout_and_resize", func(t *testing.T) {
+		snap := discussionSnapshot()
+		snap.Discussions[0].Guidance = nil
+		snap.Discussions[0].Rounds = []board.DiscussionRound{
+			{
+				Round: 1,
+				Turns: []board.DiscussionTurn{
+					{Participant: "arch", Task: "t1", State: "done", Stance: "propose", Summary: "Newlines", ResultRef: "r-turn-1", CompletedAt: 1700000100, CompletedOrder: 1},
+				},
+			},
+		}
+		newlineBomb := "BOMB_START\n" + strings.Repeat("\n", maxChatCacheBytes-20) + "BOMB_END"
+		client := &chatClient{
+			snap: snap,
+			bodies: map[string]string{
+				"f-topic-1": "# Debate\n\n## Topic\nBounded layout",
+				"r-turn-1":  newlineBomb,
+			},
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.width, m.height = 100, 30
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+		drainAllChatWaves(t, m, cmd, 10)
+
+		lines := m.chatLines()
+		if len(lines) > 300 {
+			t.Fatalf("newline-heavy 8 MiB doc produced unbounded layout: %d rows (want <= 300)", len(lines))
+		}
+		// Repeated resizes must stay bounded and fast.
+		for _, w := range []int{60, 120, 80, 40} {
+			m.send(tea.WindowSizeMsg{Width: w, Height: 24})
+			if n := len(m.chatLines()); n > 300 {
+				t.Fatalf("resize width=%d produced unbounded layout: %d rows", w, n)
+			}
+		}
+	})
+
+	t.Run("deferred_turn_shows_explicit_notice_in_full_mode", func(t *testing.T) {
+		snap := discussionSnapshot()
+		snap.Discussions[0].Guidance = nil
+		client := &chatClient{snap: snap, bodies: map[string]string{"f-topic-1": "# Debate\n\n## Topic\nDeferred test"}}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.width, m.height = 100, 30
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+		m.deferChatRef("r-turn-1")
+		m.chatBodyVersion++
+		m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+		if !strings.Contains(ansi.Strip(m.View()), "deferred by cache budget") {
+			t.Fatalf("deferred turn silently showed summary without deferred indicator:\n%s", ansi.Strip(m.View()))
+		}
+	})
 }

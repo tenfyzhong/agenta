@@ -189,7 +189,9 @@ func (tx *transaction) syncDiscussionState(d *discussion) {
 	for i := range rd.Turns {
 		state, reason := tx.liveTurnState(rd.Turns[i])
 		rd.Turns[i].State = state
-		if blockingReason == "" && isBlockingTurnState(state) {
+		j := tx.task(rd.Turns[i].Task)
+		unconfirmed := j != nil && tx.member(j.Worker).hasUnconfirmedLaunch(j)
+		if blockingReason == "" && (isBlockingTurnState(state) || unconfirmed) {
 			blockingReason = short(fmt.Sprintf("participant %s (%s) %s: %s", rd.Turns[i].Participant, rd.Turns[i].Task, state, reason), 640)
 		}
 	}
@@ -1014,6 +1016,12 @@ func (tx *transaction) onDiscussionTurnFailed(j *task, state, reason string) err
 	tx.syncDiscussionState(d)
 	turnReason := short(fmt.Sprintf("participant %s (%s) %s: %s", j.ParticipantKey, j.ID, state, reason), 640)
 	if err := tx.dashboardEvent(now, j.ID, j.Worker, "discussion.blocked", turnReason); err != nil {
+		return err
+	}
+	// Replace any prior still-queued discussion.blocked notice for this exact
+	// (task, execution) so successive failures never leave stale recovery
+	// instructions queued alongside the latest failure.
+	if err := tx.updateQueuedNotice(j, d.Owner, "discussion.blocked", "", "cancelled"); err != nil {
 		return err
 	}
 	_, err := tx.emit(message{

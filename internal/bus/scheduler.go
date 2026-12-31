@@ -506,9 +506,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return nil
 				}
 				j.State = "assigned"
-				// Keep the previous idle exit until a manual inbox actually
-				// picks up this assignment. Automatic providers wake in place.
-				if !a.manualInbox() || !a.Online {
+				// Keep the previous idle exit until a worker that cannot auto-wake
+				// actually picks up this assignment. Automatic providers wake in place.
+				if !a.needsFreshLaunchForFollowUp() || !a.Online {
 					a.cancelExit()
 				}
 				reuse := j.pinnedWriter() != ""

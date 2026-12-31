@@ -677,9 +677,12 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, errChildrenPending
 		}
 		if j.State == "awaiting_result" || j.State == "awaiting_plan" || j.State == "awaiting_children" {
-			if j.Discussion != "" && a != nil && a.manualInbox() && j.State != "awaiting_children" {
-				// Read-only discussion turns have no Git worktree state to preserve.
-				// Resetting to waiting lets manualInbox recycle cleanly unless held or taken over.
+			if a != nil && a.needsFreshLaunchForFollowUp() && j.State != "awaiting_children" &&
+				(j.Discussion != "" || (a.Provider == "codex" && a.Session == "")) {
+				// Workers that cannot auto-wake (manualInbox discussion turns
+				// or an unbound Codex first launch) hand off retried work by
+				// cancelling the old delivery and recycling the idle pane
+				// cleanly (honoring Held, TakenOver, and unread mail).
 				if err := tx.setState(j.Message, "cancelled"); err != nil {
 					return nil, err
 				}
@@ -705,7 +708,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 				j.Message = ""
 				j.Hold = false
 				j.Snapshot = nil
-				tx.onDiscussionTurnRetried(j)
+				if j.Discussion != "" {
+					tx.onDiscussionTurnRetried(j)
+				}
 				if tx.capacityUsed() > 6 {
 					return nil, errors.New("team limit is six workers")
 				}
@@ -732,10 +737,10 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if err := tx.retireFailureNotices(j); err != nil {
 			return nil, err
 		}
-		if a != nil && a.Online && a.manualInbox() && a.Active == "" && !a.TakenOver {
-			// Hand off retried work on a manual-inbox worker by recycling its
-			// idle pane once the replacement assignment is queued (retireIfIdle
-			// still honors Held and TakenOver).
+		if a != nil && a.Online && a.needsFreshLaunchForFollowUp() && a.Active == "" && !a.TakenOver {
+			// Hand off retried work on a worker that cannot auto-wake by
+			// recycling its idle pane once the replacement assignment is queued
+			// (retireIfIdle still honors Held, TakenOver, and unread mail).
 			a.ExitTask = j.ID
 		}
 		j.State = "waiting"

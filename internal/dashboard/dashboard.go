@@ -57,6 +57,7 @@ type model struct {
 	chatSavedAnchor chatAnchor
 	chatHasSaved    bool
 	chatBodies      map[string]string
+	chatTruncated   map[string]bool
 	chatBodyOrder   []string
 	chatBodyBytes   int
 	chatDeferred    map[string]bool
@@ -66,10 +67,10 @@ type model struct {
 	chatCacheKey    chatLayoutKey
 	chatCachedLines []docLine
 	previewFrom     panel
-	previewDoc   board.Document
-	previewBody  string
-	previewRows  []docLine
-	previewWidth int
+	previewDoc      board.Document
+	previewBody     string
+	previewRows     []docLine
+	previewWidth    int
 
 	ctx       context.Context
 	request   context.Context
@@ -174,7 +175,7 @@ func (m *model) setTeam(team string) {
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, tasksPanel
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
 	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
-	m.chatBodies, m.chatBodyOrder, m.chatBodyBytes = nil, nil, 0
+	m.chatBodies, m.chatTruncated, m.chatBodyOrder, m.chatBodyBytes = nil, nil, nil, 0
 	m.chatDeferred, m.chatErrors, m.chatPending = nil, nil, nil
 	m.chatBodyVersion, m.chatCacheKey, m.chatCachedLines = 0, chatLayoutKey{}, nil
 	m.panel, m.list, m.scroll = tasksPanel, tasksPanel, 0

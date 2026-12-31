@@ -737,7 +737,11 @@ func (b *Broker) recover() error {
 					a.LaunchUncertain = true
 					if j := tx.task(a.Active); j != nil && a.hasUnconfirmedLaunch(j) {
 						j.Reason = launchUncertainReason
-						if _, e := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: launchUncertainReason}); e != nil {
+						if j.Discussion != "" {
+							if e := tx.onDiscussionTurnFailed(j, j.State, launchUncertainReason); e != nil {
+								return e
+							}
+						} else if _, e := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: launchUncertainReason}); e != nil {
 							return e
 						}
 					}

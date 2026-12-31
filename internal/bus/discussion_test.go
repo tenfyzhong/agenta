@@ -2209,3 +2209,294 @@ func TestDiscussionRejectsInvalidRawUTF8JSONAndPreservesLegitimateReplacementCha
 		t.Fatalf("legitimate U+FFFD guidance should succeed, got err: %v", err)
 	}
 }
+
+func TestCodexUnboundFirstDeliveryRestartRecoveryAndRetry(t *testing.T) {
+	for _, mode := range []string{"late_receipt", "retry_fresh_launch", "retry_honors_hold", "retry_honors_takeover"} {
+		t.Run(mode, func(t *testing.T) {
+			d := t.TempDir()
+			dbPath := filepath.Join(d, "state.db")
+			h1 := &crashBeforeWakeHost{}
+			b1, err := Open(dbPath, h1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r1 := client{t, b1, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+			started := r1.call("discuss.start", obj{
+				"title":      "Codex Unbound First Launch",
+				"topic":      "First Codex pane without bound Session must recover on restart and retry.",
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "cx", "agent": "codex"},
+					{"key": "peer", "agent": "pi"},
+				},
+			})
+			teamID := started["team"].(string)
+			discID := started["discussion"].(string)
+			// Tick launches both workers; peer accepts its delivery cleanly while Codex
+			// stays in 'delivering' with an empty Session before the daemon restarts.
+			r1.tick()
+			var cxLaunch, peerLaunch Launch
+			for _, l := range h1.launches {
+				if l.Provider == "codex" {
+					cxLaunch = l
+				} else {
+					peerLaunch = l
+				}
+			}
+			r1.worker(peerLaunch).take()
+			if err := b1.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Reopen daemon: Open() turns delivering -> uncertain, recover() marks awaiting_result & blocks discussion.
+			h2 := &crashBeforeWakeHost{}
+			b2, err := Open(dbPath, h2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = b2.Close() })
+			r2 := client{t, b2, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+			wCx := r2.worker(cxLaunch)
+			wPeer := r2.worker(peerLaunch)
+
+			before := r2.call("read", obj{"ref": cxLaunch.Task})
+			if before["state"] != "awaiting_result" || before["delivery"] != "uncertain" {
+				t.Fatalf("expected awaiting_result/uncertain on unbound first Codex restart, got %+v", before)
+			}
+			if info := r2.call("read", obj{"ref": discID}); info["state"] != "blocked" {
+				t.Fatalf("expected discussion blocked after restart, got %+v", info)
+			}
+
+			switch mode {
+			case "late_receipt":
+				wCx.r.CodexThread = "cx-late-thread"
+				evCx := wCx.take()
+				if info := r2.call("read", obj{"ref": discID}); info["state"] != "running" {
+					t.Fatalf("expected discussion running after late receipt, got %+v", info)
+				}
+				confirmAllRequired(wCx, evCx)
+				wCx.call("complete", obj{"delivery": evCx["id"], "summary": "Late R1", "stance": "propose"})
+			case "retry_fresh_launch":
+				r2.call("retry", obj{"task": cxLaunch.Task})
+				// Old delivery must be fenced.
+				wCx.bad("complete", obj{"delivery": before["message"], "summary": "stale", "stance": "propose"})
+				r2.tick()
+				// Advance idle handoff timer and verify fresh Codex pane launches!
+				if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
+					m := tx.member(cxLaunch.Member)
+					if m.ExitAfter == 0 {
+						t.Fatalf("expected ExitAfter armed for unbound Codex retry (ExitTask=%q State=%q)", m.ExitTask, tx.task(cxLaunch.Task).State)
+					}
+					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				r2.tick()
+				r2.tick()
+				if len(h2.launches) != 1 || h2.launches[0].Provider != "codex" {
+					t.Fatalf("expected fresh Codex launch after unbound retry, got launches=%+v", h2.launches)
+				}
+				wFresh := r2.worker(h2.launches[0])
+				evFresh := wFresh.take()
+				confirmAllRequired(wFresh, evFresh)
+				wFresh.call("complete", obj{"delivery": evFresh["id"], "summary": "Fresh R1", "stance": "propose"})
+			case "retry_honors_hold":
+				r2.call("hold", obj{"agent": cxLaunch.Member})
+				r2.call("retry", obj{"task": cxLaunch.Task})
+				r2.tick()
+				if len(h2.closed) != 0 || len(h2.launches) != 0 {
+					t.Fatalf("held unbound Codex pane should not recycle: closed=%v launches=%d", h2.closed, len(h2.launches))
+				}
+				r2.call("release", obj{"agent": cxLaunch.Member})
+				r2.tick()
+				if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
+					m := tx.member(cxLaunch.Member)
+					if m.ExitAfter == 0 {
+						t.Fatalf("expected ExitAfter armed after releasing hold on unbound Codex")
+					}
+					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				r2.tick()
+				r2.tick()
+				if len(h2.launches) != 1 {
+					t.Fatalf("expected fresh launch after releasing hold, got %d", len(h2.launches))
+				}
+			case "retry_honors_takeover":
+				// Simulate user takeover on the unbound Codex pane (via manual start or TakenOver).
+				if err := b2.update(context.Background(), teamID, func(tx *transaction) error {
+					tx.member(cxLaunch.Member).TakenOver = true
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				r2.call("retry", obj{"task": cxLaunch.Task})
+				r2.tick()
+				r2.tick()
+				if len(h2.closed) != 0 {
+					t.Fatalf("taken-over unbound Codex pane was closed: %v", h2.closed)
+				}
+			}
+			_ = wPeer
+		})
+	}
+}
+
+type nthLaunchInterruptHost struct {
+	*restartWorkerHost
+	targetLaunch int
+}
+
+func (h *nthLaunchInterruptHost) Start(ctx context.Context, launch Launch) (string, string, error) {
+	if len(h.launches)+1 != h.targetLaunch {
+		return h.fakeHost.Start(ctx, launch)
+	}
+	return h.restartWorkerHost.Start(ctx, launch)
+}
+
+func TestDiscussionInterruptedLaunchRecoveryWithPeerBlock(t *testing.T) {
+	for _, action := range []string{"confirm_pane", "retry", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			root, host, db := setup(t)
+			base := &restartWorkerHost{fakeHost: host, panePID: 456}
+			controller := &nthLaunchInterruptHost{restartWorkerHost: base, targetLaunch: 2}
+			root.b.host = controller
+			started := root.call("discuss.start", obj{
+				"title":      "Interrupted Launch Discussion",
+				"topic":      "Crash during Start must block discussion and emit discussion.blocked.",
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "a", "agent": "pi"},
+					{"key": "b", "agent": "agy"},
+				},
+			})
+			discID := started["discussion"].(string)
+			controller.paneTeam = "session:" + started["team"].(string)
+			// Crash right when the second participant ("agy") is inside Start();
+			// participant "a" has already accepted its delivery cleanly.
+			var evA obj
+			controller.interrupt = func() {
+				evA = root.worker(host.launches[0]).take()
+				if err := root.b.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := root.b.Tick(t.Context()); err == nil {
+				t.Fatal("expected broker close during Start to fail Tick")
+			}
+			controller.interrupt = nil
+
+			reopened, err := Open(db, controller)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			root.b = reopened
+
+			// Discussion MUST report blocked (not running) and queue discussion.blocked!
+			info := root.call("read", obj{"ref": discID})
+			if info["state"] != "blocked" || !strings.Contains(info["reason"].(string), launchUncertainReason) {
+				t.Fatalf("expected discussion blocked with launchUncertainReason, got %+v", info)
+			}
+			list := root.call("discuss.list", nil)["discussions"].([]any)
+			if list[0].(obj)["state"] != "blocked" {
+				t.Fatalf("discuss.list did not report blocked: %+v", list[0])
+			}
+
+			launchA, launchB := host.launches[0], host.launches[1]
+			wA, wB := root.worker(launchA), root.worker(launchB)
+
+			switch action {
+			case "confirm_pane":
+				// Also test preserving an independent peer block on A when B confirms its pane!
+				wA.call("block", obj{"delivery": evA["id"], "text": "peer a independent block"})
+				pane := obj{"block": "block:replacement", "pid": controller.panePID, "proof": launchB.PaneProof}
+				if got := wB.call("worker.pane", pane); got["status"] != "registered" {
+					t.Fatalf("expected registered pane, got %+v", got)
+				}
+				// B's uncertain launch is resolved, so reason must now point to still-blocked A.
+				afterConfirm := root.call("read", obj{"ref": discID})
+				if afterConfirm["state"] != "blocked" || !strings.Contains(afterConfirm["reason"].(string), "peer a independent block") {
+					t.Fatalf("expected peer A block preserved after B pane confirmed, got %+v", afterConfirm)
+				}
+				// Only A's discussion.blocked should remain in root inbox (B's was retired).
+				evs := events(root.call("receive", nil))
+				if len(evs) != 1 || !strings.Contains(evs[0].(obj)["text"].(string), "peer a independent block") {
+					t.Fatalf("expected only peer A discussion.blocked after B confirmed, got %+v", evs)
+				}
+			case "retry":
+				evs := events(root.call("receive", nil))
+				if len(evs) == 0 || evs[0].(obj)["type"] != "discussion.blocked" {
+					t.Fatalf("expected discussion.blocked notice on interrupted launch, got %+v", evs)
+				}
+				root.call("retry", obj{"task": launchB.Task})
+				wB.bad("receive", nil)
+				afterRetry := root.call("read", obj{"ref": discID})
+				if afterRetry["state"] != "running" {
+					t.Fatalf("expected discussion running after retrying unconfirmed launch, got %+v", afterRetry)
+				}
+				root.tick()
+				if len(host.launches) != 3 {
+					t.Fatalf("expected fresh launch for B after retry, got %d", len(host.launches))
+				}
+			case "cancel":
+				root.call("discuss.cancel", obj{"discussion": discID})
+				evs := events(root.call("receive", nil))
+				if len(evs) != 0 {
+					t.Fatalf("cancel should retire queued discussion.blocked, got %+v", evs)
+				}
+			}
+		})
+	}
+}
+
+func TestDiscussionSuccessiveFailuresReplaceQueuedAlert(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "Successive Failure Dedup",
+		"topic":      "Successive failures on one execution must replace prior queued discussion.blocked.",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+	})
+	_ = started
+	r.tick()
+	wA, wB := r.worker(h.launches[0]), r.worker(h.launches[1])
+	// A does matching start + blank stop (queues awaiting_result discussion.blocked), then immediately goes offline!
+	wA.call("event", obj{"kind": "start", "session": "sA", "turn": "tA", "text": h.launches[0].Prompt})
+	wA.call("event", obj{"kind": "stop", "session": "sA", "turn": "tA", "text": ""})
+	wA.call("offline", nil)
+	// Peer B blocks independently.
+	evB := wB.take()
+	wB.call("block", obj{"delivery": evB["id"], "text": "peer b independent"})
+
+	// Root drains inbox: must see ONLY 2 alerts (A's latest "worker exit", NOT the stale blank-stop alert, plus B's alert).
+	evs := events(r.call("receive", nil))
+	if len(evs) != 2 {
+		t.Fatalf("expected 2 deduplicated discussion.blocked alerts (latest A + peer B), got %d: %+v", len(evs), evs)
+	}
+	var sawAExit, sawStaleBlank, sawPeerB bool
+	for _, raw := range evs {
+		txt := raw.(obj)["text"].(string)
+		if strings.Contains(txt, "worker exit") {
+			sawAExit = true
+		}
+		if strings.Contains(txt, "No visible final response") {
+			sawStaleBlank = true
+		}
+		if strings.Contains(txt, "peer b independent") {
+			sawPeerB = true
+		}
+	}
+	if !sawAExit || sawStaleBlank || !sawPeerB {
+		t.Fatalf("unexpected alert set (sawAExit=%v sawStaleBlank=%v sawPeerB=%v): %+v", sawAExit, sawStaleBlank, sawPeerB, evs)
+	}
+}

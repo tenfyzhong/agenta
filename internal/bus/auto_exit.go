@@ -32,6 +32,13 @@ func (a *member) manualInbox() bool {
 	return false
 }
 
+// needsFreshLaunchForFollowUp reports whether an online worker cannot be woken
+// automatically for another delivery and must hand off queued work by recycling
+// its idle pane (while still honoring Held, TakenOver, and unread mail).
+func (a *member) needsFreshLaunchForFollowUp() bool {
+	return a.manualInbox() || (a.Provider == "codex" && a.Session == "")
+}
+
 // A manual inbox will never drain itself after the worker's last turn.
 // Only the owner's still-queued questions from this assignment can expire,
 // and only after the owner explicitly acknowledges the submitted result.
@@ -95,9 +102,9 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		return nil
 	}
 	// Keep persistent-session participants online across active discussion
-	// rounds so follow-up rounds reuse native context. manualInbox providers
-	// retire normally and launch fresh sessions for subsequent rounds.
-	if !a.manualInbox() && tx.memberInActiveDiscussion(a.ID) {
+	// rounds so follow-up rounds reuse native context. Workers that cannot
+	// auto-wake retire normally and launch fresh sessions for subsequent rounds.
+	if !a.needsFreshLaunchForFollowUp() && tx.memberInActiveDiscussion(a.ID) {
 		return nil
 	}
 	// Only recycle unfinished work for a handoff, never for idle cleanup.
@@ -111,11 +118,13 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 			return nil
 		}
 	}
-	// Only a cancellation of this process's unclaimed launch can skip
-	// turn confirmation and grace. Refresh can clear or replace j.Message.
+	// Only a cancellation of this process's unclaimed launch (or a queued
+	// handoff on a Codex pane whose session was never bound) can skip turn
+	// confirmation and grace. Refresh can clear or replace j.Message.
 	cancelledLaunch := j.State == "cancelled" && j.Worker == a.ID &&
 		j.Message != "" && j.Message == a.FirstDelivery && a.TurnDelivery == ""
-	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch {
+	unclaimedCodexHandoff := a.Provider == "codex" && a.Session == "" && a.TurnDelivery == "" && a.Active != ""
+	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch && !unclaimedCodexHandoff {
 		if j.State == "cancelled" {
 			if !a.firstClaudeDelivery() {
 				return nil
@@ -134,12 +143,12 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 			return nil
 		}
 	}
-	// A manual provider cannot start another turn on its own. Allow the
-	// user to claim the successor in place before recycling the idle pane.
+	// A worker that cannot auto-wake cannot start another turn on its own.
+	// Allow the user to claim the successor in place before recycling the pane.
 	var successor *task
 	if a.Active != "" {
 		successor = tx.task(a.Active)
-		if !a.manualInbox() || successor == nil || successor.Worker != a.ID ||
+		if !a.needsFreshLaunchForFollowUp() || successor == nil || successor.Worker != a.ID ||
 			successor.State != "assigned" || successor.Hold {
 			return nil
 		}

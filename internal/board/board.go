@@ -87,24 +87,24 @@ type Summary struct {
 	Discussions       int    `json:"discussions,omitempty"`
 	ActiveDiscussions int    `json:"active_discussions,omitempty"`
 	ID                string `json:"id"`
-	Title       string `json:"title"` // Original conversation title.
-	TeamTitle   string `json:"team_title"`
-	MainAgent   string `json:"main_agent"`
-	MainSession string `json:"main_session"`
-	Directory   string `json:"directory"`
-	Session     string `json:"session"`
-	Origin      string `json:"origin"`
-	Version     int64  `json:"version"`
-	Created     int64  `json:"created"`
-	Updated     int64  `json:"updated"`
-	Finished    int64  `json:"finished"`
-	Total       int    `json:"total"`
-	Done        int    `json:"done"`
-	Running     int    `json:"running"`
-	Blocked     int    `json:"blocked"`
-	Waiting     int    `json:"waiting"`
-	Cancelled   int    `json:"cancelled"`
-	Failed      int    `json:"failed"`
+	Title             string `json:"title"` // Original conversation title.
+	TeamTitle         string `json:"team_title"`
+	MainAgent         string `json:"main_agent"`
+	MainSession       string `json:"main_session"`
+	Directory         string `json:"directory"`
+	Session           string `json:"session"`
+	Origin            string `json:"origin"`
+	Version           int64  `json:"version"`
+	Created           int64  `json:"created"`
+	Updated           int64  `json:"updated"`
+	Finished          int64  `json:"finished"`
+	Total             int    `json:"total"`
+	Done              int    `json:"done"`
+	Running           int    `json:"running"`
+	Blocked           int    `json:"blocked"`
+	Waiting           int    `json:"waiting"`
+	Cancelled         int    `json:"cancelled"`
+	Failed            int    `json:"failed"`
 }
 
 // ReviewRound links the immutable candidate and review documents.
