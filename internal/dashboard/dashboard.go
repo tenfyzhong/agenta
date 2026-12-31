@@ -15,6 +15,7 @@ import (
 type Client interface {
 	WatchList(ctx context.Context, version int64) ([]board.Summary, int64, error)
 	Watch(ctx context.Context, team string, version int64) (board.Snapshot, error)
+	ChatPage(ctx context.Context, team, before string, limit int) (board.ChatPage, error)
 	Focus(ctx context.Context, session, block string) error
 	Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error)
 	Preview(board.Document) (string, error)
@@ -59,6 +60,11 @@ type model struct {
 	streamSavedAnchor   chatAnchor
 	streamSavedSelected string
 	streamHasSaved      bool
+	streamOlder         []board.ChatMessage
+	streamOlderCursor   string
+	streamHasMore       bool
+	streamLoadingOlder  bool
+	streamOlderVersion  int64
 	streamCacheKey      streamLayoutKey
 	streamCachedLines   []docLine
 	chatDiscID          string
@@ -134,6 +140,13 @@ type snapshotMsg struct {
 	err        error
 }
 
+type chatPageMsg struct {
+	team       string
+	generation int
+	page       board.ChatPage
+	err        error
+}
+
 type listMsg struct {
 	generation int
 	version    int64
@@ -188,6 +201,7 @@ func (m *model) setTeam(team string) {
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, chatPanel
 	m.streamQuery, m.streamSelected, m.streamCompact, m.streamFollow = nil, "", false, true
 	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamHasSaved = 0, false, chatAnchor{}, "", false
+	m.streamOlder, m.streamOlderCursor, m.streamHasMore, m.streamLoadingOlder, m.streamOlderVersion = nil, "", false, false, 0
 	m.streamCacheKey, m.streamCachedLines = streamLayoutKey{}, nil
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
 	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
@@ -327,7 +341,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if preserveStreamAnchor {
 			anchor = m.currentStreamAnchor()
 		}
+		prevChat := m.snapshot.Chat
 		m.snapshot, m.version = msg.snapshot, msg.snapshot.Team.Version
+		m.reconcileStreamPagination(prevChat)
 		m.indexLabels()
 		m.connected()
 		m.syncSelection()
@@ -396,6 +412,30 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.err != nil {
 				m.previewBody = msg.err.Error()
 			}
+		}
+	case chatPageMsg:
+		if msg.generation != m.generation || msg.team != m.team {
+			break
+		}
+		m.streamLoadingOlder = false
+		if msg.err != nil {
+			m.notice = "Cannot load older history · " + msg.err.Error()
+			break
+		}
+		var anchor chatAnchor
+		prevScroll := m.scroll
+		preserve := m.inTeamChat() && !m.streamFollow
+		if preserve {
+			anchor = m.currentStreamAnchor()
+		}
+		m.prependOlderChatPage(msg.page)
+		if preserve {
+			m.restoreStreamAnchor(anchor, prevScroll)
+		} else if m.inTeamChat() {
+			m.clampOrSnapStreamScroll()
+		}
+		if m.inTeamChat() {
+			return m, m.loadChatDocs()
 		}
 	case chatDocMsg:
 		if msg.team == m.team {
@@ -562,6 +602,10 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		if m.panel == discussionChatPanel || m.panel == chatPanel {
 			return m.retryChatDocs()
 		}
+	case "O":
+		if m.panel == chatPanel {
+			return m.loadOlderChatPage()
+		}
 	case "s":
 		if m.panel == discussionChatPanel {
 			return m.openChatSummaryPreview()
@@ -715,6 +759,9 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 }
 
 func (m *model) switchView(p panel) {
+	if m.panel == chatPanel && p != chatPanel {
+		m.saveStreamViewport()
+	}
 	if p != previewPanel {
 		m.previewRows = nil
 		m.previewBody = ""
@@ -788,7 +835,7 @@ func (m *model) focus() tea.Cmd {
 		return nil
 	}
 	worker, note := m.selectedWorker(), ""
-	if m.list == tasksPanel {
+	if !m.detailsShowsWorker() {
 		task := m.selectedTask()
 		worker = m.findWorker(task.Worker)
 		if worker.ID == "" {

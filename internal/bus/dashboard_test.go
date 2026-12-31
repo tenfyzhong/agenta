@@ -780,6 +780,259 @@ func TestDashboardSnapshotProjectsUnifiedChatStream(t *testing.T) {
 		if revAssign == nil || revAssign.DocRef != "" || !strings.Contains(revAssign.Summary, "verified") {
 			t.Fatalf("independent review assignment must keep review prompt without overwriting DocRef: %+v", revAssign)
 		}
-		_ = ev1
+		// M7/M8: V1 was received by worker before plan.apply -> both V1 and V2 must be visible with distinct refs and titles.
+		var v1Assign, v2Assign *board.ChatMessage
+		for i := range snap.Chat {
+			c := &snap.Chat[i]
+			if c.Kind == "assign" && c.TaskID == taskID {
+				if c.ID == ev1["id"].(string) {
+					v1Assign = c
+				}
+				if c.ID == ev2["id"].(string) {
+					v2Assign = c
+				}
+			}
+		}
+		if v1Assign == nil || v2Assign == nil {
+			t.Fatalf("expected both received V1 and V2 assignments in chat, got v1=%+v v2=%+v", v1Assign, v2Assign)
+		}
+		if v1Assign.DocRef == "" || v2Assign.DocRef == "" || v1Assign.DocRef == v2Assign.DocRef {
+			t.Fatalf("expected distinct DocRefs for V1 and V2, got v1=%q v2=%q", v1Assign.DocRef, v2Assign.DocRef)
+		}
+		if !strings.Contains(v1Assign.Title, "Implement V1") || !strings.Contains(v2Assign.Title, "Implement V2") {
+			t.Fatalf("expected original titles preserved for V1/V2, got v1=%q v2=%q", v1Assign.Title, v2Assign.Title)
+		}
+	})
+
+	t.Run("preserves_received_assignment_on_block_fail_and_blocked_plan_apply", func(t *testing.T) {
+		root, host, _ := setup(t)
+		draft1 := root.call("plan.prepare", obj{"title": "Blocked V1"})
+		dir1 := draft1["directory"].(string)
+		for name, text := range map[string]string{
+			"plan.md":            "# Blocked V1\nInitial spec.",
+			"sources/request.md": "Keep V1 intact.",
+			"tasks/impl.md":      "---\nkey: impl\ntitle: Blocked Task V1\nchecks:\n  - id: R1\n    source: request\n    requirement: Keep V1\n    acceptance: Test\n---\nWork V1.\n",
+		} {
+			if err := os.WriteFile(filepath.Join(dir1, name), []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p1 := root.call("plan.create", obj{"draft_id": draft1["draft_id"]})["plan_ref"].(string)
+		root.call("plan.approve", obj{"plan_ref": p1})
+
+		del := root.call("delegate", obj{
+			"agent":    "codex",
+			"mode":     "read",
+			"plan_ref": p1,
+			"task_key": "impl",
+		})
+		teamID := del["team"].(string)
+		taskID := del["task"].(string)
+		root.tick()
+		w := root.worker(host.launches[0])
+		ev1 := w.take()
+		w.call("block", obj{"delivery": ev1["id"], "text": "Need updated spec"})
+
+		snapBlocked := dashboardSnapshot(t, root.b, teamID)
+		var v1Ref string
+		for _, c := range snapBlocked.Chat {
+			if c.Kind == "assign" && c.ID == ev1["id"].(string) {
+				v1Ref = c.DocRef
+			}
+		}
+		if v1Ref == "" {
+			t.Fatalf("received assignment disappeared from chat after worker reported block: %+v", snapBlocked.Chat)
+		}
+
+		// Apply V2 while task is blocked (no new message emitted yet) -> V1 must keep its original V1 DocRef!
+		draft2 := root.call("plan.prepare", obj{"title": "Blocked V2"})
+		dir2 := draft2["directory"].(string)
+		for name, text := range map[string]string{
+			"plan.md":            "# Blocked V2\nUpdated spec.",
+			"sources/request.md": "Keep V1 intact.",
+			"tasks/impl.md":      "---\nkey: impl\ntitle: Blocked Task V2\nchecks:\n  - id: R1\n    source: request\n    requirement: Keep V1\n    acceptance: Test\n---\nWork V2.\n",
+		} {
+			if err := os.WriteFile(filepath.Join(dir2, name), []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p2 := root.call("plan.revise", obj{"plan_ref": p1, "draft_id": draft2["draft_id"]})["plan_ref"].(string)
+		root.call("plan.approve", obj{"plan_ref": p2})
+		root.call("plan.apply", obj{"task": taskID, "plan_ref": p2})
+
+		snapAfterApply := dashboardSnapshot(t, root.b, teamID)
+		var v1After *board.ChatMessage
+		for i := range snapAfterApply.Chat {
+			if snapAfterApply.Chat[i].ID == ev1["id"].(string) {
+				v1After = &snapAfterApply.Chat[i]
+			}
+		}
+		if v1After == nil || v1After.DocRef != v1Ref {
+			t.Fatalf("plan.apply on blocked task must NOT overwrite V1 DocRef %q, got %+v", v1Ref, v1After)
+		}
+	})
+
+	t.Run("paginates_mixed_history_without_gaps_or_duplicates_and_keeps_bodies_bounded", func(t *testing.T) {
+		root, host, _ := setup(t)
+		del := root.call("delegate", obj{"agent": "codex", "title": "Paginate", "task": "Inspect pagination"})
+		teamID := del["team"].(string)
+		root.tick()
+		w := root.worker(host.launches[0])
+		_ = w.take()
+
+		// Insert 530 mixed messages (including large 32 KiB bodies in older history) plus 1 discussion topic.
+		largePayload := strings.Repeat("LargeMessageBody0123456789abcdef", 1024) // 32 KiB
+		for i := 0; i < 530; i++ {
+			body := fmt.Sprintf("msg-%03d", i)
+			if i < 20 {
+				body = fmt.Sprintf("large-%02d-", i) + largePayload
+			}
+			root.call("send", obj{"to": host.launches[0].Member, "kind": "note", "text": body})
+		}
+
+		snap := dashboardSnapshot(t, root.b, teamID)
+		if !snap.ChatTruncated || snap.ChatCursor == "" {
+			t.Fatalf("expected truncated snapshot with cursor, got truncated=%v cursor=%q total=%d", snap.ChatTruncated, snap.ChatCursor, snap.ChatTotal)
+		}
+		if snap.ChatTotal < 531 {
+			t.Fatalf("expected ChatTotal >= 531, got %d", snap.ChatTotal)
+		}
+
+		// Walk every page via ReadDashboardChatPage(limit=120) and verify zero gaps and zero duplicates.
+		var all []board.ChatMessage
+		cursor := ""
+		for pageNum := 0; pageNum < 20; pageNum++ {
+			page, err := root.b.ReadDashboardChatPage(context.Background(), teamID, cursor, 120)
+			if err != nil {
+				t.Fatalf("page %d: %v", pageNum, err)
+			}
+			if len(page.Messages) == 0 {
+				t.Fatalf("page %d unexpectedly empty", pageNum)
+			}
+			all = append(page.Messages, all...)
+			if !page.HasMore {
+				break
+			}
+			if page.Cursor == "" || page.Cursor == cursor {
+				t.Fatalf("page %d did not advance cursor: %q", pageNum, page.Cursor)
+			}
+			cursor = page.Cursor
+		}
+		if len(all) != snap.ChatTotal {
+			t.Fatalf("paginated count = %d, want ChatTotal = %d", len(all), snap.ChatTotal)
+		}
+		seen := make(map[string]bool, len(all))
+		for _, m := range all {
+			if seen[m.ID] {
+				t.Fatalf("duplicate message %q across pages", m.ID)
+			}
+			seen[m.ID] = true
+			if len(m.Summary) > maxChatSummaryBytes {
+				t.Fatalf("summary exceeded %d bytes: %d", maxChatSummaryBytes, len(m.Summary))
+			}
+		}
+		// Verify large older message is flagged Truncated and readable in full.
+		var largeID string
+		for _, m := range all {
+			if strings.HasPrefix(m.Summary, "large-00-") {
+				if !m.Truncated {
+					t.Fatalf("expected large message to be flagged Truncated: %+v", m)
+				}
+				largeID = m.ID
+				break
+			}
+		}
+		if largeID == "" {
+			t.Fatal("missing large-00 message in paginated history")
+		}
+		full, err := root.b.ReadDashboardMessage(context.Background(), teamID, largeID)
+		if err != nil || len(full) != len("large-00-")+len(largePayload) {
+			t.Fatalf("ReadDashboardMessage len=%d err=%v", len(full), err)
+		}
+	})
+
+	t.Run("dedup_preserves_original_timestamp_and_ordering_is_strictly_transitive", func(t *testing.T) {
+		root, host, _ := setup(t)
+		draft := root.call("plan.prepare", obj{"title": "Dedup Time Plan"})
+		if err := os.WriteFile(filepath.Join(draft["directory"].(string), "plan.md"), []byte("# Dedup Time Plan\nKeep original review time."), 0600); err != nil {
+			t.Fatal(err)
+		}
+		planRef := root.call("plan.create", obj{"draft_id": draft["draft_id"]})["plan_ref"].(string)
+		root.call("plan.approve", obj{"plan_ref": planRef})
+		del := root.call("delegate", obj{"agent": "codex", "mode": "write", "plan_ref": planRef, "review": true, "title": "Review Dedup Time", "task": "Make a change"})
+		teamID := del["team"].(string)
+		taskID := del["task"].(string)
+		root.tick()
+		w := root.worker(host.launches[0])
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "Write ready for review"})
+		root.tick()
+
+		// Capture review message seq and force distinct timestamps across review -> follow-up -> result.
+		var reviewSeq int64
+		if err := root.b.db.QueryRow(`SELECT seq FROM messages WHERE team=? AND task=? AND kind='task.review'`, teamID, taskID).Scan(&reviewSeq); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := root.b.db.Exec(`UPDATE messages SET created=1000 WHERE seq=?`, reviewSeq); err != nil {
+			t.Fatal(err)
+		}
+		follow := root.call("send", obj{"to": host.launches[0].Member, "kind": "note", "text": "Follow-up between review and accept"})
+		if _, err := root.b.db.Exec(`UPDATE messages SET created=1010 WHERE id=?`, follow["id"]); err != nil {
+			t.Fatal(err)
+		}
+		root.call("accept", obj{"task": taskID})
+		root.tick()
+		if _, err := root.b.db.Exec(`UPDATE messages SET created=1020 WHERE team=? AND task=? AND kind='task.result'`, teamID, taskID); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := dashboardSnapshot(t, root.b, teamID)
+		resIdx, followIdx := -1, -1
+		for i, c := range snap.Chat {
+			if c.Kind == "result" && c.TaskID == taskID {
+				resIdx = i
+			}
+			if c.ID == follow["id"].(string) {
+				followIdx = i
+			}
+		}
+		if resIdx < 0 || followIdx < 0 || resIdx >= followIdx {
+			t.Fatalf("expected deduplicated result before follow-up, got resIdx=%d followIdx=%d", resIdx, followIdx)
+		}
+		if snap.Chat[resIdx].Seq != reviewSeq || snap.Chat[resIdx].Time != 1000 {
+			t.Fatalf("dedup must preserve original seq=%d time=1000, got seq=%d time=%d", reviewSeq, snap.Chat[resIdx].Seq, snap.Chat[resIdx].Time)
+		}
+
+		// Transitivity property check across mixed new causal entries, legacy entries, and skewed timestamps.
+		keys := []chatSortEntry{
+			{msg: board.ChatMessage{ID: "m1", Seq: 10, Time: 1000}, key: makeMessageSortKey(10, 1000, "m1")},
+			{msg: board.ChatMessage{ID: "m2", Seq: 11, Time: 1010}, key: makeMessageSortKey(11, 1010, "m2")},
+			{msg: board.ChatMessage{ID: "m3", Seq: 12, Time: 1005}, key: makeMessageSortKey(12, 1005, "m3")},
+			{msg: board.ChatMessage{ID: "new_disc_1", Time: 1000}, key: makeDiscussionSortKey(10, 1, 1000, 1, 0, "new_disc_1")},
+			{msg: board.ChatMessage{ID: "new_disc_2", Time: 1000}, key: makeDiscussionSortKey(10, 2, 1000, 25, 1, "new_disc_2")},
+			{msg: board.ChatMessage{ID: "legacy_early", Time: 999}, key: makeLegacyDiscussionSortKey(0, 999, 1, 0, "legacy_early")},
+			{msg: board.ChatMessage{ID: "legacy_mid", Time: 1005}, key: makeLegacyDiscussionSortKey(10, 1005, 25, 0, "legacy_mid")},
+			{msg: board.ChatMessage{ID: "legacy_late", Time: 1015}, key: makeLegacyDiscussionSortKey(12, 1015, 35, 0, "legacy_late")},
+		}
+		for i := range keys {
+			if compareChatSortKey(keys[i].key, keys[i].key) != 0 {
+				t.Fatalf("irreflexive failure at %d", i)
+			}
+			for j := range keys {
+				ij := compareChatSortKey(keys[i].key, keys[j].key)
+				ji := compareChatSortKey(keys[j].key, keys[i].key)
+				if ij != -ji {
+					t.Fatalf("antisymmetry failure (%d,%d): %d vs %d", i, j, ij, ji)
+				}
+				for k := range keys {
+					jk := compareChatSortKey(keys[j].key, keys[k].key)
+					ik := compareChatSortKey(keys[i].key, keys[k].key)
+					if ij <= 0 && jk <= 0 && ik > 0 {
+						t.Fatalf("transitivity cycle (%d,%d,%d)", i, j, k)
+					}
+				}
+			}
+		}
 	})
 }

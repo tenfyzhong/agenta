@@ -19,6 +19,9 @@ func (j *task) recordAssignmentRef(msgID string) {
 	if j.AssignmentRefs == nil {
 		j.AssignmentRefs = make(map[string]string)
 	}
+	if _, exists := j.AssignmentRefs[msgID]; exists {
+		return
+	}
 	j.AssignmentRefs[msgID] = j.Assignment
 }
 
@@ -33,7 +36,7 @@ func (tx *transaction) failTask(j *task, a *member, state, reason string) error 
 	j.State = state
 	j.Reason = short(reason, 640)
 	if j.Message != "" {
-		if err := tx.setState(j.Message, "cancelled"); err != nil {
+		if err := tx.cancelUnread(j.Message); err != nil {
 			return err
 		}
 	}
@@ -334,6 +337,12 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			}
 			return ignored, nil
 		}
+		staleCancelled := false
+		if id != "" && id != a.Current {
+			if m, err := tx.message(id); err == nil && m.To == a.ID && m.State == "cancelled" {
+				staleCancelled = true
+			}
+		}
 		if id != "" && a.Current == "" && a.ExitTask != "" {
 			if j := tx.task(a.ExitTask); j != nil && j.State == "cancelled" && j.Message == id {
 				// A late launch hook is not a manual takeover.
@@ -341,7 +350,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			}
 		}
 		a.ExitAfter = 0
-		if a.Current == "" || id == "" {
+		if !staleCancelled && (a.Current == "" || id == "") {
 			// A manual turn takes ownership of the interactive session, even
 			// while a previous assignment sits in awaiting_plan/awaiting_result.
 			a.TakenOver = true
@@ -589,7 +598,7 @@ func (tx *transaction) redeliver(j *task) error {
 	if a == nil || a.Active != j.ID {
 		return errors.New("inactive execution")
 	}
-	if err := tx.setState(j.Message, "cancelled"); err != nil {
+	if err := tx.cancelUnread(j.Message); err != nil {
 		return err
 	}
 	if err := tx.retireFailureNotices(j); err != nil {
@@ -689,7 +698,7 @@ func (tx *transaction) cancelTask(j *task) error {
 		a.Current = ""
 	}
 	if j.Message != "" {
-		if err := tx.setState(j.Message, "cancelled"); err != nil {
+		if err := tx.cancelUnread(j.Message); err != nil {
 			return err
 		}
 	}
@@ -760,7 +769,7 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 				// or an unconfirmed first native launch on Codex/Claude) hand
 				// off retried work by cancelling the old delivery and recycling
 				// the idle pane cleanly (honoring Held, TakenOver, and unread mail).
-				if err := tx.setState(j.Message, "cancelled"); err != nil {
+				if err := tx.cancelUnread(j.Message); err != nil {
 					return nil, err
 				}
 				if err := tx.retireFailureNotices(j); err != nil {

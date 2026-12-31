@@ -226,6 +226,7 @@ func Open(path string, host Host) (*Broker, error) {
  depth INTEGER,created INTEGER);
  CREATE INDEX IF NOT EXISTS thread_messages ON messages(team,thread,seq);
  CREATE INDEX IF NOT EXISTS task_messages ON messages(team,task,seq);
+ CREATE INDEX IF NOT EXISTS team_messages ON messages(team,seq);
  CREATE TABLE IF NOT EXISTS deliveries(
  seq INTEGER PRIMARY KEY REFERENCES messages(seq),actor TEXT,state TEXT,changed INTEGER);
  CREATE INDEX IF NOT EXISTS inbox ON deliveries(actor,state,seq);

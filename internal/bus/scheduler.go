@@ -470,8 +470,8 @@ func (b *Broker) Tick(ctx context.Context) error {
 					Model: a.Model, Effort: a.Effort, Profile: a.Profile,
 				}
 				if !a.Online {
-					if a.ResumeSession != "" && a.ResumeBlock == "" && a.supportsResume() && validMemberResumeSession(a.Provider, a.ResumeSession) {
-						l.ResumeSession = a.ResumeSession
+					if resume := a.eligibleResumeSession(); resume != "" {
+						l.ResumeSession = resume
 					} else if a.ResumeSession != "" || a.ResumeBlock != "" {
 						// Never resume while an unclosed/moved previous pane still
 						// owns the session, or if the candidate ID is invalid.
@@ -559,15 +559,23 @@ func (b *Broker) Tick(ctx context.Context) error {
 					renameBlock = a.Block
 					return nil
 				}
+				// Revalidate resume eligibility in the credential-issuing
+				// transaction so any concurrent discuss.conclude, discuss.cancel,
+				// or close failure during Prepare clears both Launch.ResumeSession
+				// and the read ledger before Start runs.
+				if resume := a.eligibleResumeSession(); resume != "" {
+					l.ResumeSession = resume
+				} else {
+					l.ResumeSession = ""
+					a.clearResume(true)
+				}
 				// This credential belongs to a new process. A restart before
 				// Start returns must never probe its predecessor's pane.
 				a.Block = ""
 				a.LaunchUncertain = false
+				a.SessionClosed = false
 				a.Starting = true
 				a.Online = true
-				if l.ResumeSession == "" || a.ResumeSession != l.ResumeSession {
-					a.PlanReads = nil
-				}
 				a.Current = msg.ID
 				a.FirstDelivery = msg.ID
 				a.UnclaimedLaunch = true

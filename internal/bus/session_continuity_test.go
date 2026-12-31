@@ -614,3 +614,190 @@ func TestOpenCodeDeliveryFailedAllowsRetryAndLateConfirmation(t *testing.T) {
 		})
 	}
 }
+
+func TestCloseTimeoutRevokesResumeEvenWhenLaterCleanupSucceeds(t *testing.T) {
+	r, baseHost, _ := setupDiscussion(t)
+	h := &failingStartHost{discussionHost: baseHost, closeErr: errors.New("rex close timed out")}
+	r.b.host = h
+
+	planRef := r.draftPlanOnly()
+	d1 := r.call("delegate", obj{"agent": "agy", "plan_ref": planRef, "title": "Turn 1", "task": "Inspect plan"})
+	teamID := d1["team"].(string)
+	r.tick()
+	l1 := h.launches[0]
+	w1 := r.worker(l1)
+	w1.call("event", obj{"kind": "start", "session": "conv_timed_out_close", "turn": "t1", "text": l1.Prompt})
+	ev1 := w1.take()
+	confirmAllRequired(w1, ev1)
+	w1.call("complete", obj{"delivery": ev1["id"], "summary": "Turn 1 done"})
+	w1.call("event", obj{"kind": "stop", "session": "conv_timed_out_close", "turn": "t1"})
+
+	// Retire pane; first close times out (identity already revoked, takeover unobservable).
+	r.tick()
+	if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+		m := tx.member(l1.Member)
+		m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+		tx.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.tick()
+
+	// Later (after 15s backoff), cleanup retry succeeds BEFORE any new task is delegated.
+	h.closeErr = nil
+	if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+		for k, p := range tx.PendingCloses {
+			p.RetryAfter = time.Now().Add(-5 * time.Second).Unix()
+			tx.PendingCloses[k] = p
+		}
+		tx.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.tick()
+
+	// Now delegate Turn 2: later cleanup must NOT re-enable the invalidated resume candidate!
+	r.call("delegate", obj{"queue": d1["queue"], "plan_ref": planRef, "title": "Turn 2", "task": "Next step"})
+	r.tick()
+	if len(h.launches) != 2 {
+		t.Fatalf("expected 2 launches, got %d", len(h.launches))
+	}
+	if h.launches[1].ResumeSession != "" {
+		t.Fatalf("later cleanup retry must NOT re-enable resume after initial close timeout, got %q", h.launches[1].ResumeSession)
+	}
+	w2 := r.worker(h.launches[1])
+	w2.call("event", obj{"kind": "start", "session": "conv_fresh_after_timeout", "turn": "t2", "text": h.launches[1].Prompt})
+	ev2 := w2.take()
+	if ev2["plan_read_required"] != true {
+		t.Fatalf("fresh launch after close timeout must require plan read again, got %+v", ev2)
+	}
+}
+
+type blockingPrepareHost struct {
+	*discussionHost
+	onPrepare func(Launch)
+}
+
+func (h *blockingPrepareHost) Prepare(ctx context.Context, l Launch, deps []string) (string, string, error) {
+	if h.onPrepare != nil {
+		h.onPrepare(l)
+	}
+	return h.discussionHost.Prepare(ctx, l, deps)
+}
+
+func TestDiscussionClosedDuringPrepareClearsStaleResumeBeforeStart(t *testing.T) {
+	for _, closeMethod := range []string{"discuss.conclude", "discuss.cancel"} {
+		t.Run(closeMethod, func(t *testing.T) {
+			r, baseHost, _ := setupDiscussion(t)
+			h := &blockingPrepareHost{discussionHost: baseHost}
+			r.b.host = h
+
+			started := r.call("discuss.start", obj{
+				"title":      "Prepare Race Guard",
+				"topic":      "Verify concluding during Prepare never passes stale ResumeSession to Start.",
+				"max_rounds": 3,
+				"participants": []obj{
+					{"key": "partner", "agent": "claude"},
+				},
+			})
+			teamID := started["team"].(string)
+			discID := started["discussion"].(string)
+			part := started["participants"].([]any)[0].(obj)
+			queue := part["queue"].(string)
+			r.tick()
+			l1 := h.launches[0]
+			w1 := r.worker(l1)
+			const sessID = "550e8400-e29b-41d4-a716-446655440077"
+			w1.call("event", obj{"kind": "start", "session": sessID, "turn": "r1", "text": l1.Prompt})
+			ev1 := w1.take()
+			confirmAllRequired(w1, ev1)
+			w1.call("complete", obj{"delivery": ev1["id"], "summary": "R1 complete", "stance": "propose"})
+			w1.call("event", obj{"kind": "stop", "session": sessID, "turn": "r1"})
+
+			// Retire partner cleanly so ResumeSession is valid and eligible while offline.
+			r.tick()
+			if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+				m := tx.member(l1.Member)
+				m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+				tx.dirty = true
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r.tick()
+
+			// Queue an unrelated normal task on the same queue. During Prepare, close the discussion!
+			closedDuringPrepare := false
+			h.onPrepare = func(l Launch) {
+				if l.Task == l1.Task || closedDuringPrepare {
+					return
+				}
+				closedDuringPrepare = true
+				r.call(closeMethod, obj{"discussion": discID})
+			}
+			r.call("delegate", obj{"queue": queue, "title": "Normal Task", "task": "Inspect normal file"})
+			r.tick()
+			if !closedDuringPrepare {
+				t.Fatal("expected Prepare hook to close discussion")
+			}
+			if len(h.launches) != 2 {
+				t.Fatalf("expected 2 launches, got %d", len(h.launches))
+			}
+			if h.launches[1].ResumeSession != "" {
+				t.Fatalf("%s during Prepare must clear Launch.ResumeSession before Start, got %q", closeMethod, h.launches[1].ResumeSession)
+			}
+		})
+	}
+}
+
+func TestOpenCodeLateStartAfterRetryDoesNotTriggerFalseTakeover(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	d1 := r.call("delegate", obj{"agent": "opencode", "title": "Turn 1", "task": "First check"})
+	teamID := d1["team"].(string)
+	r.tick()
+	l := h.launches[0]
+	w := r.worker(l)
+	w.call("event", obj{"kind": "start", "session": "ses_oc_late", "turn": "t1", "text": l.Prompt})
+	ev1 := w.take()
+	w.call("complete", obj{"delivery": ev1["id"], "summary": "Done 1"})
+	w.call("event", obj{"kind": "stop", "session": "ses_oc_late", "turn": "t1"})
+	r.take()
+
+	d2 := r.call("delegate", obj{"queue": d1["queue"], "title": "Turn 2", "task": "Second check"})
+	r.tick()
+	firstNext := w.call("next", nil)
+	stalePrompt := firstNext["prompt"].(string)
+	taskInfo := r.call("read", obj{"ref": d2["task"]})
+	w.call("event", obj{"kind": "delivery_failed", "session": "ses_oc_late", "turn": taskInfo["message"], "text": "confirmation timed out"})
+	r.take()
+
+	// Owner explicitly retries -> cancels old message and queues a fresh delivery.
+	r.call("retry", obj{"task": d2["task"]})
+	r.tick()
+
+	// Late inbox.delivered for the OLD cancelled prompt arrives before next claims the retry.
+	w.call("event", obj{"kind": "start", "session": "ses_oc_late", "turn": "stale_t2", "text": stalePrompt})
+	w.call("event", obj{"kind": "stop", "session": "ses_oc_late", "turn": "stale_t2"})
+
+	// Worker must NOT be marked TakenOver; it must still pick up the retried delivery and finish.
+	if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+		if tx.member(l.Member).TakenOver {
+			t.Fatal("stale cancelled delivery start must NOT mark worker TakenOver")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retryNext := w.call("next", nil)
+	if retryNext["prompt"] == "" {
+		t.Fatal("expected retried delivery prompt after stale turn finished")
+	}
+	w.call("event", obj{"kind": "start", "session": "ses_oc_late", "turn": "retry_t2", "text": retryNext["prompt"]})
+	ev2 := w.take()
+	w.call("complete", obj{"delivery": ev2["id"], "summary": "Recovered 2"})
+	if got := r.call("read", obj{"ref": d2["task"]})["state"]; got != "done" {
+		t.Fatalf("expected task done after interleaved retry, got %v", got)
+	}
+}

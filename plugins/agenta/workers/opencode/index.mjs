@@ -4,17 +4,22 @@ export function openCodeLifecycle(context, invoke = run, {
     managed = !!process.env.AGENTA_TOKEN,
     polling = managed,
     pollIntervalMs = 1000,
+    promptTimeoutMs = 15000,
+    confirmTimeoutMs = 10000,
+    messageRetryMs = 50,
+    messageRetries = 5,
 } = {}) {
     let session;
     let active;
     let last;
     let closed = false;
-    let requested = false;
+    let inFlight;
     let takenOver = false;
     let offered;
-    let submitted;
+    let pending;
     let timer;
     const acknowledged = new Set();
+    const processingInbox = new Set();
     const disposers = [];
     const notify = (error) => context.ui.toast?.show({
         title: 'Agenta', message: error.message, variant: 'warning',
@@ -39,12 +44,54 @@ export function openCodeLifecycle(context, invoke = run, {
         timer = undefined;
     }
 
+    function clearPending(entry) {
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+        if (pending === entry) pending = undefined;
+    }
+
+    function releaseAttempt(attempt) {
+        if (!attempt) return;
+        if (inFlight === attempt) inFlight = undefined;
+    }
+
+    async function failDelivery(entry, reason) {
+        if (!entry || entry.confirmed || entry.failed || closed) return;
+        entry.failed = true;
+        clearPending(entry);
+        releaseAttempt(entry.attempt);
+        await report('delivery_failed', session, entry.id, reason);
+    }
+
+    async function readUserMessage(sessionID, inboxID) {
+        for (let attempt = 0; attempt <= messageRetries; attempt++) {
+            if (closed || acknowledged.has(inboxID)) return undefined;
+            const user = context.data.session.message.get(sessionID, inboxID);
+            if (user?.type === 'user') return user;
+            if (attempt < messageRetries) {
+                await new Promise(resolve => {
+                    const t = setTimeout(resolve, messageRetryMs);
+                    t.unref?.();
+                });
+            }
+        }
+        return undefined;
+    }
+
     on('session.inbox.delivered', async ({ sessionID, inboxID }) => {
         const route = context.ui.router.current();
         if (typeof inboxID !== 'string') return;
         if (!session && (route.type !== 'session' || route.sessionID !== sessionID)) return;
-        const user = context.data.session.message.get(sessionID, inboxID);
-        if (user?.type !== 'user' || acknowledged.has(inboxID)) return;
+        if (acknowledged.has(inboxID) || processingInbox.has(inboxID)) return;
+        processingInbox.add(inboxID);
+        let user;
+        try {
+            user = await readUserMessage(sessionID, inboxID);
+        } finally {
+            processingInbox.delete(inboxID);
+        }
+        if (closed || user?.type !== 'user' || acknowledged.has(inboxID)) return;
         const text = user.text || '';
         if (active) {
             const previous = active;
@@ -56,10 +103,16 @@ export function openCodeLifecycle(context, invoke = run, {
         if (!assignment) {
             takenOver = true;
             stopPolling();
+            if (pending) await failDelivery(pending, 'worker taken over before confirmation');
             if (managed) await reportTakeover(report, session, last);
             return;
         }
-        if (assignment.id === submitted) submitted = undefined;
+        if (pending && pending.id === assignment.id) {
+            const entry = pending;
+            entry.confirmed = true;
+            clearPending(entry);
+            releaseAttempt(entry.attempt);
+        }
         session = sessionID;
         active = { turn: inboxID, assistants: new Set(), parts: new Map(), remaining: 60000 };
         acknowledged.add(inboxID);
@@ -96,39 +149,63 @@ export function openCodeLifecycle(context, invoke = run, {
 
     function ready() {
         const route = context.ui.router.current();
-        return !!session && !closed && !active && !submitted
+        return !!session && !closed && !active && !pending && !inFlight
             && route.type === 'session' && route.sessionID === session
             && context.data.session.status?.(session) === 'idle';
     }
 
     async function receiveNext(manual = true) {
-        if (requested || (!manual && takenOver) || !ready()) return;
-        requested = true;
-        let claimedID;
+        if (inFlight || (!manual && takenOver) || !ready()) return;
+        const attempt = {};
+        inFlight = attempt;
+        let entry;
         try {
             if (!offered) {
                 const next = await invoke(['call', 'next'], {});
                 if (deliveryID(next?.prompt)) offered = next.prompt;
             }
-            if (!offered) return;
-            claimedID = deliveryID(offered);
-            if ((!manual && takenOver) || !ready()) {
+            if (!offered) {
+                releaseAttempt(attempt);
+                return;
+            }
+            const claimedID = deliveryID(offered);
+            const route = context.ui.router.current();
+            const available = !!session && !closed && !active && !pending
+                && route.type === 'session' && route.sessionID === session
+                && context.data.session.status?.(session) === 'idle';
+            if ((!manual && takenOver) || !available) {
                 offered = undefined;
+                releaseAttempt(attempt);
                 await report('delivery_failed', session, claimedID, 'worker unavailable before prompt submission');
                 return;
             }
-            submitted = claimedID;
             const text = offered;
             offered = undefined;
+            entry = { id: claimedID, confirmed: false, failed: false, timer: undefined, attempt };
+            pending = entry;
+            entry.timer = setTimeout(() => {
+                void failDelivery(entry, 'prompt submission timed out').catch(notify);
+            }, promptTimeoutMs);
+            entry.timer.unref?.();
             await context.client.session.prompt({ sessionID: session, text });
-        } catch (error) {
-            if (claimedID && submitted === claimedID) submitted = undefined;
-            if (claimedID) {
-                await report('delivery_failed', session, claimedID, error?.message || 'prompt submission failed');
+            releaseAttempt(attempt);
+            if (!entry.confirmed && !entry.failed && !closed) {
+                clearTimeout(entry.timer);
+                entry.timer = setTimeout(() => {
+                    void failDelivery(entry, 'delivery confirmation timed out').catch(notify);
+                }, confirmTimeoutMs);
+                entry.timer.unref?.();
             }
-            notify(error);
-        } finally {
-            requested = false;
+        } catch (error) {
+            releaseAttempt(attempt);
+            if (entry) {
+                if (!entry.confirmed && !entry.failed) {
+                    await failDelivery(entry, error?.message || 'prompt submission failed');
+                    notify(error);
+                }
+            } else {
+                notify(error);
+            }
         }
     }
 
@@ -149,6 +226,8 @@ export function openCodeLifecycle(context, invoke = run, {
         if (closed) return;
         closed = true;
         stopPolling();
+        clearPending(pending);
+        inFlight = undefined;
         for (const dispose of disposers) if (typeof dispose === 'function') dispose();
         if (session && (active || last)) await report('exit', session, (active ?? last).turn);
     };

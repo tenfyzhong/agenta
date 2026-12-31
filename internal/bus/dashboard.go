@@ -219,13 +219,14 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := rows.Err(); err != nil {
 		return board.Snapshot{}, err
 	}
-	chat, total, truncated, err := projectTeamChat(ctx, db, &t)
+	chat, total, truncated, cursor, err := projectTeamChatPage(ctx, db, &t, "", dashboardChatLimit, true)
 	if err != nil {
 		return board.Snapshot{}, err
 	}
 	snapshot.Chat = chat
 	snapshot.ChatTotal = total
 	snapshot.ChatTruncated = truncated
+	snapshot.ChatCursor = cursor
 	if err := db.Commit(); err != nil {
 		return board.Snapshot{}, err
 	}
@@ -253,6 +254,40 @@ func (b *Broker) ReadDashboardMessage(ctx context.Context, teamID, messageID str
 		return "", err
 	}
 	return body, nil
+}
+
+// ReadDashboardChatPage returns one bounded chronological page of historical
+// team chat messages strictly older than before (or the latest page when before
+// is empty), using the exact same projection and ordering as WatchDashboard.
+func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before string, limit int) (board.ChatPage, error) {
+	if teamID == "" {
+		return board.ChatPage{}, errors.New("specify team")
+	}
+	db, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return board.ChatPage{}, err
+	}
+	defer func() { _ = db.Rollback() }()
+	var raw []byte
+	var key string
+	if err := db.QueryRowContext(ctx, dashboardTeams+" WHERE t.id=?", teamID).Scan(&raw, &key); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return board.ChatPage{}, errors.New("unknown dashboard team")
+		}
+		return board.ChatPage{}, err
+	}
+	var t team
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return board.ChatPage{}, err
+	}
+	msgs, total, hasMore, cursor, err := projectTeamChatPage(ctx, db, &t, before, limit, false)
+	if err != nil {
+		return board.ChatPage{}, err
+	}
+	if err := db.Commit(); err != nil {
+		return board.ChatPage{}, err
+	}
+	return board.ChatPage{Messages: msgs, Total: total, HasMore: hasMore, Cursor: cursor}, nil
 }
 
 func (t *team) dashboardSnapshot(home string) board.Snapshot {

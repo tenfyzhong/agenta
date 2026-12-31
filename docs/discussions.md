@@ -23,19 +23,24 @@ immutable Markdown document store:
      later turns immediately read earlier turns from the same round.
 3. **Same-session continuity across all 6 providers**:
    - Live-session providers (`codex`, `pi`, `omp`, `opencode`) stay online across
-     rounds and follow-ups so every round runs as a new turn in the exact same
-     live session without restarting the pane.
+     rounds of an active discussion (including 1v1 `awaiting_reply`) so each
+     round runs as a new turn in the same live session without restarting the
+     pane. An ordinary idle worker with no queued work or active discussion
+     still auto-exits after the 3-second idle grace period.
    - Resume-based providers (`agy`, `claude`) persist their bound conversation /
      session ID (`--resume`) across turns and `delegate(queue=...)` follow-ups,
      preserving full conversation context and session-scoped read ledgers while
-     falling back cleanly to a fresh session if a resumed launch fails or the
-     pane was manually taken over.
+     falling back cleanly to a fresh session if a resumed launch fails, the old
+     pane was not confirmed closed, or the pane was manually taken over.
 4. **1v1 continuous discussions & multi-agent convergence**:
    - **1 participant (1v1 Main ↔ Sub-Agent)**: After the sub-agent finishes a
-     round, Agenta compiles `round-R.md`, pauses in `awaiting_reply` (keeping
-     the live session open or saving `--resume`), and wakes the root with
-     `discussion.turn_ready`. Reply via `discuss.continue` (`guidance`) to run
-     the next turn in the same session, or close with `discuss.conclude`.
+     round while `round < max_rounds`, Agenta compiles `round-R.md`, pauses in
+     `awaiting_reply` (keeping the live session open or saving `--resume`), and
+     wakes the root with `discussion.turn_ready`. Reply via `discuss.continue`
+     (`guidance`) to run the next turn in the same session, or close with
+     `discuss.conclude`. When `round == max_rounds` (including `max_rounds: 1`),
+     the discussion finishes in `max_rounds` and wakes the root with
+     `discussion.max_rounds` (you can still extend it with `discuss.continue`).
    - **2 to 6 participants (multi-agent)**: Each participant completes its turn
      with `agenta call complete` and a required `stance`:
      - Round 1: `propose`, `agree`, `concerns`, or `object`

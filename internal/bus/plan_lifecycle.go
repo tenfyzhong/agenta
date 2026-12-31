@@ -238,6 +238,7 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 			return nil, errors.New("choose a newer approved version of the same plan")
 		}
 	}
+	var activeRedeliver bool
 	switch j.State {
 	case "review":
 		rev := tx.task(j.ReviewTask)
@@ -250,9 +251,7 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	case "waiting", "paused", "blocked", "failed":
 		// Preserve the parent's scheduling decision and all dependencies.
 	case "running", "assigned", "awaiting_result", "awaiting_plan":
-		if err := tx.redeliver(j); err != nil {
-			return nil, err
-		}
+		activeRedeliver = true
 	default:
 		return nil, errors.New("apply a plan to queued, active, blocked or failed work")
 	}
@@ -268,7 +267,14 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 		if err := tx.bindTask(j, nil); err != nil {
 			return nil, err
 		}
-		j.recordAssignmentRef(j.Message)
+	}
+	if activeRedeliver {
+		// Emit the replacement assignment only after j.Assignment is finalized
+		// so the new message ID binds once to the new revision while older
+		// messages retain their original AssignmentRefs unchanged.
+		if err := tx.redeliver(j); err != nil {
+			return nil, err
+		}
 	}
 	tx.dirty = true
 	if tx.capacityUsed() > 6 {

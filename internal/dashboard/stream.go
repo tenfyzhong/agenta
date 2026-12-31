@@ -2,9 +2,11 @@ package dashboard
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -13,12 +15,15 @@ import (
 )
 
 const (
-	streamSidebarWidth = 28
-	streamDividerWidth = 3
+	streamSidebarWidth   = 28
+	streamDividerWidth   = 3
+	maxStreamOlderBuffer = 5000
+	streamPageSize       = 500
 )
 
 type streamLayoutKey struct {
 	snapVersion  int64
+	olderVersion int64
 	bodyVersion  int64
 	width        int
 	pendingCount int
@@ -26,6 +31,8 @@ type streamLayoutKey struct {
 	selected     string
 	compact      bool
 	follow       bool
+	hasMore      bool
+	loadingOlder bool
 }
 
 func (m *model) inTeamChat() bool {
@@ -46,15 +53,119 @@ func (m *model) streamViewportWidth() int {
 	return max(24, width)
 }
 
+func (m *model) allStreamMessages() []board.ChatMessage {
+	if len(m.streamOlder) == 0 {
+		return m.snapshot.Chat
+	}
+	snapIDs := make(map[string]bool, len(m.snapshot.Chat))
+	for _, msg := range m.snapshot.Chat {
+		snapIDs[msg.ID] = true
+	}
+	out := make([]board.ChatMessage, 0, len(m.streamOlder)+len(m.snapshot.Chat))
+	for _, msg := range m.streamOlder {
+		if !snapIDs[msg.ID] {
+			out = append(out, msg)
+		}
+	}
+	out = append(out, m.snapshot.Chat...)
+	return out
+}
+
+func (m *model) reconcileStreamPagination(prevChat []board.ChatMessage) {
+	if len(m.streamOlder) == 0 && !m.streamLoadingOlder {
+		m.streamHasMore = m.snapshot.ChatTruncated
+		m.streamOlderCursor = m.snapshot.ChatCursor
+		return
+	}
+	// If older history is already loaded and the snapshot window slid forward,
+	// retain any historical entries that rolled off the front of snapshot.Chat
+	// so there is never a gap between streamOlder and snapshot.Chat.
+	if len(prevChat) == 0 {
+		return
+	}
+	inNew := make(map[string]bool, len(m.snapshot.Chat))
+	for _, msg := range m.snapshot.Chat {
+		inNew[msg.ID] = true
+	}
+	inOlder := make(map[string]bool, len(m.streamOlder))
+	for _, msg := range m.streamOlder {
+		inOlder[msg.ID] = true
+	}
+	appended := false
+	for _, msg := range prevChat {
+		if msg.Kind == "status" || inNew[msg.ID] || inOlder[msg.ID] {
+			continue
+		}
+		m.streamOlder = append(m.streamOlder, msg)
+		inOlder[msg.ID] = true
+		appended = true
+	}
+	if len(m.streamOlder) > maxStreamOlderBuffer {
+		m.streamOlder = m.streamOlder[len(m.streamOlder)-maxStreamOlderBuffer:]
+		appended = true
+	}
+	if appended {
+		m.streamOlderVersion++
+	}
+}
+
+func (m *model) prependOlderChatPage(page board.ChatPage) {
+	if len(page.Messages) > 0 {
+		existing := make(map[string]bool, len(m.streamOlder)+len(m.snapshot.Chat))
+		for _, msg := range m.streamOlder {
+			existing[msg.ID] = true
+		}
+		for _, msg := range m.snapshot.Chat {
+			existing[msg.ID] = true
+		}
+		fresh := make([]board.ChatMessage, 0, len(page.Messages))
+		for _, msg := range page.Messages {
+			if msg.Kind == "status" || existing[msg.ID] {
+				continue
+			}
+			existing[msg.ID] = true
+			fresh = append(fresh, msg)
+		}
+		if len(fresh) > 0 {
+			m.streamOlder = append(fresh, m.streamOlder...)
+			if len(m.streamOlder) > maxStreamOlderBuffer {
+				m.streamOlder = m.streamOlder[len(m.streamOlder)-maxStreamOlderBuffer:]
+			}
+			m.streamOlderVersion++
+		}
+	}
+	m.streamHasMore = page.HasMore
+	m.streamOlderCursor = page.Cursor
+	if page.Total > m.snapshot.ChatTotal {
+		m.snapshot.ChatTotal = page.Total
+	}
+}
+
+func (m *model) loadOlderChatPage() tea.Cmd {
+	if !m.inTeamChat() || !m.streamHasMore || m.streamLoadingOlder || m.streamOlderCursor == "" || m.problem != nil {
+		return nil
+	}
+	m.streamLoadingOlder = true
+	m.streamOlderVersion++
+	ctx, client, team, generation, cursor := m.request, m.client, m.team, m.generation, m.streamOlderCursor
+	return func() tea.Msg {
+		reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		page, err := client.ChatPage(reqCtx, team, cursor, streamPageSize)
+		return chatPageMsg{team: team, generation: generation, page: page, err: err}
+	}
+}
+
 func (m *model) visibleStreamMessages() []board.ChatMessage {
+	all := m.allStreamMessages()
 	query := strings.ToLower(strings.TrimSpace(string(m.streamQuery)))
 	if query == "" {
-		return m.snapshot.Chat
+		return all
 	}
 	var out []board.ChatMessage
 	// Search deterministically across projected snapshot fields only (never
 	// dependent on which document bodies happen to reside in the 48-doc cache).
-	for _, msg := range m.snapshot.Chat {
+	for _, msg := range all {
 		if match(query, msg.SenderName, msg.SenderProvider, msg.SenderRole, msg.RecipientName, msg.Title, msg.Summary, msg.Stance, msg.Kind, msg.State, msg.Commit) {
 			out = append(out, msg)
 		}
@@ -191,8 +302,39 @@ func (m *model) clampOrSnapStreamScroll() {
 	m.clampStreamScroll(m.scroll)
 }
 
+func (m *model) saveStreamViewport() {
+	m.streamSavedAnchor = m.currentStreamAnchor()
+	m.streamSavedScroll = m.scroll
+	m.streamSavedFollow = m.streamFollow
+	m.streamSavedSelected = m.streamSelected
+	m.streamHasSaved = true
+}
+
 func (m *model) restoreStreamViewport() {
 	if !m.inTeamChat() {
+		return
+	}
+	if m.streamHasSaved {
+		m.streamFollow = m.streamSavedFollow
+		m.streamSelected = m.streamSavedSelected
+		anchor := m.streamSavedAnchor
+		savedScroll := m.streamSavedScroll
+		m.streamHasSaved = false
+		if m.streamFollow {
+			m.snapStreamScroll()
+			return
+		}
+		m.restoreStreamAnchor(anchor, savedScroll)
+		found := false
+		for _, msg := range m.visibleStreamMessages() {
+			if msg.ID == m.streamSelected {
+				found = true
+				break
+			}
+		}
+		if !found {
+			m.syncStreamSelectionToViewport()
+		}
 		return
 	}
 	m.syncStreamSelection()
@@ -251,11 +393,7 @@ func (m *model) openStreamMessagePreview() tea.Cmd {
 		m.notice = "No message selected"
 		return nil
 	}
-	m.streamSavedAnchor = m.currentStreamAnchor()
-	m.streamSavedScroll = m.scroll
-	m.streamSavedFollow = m.streamFollow
-	m.streamSavedSelected = m.streamSelected
-	m.streamHasSaved = true
+	m.saveStreamViewport()
 	m.previewFrom = chatPanel
 
 	if doc, ok := m.findDocument(msg.DocRef); ok {
@@ -284,30 +422,7 @@ func (m *model) openStreamMessagePreview() tea.Cmd {
 
 func (m *model) returnToStreamChat() tea.Cmd {
 	m.switchView(chatPanel)
-	if m.streamHasSaved {
-		m.streamFollow = m.streamSavedFollow
-		m.streamSelected = m.streamSavedSelected
-		m.streamHasSaved = false
-		if m.streamFollow {
-			m.snapStreamScroll()
-		} else {
-			m.restoreStreamAnchor(m.streamSavedAnchor, m.streamSavedScroll)
-			// If the previously selected message/status disappeared while previewing,
-			// resync cursor to the visible message at the restored viewport.
-			found := false
-			for _, msg := range m.visibleStreamMessages() {
-				if msg.ID == m.streamSelected {
-					found = true
-					break
-				}
-			}
-			if !found {
-				m.syncStreamSelectionToViewport()
-			}
-		}
-	} else {
-		m.snapStreamScroll()
-	}
+	m.restoreStreamViewport()
 	return m.loadChatDocs()
 }
 
@@ -363,11 +478,19 @@ func (m *model) onStreamScrolled(prevFocus string) tea.Cmd {
 	if !m.inTeamChat() {
 		return nil
 	}
-	if m.streamVisibleFocusKey() == prevFocus {
-		return nil
+	var cmds []tea.Cmd
+	if !m.streamFollow && m.scroll == 0 && m.streamHasMore {
+		if cmd := m.loadOlderChatPage(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	}
-	clear(m.chatDeferred)
-	return m.loadChatDocs()
+	if m.streamVisibleFocusKey() != prevFocus {
+		clear(m.chatDeferred)
+		if cmd := m.loadChatDocs(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *model) streamPriorityRefs() []string {
@@ -455,6 +578,7 @@ func (m *model) streamLines(width int) []docLine {
 	query := strings.TrimSpace(string(m.streamQuery))
 	key := streamLayoutKey{
 		snapVersion:  m.snapshot.Team.Version,
+		olderVersion: m.streamOlderVersion,
 		bodyVersion:  m.chatBodyVersion,
 		width:        width,
 		pendingCount: len(m.chatPending),
@@ -462,6 +586,8 @@ func (m *model) streamLines(width int) []docLine {
 		selected:     m.streamSelected,
 		compact:      m.streamCompact,
 		follow:       m.streamFollow,
+		hasMore:      m.streamHasMore,
+		loadingOlder: m.streamLoadingOlder,
 	}
 	if m.streamCachedLines != nil && m.streamCacheKey == key {
 		return m.streamCachedLines
@@ -480,6 +606,11 @@ func (m *model) streamLines(width int) []docLine {
 	}
 
 	var rows []docLine
+	if m.streamLoadingOlder {
+		rows = append(rows, docLine{text: muted.Render("Loading older history…")}, docLine{text: ""})
+	} else if m.streamHasMore {
+		rows = append(rows, docLine{text: muted.Render("↑ Older history available (scroll to top or press O to load more)")}, docLine{text: ""})
+	}
 	appendWrapped := func(anchor, prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
 		bodyWidth := max(12, width-ansi.StringWidth(prefix)-1)
 		rest := strings.TrimRight(body, "\n")
@@ -725,8 +856,16 @@ func (m *model) streamView(width, room int) []string {
 	if split {
 		streamWidth = max(24, width-streamSidebarWidth-streamDividerWidth)
 	}
+	all := m.allStreamMessages()
 	msgs := m.visibleStreamMessages()
-	total := len(m.snapshot.Chat)
+	historyCount, activeStatuses := 0, 0
+	for _, msg := range all {
+		if msg.Kind == "status" {
+			activeStatuses++
+		} else {
+			historyCount++
+		}
+	}
 	modeLabel := "Full"
 	if m.streamCompact {
 		modeLabel = "Compact"
@@ -735,11 +874,16 @@ func (m *model) streamView(width, room int) []string {
 	if m.streamFollow {
 		followLabel = "Live tail"
 	}
-	countLabel := fmt.Sprintf("%d messages", len(msgs))
-	if len(msgs) != total {
-		countLabel = fmt.Sprintf("%d/%d matches", len(msgs), total)
-	} else if m.snapshot.ChatTruncated && m.snapshot.ChatTotal > 0 {
-		countLabel = fmt.Sprintf("latest %d of %d", len(msgs), m.snapshot.ChatTotal)
+	countLabel := fmt.Sprintf("%d messages", historyCount)
+	if len(msgs) != len(all) {
+		countLabel = fmt.Sprintf("%d/%d matches", len(msgs), len(all))
+	} else {
+		if m.streamHasMore && m.snapshot.ChatTotal > 0 {
+			countLabel = fmt.Sprintf("latest %d of %d", historyCount, max(historyCount, m.snapshot.ChatTotal))
+		}
+		if activeStatuses > 0 {
+			countLabel += fmt.Sprintf(" (+%d active)", activeStatuses)
+		}
 	}
 	heading := accent.Render("CHAT") + muted.Render(fmt.Sprintf("  ·  %s  ·  %s  ·  %s", countLabel, modeLabel, followLabel))
 

@@ -605,14 +605,26 @@ func TestCallRexSurfacesCleanedStderrAndWrapsExitError(t *testing.T) {
 func TestCloseWorkerConcurrentRemoval(t *testing.T) {
 	for _, code := range []string{"not_found", "session_not_found", "refused", "timeout"} {
 		t.Run(code, func(t *testing.T) {
-			bin := filepath.Join(t.TempDir(), "rex")
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "rex")
+			marker := filepath.Join(dir, "closed")
 			script := fmt.Sprintf(`#!/bin/sh
 case "$4" in
-    target.resolve) echo '{"results":[{"status":"resolved","target":{"session_id":"session:s","block_id":"block:w"}}]}' ;;
-    block.close) echo 'Error: close failed (status=404 code=%s)' >&2; exit 1 ;;
+    target.resolve)
+        if [ -f %q ]; then
+            echo '{"results":[{"status":"not_found"}]}'
+        else
+            echo '{"results":[{"status":"resolved","target":{"session_id":"session:s","block_id":"block:w"}}]}'
+        fi
+        ;;
+    block.close)
+        touch %q
+        echo 'Error: close failed (status=404 code=%s)' >&2
+        exit 1
+        ;;
     *) exit 2 ;;
 esac
-`, code)
+`, marker, marker, code)
 			if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -759,6 +771,87 @@ func TestWorkerPaneRequiresConfirmedMissingPreviousSessionForReplacement(t *test
 			if !resolvedPrevious || session != tc.want || (err != nil) != (tc.want == "") ||
 				errors.Is(err, ErrWorkerPaneVerificationUnavailable) != tc.unavailable {
 				t.Fatalf("worker pane session = %q, %v, want %q (unavailable %v)", session, err, tc.want, tc.unavailable)
+			}
+		})
+	}
+}
+
+func TestCloseWorkerReResolvesBlockAfterNotFoundOrSessionNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		closeCode string
+		recheck   string
+		recheckEr error
+		wantErr   error
+		wantAny   bool
+	}{
+		{
+			name:      "moved_between_resolve_and_close_not_found",
+			closeCode: "not_found",
+			recheck:   `{"results":[{"status":"resolved","target":{"session_id":"session:other","block_id":"block:worker"}}]}`,
+			wantErr:   ErrWorkerMoved,
+		},
+		{
+			name:      "moved_between_resolve_and_close_session_not_found",
+			closeCode: "session_not_found",
+			recheck:   `{"results":[{"status":"resolved","target":{"session_id":"session:other","block_id":"block:worker"}}]}`,
+			wantErr:   ErrWorkerMoved,
+		},
+		{
+			name:      "confirmed_gone_after_not_found",
+			closeCode: "not_found",
+			recheck:   `{"results":[{"status":"not_found"}]}`,
+		},
+		{
+			name:      "confirmed_gone_after_session_not_found",
+			closeCode: "session_not_found",
+			recheck:   `{"results":[{"status":"not_found"}]}`,
+		},
+		{
+			name:      "recheck_unavailable_does_not_confirm_exit",
+			closeCode: "not_found",
+			recheckEr: context.DeadlineExceeded,
+			wantAny:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolveCalls := 0
+			a := adapter{call: func(_ context.Context, method string, req, out any) error {
+				switch method {
+				case "target.resolve":
+					resolveCalls++
+					if resolveCalls == 1 {
+						return json.Unmarshal([]byte(`{"results":[{"status":"resolved","target":{"session_id":"session:owned","block_id":"block:worker"}}]}`), out)
+					}
+					if tc.recheckEr != nil {
+						return tc.recheckEr
+					}
+					return json.Unmarshal([]byte(tc.recheck), out)
+				case "block.close":
+					return &rexAPIError{method: method, code: tc.closeCode, detail: "missing"}
+				default:
+					t.Fatalf("unexpected method %s", method)
+					return nil
+				}
+			}}
+			err := a.closeWorker(t.Context(), "session:owned", "block:worker")
+			if resolveCalls != 2 {
+				t.Fatalf("expected 2 target.resolve calls, got %d (err=%v)", resolveCalls, err)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("closeWorker() err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if tc.wantAny {
+				if err == nil {
+					t.Fatal("expected non-nil error when recheck failed")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("closeWorker() unexpected error: %v", err)
 			}
 		})
 	}

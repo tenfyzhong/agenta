@@ -4,6 +4,9 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,13 +16,86 @@ import (
 
 const maxChatStatusRows = 64
 
+// chatSortKey defines a strict, total, transitive ordering across mixed SQLite
+// messages, causal discussion events (with AfterSeq/SubSeq), and legacy
+// discussion records (anchored monotonically onto the message timeline).
+type chatSortKey struct {
+	AfterSeq   int64  `json:"a"`
+	IsDisc     int    `json:"d"`
+	HasSubSeq  int    `json:"h"`
+	SubSeq     int64  `json:"s"`
+	LegacyTime int64  `json:"t"`
+	Phase      int    `json:"p"`
+	SubOrder   int    `json:"o"`
+	ID         string `json:"i"`
+}
+
+func makeMessageSortKey(seq, created int64, id string) chatSortKey {
+	return chatSortKey{AfterSeq: seq, IsDisc: 0, ID: id}
+}
+
+func makeDiscussionSortKey(afterSeq, subSeq, created int64, phase, subOrder int, id string) chatSortKey {
+	return chatSortKey{
+		AfterSeq:  afterSeq,
+		IsDisc:    1,
+		HasSubSeq: 1,
+		SubSeq:    subSeq,
+		Phase:     phase,
+		SubOrder:  subOrder,
+		ID:        id,
+	}
+}
+
+func makeLegacyDiscussionSortKey(anchoredSeq, created int64, phase, subOrder int, id string) chatSortKey {
+	return chatSortKey{
+		AfterSeq:   anchoredSeq,
+		IsDisc:     1,
+		HasSubSeq:  0,
+		LegacyTime: created,
+		Phase:      phase,
+		SubOrder:   subOrder,
+		ID:         id,
+	}
+}
+
+func compareChatSortKey(a, b chatSortKey) int {
+	return cmp.Or(
+		cmp.Compare(a.AfterSeq, b.AfterSeq),
+		cmp.Compare(a.IsDisc, b.IsDisc),
+		cmp.Compare(a.HasSubSeq, b.HasSubSeq),
+		cmp.Compare(a.SubSeq, b.SubSeq),
+		cmp.Compare(a.LegacyTime, b.LegacyTime),
+		cmp.Compare(a.Phase, b.Phase),
+		cmp.Compare(a.SubOrder, b.SubOrder),
+		cmp.Compare(a.ID, b.ID),
+	)
+}
+
+func encodeChatCursor(k chatSortKey) string {
+	raw, err := json.Marshal(k)
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodeChatCursor(cursor string) (chatSortKey, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return chatSortKey{}, errors.New("invalid chat cursor")
+	}
+	var k chatSortKey
+	if err := json.Unmarshal(raw, &k); err != nil {
+		return chatSortKey{}, errors.New("invalid chat cursor")
+	}
+	return k, nil
+}
+
 type chatSortEntry struct {
-	msg       board.ChatMessage
-	afterSeq  int64
-	subSeq    int64
-	hasCausal bool
-	phase     int
-	subOrder  int
+	msg        board.ChatMessage
+	key        chatSortKey
+	needsBody  bool
+	messageSeq int64
 }
 
 type resultSummaryRow struct {
@@ -27,7 +103,26 @@ type resultSummaryRow struct {
 	gitSHA string
 }
 
-func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMessage, int, bool, error) {
+type bodyPreviewRow struct {
+	preview      string
+	trimmedBytes int
+}
+
+func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before string, limit int, includeStatus bool) ([]board.ChatMessage, int, bool, string, error) {
+	if limit <= 0 || limit > dashboardChatLimit {
+		limit = dashboardChatLimit
+	}
+	var hasBefore bool
+	var beforeKey chatSortKey
+	if before != "" {
+		k, err := decodeChatCursor(before)
+		if err != nil {
+			return nil, 0, false, "", err
+		}
+		hasBefore = true
+		beforeKey = k
+	}
+
 	members := make(map[string]*member, len(t.Members))
 	for _, m := range t.Members {
 		members[m.ID] = m
@@ -61,11 +156,12 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 		return cmp.Or(m.Role, m.Worker, m.Provider, m.ID), m.Provider, m.Role
 	}
 
-	// 1. Read non-cancelled user-visible bus messages. Cancelled task.assign
-	// rows are withdrawn unclaimed handoff/redelivery attempts and never
-	// represent distinct user messages. Discussion task.assign rows are also
-	// filtered out before applying the unified chat window budget.
-	msgRows, err := db.QueryContext(ctx, `SELECT m.seq, m.id, m.sender, m.recipient, m.task, m.kind, m.body, m.created
+	// Phase 1: Lightweight metadata scan only. Never read large message bodies
+	// (up to 64 KiB each) for rows outside the selected page. Only task.result
+	// and task.review store a short ref ID in body.
+	msgRows, err := db.QueryContext(ctx, `SELECT m.seq, m.id, m.sender, m.recipient, m.task, m.kind,
+		       CASE WHEN m.kind IN ('task.result','task.review') THEN m.body ELSE '' END,
+		       m.created
 		FROM messages m
 		JOIN deliveries d USING(seq)
 		WHERE m.team=?
@@ -73,34 +169,64 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 		  AND NOT (m.kind='task.assign' AND d.state='cancelled')
 		ORDER BY m.seq ASC`, t.ID)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, "", err
 	}
-	type rawMsg struct {
-		seq                                      int64
-		id, sender, recipient, taskID, kind, txt string
-		created                                  int64
+	type msgMeta struct {
+		seq                                            int64
+		id, sender, recipient, taskID, kind, resultRef string
+		created                                        int64
 	}
-	var rawMsgs []rawMsg
+	type seqTime struct {
+		seq        int64
+		maxCreated int64
+	}
+	var rawMsgs []msgMeta
+	var timeline []seqTime
+	var maxCreated int64
 	for msgRows.Next() {
-		var rm rawMsg
-		if err := msgRows.Scan(&rm.seq, &rm.id, &rm.sender, &rm.recipient, &rm.taskID, &rm.kind, &rm.txt, &rm.created); err != nil {
+		var rm msgMeta
+		if err := msgRows.Scan(&rm.seq, &rm.id, &rm.sender, &rm.recipient, &rm.taskID, &rm.kind, &rm.resultRef, &rm.created); err != nil {
 			_ = msgRows.Close()
-			return nil, 0, false, err
+			return nil, 0, false, "", err
 		}
 		rawMsgs = append(rawMsgs, rm)
+		if rm.created > maxCreated {
+			maxCreated = rm.created
+		}
+		timeline = append(timeline, seqTime{seq: rm.seq, maxCreated: maxCreated})
 	}
 	if err := msgRows.Err(); err != nil {
 		_ = msgRows.Close()
-		return nil, 0, false, err
+		return nil, 0, false, "", err
 	}
 	if err := msgRows.Close(); err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, "", err
+	}
+
+	anchorLegacySeq := func(ts int64) int64 {
+		if len(timeline) == 0 || ts <= 0 {
+			return 0
+		}
+		// Find the largest seq whose monotonic timestamp envelope is <= ts.
+		lo, hi := 0, len(timeline)
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if timeline[mid].maxCreated <= ts {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo == 0 {
+			return 0
+		}
+		return timeline[lo-1].seq
 	}
 
 	var entries []chatSortEntry
 	// Deduplicate task.review + task.result notices for the exact same
 	// (taskID, resultRef) so accepted/integrated write results appear once
-	// with their latest state and commit SHA.
+	// while keeping the original notice's Seq, Time, ID, and sort position.
 	resultIndex := make(map[string]int)
 
 	for _, rm := range rawMsgs {
@@ -127,35 +253,42 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 			cm.DiscussionID = j.Discussion
 			cm.Round = j.DiscussionRound
 		}
+		needsBody := false
 		switch rm.kind {
 		case "task.assign":
 			cm.Kind = "assign"
-			trimmed := strings.TrimSpace(rm.txt)
-			cm.Summary = truncateUTF8(trimmed, maxChatSummaryBytes)
-			cm.Truncated = len(trimmed) > maxChatSummaryBytes
+			needsBody = true
 			if j != nil && j.ReviewOf == "" {
-				if pinned := j.AssignmentRefs[rm.id]; pinned != "" {
-					cm.DocRef = pinned
-				} else {
-					cm.DocRef = j.Assignment
+				pinned := j.AssignmentRefs[rm.id]
+				if pinned == "" {
+					pinned = j.Assignment
+				}
+				cm.DocRef = pinned
+				if doc, ok := t.Documents[pinned]; ok {
+					baseTitle := cmp.Or(doc.Title, cm.Title)
+					if v := t.PlanVersions[doc.PlanRef]; v != nil && v.Version > 0 {
+						suffix := fmt.Sprintf(" (v%d)", v.Version)
+						if !strings.HasSuffix(baseTitle, suffix) {
+							baseTitle += suffix
+						}
+					}
+					cm.Title = baseTitle
 				}
 			}
 		case "task.result", "task.review":
 			cm.Kind = "result"
-			cm.DocRef = rm.txt
+			cm.DocRef = rm.resultRef
 			if j != nil {
 				cm.State = j.State
-				if j.Result.Ref == rm.txt {
+				if j.Result.Ref == rm.resultRef {
 					cm.Summary = j.Result.Summary
 					cm.Commit = j.effectiveCommit()
 				}
 			}
-			dedupKey := rm.taskID + "\x00" + rm.txt
+			dedupKey := rm.taskID + "\x00" + rm.resultRef
 			if idx, exists := resultIndex[dedupKey]; exists {
-				// Update the existing result entry in place with latest notice
-				// metadata without duplicating the agent reply.
-				entries[idx].msg.Seq = cm.Seq
-				entries[idx].msg.Time = max(entries[idx].msg.Time, cm.Time)
+				// Preserve original ID, Seq, Time, and causal position; only
+				// enrich latest task state, commit SHA, and summary.
 				if cm.State != "" {
 					entries[idx].msg.State = cm.State
 				}
@@ -170,25 +303,20 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 			resultIndex[dedupKey] = len(entries)
 		case "message.reply", "decision.response":
 			cm.Kind = "reply"
-			trimmed := strings.TrimSpace(rm.txt)
-			cm.Summary = truncateUTF8(trimmed, maxChatSummaryBytes)
-			cm.Truncated = len(trimmed) > maxChatSummaryBytes
+			needsBody = true
 		default:
 			cm.Kind = "message"
-			trimmed := strings.TrimSpace(rm.txt)
-			cm.Summary = truncateUTF8(trimmed, maxChatSummaryBytes)
-			cm.Truncated = len(trimmed) > maxChatSummaryBytes
+			needsBody = true
 		}
 		entries = append(entries, chatSortEntry{
-			msg:       cm,
-			afterSeq:  rm.seq,
-			subSeq:    0,
-			hasCausal: rm.seq > 0,
-			phase:     2,
+			msg:        cm,
+			key:        makeMessageSortKey(rm.seq, rm.created, cm.ID),
+			needsBody:  needsBody,
+			messageSeq: rm.seq,
 		})
 	}
 
-	// 2. Project discussion topics, root steering guidance, and completed turns.
+	// Project discussion topics, root steering guidance, and completed turns.
 	for _, d := range t.Discussions {
 		ownerName, ownerProv, ownerRole := actorLabel(d.Owner)
 		targetID, targetName := "room", "Room"
@@ -198,9 +326,16 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 			targetName = p.Key
 		}
 		if d.TopicRef != "" {
+			id := "topic:" + d.ID
+			var key chatSortKey
+			if d.TopicSubSeq > 0 {
+				key = makeDiscussionSortKey(d.TopicAfterSeq, d.TopicSubSeq, d.CreatedAt, 1, 0, id)
+			} else {
+				key = makeLegacyDiscussionSortKey(anchorLegacySeq(d.CreatedAt), d.CreatedAt, 1, 0, id)
+			}
 			entries = append(entries, chatSortEntry{
 				msg: board.ChatMessage{
-					ID:             "topic:" + d.ID,
+					ID:             id,
 					Time:           d.CreatedAt,
 					Kind:           "topic",
 					Sender:         d.Owner,
@@ -214,16 +349,21 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 					Summary:        d.Title,
 					DocRef:         d.TopicRef,
 				},
-				afterSeq:  d.TopicAfterSeq,
-				subSeq:    d.TopicSubSeq,
-				hasCausal: d.TopicSubSeq > 0,
-				phase:     1,
+				key: key,
 			})
 		}
 		for _, g := range d.Guidance {
+			id := "guide:" + g.Ref
+			phase := 10 + g.BeforeRound*10
+			var key chatSortKey
+			if g.SubSeq > 0 {
+				key = makeDiscussionSortKey(g.AfterSeq, g.SubSeq, g.CreatedAt, phase, 0, id)
+			} else {
+				key = makeLegacyDiscussionSortKey(anchorLegacySeq(g.CreatedAt), g.CreatedAt, phase, 0, id)
+			}
 			entries = append(entries, chatSortEntry{
 				msg: board.ChatMessage{
-					ID:             "guide:" + g.Ref,
+					ID:             id,
 					Time:           g.CreatedAt,
 					Kind:           "guidance",
 					Sender:         d.Owner,
@@ -237,10 +377,7 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 					Title:          fmt.Sprintf("%s — Guidance (R%d)", d.Title, g.BeforeRound),
 					DocRef:         g.Ref,
 				},
-				afterSeq:  g.AfterSeq,
-				subSeq:    g.SubSeq,
-				hasCausal: g.SubSeq > 0,
-				phase:     10 + g.BeforeRound*10,
+				key: key,
 			})
 		}
 		for _, rd := range d.Rounds {
@@ -260,9 +397,17 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 				if len(d.Participants) == 1 {
 					recipID, recipName = d.Owner, ownerName
 				}
+				id := "turn:" + turn.Task
+				phase := 10 + rd.Round*10 + 5
+				var key chatSortKey
+				if turn.SubSeq > 0 {
+					key = makeDiscussionSortKey(turn.AfterSeq, turn.SubSeq, turn.CompletedAt, phase, turn.CompletedOrder, id)
+				} else {
+					key = makeLegacyDiscussionSortKey(anchorLegacySeq(turn.CompletedAt), turn.CompletedAt, phase, turn.CompletedOrder, id)
+				}
 				entries = append(entries, chatSortEntry{
 					msg: board.ChatMessage{
-						ID:             "turn:" + turn.Task,
+						ID:             id,
 						Time:           turn.CompletedAt,
 						Kind:           "result",
 						Sender:         memberID,
@@ -280,66 +425,72 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 						Summary:        truncateUTF8(strings.TrimSpace(turn.Summary), maxChatSummaryBytes),
 						DocRef:         turn.ResultRef,
 					},
-					afterSeq:  turn.AfterSeq,
-					subSeq:    turn.SubSeq,
-					hasCausal: turn.SubSeq > 0,
-					phase:     10 + rd.Round*10 + 5,
-					subOrder:  turn.CompletedOrder,
+					key: key,
 				})
 			}
 		}
 	}
 
-	slices.SortStableFunc(entries, func(a, b chatSortEntry) int {
-		if a.hasCausal && b.hasCausal {
-			if c := cmp.Compare(a.afterSeq, b.afterSeq); c != 0 {
-				return c
-			}
-			if c := cmp.Compare(a.subSeq, b.subSeq); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.msg.ID, b.msg.ID)
-		}
-		if c := cmp.Compare(a.msg.Time, b.msg.Time); c != 0 {
-			return c
-		}
-		if a.msg.Seq > 0 && b.msg.Seq > 0 {
-			if c := cmp.Compare(a.msg.Seq, b.msg.Seq); c != 0 {
-				return c
-			}
-		}
-		if c := cmp.Compare(a.phase, b.phase); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.subOrder, b.subOrder); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.msg.ID, b.msg.ID)
+	slices.SortFunc(entries, func(a, b chatSortEntry) int {
+		return compareChatSortKey(a.key, b.key)
 	})
 
 	totalHistory := len(entries)
-	truncatedHistory := false
-	if len(entries) > dashboardChatLimit {
-		entries = entries[len(entries)-dashboardChatLimit:]
-		truncatedHistory = true
+	window := entries
+	if hasBefore {
+		end, _ := slices.BinarySearchFunc(window, beforeKey, func(e chatSortEntry, target chatSortKey) int {
+			return compareChatSortKey(e.key, target)
+		})
+		window = window[:end]
 	}
 
-	// Load result summaries ONLY for the exact result refs in this bounded window.
+	hasMore := false
+	if len(window) > limit {
+		window = window[len(window)-limit:]
+		hasMore = true
+	}
+	var oldestCursor string
+	if hasMore && len(window) > 0 {
+		oldestCursor = encodeChatCursor(window[0].key)
+	}
+
+	// Phase 2: Fetch bounded message previews and result summaries ONLY for
+	// the exact rows selected in this page (at most `limit` rows).
+	var needSeqs []int64
 	var needRefs []string
 	seenRef := make(map[string]bool)
-	for _, entry := range entries {
+	for _, entry := range window {
+		if entry.needsBody && entry.messageSeq > 0 {
+			needSeqs = append(needSeqs, entry.messageSeq)
+		}
 		if entry.msg.Kind == "result" && entry.msg.DiscussionID == "" && entry.msg.DocRef != "" && !seenRef[entry.msg.DocRef] {
 			seenRef[entry.msg.DocRef] = true
 			needRefs = append(needRefs, entry.msg.DocRef)
 		}
 	}
+	if len(needSeqs) > 0 {
+		previews, err := queryMessageBodyPreviews(ctx, db, t.ID, needSeqs)
+		if err != nil {
+			return nil, 0, false, "", err
+		}
+		for i := range window {
+			if !window[i].needsBody {
+				continue
+			}
+			if p, ok := previews[window[i].messageSeq]; ok {
+				trimmed := strings.TrimSpace(p.preview)
+				window[i].msg.Summary = truncateUTF8(trimmed, maxChatSummaryBytes)
+				window[i].msg.Truncated = p.trimmedBytes > maxChatSummaryBytes || len(trimmed) > maxChatSummaryBytes
+			}
+		}
+	}
 	if len(needRefs) > 0 {
 		results, err := queryResultSummaries(ctx, db, t.ID, needRefs)
 		if err != nil {
-			return nil, 0, false, err
+			return nil, 0, false, "", err
 		}
-		for i := range entries {
-			msg := &entries[i].msg
+		for i := range window {
+			msg := &window[i].msg
 			if msg.Kind != "result" || msg.DiscussionID != "" || msg.DocRef == "" {
 				continue
 			}
@@ -354,65 +505,109 @@ func projectTeamChat(ctx context.Context, db *sql.Tx, t *team) ([]board.ChatMess
 		}
 	}
 
-	chat := make([]board.ChatMessage, 0, len(entries)+min(len(t.Tasks), maxChatStatusRows))
-	for _, entry := range entries {
+	extraCap := 0
+	if includeStatus {
+		extraCap = min(len(t.Tasks), maxChatStatusRows)
+	}
+	chat := make([]board.ChatMessage, 0, len(window)+extraCap)
+	for _, entry := range window {
 		chat = append(chat, entry.msg)
 	}
 
-	// 3. Append bounded live status bubbles for currently active/unfinished
-	// tasks and 1v1 discussions waiting for root reply.
-	var statuses []board.ChatMessage
-	for _, j := range t.Tasks {
-		switch j.State {
-		case "waiting", "paused", "preparing", "assigned", "running", "blocked", "failed", "awaiting_result", "awaiting_plan", "awaiting_children", "integration_blocked", "stale":
-			sName, sProv, sRole := actorLabel(j.Worker)
-			if sName == "" && j.ParticipantKey != "" {
-				sName = j.ParticipantKey
+	if includeStatus {
+		var statuses []board.ChatMessage
+		for _, j := range t.Tasks {
+			switch j.State {
+			case "waiting", "paused", "preparing", "assigned", "running", "blocked", "failed", "awaiting_result", "awaiting_plan", "awaiting_children", "integration_blocked", "stale":
+				sName, sProv, sRole := actorLabel(j.Worker)
+				if sName == "" && j.ParticipantKey != "" {
+					sName = j.ParticipantKey
+				}
+				statuses = append(statuses, board.ChatMessage{
+					ID:             "status:" + j.ID,
+					Time:           cmp.Or(j.DashboardStarted, j.DashboardAssigned, j.DashboardCreated),
+					Kind:           "status",
+					Sender:         j.Worker,
+					SenderName:     sName,
+					SenderProvider: sProv,
+					SenderRole:     sRole,
+					TaskID:         j.ID,
+					DiscussionID:   j.Discussion,
+					Round:          j.DiscussionRound,
+					State:          j.State,
+					Title:          j.dashboardTitle(),
+					Summary:        j.Reason,
+				})
 			}
-			statuses = append(statuses, board.ChatMessage{
-				ID:             "status:" + j.ID,
-				Time:           cmp.Or(j.DashboardStarted, j.DashboardAssigned, j.DashboardCreated),
-				Kind:           "status",
-				Sender:         j.Worker,
-				SenderName:     sName,
-				SenderProvider: sProv,
-				SenderRole:     sRole,
-				TaskID:         j.ID,
-				DiscussionID:   j.Discussion,
-				Round:          j.DiscussionRound,
-				State:          j.State,
-				Title:          j.dashboardTitle(),
-				Summary:        j.Reason,
-			})
+		}
+		for _, d := range t.Discussions {
+			if d.State == discussionStateAwaitingReply {
+				ownerName, ownerProv, ownerRole := actorLabel(d.Owner)
+				statuses = append(statuses, board.ChatMessage{
+					ID:             "status:disc:" + d.ID,
+					Time:           d.UpdatedAt,
+					Kind:           "status",
+					Sender:         d.Owner,
+					SenderName:     ownerName,
+					SenderProvider: ownerProv,
+					SenderRole:     ownerRole,
+					DiscussionID:   d.ID,
+					Round:          d.CurrentRound,
+					State:          d.State,
+					Title:          d.Title,
+					Summary:        "Waiting for main agent reply (discuss.continue or discuss.conclude)",
+				})
+			}
+		}
+		slices.SortStableFunc(statuses, func(a, b board.ChatMessage) int {
+			return cmp.Or(cmp.Compare(a.Time, b.Time), cmp.Compare(a.ID, b.ID))
+		})
+		if len(statuses) > maxChatStatusRows {
+			statuses = statuses[:maxChatStatusRows]
+		}
+		chat = append(chat, statuses...)
+	}
+	return chat, totalHistory, hasMore, oldestCursor, nil
+}
+
+func queryMessageBodyPreviews(ctx context.Context, db *sql.Tx, teamID string, seqs []int64) (map[int64]bodyPreviewRow, error) {
+	out := make(map[int64]bodyPreviewRow, len(seqs))
+	const batchSize = 200
+	for start := 0; start < len(seqs); start += batchSize {
+		chunk := seqs[start:min(start+batchSize, len(seqs))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, maxChatSummaryBytes+1, teamID)
+		for _, s := range chunk {
+			args = append(args, s)
+		}
+		rows, err := db.QueryContext(ctx, `SELECT seq,
+			       substr(ltrim(body, char(9,10,13,32)), 1, ?),
+			       length(CAST(trim(body, char(9,10,13,32)) AS BLOB))
+			FROM messages WHERE team=? AND seq IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var seq int64
+			var preview string
+			var trimmedBytes int
+			if err := rows.Scan(&seq, &preview, &trimmedBytes); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[seq] = bodyPreviewRow{preview: preview, trimmedBytes: trimmedBytes}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
 		}
 	}
-	for _, d := range t.Discussions {
-		if d.State == discussionStateAwaitingReply {
-			ownerName, ownerProv, ownerRole := actorLabel(d.Owner)
-			statuses = append(statuses, board.ChatMessage{
-				ID:             "status:disc:" + d.ID,
-				Time:           d.UpdatedAt,
-				Kind:           "status",
-				Sender:         d.Owner,
-				SenderName:     ownerName,
-				SenderProvider: ownerProv,
-				SenderRole:     ownerRole,
-				DiscussionID:   d.ID,
-				Round:          d.CurrentRound,
-				State:          d.State,
-				Title:          d.Title,
-				Summary:        "Waiting for main agent reply (discuss.continue or discuss.conclude)",
-			})
-		}
-	}
-	slices.SortStableFunc(statuses, func(a, b board.ChatMessage) int {
-		return cmp.Or(cmp.Compare(a.Time, b.Time), cmp.Compare(a.ID, b.ID))
-	})
-	if len(statuses) > maxChatStatusRows {
-		statuses = statuses[:maxChatStatusRows]
-	}
-	chat = append(chat, statuses...)
-	return chat, totalHistory, truncatedHistory, nil
+	return out, nil
 }
 
 func queryResultSummaries(ctx context.Context, db *sql.Tx, teamID string, refs []string) (map[string]resultSummaryRow, error) {

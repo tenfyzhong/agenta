@@ -24,10 +24,20 @@ type Snapshot struct {
 	Chat          []ChatMessage `json:"chat,omitempty"`
 	ChatTotal     int           `json:"chat_total,omitempty"`
 	ChatTruncated bool          `json:"chat_truncated,omitempty"`
+	ChatCursor    string        `json:"chat_cursor,omitempty"`
 	Team          Summary       `json:"team"`
 	Tasks         []Task        `json:"tasks"`
 	Workers       []Worker      `json:"workers"`
 	Events        []Event       `json:"events"`
+}
+
+// ChatPage returns one chronological slice of historical team chat messages
+// ordered oldest-to-newest before an optional cursor.
+type ChatPage struct {
+	Messages []ChatMessage `json:"messages"`
+	Total    int           `json:"total"`
+	HasMore  bool          `json:"has_more"`
+	Cursor   string        `json:"cursor,omitempty"`
 }
 
 // ChatMessage represents one chronological message or live activity bubble in

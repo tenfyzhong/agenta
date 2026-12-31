@@ -72,6 +72,16 @@ func (a *member) clearResume(clearReads bool) {
 	}
 }
 
+func (a *member) eligibleResumeSession() string {
+	if a == nil || a.Online || a.SessionClosed || a.ResumeSession == "" || a.ResumeBlock != "" {
+		return ""
+	}
+	if !a.supportsResume() || !validMemberResumeSession(a.Provider, a.ResumeSession) {
+		return ""
+	}
+	return a.ResumeSession
+}
+
 func (tx *transaction) canPreserveResume(a *member) bool {
 	return a != nil && a.supportsResume() && !a.TakenOver && !a.SessionClosed && validMemberResumeSession(a.Provider, a.Session)
 }
@@ -389,6 +399,11 @@ func (b *Broker) closeRetired(ctx context.Context, team string, pane workerClose
 			releaseResume(false)
 		} else if err != nil {
 			log.Printf("close completed worker %s: %v", pane.Block, err)
+			// The worker identity was already revoked before the first close, so
+			// any later human input in that pane is unobservable. Atomically
+			// revoke the resume candidate and read ledger now; keep PendingCloses
+			// solely for eventual pane cleanup.
+			releaseResume(false)
 			// Retry on the regular liveness probe, without spinning on notifications.
 			pane.RetryAfter = time.Now().Add(15 * time.Second).Unix()
 			tx.PendingCloses[pane.Block] = pane

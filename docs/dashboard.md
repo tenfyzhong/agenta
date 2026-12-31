@@ -68,10 +68,12 @@ Press Enter to open a team. Every team opens directly into its unified **Chat**
 IM stream showing all back-and-forth communication—`delegate` prompts and
 results, direct peer/root `send`/`reply` messages, `discuss.*` topics,
 guidance and turns, plus live `Working…` / `Queued…` / `Awaiting Reply`
-bubbles—in chronological order with full scrollable history. On wide terminals,
-a compact left sidebar lists live workers and task progress alongside the IM
-stream. Press `Tab` (or `Shift+Tab`) to cycle between **Chat**, **Tasks**, and
-**Workers**.
+bubbles—in chronological order. Snapshots return the latest 500 historical
+messages (separate from active status bubbles); scroll to the top or press `O`
+to load older pages on demand without losing your viewport position, and press
+`/` to search across loaded history. On wide terminals, a compact left sidebar
+lists live workers and task progress alongside the IM stream. Press `Tab` (or
+`Shift+Tab`) to cycle between **Chat**, **Tasks**, and **Workers**.
 
 The header and `agenta status --team <team-id>`
 label both **Team title** and **Main session title**, even when they match.

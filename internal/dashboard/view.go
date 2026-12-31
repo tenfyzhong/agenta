@@ -234,6 +234,9 @@ func (m *model) controls() string {
 		}
 		keys = "q Teams   j/k Scroll   J/K Msg   Enter Open"
 		hints = []string{"Tab Tasks", search, "f " + mode, "G Tail", "p Docs", "r Results", "c Discuss", "? Help"}
+		if m.streamHasMore {
+			hints = append([]string{"O Older"}, hints...)
+		}
 		if len(m.chatErrors) > 0 || len(m.chatDeferred) > 0 {
 			hints = append([]string{"R Retry"}, hints...)
 		}

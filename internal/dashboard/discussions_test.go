@@ -20,8 +20,18 @@ type chatClient struct {
 	snap         board.Snapshot
 	bodies       map[string]string
 	errs         map[string]error
+	pages        map[string]board.ChatPage
+	pageCalls    []string
 	previewCalls []string
 	openedPaths  []string
+}
+
+func (c *chatClient) ChatPage(_ context.Context, _, before string, _ int) (board.ChatPage, error) {
+	c.pageCalls = append(c.pageCalls, before)
+	if p, ok := c.pages[before]; ok {
+		return p, nil
+	}
+	return board.ChatPage{}, nil
 }
 
 func (c *chatClient) OpenPlan(path, _ string) (*exec.Cmd, func(), error) {
@@ -1269,5 +1279,204 @@ func TestChatroomRealNavigationEditorAndResultsHints(t *testing.T) {
 	mDone.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
 	if mDone.panel != plansPanel {
 		t.Fatalf("q then p from chatroom did not open plansPanel (Documents): %v", mDone.panel)
+	}
+}
+
+func TestDetailsFromChatFocusesDisplayedTaskWorkerNotSelectedWorker(t *testing.T) {
+	snap := board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Mismatch Focus", Version: 1, Session: "session:1", Total: 3, Running: 2, Waiting: 1},
+		Tasks: []board.Task{
+			{ID: "t1", Key: "a", Title: "Task A", State: "running", Worker: "wA"},
+			{ID: "t2", Key: "b", Title: "Task B", State: "running", Worker: "wB"},
+			{ID: "t3", Key: "c", Title: "Unassigned Task", State: "waiting", Worker: ""},
+		},
+		Workers: []board.Worker{
+			{ID: "wA", Provider: "codex", Role: "alpha", Block: "block:A", Active: "t1", Online: true},
+			{ID: "wB", Provider: "claude", Role: "beta", Block: "block:B", Active: "t2", Online: true},
+		},
+		Chat: []board.ChatMessage{
+			{ID: "m1", Seq: 1, Kind: "assign", Sender: "root", SenderName: "Main", TaskID: "t2", Title: "Task B", Summary: "Run B"},
+		},
+	}
+	client := &chatClient{snap: snap}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 120, 30
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	// Select Task B in Tasks, Worker A in Workers, then return to Chat.
+	m.task = "t2"
+	m.worker = "wA"
+	m.panel, m.list = chatPanel, chatPanel
+
+	// Press d from Chat -> opens Task B details; Enter must focus Worker B, NEVER Worker A!
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if m.panel != detailsPanel {
+		t.Fatalf("expected detailsPanel, got %v", m.panel)
+	}
+	drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+	if client.focused != [2]string{"session:1", "block:B"} {
+		t.Fatalf("details Enter from chat focused %v, want [session:1 block:B]", client.focused)
+	}
+
+	// Now select unassigned Task 3 in Tasks while Worker A is selected in Workers.
+	client.focused = [2]string{}
+	m.task = "t3"
+	m.panel, m.list = chatPanel, chatPanel
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+	if client.focused != ([2]string{}) {
+		t.Fatalf("unassigned task details Enter must not focus another worker, focused %v", client.focused)
+	}
+	if !strings.Contains(m.notice, "No worker") {
+		t.Fatalf("expected unassigned notice, got %q", m.notice)
+	}
+}
+
+func TestChatStreamPreservesIntraCardScrollOffsetAcrossTabAndDetails(t *testing.T) {
+	var longLines []string
+	for i := 1; i <= 30; i++ {
+		longLines = append(longLines, fmt.Sprintf("Long card line %02d with detail text", i))
+	}
+	snap := board.Snapshot{
+		Team: board.Summary{ID: "g1", Title: "Scroll Offset", Version: 1, Total: 1, Done: 1},
+		Chat: []board.ChatMessage{
+			{ID: "m1", Seq: 1, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Intro message"},
+			{ID: "m2", Seq: 2, Kind: "message", Sender: "w1", SenderName: "Worker", Summary: strings.Join(longLines, "\n")},
+			{ID: "m3", Seq: 3, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Closing message"},
+		},
+	}
+	client := &chatClient{snap: snap}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 80, 16
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	// Scroll to the middle of card m2 (intra-card offset > 0).
+	lines := m.streamLines(m.streamViewportWidth())
+	m2Start := -1
+	for i, l := range lines {
+		if l.anchor == "m2" {
+			m2Start = i
+			break
+		}
+	}
+	if m2Start < 0 {
+		t.Fatal("missing m2 lines")
+	}
+	targetScroll := m2Start + 7
+	m.streamFollow = false
+	m.scroll = targetScroll
+	m.syncStreamSelectionToViewport()
+	if got := m.currentStreamAnchor(); got.id != "m2" || got.offset != 7 {
+		t.Fatalf("setup anchor = %+v, want {id:m2 offset:7}", got)
+	}
+
+	// Cycle Tab -> Tasks -> Workers -> Chat: exact mid-card offset must be preserved!
+	m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+	if m.panel != chatPanel {
+		t.Fatalf("expected chatPanel after 3 Tabs, got %v", m.panel)
+	}
+	if m.scroll != targetScroll {
+		t.Fatalf("Tab cycle reset intra-card scroll from %d to %d", targetScroll, m.scroll)
+	}
+
+	// Open Details (d) then return (q): exact mid-card offset must also be preserved!
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	if m.panel != chatPanel || m.scroll != targetScroll {
+		t.Fatalf("d -> q reset intra-card scroll from %d to %d (panel=%v)", targetScroll, m.scroll, m.panel)
+	}
+}
+
+func TestChatStreamSeparatesStatusCountAndLoadsOlderPagesWithoutDuplicates(t *testing.T) {
+	chat := make([]board.ChatMessage, 0, 504)
+	for i := 7; i <= 506; i++ {
+		chat = append(chat, board.ChatMessage{
+			ID:         fmt.Sprintf("h-%03d", i),
+			Seq:        int64(i),
+			Kind:       "message",
+			Sender:     "root",
+			SenderName: "Main",
+			Summary:    fmt.Sprintf("history entry %03d", i),
+		})
+	}
+	for i := 1; i <= 4; i++ {
+		chat = append(chat, board.ChatMessage{
+			ID:      fmt.Sprintf("status:t%d", i),
+			Kind:    "status",
+			State:   "running",
+			Title:   fmt.Sprintf("Active %d", i),
+			Summary: "Working",
+		})
+	}
+	older := make([]board.ChatMessage, 0, 6)
+	for i := 1; i <= 6; i++ {
+		older = append(older, board.ChatMessage{
+			ID:         fmt.Sprintf("h-%03d", i),
+			Seq:        int64(i),
+			Kind:       "message",
+			Sender:     "root",
+			SenderName: "Main",
+			Summary:    fmt.Sprintf("history entry %03d", i),
+		})
+	}
+	snap := board.Snapshot{
+		Team:          board.Summary{ID: "g1", Title: "Paginated Chat", Version: 1, Total: 4, Running: 4},
+		Chat:          chat,
+		ChatTotal:     506,
+		ChatTruncated: true,
+		ChatCursor:    "cur-1",
+	}
+	client := &chatClient{
+		snap: snap,
+		pages: map[string]board.ChatPage{
+			"cur-1": {Messages: older, Total: 506, HasMore: false, Cursor: ""},
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.width, m.height = 120, 30
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+	heading := ansi.Strip(strings.Join(m.streamView(120, 20), "\n"))
+	if strings.Contains(heading, "latest 504 of 506") {
+		t.Fatalf("status bubbles must NOT inflate history count:\n%s", heading)
+	}
+	if !strings.Contains(heading, "latest 500 of 506") || !strings.Contains(heading, "+4 active") {
+		t.Fatalf("expected separate history and active status counts, got:\n%s", heading)
+	}
+
+	// Jump to top (home) and load older history page.
+	cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+	drainCmd(m, cmd)
+	if len(client.pageCalls) == 0 {
+		// Also support explicit O key to load older history.
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+	}
+	if len(client.pageCalls) != 1 || client.pageCalls[0] != "cur-1" {
+		t.Fatalf("expected 1 ChatPage call for cur-1, got %v", client.pageCalls)
+	}
+	msgs := m.visibleStreamMessages()
+	seen := make(map[string]bool)
+	hasOldest := false
+	for _, msg := range msgs {
+		if seen[msg.ID] {
+			t.Fatalf("duplicate message %q after loading older page", msg.ID)
+		}
+		seen[msg.ID] = true
+		if msg.ID == "h-001" {
+			hasOldest = true
+		}
+	}
+	if !hasOldest {
+		t.Fatal("oldest history entry h-001 missing after pagination")
+	}
+	// Search must reach the newly loaded older history entry.
+	m.streamQuery = []rune("history entry 001")
+	if got := m.visibleStreamMessages(); len(got) != 1 || got[0].ID != "h-001" {
+		t.Fatalf("search did not reach older history page: %+v", got)
 	}
 }

@@ -128,6 +128,10 @@ func (f *fixtureClient) OpenPlan(path, digest string) (*exec.Cmd, func(), error)
 	return nil, nil, nil
 }
 
+func (*fixtureClient) ChatPage(context.Context, string, string, int) (board.ChatPage, error) {
+	return board.ChatPage{}, nil
+}
+
 func fixtureSnapshot() board.Snapshot {
 	return board.Snapshot{
 		Team: board.Summary{ID: "g1", Title: "Team One", Version: 12, Session: "session:1", Total: 3, Done: 1, Blocked: 1, Waiting: 1},

@@ -41,6 +41,10 @@ func panelName(p panel) string {
 	}
 }
 
+func (m *model) detailsShowsWorker() bool {
+	return m.list == workersPanel
+}
+
 func (m *model) documentLines() []docLine {
 	var rows []docLine
 	switch m.panel {
@@ -51,7 +55,7 @@ func (m *model) documentLines() []docLine {
 	case discussionChatPanel:
 		return m.chatLines()
 	case detailsPanel:
-		if m.list == workersPanel {
+		if m.detailsShowsWorker() {
 			rows = m.workerDetailLines(m.selectedWorker())
 		} else {
 			rows = m.taskDetailLines(m.selectedTask())
@@ -389,7 +393,7 @@ func helpRows() []string {
 		detail("Enter", "Open full message preview in Chat, or focus worker terminal in Tasks/Workers"),
 		detail("p / r", "Browse documents or results. Press Enter or click a file to preview it"),
 		detail("c", "Show proposal discussions, stance matrix and Enter for single-discussion chatroom"),
-		detail("f / G / R in chat", "Toggle full/compact (f), follow live tail (G), or retry failed previews (R)"),
+		detail("f / G / O / R in chat", "Toggle full/compact (f), follow live tail (G), load older history (O), or retry failed previews (R)"),
 		detail("p in preview", "Open the current file read-only in your default editor"),
 		detail("d", "Show details"),
 		detail("g", "Press once to show task dependencies"),

@@ -561,6 +561,133 @@ test('OpenCode recovers from prompt rejection and confirms bound session across 
     await close();
 });
 
+test('OpenCode unblocks hung prompt and missing confirmation without auto-resubmitting', async () => {
+    for (const mode of ['hung_prompt', 'missing_confirmation']) {
+        const events = new Map();
+        const reported = [];
+        const prompts = [];
+        let nextCalls = 0;
+        let resolveHung;
+        const messages = new Map([
+            ['msg1', { type: 'user', text: 'Agenta delivery first1. Read the task.' }],
+        ]);
+        const context = {
+            ui: {
+                router: { current: () => ({ type: 'session', sessionID: 'ses_oc_timeout' }) },
+                toast: { show() {} },
+            },
+            data: {
+                on(name, handler) { events.set(name, handler); return () => events.delete(name); },
+                session: {
+                    status: () => 'idle',
+                    message: { get: (_sid, id) => messages.get(id) },
+                },
+            },
+            client: {
+                session: {
+                    prompt(params) {
+                        prompts.push(params);
+                        if (prompts.length === 1 && mode === 'hung_prompt') {
+                            return new Promise(resolve => { resolveHung = resolve; });
+                        }
+                        return Promise.resolve();
+                    },
+                },
+            },
+        };
+        let command;
+        context.keymap = { layer(factory) { [command] = factory().commands; } };
+        const close = openCodeLifecycle(context, async (args, params) => {
+            if (args[0] === 'hook') reported.push(params);
+            if (args[0] === 'call' && args[1] === 'next') {
+                nextCalls++;
+                if (nextCalls === 1) return { prompt: 'Turn two\nAgenta delivery next1. Read the task.' };
+                if (nextCalls === 2) return { prompt: 'Turn two retry\nAgenta delivery next2. Read the task.' };
+                return { prompt: '' };
+            }
+            return {};
+        }, { managed: true, polling: false, promptTimeoutMs: 25, confirmTimeoutMs: 25 });
+
+        await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc_timeout', inboxID: 'msg1' } });
+        await events.get('session.execution.succeeded')({ data: { sessionID: 'ses_oc_timeout' } });
+
+        // Kick off delivery next1: either prompt hangs or resolves without inbox.delivered.
+        const runPromise = command.run();
+        await new Promise(resolve => setTimeout(resolve, 60));
+        assert.equal(prompts.length, 1, `${mode}: must never auto-resubmit timed-out delivery`);
+        const failures = reported.filter(ev => ev.kind === 'delivery_failed');
+        assert.equal(failures.length, 1, `${mode}: expected exactly one delivery_failed report`);
+        assert.equal(failures[0].turn, 'next1');
+        assert.equal(command.enabled(), true, `${mode}: queue must not stay wedged after timeout`);
+
+        // Owner retries with next2 -> plugin must accept and deliver next2 cleanly.
+        await command.run();
+        assert.equal(prompts.length, 2, `${mode}: expected retried next2 prompt submission`);
+        messages.set('msg2', { type: 'user', text: 'Turn two retry\nAgenta delivery next2. Read the task.' });
+        await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc_timeout', inboxID: 'msg2' } });
+        assert.ok(
+            reported.some(ev => ev.kind === 'start' && ev.turn === 'msg2'),
+            `${mode}: retried delivery must confirm cleanly`,
+        );
+
+        // Late settlement of the hung first prompt must not emit duplicate delivery_failed or clobber state.
+        if (resolveHung) resolveHung();
+        await runPromise;
+        assert.equal(reported.filter(ev => ev.kind === 'delivery_failed').length, 1);
+        await close();
+    }
+});
+
+test('OpenCode retries transient unavailable message.get on inbox.delivered before confirming', async () => {
+    const events = new Map();
+    const reported = [];
+    let reads = 0;
+    let nextCalls = 0;
+    const context = {
+        ui: {
+            router: { current: () => ({ type: 'session', sessionID: 'ses_oc_race' }) },
+            toast: { show() {} },
+        },
+        data: {
+            on(name, handler) { events.set(name, handler); return () => events.delete(name); },
+            session: {
+                status: () => 'idle',
+                message: {
+                    get(_sid, id) {
+                        if (id === 'msg1') return { type: 'user', text: 'Agenta delivery first1. Read the task.' };
+                        reads++;
+                        if (reads < 3) return undefined;
+                        return { type: 'user', text: 'Delayed read\nAgenta delivery next1. Read the task.' };
+                    },
+                },
+            },
+        },
+        client: { session: { async prompt() {} } },
+    };
+    let command;
+    context.keymap = { layer(factory) { [command] = factory().commands; } };
+    const close = openCodeLifecycle(context, async (args, params) => {
+        if (args[0] === 'hook') reported.push(params);
+        if (args[0] === 'call' && args[1] === 'next') {
+            nextCalls++;
+            if (nextCalls === 1) return { prompt: 'Delayed read\nAgenta delivery next1. Read the task.' };
+            return { prompt: '' };
+        }
+        return {};
+    }, { managed: true, polling: false, confirmTimeoutMs: 120, messageRetryMs: 10, messageRetries: 5 });
+
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc_race', inboxID: 'msg1' } });
+    await events.get('session.execution.succeeded')({ data: { sessionID: 'ses_oc_race' } });
+
+    await command.run();
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'ses_oc_race', inboxID: 'msg2' } });
+    await new Promise(resolve => setTimeout(resolve, 150));
+
+    assert.equal(reported.filter(ev => ev.kind === 'delivery_failed').length, 0, 'transient message.get miss must not fail delivery');
+    assert.ok(reported.some(ev => ev.kind === 'start' && ev.turn === 'msg2'), 'expected start confirmation after retry read');
+    await close();
+});
+
 test('Pi and OMP root extensions watch delegated teams and wake only when idle and editor is empty', async () => {
     for (const provider of ['pi', 'omp']) {
         const events = new Map();

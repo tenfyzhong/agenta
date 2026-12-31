@@ -107,6 +107,23 @@ func (tx *transaction) setState(mid, state string) error {
 	return err
 }
 
+// cancelUnread withdraws a delivery only if it has not already been received
+// and acknowledged by its recipient. Preserving acknowledged deliveries keeps
+// real conversation history intact across block/fail, plan.apply, and cancel.
+func (tx *transaction) cancelUnread(mid string) error {
+	if mid == "" {
+		return nil
+	}
+	res, err := tx.db.Exec("UPDATE deliveries SET state='cancelled',changed=unixepoch() WHERE state IN ("+unreadStates+") AND seq=(SELECT seq FROM messages WHERE team=? AND id=?)", tx.ID, mid)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n > 0 {
+		tx.dirty = true
+	}
+	return nil
+}
+
 // Only withdraw notices still in the recipient's queue. Keep the thread and
 // any delivery already offered to an interactive turn intact.
 func (tx *transaction) updateQueuedNotice(j *task, actor, kind, body, state string) error {
