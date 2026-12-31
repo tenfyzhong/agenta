@@ -27,6 +27,7 @@ type document struct {
 	CheckIDs     []string          `json:"check_ids,omitempty"`
 	Requires     []string          `json:"requires,omitempty"`
 	PlanRef      string            `json:"plan_ref,omitempty"`
+	Discussion   string            `json:"discussion,omitempty"`
 	Task         string            `json:"task,omitempty"`
 	Verification string            `json:"verification,omitempty"`
 }

@@ -1,9 +1,11 @@
 package bus
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -16,6 +18,7 @@ type message struct {
 	ReviewBase       string              `json:"review_base,omitempty"`
 	ReviewCommit     string              `json:"review_commit,omitempty"`
 	PreviousCommit   string              `json:"previous_commit,omitempty"`
+	Discussion       *discussionDelivery `json:"discussion,omitempty"`
 	CandidateDir     string              `json:"candidate_dir,omitempty"`
 	Feedback         string              `json:"feedback_ref,omitempty"`
 	ReviewOf         string              `json:"review_of,omitempty"`
@@ -331,10 +334,29 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			m.Mode = j.Mode
 			m.Role, m.RoleInstructions = tx.me.Role, tx.me.RoleInstructions
 			m.PlanRef = j.PlanRef
+			m.Discussion = tx.discussionDeliveryMeta(j)
 			if version := tx.PlanVersions[j.PlanRef]; version != nil {
 				m.PlanVersion = version.Version
-				m.References = tx.references(j)
+			}
+			if refs := tx.references(j); len(refs) > 0 {
+				m.References = refs
+			}
+			if len(m.Required) > 0 {
 				m.PlanReadRequired = !tx.hasReadAssignment(tx.me, j)
+			}
+		}
+		if strings.HasPrefix(m.Kind, "discussion.") {
+			if d := tx.discussion(m.Text); d != nil {
+				m.Title = d.Title
+				m.TaskState = d.State
+				ref := cmp.Or(d.SummaryRef, d.TopicRef)
+				m.Ref = ref
+				m.ResultPath = tx.describe(ref).Path
+				summary := fmt.Sprintf("Discussion %s (%s): %s after round %d/%d.", d.ID, d.Title, d.State, d.CurrentRound, d.MaxRounds)
+				if d.Reason != "" {
+					summary += " " + d.Reason
+				}
+				m.Text = summary
 			}
 		}
 		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "task.integration_blocked" || m.Kind == "task.rebase_conflict" {
@@ -408,6 +430,13 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 				tasks = append(tasks, info)
 			}
 			out["members"] = members
+			if len(tx.Discussions) > 0 {
+				discussions := make([]object, 0, len(tx.Discussions))
+				for _, d := range tx.Discussions {
+					discussions = append(discussions, tx.discussionSummaryItem(d))
+				}
+				out["discussions"] = discussions
+			}
 			start := min(p.After, int64(len(tasks)))
 			end := min(start+25, int64(len(tasks)))
 			out["tasks"] = tasks[start:end]
@@ -419,6 +448,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 	}
 	if a := tx.member(p.Ref); a != nil {
 		return memberInfo(a), nil
+	}
+	if d := tx.discussion(p.Ref); d != nil {
+		return tx.readDiscussion(d, p.View, p.After)
 	}
 	if t := tx.task(p.Ref); t != nil && p.View != "threads" {
 		var delivery string
@@ -432,6 +464,14 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		out := object{"batch": t.Batch, "assignment": tx.describe(t.Assignment), "id": t.ID, "key": t.Key, "title": t.Title, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
 		t.addIntegrationInfo(out)
 		tx.coverageInfo(t, out, true)
+		if t.Discussion != "" {
+			out["discussion"] = t.Discussion
+			out["discussion_round"] = t.DiscussionRound
+			out["participant"] = t.ParticipantKey
+			if t.Stance != "" {
+				out["stance"] = t.Stance
+			}
+		}
 		if len(t.ReadEvidence) > 0 {
 			out["reads"] = t.ReadEvidence
 		}
@@ -464,7 +504,7 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if d.PlanRef != "" {
+		if d.PlanRef != "" || d.Discussion != "" {
 			tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
 		}
 		return out, nil
@@ -506,7 +546,7 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			out["evidence"] = evidence
 		}
 		cursor, err := tx.readPage(p.Ref, p.View, p.After, out)
-		if j := tx.task(tx.me.Active); err == nil && j != nil && (p.Ref == j.ReviewRef || p.Ref == j.Feedback) {
+		if j := tx.task(tx.me.Active); err == nil && j != nil && (p.Ref == j.ReviewRef || p.Ref == j.Feedback || j.Discussion != "" && slices.Contains(tx.required(j), p.Ref)) {
 			tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
 		}
 		return out, err

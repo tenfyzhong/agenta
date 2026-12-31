@@ -21,6 +21,8 @@ func panelName(p panel) string {
 		return "DOCUMENTS"
 	case resultsPanel:
 		return "RESULTS"
+	case discussionsPanel:
+		return "DISCUSSIONS"
 	case previewPanel:
 		return "MARKDOWN"
 	case detailsPanel:
@@ -171,6 +173,16 @@ func (m *model) taskDetailLines(task board.Task) []docLine {
 	}
 	if task.Reason != "" {
 		rows = append(rows, docLine{text: detail("Reason", task.Reason)})
+	}
+	if task.Discussion != "" {
+		rows = append(rows,
+			docLine{text: detail("Discussion", task.Discussion)},
+			docLine{text: detail("Round", fmt.Sprint(task.DiscussionRound))},
+			docLine{text: detail("Participant", task.Participant)},
+		)
+		if task.Stance != "" {
+			rows = append(rows, docLine{text: detail("Stance", task.Stance)})
+		}
 	}
 	rows = m.appendTaskDocument(rows, task)
 	rows = append(rows, docLine{text: detail("Worker", m.workerName(worker))}, docLine{text: detail("Task ID", task.ID)})
@@ -366,6 +378,7 @@ func helpRows() []string {
 		detail("Tab", "Switch between Tasks and Workers"),
 		detail("Enter", "Open the selected worker terminal"),
 		detail("p / r", "Browse documents or results. Press Enter or click a file to preview it"),
+		detail("c", "Show proposal discussions, stance matrix and transcript summaries"),
 		detail("p in preview", "Open the current file read-only in your default editor"),
 		detail("d", "Show details"),
 		detail("g", "Press once to show task dependencies"),

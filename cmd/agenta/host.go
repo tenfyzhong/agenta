@@ -489,7 +489,7 @@ func busRequest(ctx context.Context, q transport.Request) bus.Request {
 	}
 	if q.Token == "" {
 		req.MainAgent, req.MainSession, req.SessionTitle = q.MainAgent, q.MainSession, q.SessionTitle
-		if req.SessionTitle == "" && q.Method == "delegate" && q.MainSession != "" && (q.MainAgent != "" || strings.HasPrefix(q.Root, "thread:")) {
+		if req.SessionTitle == "" && (q.Method == "delegate" || q.Method == "discuss.start") && q.MainSession != "" && (q.MainAgent != "" || strings.HasPrefix(q.Root, "thread:")) {
 			req.SessionTitle = origin.Title(ctx, q.MainAgent, q.MainSession, q.Directory)
 		}
 	}

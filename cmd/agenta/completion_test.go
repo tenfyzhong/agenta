@@ -27,9 +27,9 @@ func TestCompletion(t *testing.T) {
 	for _, tc := range []struct{ before, want, omit string }{
 		{"", "call plan completion dashboard status wait install uninstall stop paths help version --help --version", "setup __complete start serve worker hook"},
 		{"completion", "bash zsh fish", "tcsh"},
-		{"call", "help delegate roles.list workers.list plan.prepare plan.create plan.apply plan.confirm result.prepare collect ack receive", "plan event offline dashboard.list"},
+		{"call", "help delegate discuss.start discuss.continue discuss.conclude discuss.cancel discuss.list roles.list workers.list plan.prepare plan.create plan.apply plan.confirm result.prepare collect ack receive", "plan discuss event offline dashboard.list"},
 		{"call help", "", "delegate"},
-		{"help", "plan delegate team receive", ""},
+		{"help", "plan discuss delegate team receive", ""},
 		{"plan", "import show", "create"},
 		{"install", "all --dry-run codex claude agy opencode pi omp", ""},
 		{"install --dry-run codex", "claude pi", "all --dry-run codex"},

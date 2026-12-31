@@ -14,6 +14,7 @@ type report struct {
 	ReviewedCommit string `json:"reviewed_commit,omitempty"`
 	Evidence       map[string]string
 	Verdict        string
+	Stance         string
 	Delivery       string
 	Summary        string
 	ResultRef      string `json:"result_ref"`

@@ -97,6 +97,7 @@ type team struct {
 	RootWakeFailures              int   `json:",omitempty"`
 	Members                       []*member
 	Tasks                         []*task
+	Discussions                   []*discussion `json:",omitempty"`
 	Documents                     map[string]document
 	Drafts                        map[string]draft
 	PlanVersions                  map[string]*planVersion `json:",omitempty"`
@@ -129,6 +130,8 @@ type task struct {
 	Loop                                                            *reviewLoop `json:",omitempty"`
 	Round                                                           int         `json:",omitempty"`
 	Feedback                                                        string      `json:",omitempty"`
+	Discussion, ParticipantKey, Stance                              string      `json:",omitempty"`
+	DiscussionRound                                                 int         `json:",omitempty"`
 	ReviewerQueue, ReviewOf, ReviewTask, ReviewRef                  string      `json:",omitempty"`
 	Assessment, Verdict                                             string      `json:",omitempty"`
 	InputRevision                                                   int
@@ -584,7 +587,7 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 		}
 	}
 	pushReady := false
-	if r.Method == "delegate" && r.Token == "" {
+	if (r.Method == "delegate" || r.Method == "discuss.start" || r.Method == "discuss.continue") && r.Token == "" {
 		pushReady = b.probeRootPush(ctx, r)
 	}
 	registered := false
@@ -649,6 +652,8 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams, pushRe
 		v, err = tx.listTemplates(r.Method, r.Params)
 	case "delegate":
 		v, err = tx.delegate(ctx, r.Params)
+	case "discuss.start", "discuss.continue", "discuss.conclude", "discuss.cancel", "discuss.list":
+		v, err = tx.manageDiscussion(ctx, r.Method, r.Params)
 	case "plan.check":
 		v, err = tx.checkCoverage(r.Params)
 	case "plan.confirm":

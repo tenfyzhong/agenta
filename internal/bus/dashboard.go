@@ -71,16 +71,26 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 				Loop                    *struct{ Paused bool }
 				Hold                    bool
 			}
+			Discussions []struct {
+				State string
+			}
 		}
 		if err := json.Unmarshal(raw, &t); err != nil {
 			return nil, err
 		}
-		if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 {
+		if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 && len(t.Discussions) == 0 {
 			continue
+		}
+		activeDiscussions := 0
+		for _, d := range t.Discussions {
+			if d.State == discussionStateRunning {
+				activeDiscussions++
+			}
 		}
 		summary := board.Summary{
 			ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
-			Plans: len(t.PlanVersions), TeamTitle: t.TeamTitle, MainAgent: t.MainAgent, MainSession: t.MainSession,
+			Plans: len(t.PlanVersions), Discussions: len(t.Discussions), ActiveDiscussions: activeDiscussions,
+			TeamTitle: t.TeamTitle, MainAgent: t.MainAgent, MainSession: t.MainSession,
 			Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 		}
 		for _, j := range t.Tasks {
@@ -184,7 +194,7 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := json.Unmarshal(raw, &t); err != nil {
 		return board.Snapshot{}, err
 	}
-	if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 {
+	if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 && len(t.Discussions) == 0 {
 		return board.Snapshot{}, errors.New("dashboard team has no tasks or plans")
 	}
 
@@ -215,17 +225,58 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 }
 
 func (t *team) dashboardSnapshot(home string) board.Snapshot {
+	activeDiscussions := 0
+	for _, d := range t.Discussions {
+		if d.State == discussionStateRunning {
+			activeDiscussions++
+		}
+	}
 	snapshot := board.Snapshot{Team: board.Summary{
 		ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
-		Plans: len(t.PlanVersions), TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
+		Plans: len(t.PlanVersions), Discussions: len(t.Discussions), ActiveDiscussions: activeDiscussions,
+		TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
 		Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 	}}
+	discIndex := make(map[string]*discussion, len(t.Discussions))
+	for _, d := range t.Discussions {
+		discIndex[d.ID] = d
+		bd := board.Discussion{
+			ID: d.ID, Title: d.Title, State: d.State, Reason: d.Reason, Mode: d.Mode,
+			Round: d.CurrentRound, MaxRounds: d.MaxRounds, PlanRef: d.PlanRef,
+			TopicRef: d.TopicRef, SummaryRef: d.SummaryRef,
+			Created: d.CreatedAt, Updated: d.UpdatedAt, Finished: d.FinishedAt,
+		}
+		for _, p := range d.Participants {
+			bp := board.DiscussionParticipant{
+				Key: p.Key, Member: p.Member, Focus: p.Focus, LatestStance: d.latestStance(p.Key),
+			}
+			if m := t.member(p.Member); m != nil {
+				bp.Provider, bp.Role = m.Provider, m.Role
+			}
+			bd.Participants = append(bd.Participants, bp)
+		}
+		for _, rd := range d.Rounds {
+			brd := board.DiscussionRound{Round: rd.Round, DocRef: rd.DocRef, FinishedAt: rd.FinishedAt}
+			for _, turn := range rd.Turns {
+				brd.Turns = append(brd.Turns, board.DiscussionTurn{
+					Participant: turn.Participant, Task: turn.Task, State: turn.State,
+					Stance: turn.Stance, Summary: turn.Summary, ResultRef: turn.ResultRef,
+				})
+			}
+			bd.Rounds = append(bd.Rounds, brd)
+		}
+		snapshot.Discussions = append(snapshot.Discussions, bd)
+	}
 	index := make(map[string]*task, len(t.Tasks))
 	for _, j := range t.Tasks {
 		index[j.ID] = j
 	}
 	for _, d := range t.Documents {
-		item := board.Document{Ref: d.Ref, Name: filepath.Base(d.Path), Path: filepath.Join(home, d.Path), Kind: d.Kind, Title: d.Title, Digest: d.Digest, Task: d.Task, Verification: d.Verification}
+		item := board.Document{Ref: d.Ref, Name: filepath.Base(d.Path), Path: filepath.Join(home, d.Path), Kind: d.Kind, Title: d.Title, Digest: d.Digest, Discussion: d.Discussion, Task: d.Task, Verification: d.Verification}
+		if disc := discIndex[d.Discussion]; disc != nil {
+			item.State = disc.State
+			item.Title = cmp.Or(d.Title, disc.Title)
+		}
 		if v := t.PlanVersions[d.PlanRef]; v != nil {
 			item.Plan, item.Version, item.State, item.ApprovedBy = v.ID, v.Version, v.State, v.ApprovedBy
 			if name, err := filepath.Rel(filepath.Dir(t.planPath(v.Ref)), d.Path); err == nil && filepath.IsLocal(name) {
@@ -255,6 +306,7 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 		item := board.Task{
 			ID: j.ID, Key: j.Key, Title: j.dashboardTitle(), State: j.State, Worker: j.Worker, Reason: j.Reason,
 			Parent: j.ParentTask, Execution: j.Execution, Branch: j.TargetBranch,
+			Discussion: j.Discussion, DiscussionRound: j.DiscussionRound, Participant: j.ParticipantKey, Stance: j.Stance,
 			Hold: j.Hold, Dependencies: j.Dependencies,
 			Created: j.DashboardCreated, Assigned: j.DashboardAssigned, Started: j.DashboardStarted, Finished: j.DashboardFinished,
 		}

@@ -117,6 +117,8 @@ func (m *model) View() string {
 			}
 		case m.panel == tasksPanel || m.panel == workersPanel:
 			body = m.overview(width, room)
+		case m.panel == discussionsPanel:
+			body = m.discussionRows(width, room)
 		case m.browsing():
 			body = m.documentRows(room)
 		default:
@@ -223,7 +225,9 @@ func (m *model) controls() string {
 		hints = []string{search, "gg/G Top/End", "Ctrl+F/B Page", "? Help"}
 	case m.panel == m.list:
 		keys = "h/Esc/q Back   j/k Move   l Details   Tab Switch"
-		hints = []string{"p Docs", "r Results", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+		hints = []string{"p Docs", "r Results", "c Discussions", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+	case m.panel == discussionsPanel:
+		keys = "q Back   j/k Move   Enter Preview   / Search   p Docs   r Results"
 	case m.browsing():
 		keys = "q Back   j/k Move   Enter Preview   / Search   p Docs   r Results"
 	case m.panel == previewPanel:

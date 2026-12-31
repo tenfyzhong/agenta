@@ -429,3 +429,56 @@ func TestDashboardSnapshotExposesPlanRefVersionAndPath(t *testing.T) {
 		t.Fatalf("read-only task unexpectedly had plan metadata: %+v", got)
 	}
 }
+
+func TestDashboardDiscussionProjection(t *testing.T) {
+	root, host, _ := setupDiscussion(t)
+	started := root.call("discuss.start", obj{
+		"team_title": "Cache Debate",
+		"title":      "Cache Strategy Debate",
+		"topic":      "Compare write-through and invalidation.",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi", "focus": "Simplicity"},
+			{"key": "backend", "agent": "pi", "focus": "Consistency"},
+		},
+	})
+	teamID := started["team"].(string)
+	discID := started["discussion"].(string)
+
+	summaries, err := root.b.ListDashboard(t.Context())
+	if err != nil || len(summaries) != 1 || summaries[0].Discussions != 1 || summaries[0].ActiveDiscussions != 1 || !summaries[0].Active() {
+		t.Fatalf("unexpected discussion team summary: %+v, %v", summaries, err)
+	}
+	snap := dashboardSnapshot(t, root.b, teamID)
+	if len(snap.Discussions) != 1 || snap.Discussions[0].ID != discID || snap.Discussions[0].State != "running" {
+		t.Fatalf("unexpected discussion snapshot: %+v", snap.Discussions)
+	}
+	root.tick()
+	for _, l := range host.launches {
+		w := root.worker(l)
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "R1 position", "stance": "propose"})
+	}
+	root.tick()
+	for _, l := range host.launches {
+		w := root.worker(l)
+		w.call("next", nil)
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "Agreed", "stance": "agree"})
+	}
+	finalSnap := dashboardSnapshot(t, root.b, teamID)
+	if finalSnap.Team.ActiveDiscussions != 0 || finalSnap.Discussions[0].State != "converged" || finalSnap.Discussions[0].SummaryRef == "" {
+		t.Fatalf("expected converged discussion in snapshot: %+v", finalSnap.Discussions)
+	}
+	var sawSummary bool
+	for _, doc := range finalSnap.Documents {
+		if doc.Ref == finalSnap.Discussions[0].SummaryRef && doc.Kind == "discussion_summary" && doc.Discussion == discID {
+			sawSummary = true
+		}
+	}
+	if !sawSummary {
+		t.Fatalf("summary document missing from dashboard documents: %+v", finalSnap.Documents)
+	}
+}

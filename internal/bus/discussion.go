@@ -1,0 +1,1206 @@
+package bus
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tenfyzhong/agenta/internal/delivery"
+	"github.com/tenfyzhong/agenta/internal/markdown"
+)
+
+const (
+	discussionModeParallel   = "parallel"
+	discussionModeSequential = "sequential"
+
+	discussionStateRunning   = "running"
+	discussionStateConverged = "converged"
+	discussionStateMaxRounds = "max_rounds"
+	discussionStateBlocked   = "blocked"
+	discussionStateConcluded = "concluded"
+	discussionStateCancelled = "cancelled"
+
+	maxDiscussionTopicBytes  = 32768
+	maxDiscussionFocusBytes  = 2048
+	maxDiscussionTotalRounds = 12
+	maxCompiledTurnBodyBytes = 512 * 1024
+)
+
+type discussion struct {
+	ID           string                  `json:"id"`
+	Title        string                  `json:"title"`
+	Owner        string                  `json:"owner"`
+	Batch        string                  `json:"batch"`
+	Mode         string                  `json:"mode"`
+	State        string                  `json:"state"`
+	Reason       string                  `json:"reason,omitempty"`
+	PlanRef      string                  `json:"plan_ref,omitempty"`
+	TopicRef     string                  `json:"topic_ref"`
+	SummaryRef   string                  `json:"summary_ref,omitempty"`
+	CurrentRound int                     `json:"current_round"`
+	MaxRounds    int                     `json:"max_rounds"`
+	Participants []discussionParticipant `json:"participants"`
+	Guidance     []discussionGuidance    `json:"guidance,omitempty"`
+	Rounds       []discussionRound       `json:"rounds,omitempty"`
+	CreatedAt    int64                   `json:"created_at"`
+	UpdatedAt    int64                   `json:"updated_at"`
+	FinishedAt   int64                   `json:"finished_at,omitempty"`
+}
+
+type discussionParticipant struct {
+	Key    string `json:"key"`
+	Member string `json:"member"`
+	Queue  string `json:"queue"`
+	Focus  string `json:"focus,omitempty"`
+}
+
+type discussionGuidance struct {
+	BeforeRound int    `json:"before_round"`
+	Ref         string `json:"ref"`
+	PlanRef     string `json:"plan_ref,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+type discussionRound struct {
+	Round      int              `json:"round"`
+	DocRef     string           `json:"doc_ref,omitempty"`
+	Turns      []discussionTurn `json:"turns"`
+	FinishedAt int64            `json:"finished_at,omitempty"`
+}
+
+type discussionTurn struct {
+	Participant string `json:"participant"`
+	Task        string `json:"task"`
+	State       string `json:"state"`
+	Stance      string `json:"stance,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	ResultRef   string `json:"result_ref,omitempty"`
+	CompletedAt int64  `json:"completed_at,omitempty"`
+}
+
+type discussionDelivery struct {
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	Round          int      `json:"round"`
+	MaxRounds      int      `json:"max_rounds"`
+	Mode           string   `json:"mode"`
+	Participant    string   `json:"participant"`
+	Focus          string   `json:"focus,omitempty"`
+	AllowedStances []string `json:"allowed_stances"`
+}
+
+func (d *discussion) active() bool {
+	return d.State == discussionStateRunning
+}
+
+func (d *discussion) participant(key string) *discussionParticipant {
+	for i := range d.Participants {
+		if d.Participants[i].Key == key {
+			return &d.Participants[i]
+		}
+	}
+	return nil
+}
+
+func (d *discussion) roundEntry(round int) *discussionRound {
+	for i := range d.Rounds {
+		if d.Rounds[i].Round == round {
+			return &d.Rounds[i]
+		}
+	}
+	return nil
+}
+
+func (d *discussion) latestStance(key string) string {
+	for i := len(d.Rounds) - 1; i >= 0; i-- {
+		for _, turn := range d.Rounds[i].Turns {
+			if turn.Participant == key && turn.Stance != "" {
+				return turn.Stance
+			}
+		}
+	}
+	return ""
+}
+
+func allowedStances(round int) []string {
+	if round <= 1 {
+		return []string{"propose", "agree", "concerns", "object"}
+	}
+	return []string{"agree", "concerns", "object"}
+}
+
+func (d *discussion) isRoundConverged(round int) bool {
+	rd := d.roundEntry(round)
+	if rd == nil || len(rd.Turns) != len(d.Participants) {
+		return false
+	}
+	if round < 2 && d.PlanRef == "" {
+		return false
+	}
+	for _, turn := range rd.Turns {
+		if turn.State != "done" || turn.Stance != "agree" {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *team) discussion(id string) *discussion {
+	for _, d := range t.Discussions {
+		if d.ID == id {
+			return d
+		}
+	}
+	return nil
+}
+
+func (t *team) memberInActiveDiscussion(memberID string) bool {
+	for _, d := range t.Discussions {
+		if d.State != discussionStateRunning {
+			continue
+		}
+		for _, p := range d.Participants {
+			if p.Member == memberID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (tx *transaction) manageDiscussion(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if method == "discuss.list" {
+		return tx.listDiscussions(raw)
+	}
+	if tx.me.Parent != "" {
+		return nil, errors.New("only the team root can manage discussions")
+	}
+	switch method {
+	case "discuss.start":
+		return tx.startDiscussion(ctx, raw)
+	case "discuss.continue":
+		return tx.continueDiscussion(raw)
+	case "discuss.conclude":
+		return tx.concludeDiscussion(raw)
+	case "discuss.cancel":
+		return tx.cancelDiscussion(raw)
+	default:
+		return nil, errors.New("unknown discussion method")
+	}
+}
+
+func (tx *transaction) listDiscussions(raw json.RawMessage) (object, error) {
+	var p struct{ After int64 }
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	if p.After < 0 {
+		return nil, errors.New("invalid cursor")
+	}
+	items := make([]object, 0, len(tx.Discussions))
+	for _, d := range tx.Discussions {
+		items = append(items, tx.discussionSummaryItem(d))
+	}
+	start := min(p.After, int64(len(items)))
+	end := min(start+20, int64(len(items)))
+	out := object{"discussions": items[start:end]}
+	if end < int64(len(items)) {
+		out["cursor"] = end
+	}
+	return out, nil
+}
+
+func (tx *transaction) discussionSummaryItem(d *discussion) object {
+	out := object{
+		"id": d.ID, "title": d.Title, "state": d.State, "mode": d.Mode,
+		"round": d.CurrentRound, "max_rounds": d.MaxRounds, "batch": d.Batch,
+		"topic_ref": d.TopicRef, "created_at": d.CreatedAt, "updated_at": d.UpdatedAt,
+	}
+	if d.PlanRef != "" {
+		out["plan_ref"] = d.PlanRef
+	}
+	if d.SummaryRef != "" {
+		out["summary_ref"] = d.SummaryRef
+	}
+	if d.Reason != "" {
+		out["reason"] = d.Reason
+	}
+	if d.FinishedAt != 0 {
+		out["finished_at"] = d.FinishedAt
+	}
+	return out
+}
+
+type participantSpec struct {
+	workerRequest
+	Key   string `json:"key"`
+	Focus string `json:"focus"`
+}
+
+func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (any, error) {
+	var p struct {
+		Title        string            `json:"title"`
+		TeamTitle    string            `json:"team_title"`
+		SessionTitle string            `json:"session_title"`
+		Topic        string            `json:"topic"`
+		PlanRef      string            `json:"plan_ref"`
+		Mode         string            `json:"mode"`
+		MaxRounds    int               `json:"max_rounds"`
+		Participants []participantSpec `json:"participants"`
+	}
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	if !delivery.ValidTitle(p.Title) {
+		return nil, errors.New("supply title as a short public English summary of the discussion, 1-72 ASCII characters starting with a letter or digit")
+	}
+	if p.TeamTitle != "" {
+		title := mainIdentityLabel(p.TeamTitle)
+		if tx.me.Depth != 0 || title == "" {
+			return nil, errors.New("only the root may supply a single-line team_title of up to 120 characters")
+		}
+		if tx.TeamTitle == "" && !tx.mainConflict {
+			tx.TeamTitle = title
+		}
+	}
+	if p.SessionTitle != "" {
+		title := sessionTitle(p.SessionTitle)
+		if tx.me.Depth != 0 || title == "" {
+			return nil, errors.New("only the root may supply a single-line session_title of up to 120 characters")
+		}
+		if tx.SessionTitle == "" && !tx.mainConflict {
+			tx.SessionTitle = title
+		}
+	}
+	mode := cmp.Or(p.Mode, discussionModeParallel)
+	if mode != discussionModeParallel && mode != discussionModeSequential {
+		return nil, errors.New("mode must be parallel or sequential")
+	}
+	if p.PlanRef != "" {
+		if err := tx.checkPlan(p.PlanRef); err != nil {
+			return nil, err
+		}
+	}
+	if strings.ContainsRune(p.Topic, 0) || len(p.Topic) > maxDiscussionTopicBytes {
+		return nil, errors.New("topic must be valid UTF-8 up to 32768 bytes")
+	}
+	if p.PlanRef == "" && strings.TrimSpace(p.Topic) == "" {
+		return nil, errors.New("provide topic or plan_ref")
+	}
+	maxRounds := p.MaxRounds
+	if maxRounds == 0 {
+		maxRounds = 3
+	}
+	minRounds := 2
+	if p.PlanRef != "" {
+		minRounds = 1
+	}
+	if maxRounds < minRounds || maxRounds > 6 {
+		return nil, fmt.Errorf("max_rounds must be between %d and 6", minRounds)
+	}
+	if len(p.Participants) < 2 || len(p.Participants) > 6 {
+		return nil, errors.New("provide between 2 and 6 participants")
+	}
+	if tx.capacityUsed()+len(p.Participants) > 6 {
+		return nil, errors.New("team limit is six workers")
+	}
+
+	seenKeys := make(map[string]bool, len(p.Participants))
+	resolvedMembers := make([]member, 0, len(p.Participants))
+	for _, spec := range p.Participants {
+		if !markdown.ValidKey(spec.Key) || seenKeys[spec.Key] {
+			return nil, fmt.Errorf("invalid or duplicate participant key %q", spec.Key)
+		}
+		if spec.Mode != "" && spec.Mode != "read" {
+			return nil, fmt.Errorf("participant %q must run in read mode", spec.Key)
+		}
+		if strings.ContainsRune(spec.Focus, 0) || len(spec.Focus) > maxDiscussionFocusBytes {
+			return nil, fmt.Errorf("participant %q focus must be at most %d bytes", spec.Key, maxDiscussionFocusBytes)
+		}
+		spec.workerRequest.Mode = "read"
+		m, err := spec.workerRequest.resolve(tx.Root)
+		if err != nil {
+			return nil, workerSelectionError(err)
+		}
+		m.Mode = "read"
+		if m.Role == "" {
+			m.Role = spec.Key
+		}
+		seenKeys[spec.Key] = true
+		resolvedMembers = append(resolvedMembers, m)
+	}
+
+	now := time.Now().Unix()
+	discID := id("dc")
+	batch := id("b")
+	participants := make([]discussionParticipant, 0, len(p.Participants))
+	participantReplies := make([]object, 0, len(p.Participants))
+	for i, spec := range p.Participants {
+		m := resolvedMembers[i]
+		m.ID = id("a")
+		m.Parent = tx.me.ID
+		m.Depth = tx.me.Depth + 1
+		m.Queue = id("q")
+		m.Index = len(tx.Members) - 1
+		tx.Members = append(tx.Members, &m)
+		participants = append(participants, discussionParticipant{
+			Key:    spec.Key,
+			Member: m.ID,
+			Queue:  m.Queue,
+			Focus:  strings.TrimSpace(spec.Focus),
+		})
+		item := object{"key": spec.Key, "agent": m.ID, "queue": m.Queue}
+		if spec.Focus != "" {
+			item["focus"] = strings.TrimSpace(spec.Focus)
+		}
+		m.describeWorker(item)
+		participantReplies = append(participantReplies, item)
+	}
+
+	topicRef := id("f")
+	d := &discussion{
+		ID:           discID,
+		Title:        p.Title,
+		Owner:        tx.me.ID,
+		Batch:        batch,
+		Mode:         mode,
+		State:        discussionStateRunning,
+		PlanRef:      p.PlanRef,
+		TopicRef:     topicRef,
+		CurrentRound: 1,
+		MaxRounds:    maxRounds,
+		Participants: participants,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	topicBody := tx.formatDiscussionTopic(d, strings.TrimSpace(p.Topic))
+	tx.stage(document{
+		Ref:        topicRef,
+		Kind:       "discussion_topic",
+		Key:        "topic",
+		Title:      d.Title,
+		Discussion: d.ID,
+		Path:       filepath.Join("discussions", tx.ID, d.ID, "topic.md"),
+	}, topicBody)
+
+	tx.Discussions = append(tx.Discussions, d)
+	if err := tx.queueDiscussionRound(d, 1); err != nil {
+		return nil, err
+	}
+	if err := tx.dashboardEvent(now, "", tx.me.ID, "discussion.started", fmt.Sprintf("%s (%d participants, %s, max %d rounds)", d.Title, len(d.Participants), d.Mode, d.MaxRounds)); err != nil {
+		return nil, err
+	}
+	tx.dirty = true
+	return tx.discussionReceipt(d, participantReplies), nil
+}
+
+func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
+	var p struct {
+		Discussion string `json:"discussion"`
+		Guidance   string `json:"guidance"`
+		Rounds     int    `json:"rounds"`
+		PlanRef    string `json:"plan_ref"`
+	}
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	d := tx.discussion(p.Discussion)
+	if d == nil || d.Owner != tx.me.ID {
+		return nil, errors.New("unknown discussion")
+	}
+	if d.State != discussionStateMaxRounds && d.State != discussionStateConverged {
+		return nil, errors.New("continue requires a discussion in max_rounds or converged state")
+	}
+	if strings.TrimSpace(p.Guidance) == "" || strings.ContainsRune(p.Guidance, 0) || len(p.Guidance) > maxDiscussionTopicBytes {
+		return nil, errors.New("guidance must be 1 to 32768 bytes of UTF-8 text")
+	}
+	rounds := p.Rounds
+	if rounds == 0 {
+		rounds = 2
+	}
+	if rounds < 1 || rounds > 3 || d.MaxRounds+rounds > maxDiscussionTotalRounds {
+		return nil, fmt.Errorf("rounds must be 1 to 3 and total rounds cannot exceed %d", maxDiscussionTotalRounds)
+	}
+	if p.PlanRef != "" {
+		if err := tx.checkPlan(p.PlanRef); err != nil {
+			return nil, err
+		}
+		d.PlanRef = p.PlanRef
+	}
+
+	now := time.Now().Unix()
+	nextRound := d.CurrentRound + 1
+	guidanceRef := id("f")
+	guidanceBody := tx.formatDiscussionGuidance(d, nextRound, strings.TrimSpace(p.Guidance), p.PlanRef)
+	tx.stage(document{
+		Ref:        guidanceRef,
+		Kind:       "discussion_guidance",
+		Key:        fmt.Sprintf("guidance-r%d", nextRound),
+		Title:      fmt.Sprintf("%s — Guidance before Round %d", d.Title, nextRound),
+		Discussion: d.ID,
+		Path:       filepath.Join("discussions", tx.ID, d.ID, fmt.Sprintf("guidance-r%d.md", nextRound)),
+	}, guidanceBody)
+
+	d.Guidance = append(d.Guidance, discussionGuidance{
+		BeforeRound: nextRound,
+		Ref:         guidanceRef,
+		PlanRef:     p.PlanRef,
+		CreatedAt:   now,
+	})
+	d.MaxRounds += rounds
+	d.CurrentRound = nextRound
+	d.State = discussionStateRunning
+	d.Reason = ""
+	d.FinishedAt = 0
+	d.UpdatedAt = now
+	if tx.capacityUsed() > 6 {
+		return nil, errors.New("team limit is six workers")
+	}
+	if err := tx.queueDiscussionRound(d, nextRound); err != nil {
+		return nil, err
+	}
+	if err := tx.dashboardEvent(now, "", tx.me.ID, "discussion.continued", fmt.Sprintf("%s -> round %d/%d", d.Title, d.CurrentRound, d.MaxRounds)); err != nil {
+		return nil, err
+	}
+	tx.dirty = true
+	return tx.discussionReceipt(d, nil), nil
+}
+
+func (tx *transaction) concludeDiscussion(raw json.RawMessage) (any, error) {
+	var p struct{ Discussion string }
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	d := tx.discussion(p.Discussion)
+	if d == nil || d.Owner != tx.me.ID {
+		return nil, errors.New("unknown discussion")
+	}
+	if d.State == discussionStateConcluded || d.State == discussionStateCancelled {
+		return nil, errors.New("discussion is already closed")
+	}
+	if err := tx.cancelDiscussionTurns(d); err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	d.State = discussionStateConcluded
+	d.Reason = ""
+	d.UpdatedAt = now
+	d.FinishedAt = now
+	summaryRef, err := tx.stageDiscussionSummary(d, fmt.Sprintf("summary-concluded-%s.md", id("")))
+	if err != nil {
+		return nil, err
+	}
+	d.SummaryRef = summaryRef
+	if err := tx.dashboardEvent(now, "", tx.me.ID, "discussion.concluded", d.Title); err != nil {
+		return nil, err
+	}
+	tx.dirty = true
+	return object{
+		"discussion":   d.ID,
+		"state":        d.State,
+		"round":        d.CurrentRound,
+		"summary_ref":  d.SummaryRef,
+		"summary_path": tx.describe(d.SummaryRef).Path,
+	}, nil
+}
+
+func (tx *transaction) cancelDiscussion(raw json.RawMessage) (any, error) {
+	var p struct{ Discussion string }
+	if err := decode(raw, &p); err != nil {
+		return nil, err
+	}
+	d := tx.discussion(p.Discussion)
+	if d == nil || d.Owner != tx.me.ID {
+		return nil, errors.New("unknown discussion")
+	}
+	if d.State == discussionStateConcluded || d.State == discussionStateCancelled {
+		return nil, errors.New("discussion is already closed")
+	}
+	if err := tx.cancelDiscussionTurns(d); err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	d.State = discussionStateCancelled
+	d.Reason = ""
+	d.UpdatedAt = now
+	d.FinishedAt = now
+	if err := tx.dashboardEvent(now, "", tx.me.ID, "discussion.cancelled", d.Title); err != nil {
+		return nil, err
+	}
+	tx.dirty = true
+	return object{"discussion": d.ID, "state": d.State, "round": d.CurrentRound}, nil
+}
+
+func (tx *transaction) cancelDiscussionTurns(d *discussion) error {
+	for rIdx := range d.Rounds {
+		for tIdx := range d.Rounds[rIdx].Turns {
+			turn := &d.Rounds[rIdx].Turns[tIdx]
+			j := tx.task(turn.Task)
+			if j == nil || j.State == "done" || j.State == "cancelled" {
+				continue
+			}
+			if err := tx.cancelTask(j); err != nil {
+				return err
+			}
+			turn.State = "cancelled"
+		}
+	}
+	return nil
+}
+
+func (tx *transaction) discussionReceipt(d *discussion, participants []object) object {
+	cursor := tx.latestActorSeq(tx.me.ID)
+	mode := tx.rootWakeMode()
+	reply := object{
+		"discussion":    d.ID,
+		"batch":         d.Batch,
+		"team":          tx.ID,
+		"state":         d.State,
+		"mode":          d.Mode,
+		"round":         d.CurrentRound,
+		"max_rounds":    d.MaxRounds,
+		"topic_ref":     d.TopicRef,
+		"cursor":        cursor,
+		"wake_mode":     mode,
+		"watch_command": fmt.Sprintf("agenta wait --team %s --after %d", tx.ID, cursor),
+		"next":          rootDiscussionNext(mode, tx.MainAgent, d.ID),
+	}
+	if d.PlanRef != "" {
+		reply["plan_ref"] = d.PlanRef
+	}
+	if len(participants) > 0 {
+		reply["participants"] = participants
+	}
+	return reply
+}
+
+func rootDiscussionNext(mode, mainAgent, discID string) string {
+	var wait string
+	switch mode {
+	case wakeModePush:
+		wait = "Agenta will automatically wake this session when the discussion converges, hits max_rounds, or blocks. End your turn without polling."
+	case wakeModePluginWatch:
+		wait = "Agenta will automatically wake this session after agenta install; end your turn without polling, or run watch_command if wake is unavailable."
+	case wakeModeBackgroundWait:
+		switch strings.ToLower(strings.TrimSpace(mainAgent)) {
+		case "claude code", "claude":
+			wait = "Run watch_command with --stream in Monitor, or run it once in a background shell without polling."
+		default:
+			wait = "Run watch_command once in the background and end your turn to wait for notification; do not poll."
+		}
+	default:
+		wait = "Run watch_command once in the background if the shell notifies this session, otherwise once in the foreground without polling."
+	}
+	return fmt.Sprintf("%s On wake run agenta call receive, then inspect the summary with agenta call read '{\"ref\":\"%s\",\"view\":\"full\"}'.", wait, discID)
+}
+
+func (tx *transaction) queueDiscussionRound(d *discussion, round int) error {
+	rd := discussionRound{Round: round}
+	d.Rounds = append(d.Rounds, rd)
+	d.CurrentRound = round
+	if d.Mode == discussionModeSequential {
+		return tx.queueDiscussionTurn(d, len(d.Rounds)-1, 0)
+	}
+	for i := range d.Participants {
+		if err := tx.queueDiscussionTurn(d, len(d.Rounds)-1, i); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (tx *transaction) queueDiscussionTurn(d *discussion, roundIdx, participantIdx int) error {
+	p := d.Participants[participantIdx]
+	round := d.Rounds[roundIdx].Round
+	turnTitle := discussionTurnTitle(d.Title, p.Key, round)
+	instructions := tx.formatTurnInstructions(d, p, round)
+	j := &task{
+		ID:              id("t"),
+		Key:             fmt.Sprintf("%s-r%d-%s", d.ID, round, p.Key),
+		Title:           turnTitle,
+		Description:     instructions,
+		PlanRef:         d.PlanRef,
+		Queue:           p.Queue,
+		Mode:            "read",
+		Owner:           d.Owner,
+		State:           "waiting",
+		Batch:           d.Batch,
+		Discussion:      d.ID,
+		DiscussionRound: round,
+		ParticipantKey:  p.Key,
+	}
+	if err := tx.bindTask(j); err != nil {
+		return err
+	}
+	tx.Tasks = append(tx.Tasks, j)
+	d.Rounds[roundIdx].Turns = append(d.Rounds[roundIdx].Turns, discussionTurn{
+		Participant: p.Key,
+		Task:        j.ID,
+		State:       "waiting",
+	})
+	return nil
+}
+
+func discussionTurnTitle(title, participant string, round int) string {
+	suffix := fmt.Sprintf(" R%d %s", round, participant)
+	maxPrefix := 72 - len(suffix)
+	if maxPrefix < 1 {
+		candidate := fmt.Sprintf("Discuss R%d %s", round, participant)
+		if len(candidate) > 72 {
+			candidate = candidate[:72]
+		}
+		return candidate
+	}
+	prefix := title
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimSpace(prefix[:maxPrefix])
+	}
+	candidate := prefix + suffix
+	if delivery.ValidTitle(candidate) {
+		return candidate
+	}
+	return fmt.Sprintf("Discussion R%d %s", round, participant)
+}
+
+func (tx *transaction) formatTurnInstructions(d *discussion, p discussionParticipant, round int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Discussion %s (%s) — Round %d/%d as participant %q.\n", d.ID, d.Title, round, d.MaxRounds, p.Key)
+	if p.Focus != "" {
+		fmt.Fprintf(&b, "Your focus: %s\n", p.Focus)
+	}
+	b.WriteString("Read every required file first (topic, attached plan if any, steering guidance, and previous peer rounds/turns).\n")
+	if round == 1 {
+		if d.PlanRef != "" {
+			b.WriteString("Review the attached plan and topic from your perspective. Inspect the codebase read-only as needed. State concrete approvals, concerns, risks, or alternative designs.\n")
+		} else {
+			b.WriteString("Analyze the topic from your perspective. Inspect the codebase read-only as needed. Propose a concrete design with tradeoffs and open questions.\n")
+		}
+		b.WriteString("Submit with agenta call complete including \"stance\" set to one of: propose, agree, concerns, object.\n")
+	} else {
+		b.WriteString("Respond directly to specific peers by participant key. State what you accept, what concerns or objections remain, and concrete revisions.\n")
+		b.WriteString("Do not rubber-stamp. Only set \"stance\":\"agree\" if you have no remaining material objections to the emerging consensus.\n")
+		b.WriteString("Submit with agenta call complete including \"stance\" set to one of: agree, concerns, object.\n")
+	}
+	b.WriteString("For detailed responses (>2048 bytes), call result.prepare, write Markdown to the returned path, and pass result_ref alongside summary and stance.")
+	return b.String()
+}
+
+func (tx *transaction) validateDiscussionTurn(j *task, p report) error {
+	if j.Discussion == "" {
+		if p.Stance != "" {
+			return errors.New("stance is only valid on discussion turns")
+		}
+		return nil
+	}
+	d := tx.discussion(j.Discussion)
+	if d == nil || (d.State != discussionStateRunning && d.State != discussionStateBlocked) || j.DiscussionRound != d.CurrentRound {
+		return errors.New("discussion is not active")
+	}
+	allowed := allowedStances(j.DiscussionRound)
+	if !slices.Contains(allowed, p.Stance) {
+		return callError(
+			"stance_required",
+			fmt.Sprintf("Discussion round %d requires stance to be one of: %s.", j.DiscussionRound, strings.Join(allowed, ", ")),
+			"Submit via agenta call complete with delivery, summary, optional result_ref, and stance.",
+		)
+	}
+	return nil
+}
+
+func (tx *transaction) advanceDiscussion(j *task) error {
+	d := tx.discussion(j.Discussion)
+	if d == nil {
+		return nil
+	}
+	now := time.Now().Unix()
+	d.UpdatedAt = now
+	rd := d.roundEntry(j.DiscussionRound)
+	if rd == nil {
+		return nil
+	}
+	for i := range rd.Turns {
+		if rd.Turns[i].Task == j.ID {
+			rd.Turns[i].State = "done"
+			rd.Turns[i].Stance = j.Stance
+			rd.Turns[i].Summary = j.Result.Summary
+			rd.Turns[i].ResultRef = j.Result.Ref
+			rd.Turns[i].CompletedAt = now
+			break
+		}
+	}
+	if err := tx.dashboardEvent(now, j.ID, j.Worker, "discussion.turn_done", fmt.Sprintf("R%d %s: %s", j.DiscussionRound, j.ParticipantKey, j.Stance)); err != nil {
+		return err
+	}
+	if d.State != discussionStateRunning || j.DiscussionRound != d.CurrentRound {
+		return nil
+	}
+
+	// Sequential mode: queue the next participant in the current round if any remain.
+	if d.Mode == discussionModeSequential && len(rd.Turns) < len(d.Participants) {
+		roundIdx := len(d.Rounds) - 1
+		return tx.queueDiscussionTurn(d, roundIdx, len(rd.Turns))
+	}
+
+	// Check whether all turns in the current round are complete.
+	if len(rd.Turns) < len(d.Participants) {
+		return nil
+	}
+	for _, turn := range rd.Turns {
+		if turn.State != "done" {
+			return nil
+		}
+	}
+
+	// Compile the completed round document atomically.
+	roundRef, err := tx.stageDiscussionRoundDoc(d, rd)
+	if err != nil {
+		return err
+	}
+	rd.DocRef = roundRef
+	rd.FinishedAt = now
+
+	if d.isRoundConverged(rd.Round) || rd.Round >= d.MaxRounds {
+		if d.isRoundConverged(rd.Round) {
+			d.State = discussionStateConverged
+		} else {
+			d.State = discussionStateMaxRounds
+		}
+		d.FinishedAt = now
+		summaryRef, err := tx.stageDiscussionSummary(d, fmt.Sprintf("summary-r%d.md", rd.Round))
+		if err != nil {
+			return err
+		}
+		d.SummaryRef = summaryRef
+		eventKind := "discussion." + d.State
+		if err := tx.dashboardEvent(now, "", d.Owner, eventKind, fmt.Sprintf("%s (round %d/%d)", d.Title, rd.Round, d.MaxRounds)); err != nil {
+			return err
+		}
+		_, err = tx.emit(message{
+			From: d.Owner,
+			To:   d.Owner,
+			Kind: eventKind,
+			Task: j.ID,
+			Text: d.ID,
+		})
+		return err
+	}
+
+	if err := tx.dashboardEvent(now, "", d.Owner, "discussion.round_done", fmt.Sprintf("%s round %d/%d", d.Title, rd.Round, d.MaxRounds)); err != nil {
+		return err
+	}
+	return tx.queueDiscussionRound(d, rd.Round+1)
+}
+
+func (tx *transaction) onDiscussionTurnFailed(j *task, state, reason string) error {
+	d := tx.discussion(j.Discussion)
+	if d == nil {
+		return nil
+	}
+	now := time.Now().Unix()
+	d.UpdatedAt = now
+	if rd := d.roundEntry(j.DiscussionRound); rd != nil {
+		for i := range rd.Turns {
+			if rd.Turns[i].Task == j.ID {
+				rd.Turns[i].State = state
+				break
+			}
+		}
+	}
+	if d.State != discussionStateRunning {
+		return nil
+	}
+	d.State = discussionStateBlocked
+	d.Reason = short(fmt.Sprintf("participant %s (%s) %s: %s", j.ParticipantKey, j.ID, state, reason), 640)
+	if err := tx.dashboardEvent(now, j.ID, j.Worker, "discussion.blocked", d.Reason); err != nil {
+		return err
+	}
+	_, err := tx.emit(message{
+		From: j.Worker,
+		To:   d.Owner,
+		Task: j.ID,
+		Kind: "discussion.blocked",
+		Text: d.ID,
+	})
+	return err
+}
+
+func (tx *transaction) onDiscussionTurnRetried(j *task) {
+	d := tx.discussion(j.Discussion)
+	if d == nil {
+		return
+	}
+	rd := d.roundEntry(j.DiscussionRound)
+	if rd == nil {
+		return
+	}
+	stillBlocked := false
+	for i := range rd.Turns {
+		if rd.Turns[i].Task == j.ID {
+			rd.Turns[i].State = "waiting"
+		} else if rd.Turns[i].State == "blocked" || rd.Turns[i].State == "failed" {
+			stillBlocked = true
+		}
+	}
+	if d.State == discussionStateBlocked && !stillBlocked && j.DiscussionRound == d.CurrentRound {
+		d.State = discussionStateRunning
+		d.Reason = ""
+		d.UpdatedAt = time.Now().Unix()
+	}
+}
+
+func (t *team) discussionRequiredRefs(j *task) []string {
+	d := t.discussion(j.Discussion)
+	if d == nil {
+		return nil
+	}
+	var refs []string
+	add := func(ref string) {
+		if ref != "" && !slices.Contains(refs, ref) {
+			refs = append(refs, ref)
+		}
+	}
+	if j.PlanRef != "" {
+		if v := t.PlanVersions[j.PlanRef]; v != nil {
+			add(j.PlanRef)
+			for _, sRef := range v.Sources {
+				key := t.Documents[sRef].Key
+				if v.Files[markdown.GlobalSources+"/"+key+".md"] == sRef {
+					add(sRef)
+				}
+			}
+		}
+	}
+	add(d.TopicRef)
+	for _, g := range d.Guidance {
+		if g.BeforeRound <= j.DiscussionRound {
+			add(g.Ref)
+		}
+	}
+	for _, rd := range d.Rounds {
+		if rd.Round < j.DiscussionRound {
+			add(rd.DocRef)
+		}
+	}
+	if d.Mode == discussionModeSequential {
+		if rd := d.roundEntry(j.DiscussionRound); rd != nil {
+			for _, turn := range rd.Turns {
+				if turn.Task == j.ID {
+					break
+				}
+				if turn.State == "done" {
+					add(turn.ResultRef)
+				}
+			}
+		}
+	}
+	return refs
+}
+
+func (t *team) discussionReferences(j *task) map[string]string {
+	d := t.discussion(j.Discussion)
+	if d == nil {
+		return nil
+	}
+	refs := make(map[string]string)
+	if j.PlanRef != "" {
+		if v := t.PlanVersions[j.PlanRef]; v != nil {
+			for name, ref := range v.Files {
+				if ref == j.PlanRef {
+					continue
+				}
+				doc := t.Documents[ref]
+				if doc.Kind == "source" && v.Files[markdown.GlobalSources+"/"+doc.Key+".md"] == ref {
+					continue
+				}
+				key := doc.Key
+				if key == "" || refs[key] != "" {
+					key = name
+				}
+				refs[key] = ref
+			}
+		}
+	}
+	for _, rd := range d.Rounds {
+		if rd.Round >= j.DiscussionRound {
+			continue
+		}
+		for _, turn := range rd.Turns {
+			if turn.ResultRef != "" {
+				refs[fmt.Sprintf("r%d-%s", rd.Round, turn.Participant)] = turn.ResultRef
+			}
+		}
+	}
+	return refs
+}
+
+func (tx *transaction) discussionDeliveryMeta(j *task) *discussionDelivery {
+	d := tx.discussion(j.Discussion)
+	if d == nil {
+		return nil
+	}
+	var focus string
+	if p := d.participant(j.ParticipantKey); p != nil {
+		focus = p.Focus
+	}
+	return &discussionDelivery{
+		ID:             d.ID,
+		Title:          d.Title,
+		Round:          j.DiscussionRound,
+		MaxRounds:      d.MaxRounds,
+		Mode:           d.Mode,
+		Participant:    j.ParticipantKey,
+		Focus:          focus,
+		AllowedStances: allowedStances(j.DiscussionRound),
+	}
+}
+
+func (tx *transaction) readDocBody(ref string) (string, error) {
+	doc, ok := tx.Documents[ref]
+	if !ok {
+		return "", errors.New("unknown document")
+	}
+	if staged, ok := tx.files[doc.Path]; ok {
+		return staged, nil
+	}
+	root, err := os.OpenRoot(tx.home)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	return markdown.Read(root, doc.Path, doc.Digest)
+}
+
+func (tx *transaction) formatDiscussionTopic(d *discussion, topic string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\n", d.Title)
+	fmt.Fprintf(&b, "- Discussion ID: `%s`\n", d.ID)
+	fmt.Fprintf(&b, "- Mode: `%s`\n", d.Mode)
+	fmt.Fprintf(&b, "- Max rounds: `%d`\n", d.MaxRounds)
+	if d.PlanRef != "" {
+		fmt.Fprintf(&b, "- Plan reference: `%s`\n", d.PlanRef)
+	}
+	b.WriteString("\n## Participants\n\n")
+	for _, p := range d.Participants {
+		m := tx.member(p.Member)
+		line := fmt.Sprintf("- **%s** (`%s`", p.Key, m.Provider)
+		if m.Role != "" {
+			line += ", role `" + m.Role + "`"
+		}
+		if m.Model != "" {
+			line += ", model `" + m.Model + "`"
+		}
+		line += ")"
+		if p.Focus != "" {
+			line += " — " + p.Focus
+		}
+		b.WriteString(line + "\n")
+	}
+	if topic != "" {
+		b.WriteString("\n## Topic\n\n")
+		b.WriteString(topic + "\n")
+	}
+	return b.String()
+}
+
+func (tx *transaction) formatDiscussionGuidance(d *discussion, beforeRound int, guidance, planRef string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Steering Guidance before Round %d\n\n", beforeRound)
+	fmt.Fprintf(&b, "- Discussion: `%s` (%s)\n", d.ID, d.Title)
+	if planRef != "" {
+		fmt.Fprintf(&b, "- Updated plan reference: `%s`\n", planRef)
+	}
+	b.WriteString("\n## Guidance\n\n")
+	b.WriteString(guidance + "\n")
+	return b.String()
+}
+
+func (tx *transaction) stageDiscussionRoundDoc(d *discussion, rd *discussionRound) (string, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s — Round %d\n\n", d.Title, rd.Round)
+	fmt.Fprintf(&b, "- Discussion ID: `%s`\n", d.ID)
+	fmt.Fprintf(&b, "- Round: `%d/%d`\n\n", rd.Round, d.MaxRounds)
+	b.WriteString("## Stances\n\n")
+	for _, turn := range rd.Turns {
+		fmt.Fprintf(&b, "- **%s**: `%s` — %s (ref `%s`)\n", turn.Participant, turn.Stance, turn.Summary, turn.ResultRef)
+	}
+	for _, turn := range rd.Turns {
+		fmt.Fprintf(&b, "\n## %s (`%s`)\n\n", turn.Participant, turn.Stance)
+		body, err := tx.readDocBody(turn.ResultRef)
+		if err != nil {
+			return "", err
+		}
+		if len(body) > maxCompiledTurnBodyBytes {
+			body = body[:maxCompiledTurnBodyBytes] + fmt.Sprintf("\n\n… (truncated; read full response via ref `%s`)", turn.ResultRef)
+		}
+		b.WriteString(strings.TrimRight(body, "\n") + "\n")
+	}
+	ref := id("f")
+	tx.stage(document{
+		Ref:        ref,
+		Kind:       "discussion_round",
+		Key:        fmt.Sprintf("round-%d", rd.Round),
+		Title:      fmt.Sprintf("%s — Round %d", d.Title, rd.Round),
+		Discussion: d.ID,
+		Path:       filepath.Join("discussions", tx.ID, d.ID, fmt.Sprintf("round-%d.md", rd.Round)),
+	}, b.String())
+	return ref, nil
+}
+
+func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (string, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s — Discussion Summary\n\n", d.Title)
+	fmt.Fprintf(&b, "- Discussion ID: `%s`\n", d.ID)
+	fmt.Fprintf(&b, "- Final state: `%s`\n", d.State)
+	fmt.Fprintf(&b, "- Mode: `%s`\n", d.Mode)
+	fmt.Fprintf(&b, "- Rounds completed: `%d/%d`\n", d.CurrentRound, d.MaxRounds)
+	if d.PlanRef != "" {
+		fmt.Fprintf(&b, "- Plan reference: `%s`\n", d.PlanRef)
+	}
+	if d.Reason != "" {
+		fmt.Fprintf(&b, "- Reason: %s\n", d.Reason)
+	}
+	fmt.Fprintf(&b, "- Topic ref: `%s`\n", d.TopicRef)
+
+	b.WriteString("\n## Stance Matrix\n\n")
+	b.WriteString("| Participant |")
+	for _, rd := range d.Rounds {
+		fmt.Fprintf(&b, " R%d |", rd.Round)
+	}
+	b.WriteString("\n| --- |")
+	for range d.Rounds {
+		b.WriteString(" --- |")
+	}
+	b.WriteString("\n")
+	for _, p := range d.Participants {
+		fmt.Fprintf(&b, "| %s |", p.Key)
+		for _, rd := range d.Rounds {
+			cell := "—"
+			for _, turn := range rd.Turns {
+				if turn.Participant == p.Key {
+					cell = cmp.Or(turn.Stance, turn.State)
+					break
+				}
+			}
+			fmt.Fprintf(&b, " %s |", cell)
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("\n## Latest Positions\n\n")
+	for _, p := range d.Participants {
+		var latest *discussionTurn
+		for i := len(d.Rounds) - 1; i >= 0 && latest == nil; i-- {
+			for j := range d.Rounds[i].Turns {
+				turn := &d.Rounds[i].Turns[j]
+				if turn.Participant == p.Key && turn.State == "done" {
+					latest = turn
+					break
+				}
+			}
+		}
+		if latest == nil {
+			fmt.Fprintf(&b, "- **%s**: no completed turn\n", p.Key)
+			continue
+		}
+		fmt.Fprintf(&b, "- **%s** (`%s`, ref `%s`): %s\n", p.Key, latest.Stance, latest.ResultRef, latest.Summary)
+	}
+
+	if len(d.Rounds) > 0 {
+		b.WriteString("\n## Round Transcripts\n\n")
+		for _, rd := range d.Rounds {
+			if rd.DocRef != "" {
+				fmt.Fprintf(&b, "- Round %d: `%s` (`%s`)\n", rd.Round, rd.DocRef, tx.describe(rd.DocRef).Path)
+			}
+		}
+	}
+
+	ref := id("f")
+	tx.stage(document{
+		Ref:        ref,
+		Kind:       "discussion_summary",
+		Key:        strings.TrimSuffix(filename, ".md"),
+		Title:      d.Title + " — Summary",
+		Discussion: d.ID,
+		Path:       filepath.Join("discussions", tx.ID, d.ID, filename),
+	}, b.String())
+	return ref, nil
+}
+
+func (tx *transaction) readDiscussion(d *discussion, view string, after int64) (object, error) {
+	if view == "full" {
+		ref := cmp.Or(d.SummaryRef, d.TopicRef)
+		out := object{
+			"id": d.ID, "title": d.Title, "state": d.State, "mode": d.Mode,
+			"round": d.CurrentRound, "max_rounds": d.MaxRounds, "ref": ref,
+			"document": tx.describe(ref),
+		}
+		if _, err := tx.readPage(ref, view, after, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	participants := make([]object, 0, len(d.Participants))
+	for _, p := range d.Participants {
+		item := object{
+			"key": p.Key, "agent": p.Member, "queue": p.Queue,
+			"latest_stance": d.latestStance(p.Key),
+		}
+		if p.Focus != "" {
+			item["focus"] = p.Focus
+		}
+		if m := tx.member(p.Member); m != nil {
+			m.describeWorker(item)
+		}
+		participants = append(participants, item)
+	}
+	rounds := make([]object, 0, len(d.Rounds))
+	for _, rd := range d.Rounds {
+		turns := make([]object, 0, len(rd.Turns))
+		for _, turn := range rd.Turns {
+			tItem := object{"participant": turn.Participant, "task": turn.Task, "state": turn.State}
+			if turn.Stance != "" {
+				tItem["stance"] = turn.Stance
+			}
+			if turn.Summary != "" {
+				tItem["summary"] = turn.Summary
+			}
+			if turn.ResultRef != "" {
+				tItem["result_ref"] = turn.ResultRef
+				tItem["result_path"] = tx.describe(turn.ResultRef).Path
+			}
+			turns = append(turns, tItem)
+		}
+		rItem := object{"round": rd.Round, "turns": turns}
+		if rd.DocRef != "" {
+			rItem["doc_ref"] = rd.DocRef
+			rItem["doc_path"] = tx.describe(rd.DocRef).Path
+		}
+		rounds = append(rounds, rItem)
+	}
+	out := tx.discussionSummaryItem(d)
+	out["topic_path"] = tx.describe(d.TopicRef).Path
+	if d.SummaryRef != "" {
+		out["summary_path"] = tx.describe(d.SummaryRef).Path
+	}
+	out["participants"] = participants
+	out["rounds"] = rounds
+	if len(d.Guidance) > 0 {
+		guidance := make([]object, 0, len(d.Guidance))
+		for _, g := range d.Guidance {
+			gItem := object{"before_round": g.BeforeRound, "ref": g.Ref, "path": tx.describe(g.Ref).Path}
+			if g.PlanRef != "" {
+				gItem["plan_ref"] = g.PlanRef
+			}
+			guidance = append(guidance, gItem)
+		}
+		out["guidance"] = guidance
+	}
+	return out, nil
+}

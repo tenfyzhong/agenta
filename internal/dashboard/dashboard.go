@@ -39,12 +39,16 @@ const (
 	helpPanel
 	plansPanel
 	resultsPanel
+	discussionsPanel
 	previewPanel
 )
 
 type model struct {
 	fileIndex    int
 	fileQuery    []rune
+	discIndex    int
+	discQuery    []rune
+	previewFrom  panel
 	previewDoc   board.Document
 	previewBody  string
 	previewRows  []docLine
@@ -150,6 +154,7 @@ func (m *model) setTeam(team string) {
 	m.snapshot = board.Snapshot{}
 	m.workerNames = nil
 	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
+	m.discIndex, m.discQuery, m.previewFrom = 0, nil, tasksPanel
 	m.panel, m.list, m.scroll = tasksPanel, tasksPanel, 0
 	m.task, m.worker, m.notice = "", "", ""
 	m.editing, m.attention, m.query = false, false, nil
@@ -385,9 +390,16 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 			m.fileIndex, m.fileQuery = 0, nil
 			m.switchView(target)
 		}
+	case "c":
+		if m.panel != discussionsPanel {
+			m.discIndex, m.discQuery = 0, nil
+			m.switchView(discussionsPanel)
+		}
 	case "a", "q", "h":
 		if k != "a" && m.panel == previewPanel {
-			if m.previewDoc.Kind == "result" {
+			if m.previewFrom == discussionsPanel {
+				m.switchView(discussionsPanel)
+			} else if m.previewDoc.Kind == "result" {
 				m.switchView(resultsPanel)
 			} else {
 				m.switchView(plansPanel)
@@ -418,12 +430,16 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		m.syncSelection()
 	case "/":
 		m.editing = true
-		if !m.browsing() {
+		if !m.browsing() && m.panel != discussionsPanel {
 			m.switchView(m.list)
 		}
 	case "enter":
+		if m.panel == discussionsPanel {
+			return m.previewDiscussion()
+		}
 		if m.browsing() {
 			if docs := m.documents(); len(docs) > 0 {
+				m.previewFrom = m.panel
 				return m.preview(docs[min(m.fileIndex, len(docs)-1)])
 			}
 		}

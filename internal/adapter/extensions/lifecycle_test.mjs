@@ -28,7 +28,7 @@ async function commandFixture(t, body = 'cat >/dev/null\ncat "$0.stderr" >&2\nex
 
 test('the native command exposes structured plan errors from calls', async (t) => {
     const call = await commandFixture(t);
-    for (const error of ['plan_required', 'plan_review_required', 'plan_superseded', 'plan_conflict', 'plan_read_required', 'coverage_required']) {
+    for (const error of ['plan_required', 'plan_review_required', 'plan_superseded', 'plan_conflict', 'plan_read_required', 'coverage_required', 'stance_required']) {
         const problem = { error, message: 'Plan needs attention.', instructions: ['Run the requested plan operation.'] };
         await assert.rejects(call(['call', 'delegate'], JSON.stringify(problem) + '\n'), {
             message: JSON.stringify(problem),

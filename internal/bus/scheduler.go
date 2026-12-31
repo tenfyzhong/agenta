@@ -336,6 +336,13 @@ func (t *team) capacityUsed() int {
 			}
 		}
 	}
+	for _, d := range t.Discussions {
+		if d.State == discussionStateRunning {
+			for _, p := range d.Participants {
+				queues[p.Queue] = true
+			}
+		}
+	}
 	n := 0
 	for _, a := range t.Members {
 		if a.Parent != "" && (a.Online || queues[a.Queue]) {
@@ -630,15 +637,18 @@ func (t *team) prompt(m message) string {
 		if j != nil && j.Mode == "write" {
 			instructions += " Wait for delegated writes and accept reviewed child results before completing. Agenta rebases verified commits onto the root working branch."
 		}
-		if j != nil && j.PlanRef != "" {
+		if j != nil && (j.PlanRef != "" || j.Discussion != "") {
 			if a == nil || !t.hasReadAssignment(a, j) {
-				instructions += " Before starting, read every required file (plan_ref, task, sections, sources and reports) via read with view full following each cursor, or open each path locally and call plan.confirm with ref and digest after reading."
-			} else {
+				instructions += " Before starting, read every required file (topic, plan_ref, sections, sources, prior rounds and reports) via read with view full following each cursor, or open each path locally and call plan.confirm with ref and digest after reading."
+			} else if j.PlanRef != "" {
 				instructions += " Follow the plan_ref already read in this session."
 			}
 			if len(t.references(j)) > 0 {
 				instructions += " Use references (key to ref) with read on demand for supporting details or unclear excerpts."
 			}
+		}
+		if j != nil && j.Discussion != "" {
+			instructions += " Proposal discussion turn (read-only). Engage directly with peers' arguments and include \"stance\" (" + strings.Join(allowedStances(j.DiscussionRound), "|") + ") in agenta call complete."
 		}
 		if j != nil && j.ReviewerQueue != "" {
 			if j.Feedback != "" {

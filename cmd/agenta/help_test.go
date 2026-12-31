@@ -15,6 +15,8 @@ func TestTopicHelpShowsOnlyTheRequestedLevel(t *testing.T) {
 	}{
 		{[]string{"delegate"}, []string{"approved plan", "agenta call delegate", "agenta help delegate --field"}, "Wait up to"},
 		{[]string{"plan"}, []string{"agenta call plan.prepare", "plan.approve", "tasks/<key>.md"}, "Queue a team message"},
+		{[]string{"discuss"}, []string{"agenta call discuss.start", "stance", "discuss.continue"}, "Queue a team message"},
+		{[]string{"discuss.start", "--field", "mode"}, []string{"parallel", "sequential"}, "approved plan"},
 		{[]string{"team"}, []string{"agenta call delegate", "depends_on", "agenta help collect"}, "Application launch options"},
 		{[]string{"receive"}, []string{"agenta call receive", "plan_ref"}, "A replacement SHA"},
 		{[]string{"collect"}, []string{"agenta call collect", "ack"}, "Stop the local daemon"},
@@ -52,7 +54,7 @@ func TestTopicHelpRejectsInvalidSelectors(t *testing.T) {
 }
 
 func TestTopicHelpCompletions(t *testing.T) {
-	for _, topic := range []string{"team", "worker", "plan", "receive", "collect"} {
+	for _, topic := range []string{"team", "worker", "plan", "discuss", "receive", "collect"} {
 		if !slices.Contains(helpWords(nil), topic) {
 			t.Errorf("missing help topic %q", topic)
 		}

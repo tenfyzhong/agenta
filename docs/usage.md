@@ -167,15 +167,16 @@ worktrees. Keep private information out of titles.
 | --- | --- | --- |
 | `roles.list`, `workers.list` | Optional `after` | Discover [templates and CLI options](workers.md) for this workspace. |
 | `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` for writes, optional `task_key` | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
+| `discuss.start`, `discuss.continue`, `discuss.conclude`, `discuss.cancel`, `discuss.list` | `title`, `topic` or `plan_ref`, `participants`, `mode` (`parallel`/`sequential`), `max_rounds`, `guidance` | Run a [multi-agent proposal discussion](discussions.md) across any mix of providers. |
 | `plan.prepare`, `plan.create`, `plan.approve`, `plan.revise` | `draft_id` for local Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `plan.check` | `delivery`, `assessment` | Record coverage after reading a write plan with sources. Report gaps with `block`. |
 | `plan.confirm` | `ref`, `digest` | Confirm a full local read of one required file. |
-| `result.prepare`, `complete` | `delivery`, `summary`, optional `verification` and `result_ref` on completion | Publish a worker report. |
+| `result.prepare`, `complete` | `delivery`, `summary`, optional `verification`, `stance` (for discussions) and `result_ref` on completion | Publish a worker report or discussion turn. |
 | `block`, `fail` | `delivery`, `text` | Report an obstacle or failure for this assignment. |
 | `collect`, `ack` | `batch` and a result `ref` for acknowledgment | Inspect batch progress, then mark processed results. |
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
-| `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, plan, discussion, message or result. |
+| `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, plan, discussion (`dc...`), thread, message or result. |
 
 ```sh
 agenta help plan

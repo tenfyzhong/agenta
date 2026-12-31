@@ -198,9 +198,11 @@ stays open. Switching to a worker in another Rex tab or session requires
 **Remote Control** to be enabled in Rex under **Settings > General**. Use
 Rex's tab switcher to return to the dashboard.
 
-Press `p` for Documents, including implementation plans, task instructions,
-sections, drafts and historical approvals. Press `r` for Results. Published
-reports remain available after workers exit.
+Press `p` for Documents, including implementation plans, discussion transcripts,
+task instructions, sections, drafts and historical approvals. Press `r` for Results.
+Press `c` for Discussions to inspect multi-agent proposal debates, round progress,
+and participant stance matrices; press Enter on a discussion to preview its compiled
+summary or transcript. Published reports remain available after workers exit.
 Use `/` to filter by title, filename, reference, batch or status. Select
 a file with `j` and `k`, then press Enter or click the file to preview it.
 Press `Esc` or `q` to return to the same selection.

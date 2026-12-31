@@ -11,6 +11,7 @@ type Document struct {
 	Version      int    `json:"version,omitempty"`
 	State        string `json:"state,omitempty"`
 	Plan         string `json:"plan,omitempty"`
+	Discussion   string `json:"discussion,omitempty"`
 	Task         string `json:"task,omitempty"`
 	Batch        string `json:"batch,omitempty"`
 	Verification string `json:"verification,omitempty"`
@@ -18,17 +19,63 @@ type Document struct {
 	Acknowledged bool   `json:"acknowledged,omitempty"`
 }
 type Snapshot struct {
-	Documents []Document `json:"documents,omitempty"`
-	Team      Summary    `json:"team"`
-	Tasks     []Task     `json:"tasks"`
-	Workers   []Worker   `json:"workers"`
-	Events    []Event    `json:"events"`
+	Documents   []Document   `json:"documents,omitempty"`
+	Discussions []Discussion `json:"discussions,omitempty"`
+	Team        Summary      `json:"team"`
+	Tasks       []Task       `json:"tasks"`
+	Workers     []Worker     `json:"workers"`
+	Events      []Event      `json:"events"`
+}
+
+type Discussion struct {
+	ID           string                  `json:"id"`
+	Title        string                  `json:"title"`
+	State        string                  `json:"state"`
+	Reason       string                  `json:"reason,omitempty"`
+	Mode         string                  `json:"mode"`
+	Round        int                     `json:"round"`
+	MaxRounds    int                     `json:"max_rounds"`
+	PlanRef      string                  `json:"plan_ref,omitempty"`
+	TopicRef     string                  `json:"topic_ref,omitempty"`
+	SummaryRef   string                  `json:"summary_ref,omitempty"`
+	Participants []DiscussionParticipant `json:"participants,omitempty"`
+	Rounds       []DiscussionRound       `json:"rounds,omitempty"`
+	Created      int64                   `json:"created,omitempty"`
+	Updated      int64                   `json:"updated,omitempty"`
+	Finished     int64                   `json:"finished,omitempty"`
+}
+
+type DiscussionParticipant struct {
+	Key          string `json:"key"`
+	Member       string `json:"member"`
+	Provider     string `json:"provider,omitempty"`
+	Role         string `json:"role,omitempty"`
+	Focus        string `json:"focus,omitempty"`
+	LatestStance string `json:"latest_stance,omitempty"`
+}
+
+type DiscussionRound struct {
+	Round      int              `json:"round"`
+	DocRef     string           `json:"doc_ref,omitempty"`
+	Turns      []DiscussionTurn `json:"turns,omitempty"`
+	FinishedAt int64            `json:"finished_at,omitempty"`
+}
+
+type DiscussionTurn struct {
+	Participant string `json:"participant"`
+	Task        string `json:"task"`
+	State       string `json:"state"`
+	Stance      string `json:"stance,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	ResultRef   string `json:"result_ref,omitempty"`
 }
 
 // Times in the protocol are Unix seconds. Zero means unknown.
 type Summary struct {
-	Plans       int    `json:"plans,omitempty"`
-	ID          string `json:"id"`
+	Plans             int    `json:"plans,omitempty"`
+	Discussions       int    `json:"discussions,omitempty"`
+	ActiveDiscussions int    `json:"active_discussions,omitempty"`
+	ID                string `json:"id"`
 	Title       string `json:"title"` // Original conversation title.
 	TeamTitle   string `json:"team_title"`
 	MainAgent   string `json:"main_agent"`
@@ -64,31 +111,35 @@ type ReviewRound struct {
 }
 
 type Task struct {
-	ReviewRound   int           `json:"review_round,omitempty"`
-	ReviewPaused  bool          `json:"review_paused,omitempty"`
-	ReviewHistory []ReviewRound `json:"review_history,omitempty"`
-	Reviewer      string        `json:"reviewer,omitempty"`
-	ID            string        `json:"id"`
-	Key           string        `json:"key"`
-	Title         string        `json:"title"`
-	State         string        `json:"state"`
-	Worker        string        `json:"worker"`
-	Reason        string        `json:"reason"`
-	Parent        string        `json:"parent"`
-	Execution     string        `json:"execution"`
-	Branch        string        `json:"branch"`
-	Commit        string        `json:"commit"`
-	Result        string        `json:"result"`
-	PlanRef       string        `json:"plan_ref,omitempty"`
-	PlanVersion   int           `json:"plan_version,omitempty"`
-	PlanPath      string        `json:"plan_path,omitempty"`
-	Hold          bool          `json:"hold"`
-	Dependencies  []string      `json:"dependencies"`
-	WaitingFor    []string      `json:"waiting_for"`
-	Created       int64         `json:"created"`
-	Assigned      int64         `json:"assigned"`
-	Started       int64         `json:"started"`
-	Finished      int64         `json:"finished"`
+	ReviewRound     int           `json:"review_round,omitempty"`
+	ReviewPaused    bool          `json:"review_paused,omitempty"`
+	ReviewHistory   []ReviewRound `json:"review_history,omitempty"`
+	Reviewer        string        `json:"reviewer,omitempty"`
+	ID              string        `json:"id"`
+	Key             string        `json:"key"`
+	Title           string        `json:"title"`
+	State           string        `json:"state"`
+	Worker          string        `json:"worker"`
+	Reason          string        `json:"reason"`
+	Parent          string        `json:"parent"`
+	Execution       string        `json:"execution"`
+	Branch          string        `json:"branch"`
+	Commit          string        `json:"commit"`
+	Result          string        `json:"result"`
+	PlanRef         string        `json:"plan_ref,omitempty"`
+	PlanVersion     int           `json:"plan_version,omitempty"`
+	PlanPath        string        `json:"plan_path,omitempty"`
+	Discussion      string        `json:"discussion,omitempty"`
+	DiscussionRound int           `json:"discussion_round,omitempty"`
+	Participant     string        `json:"participant,omitempty"`
+	Stance          string        `json:"stance,omitempty"`
+	Hold            bool          `json:"hold"`
+	Dependencies    []string      `json:"dependencies"`
+	WaitingFor      []string      `json:"waiting_for"`
+	Created         int64         `json:"created"`
+	Assigned        int64         `json:"assigned"`
+	Started         int64         `json:"started"`
+	Finished        int64         `json:"finished"`
 }
 
 type Worker struct {
@@ -129,9 +180,9 @@ func (s Summary) Progress() (percent, eligible int) {
 	return s.Done * 100 / eligible, eligible
 }
 
-// Active reports whether any task still needs execution or attention.
+// Active reports whether any task or discussion still needs execution or attention.
 func (s Summary) Active() bool {
-	return s.Running+s.Waiting+s.Blocked > 0 || s.Total == 0 && s.Plans > 0
+	return s.Running+s.Waiting+s.Blocked > 0 || s.ActiveDiscussions > 0 || s.Total == 0 && s.Plans > 0
 }
 
 func (s Summary) DisplayTitle() string {

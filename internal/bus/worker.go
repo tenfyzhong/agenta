@@ -33,6 +33,9 @@ func (tx *transaction) failTask(j *task, a *member, state, reason string) error 
 	if a.Current == j.Message {
 		a.releaseDelivery()
 	}
+	if j.Discussion != "" {
+		return tx.onDiscussionTurnFailed(j, state, j.Reason)
+	}
 	_, err := tx.emit(message{From: a.ID, To: j.Owner, Kind: "task." + state, Text: j.Reason, Task: j.ID, Execution: j.Execution})
 	return err
 }
@@ -128,6 +131,9 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	if err := tx.validateCoverage(ctx, j, p); err != nil {
 		return nil, err
 	}
+	if err := tx.validateDiscussionTurn(j, p); err != nil {
+		return nil, err
+	}
 	if !tx.childrenReady(j) {
 		return nil, errChildrenPending
 	}
@@ -156,6 +162,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	}
 	j.State = j.acceptedState()
 	j.Verdict = p.Verdict
+	j.Stance = p.Stance
 	// A worker can produce several pending results in one batch. Only its
 	// latest verified tip may be moved when the checkout is reused.
 	a.SyncFrom = commit
@@ -175,6 +182,8 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	} else if j.Round > 0 {
 		// Automatic review results stay in the batch without waking the parent.
 		err = tx.finishReview(j)
+	} else if j.Discussion != "" {
+		err = tx.advanceDiscussion(j)
 	} else if j.State != "pending_integration" || j.ParentTask != "" {
 		err = tx.resultNotice(j)
 		if err == nil && j.ReviewOf != "" {
@@ -400,7 +409,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 					return object{"status": "blocked", "reason": j.Reason}, err
 				}
 				var problem *callProblem
-				if errors.As(e, &problem) && (problem.Code == "plan_read_required" || problem.Code == "coverage_required") {
+				if errors.As(e, &problem) && (problem.Code == "plan_read_required" || problem.Code == "coverage_required" || problem.Code == "stance_required") {
 					// Preserve the acknowledged assignment and its Git base. The
 					// worker may already have committed before this stop hook.
 					j.State, j.Reason = "awaiting_plan", problem.Error()
@@ -629,6 +638,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if j.ReviewOf != "" {
 			return nil, errors.New("cancel the implementation task to cancel its review")
 		}
+		if j.Discussion != "" {
+			return nil, errors.New("use discuss.cancel or discuss.conclude to stop a discussion")
+		}
 		if j.inFrozenBatch() && tx.me.Parent != "" {
 			return nil, errors.New("only the root can cancel a blocked integration")
 		}
@@ -658,6 +670,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			if err := tx.redeliver(j); err != nil {
 				return nil, err
 			}
+			if j.Discussion != "" {
+				tx.onDiscussionTurnRetried(j)
+			}
 			break
 		}
 		if a.hasUnconfirmedLaunch(j) {
@@ -677,6 +692,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		j.Message = ""
 		j.Hold = false
 		j.Snapshot = nil
+		if j.Discussion != "" {
+			tx.onDiscussionTurnRetried(j)
+		}
 	case "pause":
 		if j.Loop != nil && (j.State == "review" || j.State == "running" || j.State == "assigned" || j.State == "preparing") {
 			if rev := tx.task(j.ReviewTask); rev != nil && rev.State == "done" {

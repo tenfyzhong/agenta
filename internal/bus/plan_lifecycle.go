@@ -40,6 +40,9 @@ func (tx *transaction) checkTaskPlan(j *task) error {
 			return callError("plan_required", "The saved write task has no plan.",
 				"Use plan.apply with an approved plan_ref and retry the blocked task.")
 		}
+		if j.Discussion != "" {
+			return tx.verifyFiles(tx.required(j))
+		}
 		return nil
 	}
 	if tx.PlanVersions[j.PlanRef] == nil {

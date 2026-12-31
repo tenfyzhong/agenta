@@ -73,6 +73,10 @@ func (m *model) moveSelection(update func(index, length int) int) {
 		if len(m.pickerTeams) > 0 {
 			m.picker = update(m.picker, len(m.pickerTeams))
 		}
+	case m.panel == discussionsPanel:
+		if discs := m.visibleDiscussions(); len(discs) > 0 {
+			m.discIndex = update(min(m.discIndex, len(discs)-1), len(discs))
+		}
 	case m.browsing():
 		if docs := m.documents(); len(docs) > 0 {
 			m.fileIndex = update(min(m.fileIndex, len(docs)-1), len(docs))

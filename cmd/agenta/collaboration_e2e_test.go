@@ -74,6 +74,7 @@ func TestCollaborationEndToEnd(t *testing.T) {
 	run("conflict", testE2EConflict)
 	run("nestedWrites", testE2ENestedWrites)
 	run("cancelTree", testE2ECancelTree)
+	run("discussion", testE2EDiscussion)
 	if ran == scheduled {
 		for _, method := range bus.PublicMethods() {
 			if !called[method] {
@@ -430,4 +431,75 @@ func testE2EDashboard(r *e2eClient) {
 	if out, err := r.command("status", "--all", "--json"); err != nil || !strings.Contains(string(out), team) {
 		r.t.Fatalf("team history: %v %s", err, out)
 	}
+}
+
+func testE2EDiscussion(r *e2eClient) {
+	started := r.call("discuss.start", fields{
+		"team_title": "Protocol debate",
+		"title":      "Cache Strategy Debate",
+		"topic":      "Compare write-through and invalidation.",
+		"mode":       "sequential",
+		"max_rounds": 2,
+		"participants": []fields{
+			{"key": "arch", "agent": "pi", "focus": "Simplicity"},
+			{"key": "backend", "agent": "omp", "focus": "Consistency"},
+		},
+	})
+	discID := started["discussion"].(string)
+	r.check(started, fields{"state": "running", "mode": "sequential"})
+
+	confirmDocs := func(w *e2eClient, msg fields) {
+		for _, raw := range msg["required"].([]any) {
+			doc := raw.(fields)
+			w.call("plan.confirm", fields{"ref": doc["ref"], "digest": doc["digest"]})
+		}
+	}
+
+	// Round 1: arch -> backend.
+	w1 := r.launch("pi")
+	ev1 := w1.take("task.assign", nil)
+	confirmDocs(w1, ev1)
+	w1.call("complete", fields{"delivery": ev1["id"], "summary": "Write-through", "stance": "propose"})
+
+	w2 := r.launch("omp")
+	ev2 := w2.take("task.assign", nil)
+	confirmDocs(w2, ev2)
+	w2.call("complete", fields{"delivery": ev2["id"], "summary": "Check stale reads", "stance": "concerns"})
+
+	// Round 2: both agree -> converged!
+	ev3 := w1.take("task.assign", nil)
+	confirmDocs(w1, ev3)
+	w1.call("complete", fields{"delivery": ev3["id"], "summary": "Hybrid cache", "stance": "agree"})
+
+	ev4 := w2.take("task.assign", nil)
+	confirmDocs(w2, ev4)
+	w2.call("complete", fields{"delivery": ev4["id"], "summary": "Agreed on hybrid", "stance": "agree"})
+
+	r.check(r.take("discussion.converged", nil), fields{"task_state": "converged"})
+	r.check(r.read(discID), fields{"state": "converged"})
+	if len(r.call("discuss.list", fields{})["discussions"].([]any)) != 1 {
+		r.t.Fatal("discuss.list missing discussion")
+	}
+
+	// Continue and then conclude early.
+	cont := r.call("discuss.continue", fields{
+		"discussion": discID,
+		"guidance":   "Also verify cache key prefixing.",
+		"rounds":     1,
+	})
+	r.check(cont, fields{"state": "running"})
+	concluded := r.call("discuss.conclude", fields{"discussion": discID})
+	r.check(concluded, fields{"state": "concluded"})
+
+	// Start a second discussion and cancel it.
+	second := r.call("discuss.start", fields{
+		"title": "Cancel Debate",
+		"topic": "Short debate to cancel",
+		"participants": []fields{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "omp"},
+		},
+	})
+	cancelled := r.call("discuss.cancel", fields{"discussion": second["discussion"]})
+	r.check(cancelled, fields{"state": "cancelled"})
 }

@@ -94,6 +94,12 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	if j.Worker == a.ID && j.Hold {
 		return nil
 	}
+	// Keep persistent-session participants online across active discussion
+	// rounds so follow-up rounds reuse native context. manualInbox providers
+	// retire normally and launch fresh sessions for subsequent rounds.
+	if !a.manualInbox() && tx.memberInActiveDiscussion(a.ID) {
+		return nil
+	}
 	// Only recycle unfinished work for a handoff, never for idle cleanup.
 	if j.State != "done" && j.State != "cancelled" {
 		pendingWrite := j.State == "pending_integration" && !j.inFrozenBatch()
