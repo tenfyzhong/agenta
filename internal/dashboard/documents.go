@@ -86,23 +86,27 @@ func (m *model) documentRows(room int) []string {
 func (m *model) previewLines() []docLine {
 	d := m.previewDoc
 	if m.previewWidth != m.width || m.previewRows == nil {
-		rows := []string{d.Name + "  " + d.Title + "  " + d.State, d.Path}
+		width := max(1, m.width)
+		meta := []string{d.Name + "  " + d.Title + "  " + d.State, d.Path}
 		if d.ApprovedBy != "" {
-			rows = append(rows, fmt.Sprintf("v%d approved by %s", d.Version, d.ApprovedBy))
+			meta = append(meta, fmt.Sprintf("v%d approved by %s", d.Version, d.ApprovedBy))
 		}
 		if d.Task != "" {
-			rows = append(rows, "Task "+d.Task+"  Batch "+d.Batch)
+			meta = append(meta, "Task "+d.Task+"  Batch "+d.Batch)
 		}
 		if d.Verification != "" {
-			rows = append(rows, "Verification  "+d.Verification)
+			meta = append(meta, "Verification  "+d.Verification)
 		}
-		rows = append(rows, "")
-		rows = append(rows, strings.Split(m.previewBody, "\n")...)
 		m.previewRows = nil
-		for _, line := range rows {
-			for _, part := range strings.Split(ansi.Hardwrap(CleanText(line), max(1, m.width), true), "\n") {
-				m.previewRows = append(m.previewRows, docLine{text: part})
+		for _, line := range meta {
+			for _, part := range strings.Split(ansi.Hardwrap(CleanText(line), width, true), "\n") {
+				m.previewRows = append(m.previewRows, docLine{text: muted.Render(part)})
 			}
+		}
+		m.previewRows = append(m.previewRows, docLine{text: muted.Render(strings.Repeat("─", width))})
+		rendered, _ := renderMarkdownLines(m.previewBody, width, 0)
+		for _, line := range rendered {
+			m.previewRows = append(m.previewRows, docLine{text: line})
 		}
 		m.previewWidth = m.width
 	}

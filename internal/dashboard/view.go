@@ -92,6 +92,8 @@ func (m *model) pageSize() int {
 		if len(m.pickerTeams) > 0 {
 			room -= len(table.selectedSession(m.pickerTeams[m.picker], room-1))
 		}
+	case m.panel == chatPanel:
+		room--
 	case m.panel == m.list:
 		room -= len(m.overviewPreview(width, room))
 		room -= tableHeadingCount(room)
@@ -115,15 +117,19 @@ func (m *model) View() string {
 			if m.problem != nil {
 				body = append(body, CleanText(m.problem.Error()))
 			}
+		case m.panel == chatPanel:
+			body = m.streamView(width, room)
 		case m.panel == tasksPanel || m.panel == workersPanel:
 			body = m.overview(width, room)
+		case m.panel == discussionsPanel:
+			body = m.discussionRows(width, room)
 		case m.browsing():
 			body = m.documentRows(room)
 		default:
 			doc := m.documentLines()
 			body = append(body, accent.Render(panelName(m.panel)))
-			start := min(m.scroll, max(0, len(doc)-room+1))
-			for _, line := range doc[start:min(len(doc), start+room-1)] {
+			start, end := renderedDocRange(len(doc), m.scroll, max(0, room-1))
+			for _, line := range doc[start:end] {
 				body = append(body, line.text)
 			}
 		}
@@ -221,9 +227,34 @@ func (m *model) controls() string {
 		}
 		keys = "Esc/q Quit   h " + action + "   j/k Move   l/o/Enter Open"
 		hints = []string{search, "gg/G Top/End", "Ctrl+F/B Page", "? Help"}
+	case m.panel == chatPanel:
+		mode := "Compact"
+		if m.streamCompact {
+			mode = "Full"
+		}
+		keys = "q Teams   j/k Scroll   J/K Msg   Space/z Fold   Enter Open"
+		hints = []string{"Tab Tasks", search, "f " + mode, "G Tail", "p Docs", "r Results", "c Discuss", "? Help"}
+		if m.streamHasMore {
+			hints = append([]string{"O Older"}, hints...)
+		}
+		if len(m.chatErrors) > 0 || len(m.chatDeferred) > 0 {
+			hints = append([]string{"R Retry"}, hints...)
+		}
 	case m.panel == m.list:
 		keys = "h/Esc/q Back   j/k Move   l Details   Tab Switch"
-		hints = []string{"p Docs", "r Results", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+		hints = []string{"p Docs", "r Results", "c Discussions", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+	case m.panel == discussionsPanel:
+		keys = "q Back   j/k Move   Enter Chatroom   / Search   p Docs   r Results"
+	case m.panel == discussionChatPanel:
+		mode := "Compact"
+		if m.chatCompact {
+			mode = "Full"
+		}
+		keys = "q Back   r Results   p Doc   s Summary"
+		hints = []string{"Space/z Fold", "J/K Card", "f " + mode, "j/k Scroll", "G Tail"}
+		if len(m.chatErrors) > 0 || len(m.chatDeferred) > 0 {
+			hints = append([]string{"R Retry"}, hints...)
+		}
 	case m.browsing():
 		keys = "q Back   j/k Move   Enter Preview   / Search   p Docs   r Results"
 	case m.panel == previewPanel:

@@ -111,16 +111,12 @@ func (host) WorkerPaneSession(ctx context.Context, block string, pid int, previo
 type ticketData struct {
 	Provider, Mode, Token, Prompt, Socket, Dir string
 	PaneProof                                  string
+	ResumeSession                              string `json:",omitempty"`
 	Model, Effort, Profile                     string
 }
 
 func (host) CloseWorker(ctx context.Context, session, block string) error {
-	err := rex.CloseWorker(ctx, session, block)
-	if errors.Is(err, rex.ErrWorkerMoved) {
-		// The pane no longer belongs to this session. Never chase it.
-		return nil
-	}
-	return err
+	return rex.CloseWorker(ctx, session, block)
 }
 
 func (host) CleanupSession(ctx context.Context, session, team string, workers []string) (bool, error) {
@@ -140,8 +136,8 @@ func (h host) Rename(ctx context.Context, block, title string) error {
 func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	data, err := json.Marshal(ticketData{
 		Provider: l.Provider, Mode: l.Mode, Token: l.Token,
-		PaneProof: l.PaneProof,
-		Model:     l.Model, Effort: l.Effort, Profile: l.Profile,
+		PaneProof: l.PaneProof, ResumeSession: l.ResumeSession,
+		Model: l.Model, Effort: l.Effort, Profile: l.Profile,
 		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir,
 	})
 	if err != nil {
@@ -300,7 +296,7 @@ func workerCommand(t ticketData, binary string) (*providerCommand, error) {
 	case "pi", "omp", "opencode":
 		args, err = extensions.Command(t.Provider, t.Provider, t.Prompt, t.Mode)
 	default:
-		args, err = native.Command(t.Provider, binary, t.Prompt, t.Mode)
+		args, err = native.CommandWithResume(t.Provider, binary, t.Prompt, t.Mode, t.ResumeSession)
 		if err == nil && t.Dir != "" {
 			var trust []string
 			trust, err = native.TrustArgs(t.Provider, t.Dir)
@@ -489,7 +485,7 @@ func busRequest(ctx context.Context, q transport.Request) bus.Request {
 	}
 	if q.Token == "" {
 		req.MainAgent, req.MainSession, req.SessionTitle = q.MainAgent, q.MainSession, q.SessionTitle
-		if req.SessionTitle == "" && q.Method == "delegate" && q.MainSession != "" && (q.MainAgent != "" || strings.HasPrefix(q.Root, "thread:")) {
+		if req.SessionTitle == "" && (q.Method == "delegate" || q.Method == "discuss.start") && q.MainSession != "" && (q.MainAgent != "" || strings.HasPrefix(q.Root, "thread:")) {
 			req.SessionTitle = origin.Title(ctx, q.MainAgent, q.MainSession, q.Directory)
 		}
 	}

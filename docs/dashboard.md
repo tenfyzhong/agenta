@@ -12,8 +12,11 @@ Press `Esc` or `q` to go back one level. From the team list, either key
 closes the dashboard. Press Ctrl+D or Ctrl+C to exit immediately from any
 view. Workers continue running, and you can reopen the dashboard at any time.
 
-When the last worker exits, Agenta briefly waits for Rex to remove exited
-panes and then closes the team's automatic dashboard. The Rex desktop
+When the last worker exits in a standard task team, Agenta briefly waits for
+Rex to remove exited panes and then closes the team's automatic dashboard.
+Teams that include proposal discussions (`discuss.*`) skip automatic dashboard
+and session cleanup so the dashboard and team tab remain open for inspecting
+conversation history and continuing follow-up rounds. The Rex desktop
 app can close the selected session when its last tab exits. Background
 sessions and sessions without a desktop client can stay open. After one
 second, Agenta checks the session again and removes it only if no tabs or
@@ -64,7 +67,24 @@ to fit the longest ID across both views, moving **ID** and **Progress** to
 the right. If a session ID is too long for the column, select the team to
 see its full session ID below the list.
 
-Press Enter to open the team. The header and `agenta status --team <team-id>`
+Press Enter to open a team. Every team opens directly into its unified **Chat**
+IM stream showing all back-and-forth communication—`delegate` prompts and
+results, direct peer/root `send`/`reply` messages, `discuss.*` topics,
+guidance and turns, plus live `Working…` / `Queued…` / `Awaiting Reply`
+bubbles—in chronological order. Message bodies in **Chat**, **Discussion
+Chatroom**, and **Markdown Preview** render formatted terminal Markdown
+(headings, bold/italic/strikethrough, inline code, fenced code blocks, lists,
+task checklists, blockquotes, links, horizontal rules, and aligned box-drawing
+tables) as well as embedded ```` ```mermaid ```` diagrams (`flowchart`/`graph`,
+`sequenceDiagram`, `stateDiagram`, `classDiagram`, and `erDiagram`, with safe
+framed fallback for other diagram types). Snapshots return the latest 500
+historical messages (separate from active status bubbles); scroll to the top or
+press `O` to load older pages on demand without losing your viewport position,
+and press `/` to search across loaded history. On wide terminals, a compact left
+sidebar lists live workers and task progress alongside the IM stream. Press
+`Tab` (or `Shift+Tab`) to cycle between **Chat**, **Tasks**, and **Workers**.
+
+The header and `agenta status --team <team-id>`
 label both **Team title** and **Main session title**, even when they match.
 The team title follows the same fallback rules as the picker. The main
 session title shows the saved conversation name or `—` if unavailable.
@@ -80,7 +100,8 @@ seconds. Long IDs move to a separate line when needed.
 The task table shows the task, status, assigned worker and elapsed time.
 The worker table shows each worker and its task, model and activity.
 Column headings stay visible while you scroll. Narrow windows hide optional
-columns and show one table at a time. Press Tab to switch tables.
+columns and show one table at a time. Press Tab to cycle between Chat, Tasks
+and Workers.
 
 See [Native conversations](#native-conversations) for ID and title lookup.
 
@@ -163,13 +184,16 @@ or the first `g` of a command.
 
 | Key | Action |
 | --- | --- |
-| `j` / `k`, down / up | Move the selection or scroll down / up |
-| `gg` / `G`, Home / End | Jump to the first / last row |
+| `j` / `k`, down / up | Move the selection or scroll down / up (pauses live tail in Chat) |
+| `J` / `K` or `]` / `[` | Jump to the next / previous message card in Chat or Discussion Chatroom |
+| `Space` / `z` / Click | Collapse or expand the selected (or clicked) message card in Chat or Discussion Chatroom |
+| `gg` / `G`, Home / End | Jump to the first / last row (`G` snaps back to live tail in Chat) |
 | `Ctrl+F` / `Ctrl+B`, Page Down / Page Up | Move forward / backward one visible page |
 | `l` or `o` | Open a team or inspect the selected task or worker |
 | `h` | Go back one level inside a team. In the team list, toggle history. |
-| `Tab` | Switch between tasks and workers. Wide terminals show both lists. |
-| `Enter` | Open the selected team or focus the selected worker's Rex pane |
+| `Tab` / `Shift+Tab` | Cycle between Chat (IM stream), Tasks and Workers |
+| `Enter` | Open the selected team, open full message preview in Chat, or focus the selected worker's Rex pane in Tasks/Workers |
+| `f` / `R` in Chat | Toggle full inline excerpts vs compact summaries (`f`), or retry failed/deferred previews (`R`) |
 | `p` / `r` | Browse team documents / published results |
 | `Enter` or click in the file list | Preview the selected Markdown file. Press `q` to return to the list |
 | `p` in a preview | Open the previewed document or result read-only in your default editor |
@@ -198,9 +222,20 @@ stays open. Switching to a worker in another Rex tab or session requires
 **Remote Control** to be enabled in Rex under **Settings > General**. Use
 Rex's tab switcher to return to the dashboard.
 
-Press `p` for Documents, including implementation plans, task instructions,
-sections, drafts and historical approvals. Press `r` for Results. Published
-reports remain available after workers exit.
+Press `p` for Documents, including implementation plans, discussion transcripts,
+task instructions, sections, drafts and historical approvals. Press `r` for Results.
+Press `c` for Discussions to inspect multi-agent proposal debates, round progress,
+and participant stance matrices; press Enter on a discussion to open its live
+**Discussion Chatroom** timeline (with horizontal dividers between turns; press
+`Space`, `z`, or click a card to fold/unfold it, `J`/`K` to jump cards, `f` to
+toggle full/compact bodies, `s` for the compiled summary preview, `p` to open
+the latest compiled discussion document—summary, latest round transcript, or
+topic—in your editor, `r` for Results, `G` for live tail, and `R` to retry
+failed or deferred previews). Long
+messages in the timeline show a bounded inline excerpt; switch to `r` (Results)
+to inspect any participant turn's full untruncated output, or press `q` then
+`p` (Documents) to inspect full topic, steering guidance, and transcript files.
+Published reports remain available after workers exit.
 Use `/` to filter by title, filename, reference, batch or status. Select
 a file with `j` and `k`, then press Enter or click the file to preview it.
 Press `Esc` or `q` to return to the same selection.

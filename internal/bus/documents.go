@@ -21,12 +21,14 @@ type document struct {
 	Path         string            `json:"path"`
 	Digest       string            `json:"digest"`
 	Kind         string            `json:"kind"`
+	State        string            `json:"state,omitempty"`
 	Key          string            `json:"key,omitempty"`
 	Title        string            `json:"title,omitempty"`
 	SourceKeys   []string          `json:"source_keys,omitempty"`
 	CheckIDs     []string          `json:"check_ids,omitempty"`
 	Requires     []string          `json:"requires,omitempty"`
 	PlanRef      string            `json:"plan_ref,omitempty"`
+	Discussion   string            `json:"discussion,omitempty"`
 	Task         string            `json:"task,omitempty"`
 	Verification string            `json:"verification,omitempty"`
 }

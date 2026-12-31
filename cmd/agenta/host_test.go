@@ -235,6 +235,32 @@ func TestIsolatedProviderExecutableAndConfig(t *testing.T) {
 	}
 }
 
+func TestWorkerCommandForwardsResumeSession(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		session  string
+	}{
+		{"agy", "conv_12345"},
+		{"claude", "550e8400-e29b-41d4-a716-446655440000"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			cmd, err := workerCommand(ticketData{
+				Provider:      tc.provider,
+				Mode:          "read",
+				Prompt:        "Agenta delivery m2. Read the task.",
+				ResumeSession: tc.session,
+			}, "/usr/bin/agenta")
+			if err != nil {
+				t.Fatal(err)
+			}
+			idx := slices.Index(cmd.Args, "--resume")
+			if idx < 0 || idx+1 >= len(cmd.Args) || cmd.Args[idx+1] != tc.session {
+				t.Fatalf("missing --resume %s in %q", tc.session, cmd.Args)
+			}
+		})
+	}
+}
+
 func TestSharedReadCheckoutKeepsOriginalEdits(t *testing.T) {
 	d := t.TempDir()
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)

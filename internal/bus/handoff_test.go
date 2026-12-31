@@ -2,11 +2,16 @@ package bus
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/delivery"
 )
 
 const handoffThread = "11111111-2222-3333-4444-555555555555"
@@ -208,25 +213,222 @@ func TestUnboundManualTurnCannotClaimWorkerExit(t *testing.T) {
 }
 
 func TestNativeCompleteWithoutHookOrEnvironmentKeepsIdentity(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		root, host, _ := setup(t)
-		terminal := &exitHost{fakeHost: host}
-		root.b.host = terminal
-		root.call("delegate", obj{"agent": "codex", "task": "inspect"})
-		root.tick()
-		w := root.worker(host.launches[0])
-		w.take()
-		w.call("complete", obj{"summary": "verified"})
-		root.tick()
-		time.Sleep(4 * time.Second)
-		root.tick()
-		if len(terminal.closed) > 0 {
-			t.Fatal("retired a worker without any evidence that its turn ended")
+	for _, provider := range []string{"codex", "claude"} {
+		t.Run(provider, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root, host, _ := setup(t)
+				terminal := &exitHost{fakeHost: host}
+				root.b.host = terminal
+				first := root.call("delegate", obj{"agent": provider, "task": "inspect"})
+				root.tick()
+				w := root.worker(host.launches[0])
+				w.take()
+				w.call("complete", obj{"summary": "verified"})
+				root.tick()
+				time.Sleep(4 * time.Second)
+				root.tick()
+				if len(terminal.closed) > 0 {
+					t.Fatal("retired a worker without any evidence that its turn ended")
+				}
+				// Queuing a follow-up task on the same queue must NOT bypass the
+				// native end guard or close/revoke the pane past the 3s grace window.
+				next := root.call("delegate", obj{"queue": first["queue"], "task": "follow up"})
+				root.tick()
+				time.Sleep(4 * time.Second)
+				root.tick()
+				if len(terminal.closed) > 0 {
+					t.Fatalf("closed %s pane with queued successor without turn-end evidence: %v", provider, terminal.closed)
+				}
+				w.call("read", obj{"ref": "self"})
+				if ev := w.take(); ev["task"] != next["task"] {
+					t.Fatalf("expected queued successor %s, got %+v", next["task"], ev)
+				}
+				w.call("event", obj{"kind": "stop", "session": "unidentified", "turn": "late", "text": "final"})
+				w.call("offline", nil)
+				w.bad("read", obj{"ref": "self"})
+			})
+		})
+	}
+}
+
+func TestNativeUnboundRetryClaimDuringGraceKeepsPaneOnSuccessor(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		t.Run(provider, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := t.TempDir()
+				dbPath := filepath.Join(d, "state.db")
+				h1 := &exitHost{fakeHost: &fakeHost{}}
+				b1, err := Open(dbPath, h1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r1 := client{t, b1, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+				first := r1.call("delegate", obj{"agent": provider, "task": "first"})
+				r1.tick()
+				launch := h1.launches[0]
+				if err := b1.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				// Reopen daemon before first prompt hook or receipt: M1 becomes uncertain -> awaiting_result.
+				h2 := &exitHost{fakeHost: &fakeHost{}}
+				b2, err := Open(dbPath, h2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = b2.Close() })
+				r2 := client{t, b2, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+				w := r2.worker(launch)
+
+				// Retry queues M2 onto the same online pane and arms 3s ExitAfter.
+				r2.call("retry", obj{"task": first["task"]})
+				r2.tick()
+
+				// Worker claims M2 during grace WITHOUT start hook or session ID.
+				ev2 := w.take()
+				if ev2["task"] != first["task"] {
+					t.Fatalf("expected M2 for %s, got %+v", first["task"], ev2)
+				}
+				w.call("complete", obj{"delivery": ev2["id"], "summary": "done M2"})
+
+				// Queue M3 on the same queue and advance past the 3s grace window.
+				next := r2.call("delegate", obj{"queue": first["queue"], "task": "third"})
+				r2.tick()
+				time.Sleep(4 * time.Second)
+				r2.tick()
+				if len(h2.closed) > 0 {
+					t.Fatalf("closed %s pane after claiming M2 and queuing M3 without turn-end evidence: %v", provider, h2.closed)
+				}
+				w.call("read", obj{"ref": "self"})
+				if ev3 := w.take(); ev3["task"] != next["task"] {
+					t.Fatalf("expected M3 %s, got %+v", next["task"], ev3)
+				}
+			})
+		})
+	}
+}
+
+func TestNativeLegacyRestartWithoutUnclaimedFlagKeepsPaneOnSuccessor(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		t.Run(provider, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := t.TempDir()
+				dbPath := filepath.Join(d, "state.db")
+				h1 := &exitHost{fakeHost: &fakeHost{}}
+				b1, err := Open(dbPath, h1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r1 := client{t, b1, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+				first := r1.call("delegate", obj{"agent": provider, "task": "first"})
+				r1.tick()
+				launch := h1.launches[0]
+				w1 := r1.worker(launch)
+				ev1 := w1.take()
+				w1.call("complete", obj{"delivery": ev1["id"], "summary": "done M1"})
+				if err := b1.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				// Strip any new persistence flag from SQLite JSON to simulate a pre-upgrade DB.
+				db, err := sql.Open("sqlite", dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var raw string
+				if err := db.QueryRow("SELECT state FROM teams WHERE id=?", first["team"]).Scan(&raw); err != nil {
+					_ = db.Close()
+					t.Fatal(err)
+				}
+				var doc map[string]any
+				if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+					_ = db.Close()
+					t.Fatal(err)
+				}
+				found := false
+				if members, ok := doc["Members"].([]any); ok {
+					for _, entry := range members {
+						if m, ok := entry.(map[string]any); ok && m["ID"] == launch.Member {
+							delete(m, "FirstDeliveryAcked")
+							delete(m, "UnclaimedLaunch")
+							found = true
+						}
+					}
+				}
+				if !found {
+					_ = db.Close()
+					t.Fatalf("member %s not found in persisted state", launch.Member)
+				}
+				patched, err := json.Marshal(doc)
+				if err != nil {
+					_ = db.Close()
+					t.Fatal(err)
+				}
+				if _, err := db.Exec("UPDATE teams SET state=? WHERE id=?", string(patched), first["team"]); err != nil {
+					_ = db.Close()
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				// Reopen daemon, queue successor, advance past grace: legacy pane must stay open!
+				h2 := &exitHost{fakeHost: &fakeHost{}}
+				b2, err := Open(dbPath, h2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = b2.Close() })
+				r2 := client{t, b2, Request{Root: "s1", Directory: d, MainAgent: "pi"}}
+				w2 := r2.worker(launch)
+				next := r2.call("delegate", obj{"queue": first["queue"], "task": "second"})
+				r2.tick()
+				time.Sleep(4 * time.Second)
+				r2.tick()
+				if len(h2.closed) > 0 {
+					t.Fatalf("closed pre-upgrade %s pane on successor without turn-end evidence: %v", provider, h2.closed)
+				}
+				w2.call("read", obj{"ref": "self"})
+				if ev2 := w2.take(); ev2["task"] != next["task"] {
+					t.Fatalf("expected successor %s, got %+v", next["task"], ev2)
+				}
+			})
+		})
+	}
+}
+
+func TestNativePreReceiptReportRetryKeepsPanePastGrace(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, action := range []string{"block", "fail"} {
+			t.Run(provider+"/"+action, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					root, host, _ := setup(t)
+					terminal := &exitHost{fakeHost: host}
+					root.b.host = terminal
+					first := root.call("delegate", obj{"agent": provider, "task": "first"})
+					root.tick()
+					launch := host.launches[0]
+					w := root.worker(launch)
+					deliveryID, _ := delivery.Parse(launch.Prompt)
+					if deliveryID == "" {
+						t.Fatalf("missing delivery ID in prompt: %q", launch.Prompt)
+					}
+					w.call(action, obj{"delivery": deliveryID, "text": "pre-receipt " + action})
+					root.call("retry", obj{"task": first["task"]})
+					root.tick()
+					time.Sleep(4 * time.Second)
+					root.tick()
+					if len(terminal.closed) > 0 {
+						t.Fatalf("closed %s pane after pre-receipt %s without turn-end evidence: %v", provider, action, terminal.closed)
+					}
+					w.call("read", obj{"ref": "self"})
+					if ev := w.take(); ev["task"] != first["task"] {
+						t.Fatalf("expected retried task %s on original pane, got %+v", first["task"], ev)
+					}
+				})
+			})
 		}
-		w.call("event", obj{"kind": "stop", "session": "unidentified", "turn": "late", "text": "final"})
-		w.call("offline", nil)
-		w.bad("read", obj{"ref": "self"})
-	})
+	}
 }
 
 func TestCodexMissedPromptReportsInterruption(t *testing.T) {

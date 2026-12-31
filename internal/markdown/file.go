@@ -60,13 +60,27 @@ func Open(root *os.Root, path string) (*os.File, os.FileInfo, error) {
 	return f, current, nil
 }
 
+func ValidateBytes(b []byte) error {
+	if len(b) > MaxBytes || !utf8.Valid(b) || len(bytes.TrimSpace(b)) == 0 || bytes.IndexByte(b, 0) >= 0 {
+		return errors.New("expected nonempty UTF-8 Markdown up to 8 MiB")
+	}
+	return nil
+}
+
+func ValidateString(s string) error {
+	if len(s) > MaxBytes || !utf8.ValidString(s) || len(strings.TrimSpace(s)) == 0 || strings.IndexByte(s, 0) >= 0 {
+		return errors.New("expected nonempty UTF-8 Markdown up to 8 MiB")
+	}
+	return nil
+}
+
 func Body(f *os.File, digest string) (string, error) {
 	b, err := io.ReadAll(io.LimitReader(f, MaxBytes+1))
 	if err != nil {
 		return "", err
 	}
-	if len(b) > MaxBytes || !utf8.Valid(b) || len(bytes.TrimSpace(b)) == 0 || bytes.IndexByte(b, 0) >= 0 {
-		return "", errors.New("expected nonempty UTF-8 Markdown up to 8 MiB")
+	if err := ValidateBytes(b); err != nil {
+		return "", err
 	}
 	if digest != "" && fmt.Sprintf("%x", sha256.Sum256(b)) != digest {
 		return "", errors.New("document snapshot changed since publication")

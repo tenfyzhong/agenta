@@ -46,10 +46,13 @@ func Rename(ctx context.Context, blockID, title string) error {
 
 // CloseWorker closes only the recorded worker pane, even on a shared tab.
 func CloseWorker(ctx context.Context, session, block string) error {
+	return (adapter{call: callRex}).closeWorker(ctx, session, block)
+}
+
+func (a adapter) closeWorker(ctx context.Context, session, block string) error {
 	if !hasSessionID(session) || !hasBlockID(block) {
 		return errors.New("closing a Rex worker requires full session and block IDs")
 	}
-	a := adapter{call: callRex}
 	target, err := a.resolve(ctx, "block", block)
 	if err != nil || target.BlockID == "" {
 		return err
@@ -57,9 +60,25 @@ func CloseWorker(ctx context.Context, session, block string) error {
 	if target.SessionID != session {
 		return ErrWorkerMoved
 	}
-	err = a.closeBlock(ctx, session, block)
-	if hasRexCode(err, "session_not_found") {
+	err = a.call(ctx, "block.close", map[string]string{"session_id": session, "block_id": block}, &struct{}{})
+	if err == nil {
 		return nil
+	}
+	if hasRexCode(err, "not_found") || hasRexCode(err, "session_not_found") {
+		// Re-resolve the exact block ID before treating not_found or
+		// session_not_found as confirmed closure: the pane may have been moved
+		// to another session between target.resolve and block.close.
+		recheck, checkErr := a.resolve(ctx, "block", block)
+		if checkErr != nil {
+			return checkErr
+		}
+		if recheck.BlockID == "" {
+			return nil
+		}
+		if recheck.SessionID != session {
+			return ErrWorkerMoved
+		}
+		return err
 	}
 	return err
 }

@@ -18,7 +18,8 @@ type rootWakeProbe interface {
 
 const (
 	wakeKindsSQL = `'task.result','task.review','task.rebase_conflict','task.integration_blocked','task.blocked','task.failed',
-		'task.cancel','context.updated','decision.request','decision.response','message.question','message.send','message.reply'`
+		'task.cancel','context.updated','decision.request','decision.response','message.question','message.send','message.reply',
+		'discussion.turn_ready','discussion.converged','discussion.synthesized','discussion.max_rounds','discussion.blocked'`
 	wakePageSize   = 50
 	maxWakeRetries = 3
 )
@@ -173,7 +174,11 @@ func rootWakeSummary(t *team, msgs []message) string {
 	limit := min(len(msgs), 4)
 	for _, m := range msgs[:limit] {
 		label := m.Kind
-		if m.Task != "" {
+		if strings.HasPrefix(m.Kind, "discussion.") {
+			if dev, ok := decodeDiscussionEvent(t, m.Text); ok && dev.Title != "" {
+				label += ": " + dev.Title
+			}
+		} else if m.Task != "" {
 			if j := t.task(m.Task); j != nil && j.Title != "" {
 				label += ": " + j.Title
 			}

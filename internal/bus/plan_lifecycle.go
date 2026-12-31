@@ -40,6 +40,9 @@ func (tx *transaction) checkTaskPlan(j *task) error {
 			return callError("plan_required", "The saved write task has no plan.",
 				"Use plan.apply with an approved plan_ref and retry the blocked task.")
 		}
+		if j.Discussion != "" {
+			return tx.verifyFiles(tx.required(j))
+		}
 		return nil
 	}
 	if tx.PlanVersions[j.PlanRef] == nil {
@@ -219,6 +222,9 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	if j.ReviewOf != "" {
 		return nil, errors.New("review uses the implementation plan revision")
 	}
+	if j.Discussion != "" {
+		return nil, errors.New("use discuss.continue with plan_ref to update a discussion's plan")
+	}
 	if err := tx.checkPlan(ref); err != nil {
 		return nil, err
 	}
@@ -232,6 +238,7 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 			return nil, errors.New("choose a newer approved version of the same plan")
 		}
 	}
+	var activeRedeliver bool
 	switch j.State {
 	case "review":
 		rev := tx.task(j.ReviewTask)
@@ -244,9 +251,7 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	case "waiting", "paused", "blocked", "failed":
 		// Preserve the parent's scheduling decision and all dependencies.
 	case "running", "assigned", "awaiting_result", "awaiting_plan":
-		if err := tx.redeliver(j); err != nil {
-			return nil, err
-		}
+		activeRedeliver = true
 	default:
 		return nil, errors.New("apply a plan to queued, active, blocked or failed work")
 	}
@@ -260,6 +265,14 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	j.Assessment = ""
 	if j.FileTask {
 		if err := tx.bindTask(j, nil); err != nil {
+			return nil, err
+		}
+	}
+	if activeRedeliver {
+		// Emit the replacement assignment only after j.Assignment is finalized
+		// so the new message ID binds once to the new revision while older
+		// messages retain their original AssignmentRefs unchanged.
+		if err := tx.redeliver(j); err != nil {
 			return nil, err
 		}
 	}

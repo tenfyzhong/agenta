@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -163,7 +164,17 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 			}
 		}
 		text := m.Text
-		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
+		if strings.HasPrefix(m.Kind, "discussion.") {
+			if dev, ok := decodeDiscussionEvent(tx.team, m.Text); ok {
+				ev.Title = dev.Title
+				ev.Batch = dev.Batch
+				ev.Ref = dev.Ref
+				text = fmt.Sprintf("Discussion %s (%s): %s after round %d/%d", dev.Discussion, dev.Title, dev.State, dev.Round, dev.MaxRounds)
+				if dev.Reason != "" {
+					text += " — " + dev.Reason
+				}
+			}
+		} else if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
 			ev.Ref = m.Text
 			var body string
 			if db.QueryRowContext(ctx, "SELECT body FROM results WHERE team=? AND ref=?", teamID, m.Text).Scan(&body) == nil {
@@ -189,6 +200,11 @@ func (b *Broker) inspectWait(ctx context.Context, teamID, actorID string, after 
 }
 
 func actorTasksAllDone(t *team, actorID string) bool {
+	for _, d := range t.Discussions {
+		if d.Owner == actorID && (d.State == discussionStateRunning || d.State == discussionStateSynthesizing || d.State == discussionStateBlocked) {
+			return false
+		}
+	}
 	owned := 0
 	for _, j := range t.Tasks {
 		if j.Owner != actorID {

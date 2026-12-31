@@ -108,7 +108,9 @@ no turn ID. It waits three seconds for a matching event or explicit report.
 If the assignment still needs a result, it enters `awaiting_result` and the
 parent receives one `task.blocked` notice. An empty Stop or failure triggers
 the notice immediately. The worker can still report by delivery ID, or the
-parent can use `retry` to redeliver the same execution. An unanswered
+parent can use `retry` to redeliver the same execution (manual-inbox discussion
+turns and unclaimed first launches instead requeue a fresh execution and
+recycle the idle pane when safe). An unanswered
 question remains available through `receive` and `send` with `reply_to`.
 
 [Claude Code lifecycle hooks](https://code.claude.com/docs/en/hooks)
@@ -136,7 +138,9 @@ incompatible, or partially written transcripts yield no automatic response.
 When a matching Stop has no final answer, the hook requests one continuation
 to submit an explicit report. If the answer is still missing, the broker
 retains the assignment in `awaiting_result` and alerts its parent. The
-worker can complete it, or the parent can retry the same execution.
+worker can complete it, or the parent can retry the same execution
+(manual-inbox discussion turns instead requeue a fresh execution and recycle
+the idle pane when safe).
 Antigravity does not reliably emit a stop event on every interruption and has
 no CLI session-end hook in the documented lifecycle.
 

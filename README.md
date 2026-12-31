@@ -72,7 +72,7 @@ CLI, role or worker.
 
 The Agenta skill directs the main agent to the CLI. It loads individual
 help topics as needed. You can explore the same help from your shell with
-`agenta help delegate` or `agenta help plan`.
+`agenta help delegate`, `agenta help discuss` or `agenta help plan`.
 
 Look for `Agenta <team title>` in Rex. The first tab, **Agenta Dashboard**,
 shows team progress. The following tabs and panes show workers labeled by
@@ -81,7 +81,8 @@ or press `g` to see what it is waiting for. Run `agenta dashboard` to find an
 active team. In the team picker, press `h` to show or hide past teams,
 `/` to search and `l`, `o` or Enter to open the selected team. Use `j` and
 `k` to move, `gg` to jump to the top and `G` to jump to the bottom.
-Press `p` to browse team documents or `r` to browse published results.
+Press `p` to browse team documents, `r` to browse published results, or `c`
+to inspect multi-agent proposal discussions and their stance matrix.
 Select a file and press Enter to preview it. In the preview, press `p`
 to open a read-only copy in your editor.
 See the [dashboard guide](docs/dashboard.md) for shortcuts and JSON output.
@@ -138,4 +139,4 @@ The [example team](examples/team) includes six roles with Markdown
 instructions. See [Roles and workers](docs/workers.md) for model selection,
 project overrides and queue reuse.
 
-[Usage guide](docs/usage.md) · [Contributing](CONTRIBUTING.md)
+[Usage guide](docs/usage.md) · [Discussions](docs/discussions.md) · [Contributing](CONTRIBUTING.md)

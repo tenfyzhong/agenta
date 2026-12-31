@@ -132,7 +132,16 @@ func (tx *transaction) confirmLaunch(j *task) error {
 	}
 	j.Reason = ""
 	tx.dirty = true
-	return tx.updateQueuedNotice(j, j.Owner, "task.blocked", launchUncertainReason, "cancelled")
+	if err := tx.updateQueuedNotice(j, j.Owner, "task.blocked", launchUncertainReason, "cancelled"); err != nil {
+		return err
+	}
+	if j.Discussion != "" {
+		if err := tx.updateQueuedNotice(j, j.Owner, "discussion.blocked", "", "cancelled"); err != nil {
+			return err
+		}
+		tx.syncDiscussionState(tx.discussion(j.Discussion))
+	}
+	return nil
 }
 
 func (a *member) hasUnconfirmedLaunch(j *task) bool {

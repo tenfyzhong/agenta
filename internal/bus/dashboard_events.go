@@ -16,6 +16,9 @@ type dashboardPrevious struct {
 		ID, Title, Active, Block, Turn, Current string
 		Starting, Online, Busy, Held            bool
 	}
+	Discussions []struct {
+		ID, State string
+	}
 }
 
 // recordDashboardChanges runs in the same transaction as its team's state.
@@ -100,6 +103,17 @@ func (tx *transaction) recordDashboardChanges() error {
 			}
 		}
 		allFinished = allFinished && j.finished()
+	}
+	prevDiscs := make(map[string]string, len(before.Discussions))
+	for _, d := range before.Discussions {
+		prevDiscs[d.ID] = d.State
+	}
+	for _, d := range tx.Discussions {
+		if d.live() {
+			allFinished = false
+		} else if discussionStateLive(prevDiscs[d.ID]) {
+			observedFinish = true
+		}
 	}
 	if !allFinished {
 		tx.DashboardFinished = 0

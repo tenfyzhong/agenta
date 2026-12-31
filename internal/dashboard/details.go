@@ -13,14 +13,21 @@ import (
 type docLine struct {
 	text     string
 	planPath string
+	anchor   string
 }
 
 func panelName(p panel) string {
 	switch p {
+	case chatPanel:
+		return "CHAT"
 	case plansPanel:
 		return "DOCUMENTS"
 	case resultsPanel:
 		return "RESULTS"
+	case discussionsPanel:
+		return "DISCUSSIONS"
+	case discussionChatPanel:
+		return "DISCUSSION CHATROOM"
 	case previewPanel:
 		return "MARKDOWN"
 	case detailsPanel:
@@ -34,13 +41,21 @@ func panelName(p panel) string {
 	}
 }
 
+func (m *model) detailsShowsWorker() bool {
+	return m.list == workersPanel
+}
+
 func (m *model) documentLines() []docLine {
 	var rows []docLine
 	switch m.panel {
 	case previewPanel:
 		return m.previewLines()
+	case chatPanel:
+		return m.streamLines(m.streamViewportWidth())
+	case discussionChatPanel:
+		return m.chatLines()
 	case detailsPanel:
-		if m.list == workersPanel {
+		if m.detailsShowsWorker() {
 			rows = m.workerDetailLines(m.selectedWorker())
 		} else {
 			rows = m.taskDetailLines(m.selectedTask())
@@ -171,6 +186,16 @@ func (m *model) taskDetailLines(task board.Task) []docLine {
 	}
 	if task.Reason != "" {
 		rows = append(rows, docLine{text: detail("Reason", task.Reason)})
+	}
+	if task.Discussion != "" {
+		rows = append(rows,
+			docLine{text: detail("Discussion", task.Discussion)},
+			docLine{text: detail("Round", fmt.Sprint(task.DiscussionRound))},
+			docLine{text: detail("Participant", task.Participant)},
+		)
+		if task.Stance != "" {
+			rows = append(rows, docLine{text: detail("Stance", task.Stance)})
+		}
 	}
 	rows = m.appendTaskDocument(rows, task)
 	rows = append(rows, docLine{text: detail("Worker", m.workerName(worker))}, docLine{text: detail("Task ID", task.ID)})
@@ -363,9 +388,13 @@ func helpRows() []string {
 		detail("Ctrl+F / Ctrl+B", "Page down or up, like Page Down / Page Up"),
 		detail("l / o", "Open a team or inspect the selected task or worker"),
 		detail("h", "Go back inside a team. Toggle history in the team list"),
-		detail("Tab", "Switch between Tasks and Workers"),
-		detail("Enter", "Open the selected worker terminal"),
+		detail("Tab / Shift+Tab", "Cycle between Chat (IM stream), Tasks and Workers"),
+		detail("J / K or ] / [", "Jump to next or previous message/card in Chat or Discussion Chatroom"),
+		detail("Space / z / Click", "Collapse or expand the selected (or clicked) message card in Chat or Chatroom"),
+		detail("Enter", "Open full message preview in Chat, or focus worker terminal in Tasks/Workers"),
 		detail("p / r", "Browse documents or results. Press Enter or click a file to preview it"),
+		detail("c", "Show proposal discussions, stance matrix and Enter for single-discussion chatroom"),
+		detail("f / G / O / R in chat", "Toggle full/compact (f), follow live tail (G), load older history (O), or retry failed previews (R)"),
 		detail("p in preview", "Open the current file read-only in your default editor"),
 		detail("d", "Show details"),
 		detail("g", "Press once to show task dependencies"),

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
+	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
 const (
@@ -41,6 +42,12 @@ func canonical(provider string) (string, error) {
 // path to Agenta. The launcher exports the same path as AGENTA_BIN after
 // shell initialization. Keep user input separate from shell source.
 func Command(provider, binary, prompt, mode string) ([]string, error) {
+	return CommandWithResume(provider, binary, prompt, mode, "")
+}
+
+// CommandWithResume returns a native interactive launch command, optionally
+// resuming an existing provider session ID (supported on agy and claude).
+func CommandWithResume(provider, binary, prompt, mode, resumeSession string) ([]string, error) {
 	host, err := canonical(provider)
 	if err != nil {
 		return nil, err
@@ -54,6 +61,20 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 	if mode != "read" && mode != "write" {
 		return nil, fmt.Errorf("unsupported native worker mode %q", mode)
 	}
+	if resumeSession != "" {
+		switch host {
+		case agy:
+			if !validResumeSession(host, resumeSession) {
+				return nil, fmt.Errorf("invalid Antigravity resume session ID %q", resumeSession)
+			}
+		case claude:
+			if !validResumeSession(host, resumeSession) {
+				return nil, fmt.Errorf("invalid Claude resume session ID %q", resumeSession)
+			}
+		default:
+			return nil, fmt.Errorf("resume launch is unsupported for provider %q", host)
+		}
+	}
 
 	switch host {
 	case codex:
@@ -63,14 +84,30 @@ func Command(provider, binary, prompt, mode string) ([]string, error) {
 		if mode == "read" {
 			permission = "plan"
 		}
-		return claudeCommand(binary, prompt, permission)
+		return claudeCommand(binary, prompt, permission, resumeSession)
 	default:
 		args := []string{agy}
 		if mode == "read" {
 			args = append(args, "--mode", "plan", "--sandbox")
 		}
+		if resumeSession != "" {
+			args = append(args, "--resume", resumeSession)
+		}
 		return append(args, "--prompt-interactive", prompt), nil
 	}
+}
+
+func validResumeSession(host, session string) bool {
+	if session == "" || len(session) > 128 || strings.HasPrefix(session, "-") {
+		return false
+	}
+	if host == agy {
+		return agySessionID.MatchString(session)
+	}
+	if host == claude {
+		return origin.IsNativeID(session)
+	}
+	return false
 }
 
 func codexCommand(prompt string) []string {
@@ -95,7 +132,7 @@ type hookGroup struct {
 	Hooks []commandHook `json:"hooks"`
 }
 
-func claudeCommand(binary, prompt, permission string) ([]string, error) {
+func claudeCommand(binary, prompt, permission, resumeSession string) ([]string, error) {
 	settings := struct {
 		Hooks map[string][]hookGroup `json:"hooks"`
 	}{Hooks: make(map[string][]hookGroup)}
@@ -107,9 +144,15 @@ func claudeCommand(binary, prompt, permission string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode Claude Code hooks: %w", err)
 	}
-	args := []string{claude, "--permission-mode", permission, "--settings", string(hooks)}
-	if _, title := delivery.Parse(prompt); title != "" {
-		args = append(args, "--name", title)
+	args := []string{claude}
+	if resumeSession != "" {
+		args = append(args, "--resume", resumeSession)
+	}
+	args = append(args, "--permission-mode", permission, "--settings", string(hooks))
+	if resumeSession == "" {
+		if _, title := delivery.Parse(prompt); title != "" {
+			args = append(args, "--name", title)
+		}
 	}
 	return append(args, "--", prompt), nil
 }

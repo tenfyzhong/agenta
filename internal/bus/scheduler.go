@@ -336,6 +336,16 @@ func (t *team) capacityUsed() int {
 			}
 		}
 	}
+	for _, d := range t.Discussions {
+		if d.live() {
+			for _, p := range d.Participants {
+				queues[p.Queue] = true
+			}
+			if d.Synthesizer != nil {
+				queues[d.Synthesizer.Queue] = true
+			}
+		}
+	}
 	n := 0
 	for _, a := range t.Members {
 		if a.Parent != "" && (a.Online || queues[a.Queue]) {
@@ -414,6 +424,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 		return e
 	}
 	for _, k := range keys {
+		if err := b.flushPendingCloses(ctx, k); err != nil {
+			return err
+		}
 		if err := b.integrateReady(ctx, k); err != nil {
 			return err
 		}
@@ -459,6 +472,15 @@ func (b *Broker) Tick(ctx context.Context) error {
 					TeamTitle: teamTitle, SessionTitle: tx.SessionTitle, Title: j.Title, RexSession: tx.RexSession,
 					Model: a.Model, Effort: a.Effort, Profile: a.Profile,
 				}
+				if !a.Online {
+					if resume := a.eligibleResumeSession(); resume != "" {
+						l.ResumeSession = resume
+					} else if a.ResumeSession != "" || a.ResumeBlock != "" {
+						// Never resume while an unclosed/moved previous pane still
+						// owns the session, or if the candidate ID is invalid.
+						a.clearResume(true)
+					}
+				}
 				if a.SyncTo != "" {
 					l.SyncBranch, l.SyncFrom, l.SyncTo = a.SyncBranch, a.SyncFrom, a.SyncTo
 				}
@@ -499,9 +521,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return nil
 				}
 				j.State = "assigned"
-				// Keep the previous idle exit until a manual inbox actually
-				// picks up this assignment. Automatic providers wake in place.
-				if !a.manualInbox() || !a.Online {
+				// Keep the previous idle exit until a worker that cannot auto-wake
+				// actually picks up this assignment. Automatic providers wake in place.
+				if !a.needsFreshLaunchForFollowUp() || !a.Online {
 					a.cancelExit()
 				}
 				reuse := j.pinnedWriter() != ""
@@ -533,21 +555,33 @@ func (b *Broker) Tick(ctx context.Context) error {
 				if err != nil {
 					return err
 				}
+				j.recordAssignmentRef(msg.ID)
 				j.Message = msg.ID
 				a.Title = l.Title
 				if a.Online {
 					renameBlock = a.Block
 					return nil
 				}
+				// Revalidate resume eligibility in the credential-issuing
+				// transaction so any concurrent discuss.conclude, discuss.cancel,
+				// or close failure during Prepare clears both Launch.ResumeSession
+				// and the read ledger before Start runs.
+				if resume := a.eligibleResumeSession(); resume != "" {
+					l.ResumeSession = resume
+				} else {
+					l.ResumeSession = ""
+					a.clearResume(true)
+				}
 				// This credential belongs to a new process. A restart before
 				// Start returns must never probe its predecessor's pane.
 				a.Block = ""
 				a.LaunchUncertain = false
+				a.SessionClosed = false
 				a.Starting = true
 				a.Online = true
-				a.PlanReads = nil
 				a.Current = msg.ID
 				a.FirstDelivery = msg.ID
+				a.UnclaimedLaunch = true
 				l.Token = id(workerPrefix) + id("")
 				l.PaneProof = id("") + id("")
 				a.PaneProofHash = hash(l.PaneProof)
@@ -630,15 +664,18 @@ func (t *team) prompt(m message) string {
 		if j != nil && j.Mode == "write" {
 			instructions += " Wait for delegated writes and accept reviewed child results before completing. Agenta rebases verified commits onto the root working branch."
 		}
-		if j != nil && j.PlanRef != "" {
+		if j != nil && (j.PlanRef != "" || j.Discussion != "") {
 			if a == nil || !t.hasReadAssignment(a, j) {
-				instructions += " Before starting, read every required file (plan_ref, task, sections, sources and reports) via read with view full following each cursor, or open each path locally and call plan.confirm with ref and digest after reading."
-			} else {
+				instructions += " Before starting, read every required file (topic, plan_ref, sections, sources, prior rounds and reports) via read with view full following each cursor, or open each path locally and call plan.confirm with ref and digest after reading."
+			} else if j.PlanRef != "" {
 				instructions += " Follow the plan_ref already read in this session."
 			}
 			if len(t.references(j)) > 0 {
 				instructions += " Use references (key to ref) with read on demand for supporting details or unclear excerpts."
 			}
+		}
+		if j != nil && j.Discussion != "" {
+			instructions += j.discussionPromptInstructions()
 		}
 		if j != nil && j.ReviewerQueue != "" {
 			if j.Feedback != "" {
@@ -660,15 +697,33 @@ func (t *team) prompt(m message) string {
 	return instructions
 }
 
-const uncertainWakeReason = "Codex did not confirm queue delivery. Inspect the worker and retry only if the prompt was not received."
+const (
+	uncertainWakeReason     = "Codex did not confirm queue delivery. Inspect the worker and retry only if the prompt was not received."
+	uncertainDeliveryReason = "Worker did not confirm prompt delivery before daemon restart. Inspect the worker and retry only if the prompt was not received."
+	uncertainSubmitPrefix   = "Worker failed to submit delivery: "
+)
+
+func isUncertainDeliveryReason(reason string) bool {
+	return reason == uncertainWakeReason || reason == uncertainDeliveryReason || strings.HasPrefix(reason, uncertainSubmitPrefix)
+}
 
 func (tx *transaction) confirmDelivery(j *task) error {
-	if j.State != "awaiting_result" || j.Reason != uncertainWakeReason {
+	if j.State != "awaiting_result" || !isUncertainDeliveryReason(j.Reason) {
 		return tx.confirmLaunch(j)
 	}
+	reason := j.Reason
 	j.State, j.Reason = "assigned", ""
 	tx.dirty = true
-	return tx.updateQueuedNotice(j, j.Owner, "task.blocked", uncertainWakeReason, "cancelled")
+	if err := tx.updateQueuedNotice(j, j.Owner, "task.blocked", reason, "cancelled"); err != nil {
+		return err
+	}
+	if j.Discussion != "" {
+		if err := tx.updateQueuedNotice(j, j.Owner, "discussion.blocked", "", "cancelled"); err != nil {
+			return err
+		}
+		tx.syncDiscussionState(tx.discussion(j.Discussion))
+	}
+	return nil
 }
 
 func (b *Broker) wake(ctx context.Context, k string) error {

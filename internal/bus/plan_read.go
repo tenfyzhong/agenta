@@ -52,7 +52,7 @@ func (tx *transaction) recordPlanRead(ref, view string, after, cursor int64) {
 }
 
 func (tx *transaction) requirePlanRead(j *task) error {
-	if j.PlanRef == "" || tx.hasReadAssignment(tx.me, j) {
+	if len(tx.required(j)) == 0 || tx.hasReadAssignment(tx.me, j) {
 		return nil
 	}
 	return callError("plan_read_required", "Read the entire assigned plan before reporting results.",
@@ -69,6 +69,12 @@ func (t *team) needsSource(j *task, ref string) bool {
 }
 
 func (t *team) references(j *task) map[string]string {
+	if j.Discussion != "" {
+		return t.discussionReferences(j)
+	}
+	if j.PlanRef == "" {
+		return nil
+	}
 	index := make(map[string]string)
 	for _, ref := range t.PlanVersions[j.PlanRef].Sources {
 		if !t.needsSource(j, ref) {
@@ -79,6 +85,9 @@ func (t *team) references(j *task) map[string]string {
 }
 
 func (t *team) required(j *task) []string {
+	if j.Discussion != "" {
+		return t.discussionRequiredRefs(j)
+	}
 	if j.PlanRef == "" {
 		return nil
 	}

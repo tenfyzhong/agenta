@@ -167,15 +167,16 @@ worktrees. Keep private information out of titles.
 | --- | --- | --- |
 | `roles.list`, `workers.list` | Optional `after` | Discover [templates and CLI options](workers.md) for this workspace. |
 | `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` for writes, optional `task_key` | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
+| `discuss.start`, `discuss.continue`, `discuss.conclude`, `discuss.cancel`, `discuss.list` | `title`, `topic` or `plan_ref`, `participants`, `mode` (`debate`/`parallel`/`sequential`), `max_rounds`, optional `synthesizer`, `guidance` | Run a [multi-agent proposal discussion](discussions.md) across any mix of providers. |
 | `plan.prepare`, `plan.create`, `plan.approve`, `plan.revise` | `draft_id` for local Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `plan.check` | `delivery`, `assessment` | Record coverage after reading a write plan with sources. Report gaps with `block`. |
 | `plan.confirm` | `ref`, `digest` | Confirm a full local read of one required file. |
-| `result.prepare`, `complete` | `delivery`, `summary`, optional `verification` and `result_ref` on completion | Publish a worker report. |
+| `result.prepare`, `complete` | `delivery`, `summary`, optional `verification`, `stance` (for discussions) and `result_ref` on completion | Publish a worker report or discussion turn. |
 | `block`, `fail` | `delivery`, `text` | Report an obstacle or failure for this assignment. |
 | `collect`, `ack` | `batch` and a result `ref` for acknowledgment | Inspect batch progress, then mark processed results. |
 | `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
-| `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, plan, discussion, message or result. |
+| `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, plan, discussion (`dc...`), thread, message or result. |
 
 ```sh
 agenta help plan
@@ -188,10 +189,14 @@ agenta call read '{"ref":"<result-id>","view":"full"}'
 ```
 
 A question and reply retain their thread. Only the recipient gets a delivery.
-Task-linked peer discussion is visible to team members on demand. Omit
-`task` for a discussion restricted to the participants. Use `kind: "decision"`
-to escalate to your parent. Results and blockers go to the delegating member.
-A reply to a question cannot complete an unrelated task.
+Task-linked peer discussion is visible to team members on demand, except during
+an in-progress parallel discussion round where hidden peer turns (their task
+details, results, block reasons, and third-party task-linked threads) stay
+concealed from same-round participants while actual senders and recipients can
+still read their own messages. Omit `task` for a discussion restricted to the
+participants. Use `kind: "decision"` to escalate to your parent. Results and
+blockers go to the delegating member. A reply to a question cannot complete an
+unrelated task.
 
 The default receive page has up to ten events. Use the same filters when
 continuing with `after`, or omit the cursor to get all remaining unread events.
@@ -379,10 +384,21 @@ task ID.
   stays open. See [native completion](native.md#explicit-completion) for
   queue reuse and manual exit. Blocked or failed tasks remain available
   for inspection.
-- Antigravity CLI, Claude Code and OpenCode require manual follow-up delivery.
-  If a new assignment on the same queue remains unclaimed after the
-  three-second grace period, Agenta can close the idle worker and start
-  the task in a fresh session. It rechecks the checkout and dependencies.
+- Codex (`codex queue`), Pi, OMP, and OpenCode keep their live session open
+  for follow-up assignments and active discussion rounds. OpenCode's worker
+  TUI plugin auto-polls `agenta call next` while idle and stops auto-polling
+  if a user manually takes over the pane (while `/agenta-inbox` remains
+  available manually). If a follow-up submission fails, Agenta marks the
+  delivery uncertain so the owner can inspect and explicitly `retry`.
+- Antigravity CLI and Claude Code require manual follow-up delivery inside an
+  active pane. If a new assignment on the same queue remains unclaimed after
+  the three-second grace period, Agenta closes the idle worker and launches
+  the follow-up with `--resume <session-id>` once the old pane is confirmed
+  closed (preserving conversation context and session-scoped read ledgers, and
+  falling back to a fresh session if the old pane was moved, could not close,
+  was manually taken over, belonged to a closed discussion, or if `--resume`
+  launch fails and is explicitly retried). It rechecks the checkout and
+  dependencies on launch.
   This handoff also works while a read result awaits acceptance or a
   write awaits integration outside a frozen batch. It preserves the review
   decision and synchronizes the checkout if integration rewrites the commit.

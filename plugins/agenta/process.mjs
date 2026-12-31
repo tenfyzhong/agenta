@@ -26,7 +26,7 @@ export async function setDeliveryTitle(title, setName) {
 const maxErrorBytes = 4096;
 const callErrors = new Set([
     'plan_required', 'plan_review_required', 'plan_superseded', 'plan_conflict', 'plan_read_required', 'coverage_required',
-    'worker_selection',
+    'stance_required', 'worker_selection',
 ]);
 
 function structuredCallError(output) {

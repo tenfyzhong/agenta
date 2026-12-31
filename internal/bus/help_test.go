@@ -29,10 +29,10 @@ func TestHelpIndexIsCompactAndOmitsInternalMethods(t *testing.T) {
 		Usage  string
 	}
 	raw := decodeHelp(t, `{}`, &reply)
-	if len(raw) > 512 || reply.Usage == "" {
+	if len(raw) > 640 || reply.Usage == "" {
 		t.Fatalf("unexpected help index: %s", raw)
 	}
-	for _, name := range []string{"help", "delegate", "roles.list", "workers.list", "send", "receive", "read", "complete", "integrate", "release", "team", "worker", "plan", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply"} {
+	for _, name := range []string{"help", "delegate", "discuss", "discuss.start", "discuss.continue", "discuss.conclude", "discuss.cancel", "discuss.list", "roles.list", "workers.list", "send", "receive", "read", "complete", "integrate", "release", "team", "worker", "plan", "plan.create", "plan.revise", "plan.approve", "plan.list", "plan.history", "plan.apply"} {
 		if !slices.Contains(reply.Topics, name) {
 			t.Errorf("help index is missing %q", name)
 		}
@@ -173,12 +173,12 @@ func TestHelpRejectsNonObjectAndUnknownInputs(t *testing.T) {
 
 func TestPublicMethodsExcludeGuides(t *testing.T) {
 	methods := PublicMethods()
-	for _, name := range []string{"team", "plan", "worker"} {
+	for _, name := range []string{"team", "plan", "worker", "discuss"} {
 		if slices.Contains(methods, name) {
 			t.Errorf("guide %q appeared in callable methods", name)
 		}
 	}
-	if !slices.Contains(methods, "plan.prepare") || !slices.Contains(methods, "delegate") {
+	if !slices.Contains(methods, "plan.prepare") || !slices.Contains(methods, "delegate") || !slices.Contains(methods, "discuss.start") {
 		t.Fatal("callable methods are missing")
 	}
 }

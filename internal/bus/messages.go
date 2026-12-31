@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -16,6 +17,7 @@ type message struct {
 	ReviewBase       string              `json:"review_base,omitempty"`
 	ReviewCommit     string              `json:"review_commit,omitempty"`
 	PreviousCommit   string              `json:"previous_commit,omitempty"`
+	Discussion       *discussionDelivery `json:"discussion,omitempty"`
 	CandidateDir     string              `json:"candidate_dir,omitempty"`
 	Feedback         string              `json:"feedback_ref,omitempty"`
 	ReviewOf         string              `json:"review_of,omitempty"`
@@ -105,6 +107,23 @@ func (tx *transaction) setState(mid, state string) error {
 	return err
 }
 
+// cancelUnread withdraws a delivery only if it has not already been received
+// and acknowledged by its recipient. Preserving acknowledged deliveries keeps
+// real conversation history intact across block/fail, plan.apply, and cancel.
+func (tx *transaction) cancelUnread(mid string) error {
+	if mid == "" {
+		return nil
+	}
+	res, err := tx.db.Exec("UPDATE deliveries SET state='cancelled',changed=unixepoch() WHERE state IN ("+unreadStates+") AND seq=(SELECT seq FROM messages WHERE team=? AND id=?)", tx.ID, mid)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n > 0 {
+		tx.dirty = true
+	}
+	return nil
+}
+
 // Only withdraw notices still in the recipient's queue. Keep the thread and
 // any delivery already offered to an interactive turn intact.
 func (tx *transaction) updateQueuedNotice(j *task, actor, kind, body, state string) error {
@@ -143,7 +162,13 @@ func (tx *transaction) retireFailureNotices(j *task) error {
 	if err := tx.updateQueuedNotice(j, j.Owner, "task.blocked", "", "cancelled"); err != nil {
 		return err
 	}
-	return tx.updateQueuedNotice(j, j.Owner, "task.failed", "", "cancelled")
+	if err := tx.updateQueuedNotice(j, j.Owner, "task.failed", "", "cancelled"); err != nil {
+		return err
+	}
+	if j.Discussion != "" {
+		return tx.updateQueuedNotice(j, j.Owner, "discussion.blocked", "", "cancelled")
+	}
+	return nil
 }
 
 func (m message) replyKind() string {
@@ -286,7 +311,11 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 					return nil, false, errors.New("delivery belongs to a different native session")
 				}
 				if !a.Busy {
+					if a.Session == "" && a.ResumeSession != "" && nativeSession != a.ResumeSession {
+						a.PlanReads = nil
+					}
 					a.Session = nativeSession
+					a.ResumeSession = ""
 				}
 			}
 			if !a.Busy && a.Session != "" {
@@ -302,9 +331,21 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			if err := tx.confirmDelivery(j); err != nil {
 				return nil, false, err
 			}
+			tx.me.UnclaimedLaunch = false
 			tx.me.cancelExit()
 			tx.me.Current = m.ID
+			wasAwaiting := j.State == "awaiting_result" || j.State == "awaiting_plan"
 			j.State = "running"
+			if wasAwaiting {
+				j.Reason = ""
+				if err := tx.retireFailureNotices(j); err != nil {
+					return nil, false, err
+				}
+			}
+			if j.Discussion != "" {
+				tx.syncDiscussionState(tx.discussion(j.Discussion))
+			}
+			tx.dirty = true
 			m.Context = slices.Clone(j.Snapshot)
 			for i, v := range m.Context {
 				m.Context[i].ResultPath = tx.describe(v.Ref).Path
@@ -331,10 +372,31 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			m.Mode = j.Mode
 			m.Role, m.RoleInstructions = tx.me.Role, tx.me.RoleInstructions
 			m.PlanRef = j.PlanRef
+			m.Discussion = tx.discussionDeliveryMeta(j)
 			if version := tx.PlanVersions[j.PlanRef]; version != nil {
 				m.PlanVersion = version.Version
-				m.References = tx.references(j)
+			}
+			if refs := tx.references(j); len(refs) > 0 {
+				m.References = refs
+			}
+			if len(m.Required) > 0 {
 				m.PlanReadRequired = !tx.hasReadAssignment(tx.me, j)
+			}
+		}
+		if strings.HasPrefix(m.Kind, "discussion.") {
+			if dev, ok := decodeDiscussionEvent(tx.team, m.Text); ok {
+				if dev.Batch != "" {
+					m.Batch = dev.Batch
+				}
+				m.Title = dev.Title
+				m.TaskState = dev.State
+				m.Ref = dev.Ref
+				m.ResultPath = tx.describe(dev.Ref).Path
+				summary := fmt.Sprintf("Discussion %s (%s): %s after round %d/%d.", dev.Discussion, dev.Title, dev.State, dev.Round, dev.MaxRounds)
+				if dev.Reason != "" {
+					summary += " " + dev.Reason
+				}
+				m.Text = summary
 			}
 		}
 		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "task.integration_blocked" || m.Kind == "task.rebase_conflict" {
@@ -408,6 +470,13 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 				tasks = append(tasks, info)
 			}
 			out["members"] = members
+			if len(tx.Discussions) > 0 {
+				discussions := make([]object, 0, len(tx.Discussions))
+				for _, d := range tx.Discussions {
+					discussions = append(discussions, tx.discussionSummaryItem(d))
+				}
+				out["discussions"] = discussions
+			}
 			start := min(p.After, int64(len(tasks)))
 			end := min(start+25, int64(len(tasks)))
 			out["tasks"] = tasks[start:end]
@@ -420,7 +489,13 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 	if a := tx.member(p.Ref); a != nil {
 		return memberInfo(a), nil
 	}
+	if d := tx.discussion(p.Ref); d != nil {
+		return tx.readDiscussion(d, p.View, p.After)
+	}
 	if t := tx.task(p.Ref); t != nil && p.View != "threads" {
+		if !tx.canReadDiscussionTask(t) {
+			return nil, errors.New("unknown reference")
+		}
 		var delivery string
 		if t.Message != "" {
 			m, e := tx.message(t.Message)
@@ -432,6 +507,14 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		out := object{"batch": t.Batch, "assignment": tx.describe(t.Assignment), "id": t.ID, "key": t.Key, "title": t.Title, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
 		t.addIntegrationInfo(out)
 		tx.coverageInfo(t, out, true)
+		if t.Discussion != "" {
+			out["discussion"] = t.Discussion
+			out["discussion_round"] = t.DiscussionRound
+			out["participant"] = t.ParticipantKey
+			if t.Stance != "" {
+				out["stance"] = t.Stance
+			}
+		}
 		if len(t.ReadEvidence) > 0 {
 			out["reads"] = t.ReadEvidence
 		}
@@ -464,17 +547,27 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if d.PlanRef != "" {
+		if d.PlanRef != "" || d.Discussion != "" {
 			tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
 		}
 		return out, nil
 	}
 	if strings.HasPrefix(p.Ref, "th") || p.View == "threads" {
 		column := "thread"
+		restrictedTask := false
 		if p.View == "threads" {
 			column = "task"
+			if t := tx.task(p.Ref); t != nil && !tx.canReadDiscussionTask(t) {
+				restrictedTask = true
+			}
 		}
-		rows, err := tx.db.Query(selectMsg+"AND m."+column+"=? AND m.seq>? AND (m.sender=? OR m.recipient=? OR (m.task!='' AND m.kind LIKE 'message.%')) ORDER BY m.seq LIMIT 20", tx.ID, p.Ref, p.After, tx.me.ID, tx.me.ID)
+		query := selectMsg + "AND m." + column + "=? AND m.seq>? AND (m.sender=? OR m.recipient=? OR (m.task!='' AND m.kind LIKE 'message.%')) ORDER BY m.seq LIMIT 20"
+		if restrictedTask {
+			// For a hidden discussion task, restrict to messages where the
+			// caller is an actual sender or recipient before pagination.
+			query = selectMsg + "AND m." + column + "=? AND m.seq>? AND (m.sender=? OR m.recipient=?) ORDER BY m.seq LIMIT 20"
+		}
+		rows, err := tx.db.Query(query, tx.ID, p.Ref, p.After, tx.me.ID, tx.me.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -487,14 +580,28 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 				return nil, e
 			}
 			last = m.Seq
+			if m.From != tx.me.ID && m.To != tx.me.ID && m.Task != "" {
+				if t := tx.task(m.Task); t != nil && !tx.canReadDiscussionTask(t) {
+					continue
+				}
+			}
 			m.Text = short(m.Text, 240)
 			records = append(records, m)
 		}
-		return object{"messages": records, "cursor": last}, rows.Err()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if restrictedTask && len(records) == 0 && p.After == 0 {
+			return nil, errors.New("unknown reference")
+		}
+		return object{"messages": records, "cursor": last}, nil
 	}
 	if strings.HasPrefix(p.Ref, "r") {
 		var text, sha, author, task string
 		if err := tx.db.QueryRow("SELECT body,git_sha,author,task FROM results WHERE team=? AND ref=?", tx.ID, p.Ref).Scan(&text, &sha, &author, &task); err != nil {
+			return nil, errors.New("unknown result")
+		}
+		if targetTask := tx.task(task); targetTask != nil && !tx.canReadDiscussionTask(targetTask) {
 			return nil, errors.New("unknown result")
 		}
 		out := object{"commit": sha, "from": author, "task": task}
@@ -506,13 +613,19 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			out["evidence"] = evidence
 		}
 		cursor, err := tx.readPage(p.Ref, p.View, p.After, out)
-		if j := tx.task(tx.me.Active); err == nil && j != nil && (p.Ref == j.ReviewRef || p.Ref == j.Feedback) {
+		if j := tx.task(tx.me.Active); err == nil && j != nil && (p.Ref == j.ReviewRef || p.Ref == j.Feedback || j.Discussion != "" && slices.Contains(tx.required(j), p.Ref)) {
 			tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
 		}
 		return out, err
 	}
 	m, err := tx.message(p.Ref)
-	allowed := m.From == tx.me.ID || m.To == tx.me.ID || m.Task != "" && strings.HasPrefix(m.Kind, "message.")
+	thirdPartyTaskMsg := m.Task != "" && strings.HasPrefix(m.Kind, "message.")
+	if thirdPartyTaskMsg {
+		if t := tx.task(m.Task); t != nil && !tx.canReadDiscussionTask(t) {
+			thirdPartyTaskMsg = false
+		}
+	}
+	allowed := m.From == tx.me.ID || m.To == tx.me.ID || thirdPartyTaskMsg
 	if err != nil || !allowed {
 		return nil, errors.New("unknown reference")
 	}

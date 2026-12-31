@@ -60,6 +60,11 @@ func (b *Broker) hasWork(ctx context.Context, key string) (bool, error) {
 			return true, nil
 		}
 	}
+	for _, d := range tx.Discussions {
+		if d.State == discussionStateRunning || d.State == discussionStateSynthesizing {
+			return true, nil
+		}
+	}
 	for _, j := range tx.Tasks {
 		switch j.State {
 		case "waiting", "preparing", "assigned", "running", "awaiting_children", "pending_integration", "integrating":

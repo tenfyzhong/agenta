@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/tenfyzhong/agenta/internal/board"
+	"github.com/tenfyzhong/agenta/internal/bus"
+	"github.com/tenfyzhong/agenta/internal/workspace"
 )
 
 func TestOpenPlanReadOnlyUsesDefaultEditorAndProtectsCanonicalFile(t *testing.T) {
@@ -223,4 +229,180 @@ func TestLargeReadOnlyResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	clean()
+}
+
+type discussionPreviewHost struct {
+	launches []bus.Launch
+}
+
+func (h *discussionPreviewHost) Target(context.Context, string) (string, string, error) {
+	return "main", "base", nil
+}
+func (h *discussionPreviewHost) Prepare(_ context.Context, l bus.Launch, _ []string) (string, string, error) {
+	return l.Root, "base", nil
+}
+func (h *discussionPreviewHost) Start(_ context.Context, l bus.Launch) (string, string, error) {
+	h.launches = append(h.launches, l)
+	return "block-" + l.Member, "session:" + l.Team, nil
+}
+func (h *discussionPreviewHost) Rename(context.Context, string, string) error { return nil }
+func (h *discussionPreviewHost) Verify(context.Context, string, string, string) (string, error) {
+	return "", nil
+}
+func (h *discussionPreviewHost) Integrate(context.Context, string, string, string, []string) (workspace.Integration, error) {
+	return workspace.Integration{}, nil
+}
+func (h *discussionPreviewHost) Contains(context.Context, string, string, string, string) error {
+	return nil
+}
+func (h *discussionPreviewHost) CloseWorker(context.Context, string, string) error { return nil }
+func (h *discussionPreviewHost) CleanupSession(context.Context, string, string, []string) (bool, error) {
+	return true, nil
+}
+func (h *discussionPreviewHost) DestroyEmptySession(context.Context, string) (bool, error) {
+	return true, nil
+}
+func (h *discussionPreviewHost) Wake(context.Context, string, string, string) error { return nil }
+
+func TestDashboardClientPreviewAndOpenDiscussionDocuments(t *testing.T) {
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "bus.sqlite")
+	host := &discussionPreviewHost{}
+	broker, err := bus.Open(dbPath, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = broker.Close() })
+
+	call := func(req bus.Request, method string, params map[string]any) map[string]any {
+		t.Helper()
+		req.Method = method
+		if params != nil {
+			raw, err := json.Marshal(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Params = raw
+		}
+		res, err := broker.Handle(context.Background(), req)
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	rootReq := bus.Request{Root: "s1", Directory: home, MainAgent: "pi"}
+	started := call(rootReq, "discuss.start", map[string]any{
+		"title":      "Preview Discussion Docs",
+		"topic":      "Verify real Preview and editor on all discussion document types.",
+		"max_rounds": 2,
+		"participants": []map[string]any{
+			{"key": "arch", "agent": "pi"},
+			{"key": "ops", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+	teamID := started["team"].(string)
+	if err := broker.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	completeTurn := func(l bus.Launch, stance, summary string) {
+		t.Helper()
+		wReq := bus.Request{Token: l.Token}
+		call(wReq, "next", nil)
+		rec := call(wReq, "receive", nil)
+		evs := rec["events"].([]any)
+		ev := evs[0].(map[string]any)
+		for _, item := range ev["required"].([]any) {
+			doc := item.(map[string]any)
+			call(wReq, "plan.confirm", map[string]any{"ref": doc["ref"], "digest": doc["digest"]})
+		}
+		call(wReq, "complete", map[string]any{"delivery": ev["id"], "summary": summary, "stance": stance})
+	}
+
+	// Round 1 -> compiles round-1.md
+	completeTurn(host.launches[0], "propose", "Use cache v1")
+	completeTurn(host.launches[1], "concerns", "Need invalidation")
+	if err := broker.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2 -> compiles round-2.md + summary-r2.md (max_rounds)
+	completeTurn(host.launches[0], "concerns", "Add TTL")
+	completeTurn(host.launches[1], "concerns", "Still risky")
+
+	// Continue -> creates guidance-r3.md
+	call(rootReq, "discuss.continue", map[string]any{
+		"discussion": discID,
+		"guidance":   "Focus on single-node consistency.",
+		"rounds":     1,
+	})
+
+	snap, err := broker.WatchDashboard(context.Background(), teamID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := dashboardClient{home: home}
+	t.Setenv("VISUAL", "/bin/cat")
+	seenKinds := map[string]bool{}
+	var sampleDoc board.Document
+	for _, doc := range snap.Documents {
+		if !strings.HasPrefix(doc.Kind, "discussion_") {
+			continue
+		}
+		body, err := client.Preview(doc)
+		if err != nil {
+			t.Fatalf("Preview(%s %q): %v", doc.Kind, doc.Path, err)
+		}
+		if strings.TrimSpace(body) == "" {
+			t.Fatalf("empty Preview body for %s", doc.Kind)
+		}
+		cmd, cleanup, err := prepareReadOnlyPlanCommand(home, doc.Path, doc.Digest)
+		if err != nil {
+			t.Fatalf("prepareReadOnlyPlanCommand(%s %q): %v", doc.Kind, doc.Path, err)
+		}
+		copyPath := cmd.Args[len(cmd.Args)-1]
+		data, err := os.ReadFile(copyPath)
+		if err != nil || string(data) != body {
+			cleanup()
+			t.Fatalf("read-only copy mismatch for %s: err=%v", doc.Kind, err)
+		}
+		cleanup()
+		seenKinds[doc.Kind] = true
+		sampleDoc = doc
+	}
+	for _, want := range []string{"discussion_topic", "discussion_round", "discussion_summary", "discussion_guidance"} {
+		if !seenKinds[want] {
+			t.Fatalf("missing discussion document kind %q in snapshot (seen=%v)", want, seenKinds)
+		}
+	}
+
+	// Tampered digest, traversal, and symlink escape under discussions/ must still be rejected.
+	if _, err := client.Preview(board.Document{Path: sampleDoc.Path, Digest: "bad-digest"}); err == nil {
+		t.Fatal("accepted discussion document with wrong digest")
+	}
+	escapePath := filepath.Join(home, "discussions", "..", "bus.sqlite")
+	if _, err := client.Preview(board.Document{Path: escapePath}); err == nil {
+		t.Fatal("accepted traversal path from discussions/")
+	}
+	outside := filepath.Join(t.TempDir(), "secret.md")
+	if err := os.WriteFile(outside, []byte("# Secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(filepath.Dir(sampleDoc.Path), "escape.md")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Preview(board.Document{Path: linkPath}); err == nil {
+		t.Fatal("accepted symlink inside discussions/")
+	}
 }

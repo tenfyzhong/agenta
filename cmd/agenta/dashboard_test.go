@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/adapter/rex"
 	"github.com/tenfyzhong/agenta/internal/board"
@@ -52,7 +53,7 @@ func TestAutomaticDashboardDoesNotStartOrReplaceDaemon(t *testing.T) {
 }
 
 func TestDashboardOwnerOnly(t *testing.T) {
-	for _, method := range []string{"dashboard.list", "dashboard.watch_list", "dashboard.snapshot", "dashboard.watch"} {
+	for _, method := range []string{"dashboard.list", "dashboard.watch_list", "dashboard.snapshot", "dashboard.watch", "dashboard.message", "dashboard.chat"} {
 		if !ownerMethod(method) {
 			t.Errorf("%s exposed to generic calls", method)
 		}
@@ -311,8 +312,8 @@ esac
 	if err := rex.CloseWorker(t.Context(), "session:team", "block:w"); err == nil {
 		t.Fatal("accepted wrong session")
 	}
-	if err := (host{}).CloseWorker(t.Context(), "session:team", "block:w"); err != nil {
-		t.Fatal("would retry moved pane", err)
+	if err := (host{}).CloseWorker(t.Context(), "session:team", "block:w"); !errors.Is(err, rex.ErrWorkerMoved) {
+		t.Fatalf("expected rex.ErrWorkerMoved so broker releases moved pane without resuming, got %v", err)
 	}
 }
 
@@ -366,5 +367,118 @@ func TestStatusIdentifiesMainSession(t *testing.T) {
 	summary.Title = ""
 	if err := printSummary(&out, summary); err != nil || strings.Count(out.String(), summary.ID) != 1 || strings.Contains(out.String(), "private") {
 		t.Fatalf("untitled team: %s, %v", out.String(), err)
+	}
+}
+
+func TestDashboardMessage64KiBUTF8AndChatPaginationOverSocket(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, k := range []string{"XDG_DATA_HOME", "CODEX_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("AGENTA_TOKEN", "")
+	t.Setenv("REX_BLOCK", "")
+	t.Setenv("AGENTA_WORKSPACE", "")
+	home, err := os.MkdirTemp("/tmp", "agenta-msg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(home)
+	t.Setenv("AGENTA_HOME", home)
+	local, err := resolveLocalPaths(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := bus.Open(filepath.Join(home, "bus.sqlite"), host{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- transport.Serve(ctx, local.socket, func(c context.Context, q transport.Request) (any, error) {
+			return dashboardRequest(c, b, q)
+		})
+	}()
+	defer func() {
+		cancel()
+		if e := <-stopped; e != nil {
+			t.Error(e)
+		}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(local.socket); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("socket did not appear")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	dir, _ := os.Getwd()
+	dir, _ = filepath.EvalSymlinks(dir)
+	// Build a 65536-byte payload with 4-byte UTF-8 emojis straddling the 8192-byte summary boundary.
+	prefix := strings.Repeat("a", 8190) + "🚀é🚀"
+	fullText := prefix + strings.Repeat("b", 65536-len(prefix))
+	if len(fullText) != 65536 || !utf8.ValidString(fullText) {
+		t.Fatalf("bad test fixture len=%d valid=%v", len(fullText), utf8.ValidString(fullText))
+	}
+	delegateParams, err := json.Marshal(map[string]any{
+		"team_title": "Socket 64KiB Test",
+		"title":      "Long UTF8 Task",
+		"agent":      "codex",
+		"task":       "Short initial task",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := b.Handle(ctx, bus.Request{Method: "delegate", Directory: dir, Root: "sock-utf8", Params: delegateParams})
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamID := res.(map[string]any)["team"].(string)
+	c := dashboardClient{socket: local.socket, home: home}
+	initialSnap, err := c.Watch(ctx, teamID, -1)
+	if err != nil || len(initialSnap.Workers) == 0 {
+		t.Fatalf("initial snap=%+v err=%v", initialSnap, err)
+	}
+	workerID := initialSnap.Workers[0].ID
+	sendParams, err := json.Marshal(map[string]any{"to": workerID, "kind": "note", "text": fullText})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, err := b.Handle(ctx, bus.Request{Method: "send", Directory: dir, Root: "sock-utf8", Params: sendParams})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgID := sent.(map[string]any)["id"].(string)
+
+	snap, err := c.Watch(ctx, teamID, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found *board.ChatMessage
+	for i := range snap.Chat {
+		if snap.Chat[i].ID == msgID {
+			found = &snap.Chat[i]
+		}
+	}
+	if found == nil || !found.Truncated || !utf8.ValidString(found.Summary) || len(found.Summary) > 8192 || len(found.Summary) < 8190 {
+		t.Fatalf("snapshot summary invalid across UTF-8 boundary (len=%d): %+v", len(found.Summary), found)
+	}
+	body, err := c.Preview(board.Document{Ref: msgID, Kind: "chat_message", Batch: teamID})
+	if err != nil {
+		t.Fatalf("Preview over socket failed: %v", err)
+	}
+	if body != fullText {
+		t.Fatalf("Preview body len=%d, want 65536 exact match", len(body))
+	}
+	page, err := c.ChatPage(ctx, teamID, "", "", 1)
+	if err != nil {
+		t.Fatalf("ChatPage over socket failed: %v", err)
+	}
+	if len(page.Messages) != 1 || page.Messages[0].ID != msgID {
+		t.Fatalf("unexpected ChatPage: %+v", page)
 	}
 }

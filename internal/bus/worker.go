@@ -1,6 +1,7 @@
 package bus
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,6 +11,19 @@ import (
 
 	"github.com/tenfyzhong/agenta/internal/delivery"
 )
+
+func (j *task) recordAssignmentRef(msgID string) {
+	if msgID == "" || j.Assignment == "" || j.ReviewOf != "" {
+		return
+	}
+	if j.AssignmentRefs == nil {
+		j.AssignmentRefs = make(map[string]string)
+	}
+	if _, exists := j.AssignmentRefs[msgID]; exists {
+		return
+	}
+	j.AssignmentRefs[msgID] = j.Assignment
+}
 
 func (j *task) finished() bool {
 	return dashboardFinal(j.State) && !(j.State == "done" && j.Hold)
@@ -22,7 +36,7 @@ func (tx *transaction) failTask(j *task, a *member, state, reason string) error 
 	j.State = state
 	j.Reason = short(reason, 640)
 	if j.Message != "" {
-		if err := tx.setState(j.Message, "cancelled"); err != nil {
+		if err := tx.cancelUnread(j.Message); err != nil {
 			return err
 		}
 	}
@@ -32,6 +46,9 @@ func (tx *transaction) failTask(j *task, a *member, state, reason string) error 
 	}
 	if a.Current == j.Message {
 		a.releaseDelivery()
+	}
+	if j.Discussion != "" {
+		return tx.onDiscussionTurnFailed(j, state, j.Reason)
 	}
 	_, err := tx.emit(message{From: a.ID, To: j.Owner, Kind: "task." + state, Text: j.Reason, Task: j.ID, Execution: j.Execution})
 	return err
@@ -128,6 +145,9 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	if err := tx.validateCoverage(ctx, j, p); err != nil {
 		return nil, err
 	}
+	if err := tx.validateDiscussionTurn(j, p); err != nil {
+		return nil, err
+	}
 	if !tx.childrenReady(j) {
 		return nil, errChildrenPending
 	}
@@ -156,6 +176,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	}
 	j.State = j.acceptedState()
 	j.Verdict = p.Verdict
+	j.Stance = p.Stance
 	// A worker can produce several pending results in one batch. Only its
 	// latest verified tip may be moved when the checkout is reused.
 	a.SyncFrom = commit
@@ -164,6 +185,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 		j.State = "review"
 	}
 	a.Active = ""
+	a.UnclaimedLaunch = false
 	a.releaseDelivery()
 	a.ExitTask = j.ID
 	if j.Mode == "write" {
@@ -175,6 +197,8 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 	} else if j.Round > 0 {
 		// Automatic review results stay in the batch without waking the parent.
 		err = tx.finishReview(j)
+	} else if j.Discussion != "" {
+		err = tx.advanceDiscussion(j)
 	} else if j.State != "pending_integration" || j.ParentTask != "" {
 		err = tx.resultNotice(j)
 		if err == nil && j.ReviewOf != "" {
@@ -262,6 +286,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			return nil, err
 		}
 		if m.Kind == "task.assign" {
+			a.UnclaimedLaunch = false
 			a.cancelExit()
 		}
 		a.Current = m.ID
@@ -282,6 +307,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		if method == "fail" {
 			state = "failed"
 		}
+		a.UnclaimedLaunch = false
 		return ok, tx.failTask(j, a, state, p.Text)
 	case "offline":
 		p.Kind = "exit"
@@ -299,6 +325,27 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 	if p.Kind == "start" {
 		id, _ := delivery.Parse(p.Text)
 		if native && !a.acceptsNativeStart(p, id) {
+			if a.Session == "" && id == "" && !a.EndedTurns[p.Turn] {
+				// Protect an unbound native pane on evidence of manual user
+				// input without binding an unverified session or granting
+				// delivery authority.
+				if !a.TakenOver || a.ExitTask != "" || a.ExitAfter != 0 {
+					a.TakenOver = true
+					a.cancelExit()
+					tx.dirty = true
+				}
+			}
+			return ignored, nil
+		}
+		staleCancelled := false
+		if id != "" && id != a.Current {
+			if m, err := tx.message(id); err == nil && m.To == a.ID && m.State == "cancelled" {
+				staleCancelled = true
+			}
+		}
+		if staleCancelled && (a.Current != "" || a.Busy) {
+			// Fence a delayed cancelled delivery so it can never clobber an
+			// already-claimed or running replacement turn.
 			return ignored, nil
 		}
 		if id != "" && a.Current == "" && a.ExitTask != "" {
@@ -308,13 +355,18 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			}
 		}
 		a.ExitAfter = 0
-		if a.Current == "" {
-			// A manual turn takes ownership of the interactive session.
+		if !staleCancelled && (a.Current == "" || id == "") {
+			// A manual turn takes ownership of the interactive session, even
+			// while a previous assignment sits in awaiting_plan/awaiting_result.
+			a.TakenOver = true
 			a.cancelExit()
 		}
 		if p.Session != "" && a.Session != p.Session && (!native || id != "") {
+			if a.ResumeSession == "" || p.Session != a.ResumeSession {
+				a.PlanReads = nil
+			}
 			a.Session = p.Session
-			a.PlanReads = nil
+			a.ResumeSession = ""
 		}
 		a.Online = true
 		a.Busy = true
@@ -324,6 +376,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		tx.dirty = true
 		if a.Current != "" && id == a.Current {
 			a.TurnDelivery = a.Current
+			a.UnclaimedLaunch = false
 			j := tx.task(a.Active)
 			if j != nil && j.Message == id {
 				if err := tx.confirmDelivery(j); err != nil {
@@ -338,6 +391,34 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 				return ok, tx.setState(a.Current, "delivered")
 			}
 		}
+		return ok, nil
+	}
+	if p.Kind == "delivery_failed" {
+		target := cmp.Or(p.Delivery, p.Turn)
+		if a.Current == "" || (target != "" && target != a.Current) {
+			return ignored, nil
+		}
+		m, err := tx.message(a.Current)
+		if err != nil {
+			return nil, err
+		}
+		if m.State != "delivering" {
+			return ignored, nil
+		}
+		if err := tx.setState(m.ID, "uncertain"); err != nil {
+			return nil, err
+		}
+		reason := strings.TrimSpace(p.Text)
+		if reason == "" {
+			reason = uncertainDeliveryReason
+		} else {
+			reason = short(uncertainSubmitPrefix+reason+". Inspect the worker and retry only if the prompt was not received.", 640)
+		}
+		if j := tx.task(m.Task); m.Kind == "task.assign" && j != nil && j.Message == m.ID && j.State == "assigned" {
+			return tx.awaitResult(j, reason)
+		}
+		a.Current = ""
+		tx.dirty = true
 		return ok, nil
 	}
 	if p.Turn != "" && a.Turn != "" && p.Turn != a.Turn {
@@ -360,9 +441,10 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 	}
 	switch p.Kind {
 	case "takeover":
-		if p.Turn == "" || p.Turn != a.Turn || a.ExitTask == "" {
+		if p.Turn == "" || p.Turn != a.Turn {
 			return ignored, nil
 		}
+		a.TakenOver = true
 		a.cancelExit()
 		tx.dirty = true
 		return ok, nil
@@ -396,14 +478,20 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			if j := tx.task(a.Active); j != nil && m.Kind == "task.assign" {
 				if errors.Is(e, errChildrenPending) {
 					j.State, j.Reason = "awaiting_children", e.Error()
+					if j.Discussion != "" {
+						return object{"status": "blocked", "reason": j.Reason}, tx.onDiscussionTurnFailed(j, j.State, j.Reason)
+					}
 					_, err := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: j.Reason})
 					return object{"status": "blocked", "reason": j.Reason}, err
 				}
 				var problem *callProblem
-				if errors.As(e, &problem) && (problem.Code == "plan_read_required" || problem.Code == "coverage_required") {
+				if errors.As(e, &problem) && (problem.Code == "plan_read_required" || problem.Code == "coverage_required" || problem.Code == "stance_required") {
 					// Preserve the acknowledged assignment and its Git base. The
 					// worker may already have committed before this stop hook.
 					j.State, j.Reason = "awaiting_plan", problem.Error()
+					if j.Discussion != "" {
+						return object{"status": "blocked", "reason": j.Reason}, tx.onDiscussionTurnFailed(j, j.State, j.Reason)
+					}
 					_, err := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: j.Reason})
 					return object{"status": "blocked", "reason": j.Reason}, err
 				}
@@ -420,11 +508,28 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		}
 		return res, nil
 	case "interrupt", "exit":
+		wasBusy := a.Busy
 		a.Busy = false
 		tx.dirty = true
 		if p.Kind == "exit" {
+			var resumeSession, resumeBlock string
+			var resumeReads map[string]planRead
+			if !wasBusy && a.Active == "" && tx.canPreserveResume(a) {
+				resumeSession = a.Session
+				if a.Block != "" {
+					if _, pending := tx.PendingCloses[a.Block]; pending {
+						resumeBlock = a.Block
+					}
+				}
+				resumeReads = a.PlanReads
+			}
 			if err := tx.markOffline(a); err != nil {
 				return nil, err
+			}
+			if resumeSession != "" {
+				a.ResumeSession = resumeSession
+				a.ResumeBlock = resumeBlock
+				a.PlanReads = resumeReads
 			}
 		}
 		if j := tx.task(a.Active); j != nil {
@@ -464,7 +569,11 @@ func (tx *transaction) failLaunch(a *member, reason string) error {
 func (tx *transaction) markOffline(a *member) error {
 	a.cancelExit()
 	a.Online = false
-	tx.SessionCleanupAt = time.Now().UnixMilli()
+	if len(tx.Discussions) == 0 {
+		tx.SessionCleanupAt = time.Now().UnixMilli()
+	} else {
+		tx.SessionCleanupAt = 0
+	}
 	if a.Block != "" && tx.Anchor == a.Block {
 		tx.Anchor = ""
 		for _, peer := range tx.Members {
@@ -474,7 +583,11 @@ func (tx *transaction) markOffline(a *member) error {
 		}
 	}
 	a.Session, a.Turn, a.TurnDelivery = "", "", ""
+	a.ResumeSession, a.ResumeBlock = "", ""
+	a.SessionClosed = false
+	a.UnclaimedLaunch = false
 	a.LaunchUncertain, a.PaneProofHash = false, ""
+	a.TakenOver = false
 	a.TurnEndAfter = 0
 	a.EndedTurns = nil
 	a.PlanReads = nil
@@ -494,7 +607,7 @@ func (tx *transaction) redeliver(j *task) error {
 	if a == nil || a.Active != j.ID {
 		return errors.New("inactive execution")
 	}
-	if err := tx.setState(j.Message, "cancelled"); err != nil {
+	if err := tx.cancelUnread(j.Message); err != nil {
 		return err
 	}
 	if err := tx.retireFailureNotices(j); err != nil {
@@ -511,12 +624,13 @@ func (tx *transaction) redeliver(j *task) error {
 	if err != nil {
 		return err
 	}
+	j.recordAssignmentRef(m.ID)
 	if !j.Hold {
 		j.Reason = ""
 	}
 	j.Assessment = ""
 	j.Message, j.State = m.ID, "assigned"
-	if (j.Loop != nil || j.Round > 0) && a.manualInbox() {
+	if (j.Loop != nil || j.Round > 0) && a.manualInbox() && !a.TakenOver {
 		a.ExitTask = j.ID
 	}
 	return nil
@@ -542,7 +656,7 @@ func (tx *transaction) cancelChildren(parent *task) error {
 // grace period still protects a busy worker or a human takeover.
 func (j *task) releaseBlockedSession(a *member) {
 	if (j.Loop != nil || j.Round > 0) && (j.State == "blocked" || j.State == "failed") &&
-		a != nil && a.Online && a.manualInbox() && a.Active == "" && a.Current == "" {
+		a != nil && a.Online && a.manualInbox() && !a.TakenOver && a.Active == "" && a.Current == "" {
 		a.ExitTask = j.ID
 	}
 }
@@ -593,7 +707,7 @@ func (tx *transaction) cancelTask(j *task) error {
 		a.Current = ""
 	}
 	if j.Message != "" {
-		if err := tx.setState(j.Message, "cancelled"); err != nil {
+		if err := tx.cancelUnread(j.Message); err != nil {
 			return err
 		}
 	}
@@ -629,6 +743,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if j.ReviewOf != "" {
 			return nil, errors.New("cancel the implementation task to cancel its review")
 		}
+		if j.Discussion != "" {
+			return nil, errors.New("use discuss.cancel or discuss.conclude to stop a discussion")
+		}
 		if j.inFrozenBatch() && tx.me.Parent != "" {
 			return nil, errors.New("only the root can cancel a blocked integration")
 		}
@@ -655,8 +772,53 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, errChildrenPending
 		}
 		if j.State == "awaiting_result" || j.State == "awaiting_plan" || j.State == "awaiting_children" {
+			if a != nil && a.needsFreshLaunchForFollowUp() && j.State != "awaiting_children" &&
+				(j.Discussion != "" || a.unconfirmedFirstNativeDelivery()) {
+				// Workers that cannot auto-wake (manualInbox discussion turns
+				// or an unconfirmed first native launch on Codex/Claude) hand
+				// off retried work by cancelling the old delivery and recycling
+				// the idle pane cleanly (honoring Held, TakenOver, and unread mail).
+				if err := tx.cancelUnread(j.Message); err != nil {
+					return nil, err
+				}
+				if err := tx.retireFailureNotices(j); err != nil {
+					return nil, err
+				}
+				if a.Active == j.ID {
+					a.Active = ""
+				}
+				if a.Current == j.Message {
+					if j.State == "awaiting_result" && a.TurnDelivery == a.Current && a.TurnEndAfter != 0 {
+						a.settleUnconfirmedTurn()
+					}
+					a.Current = ""
+				}
+				if a.Online && !a.TakenOver {
+					a.ExitTask = j.ID
+				}
+				j.State = "waiting"
+				j.Assessment = ""
+				j.Reason = ""
+				j.Worker = ""
+				j.Message = ""
+				j.Hold = false
+				j.Snapshot = nil
+				if j.Discussion != "" {
+					tx.onDiscussionTurnRetried(j)
+				}
+				if tx.capacityUsed() > 6 {
+					return nil, errors.New("team limit is six workers")
+				}
+				break
+			}
 			if err := tx.redeliver(j); err != nil {
 				return nil, err
+			}
+			if j.Discussion != "" {
+				tx.onDiscussionTurnRetried(j)
+			}
+			if tx.capacityUsed() > 6 {
+				return nil, errors.New("team limit is six workers")
 			}
 			break
 		}
@@ -670,6 +832,15 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if err := tx.retireFailureNotices(j); err != nil {
 			return nil, err
 		}
+		if a != nil && !a.Online && a.Session == "" {
+			a.clearResume(true)
+		}
+		if a != nil && a.Online && a.needsFreshLaunchForFollowUp() && a.Active == "" && !a.TakenOver {
+			// Hand off retried work on a worker that cannot auto-wake by
+			// recycling its idle pane once the replacement assignment is queued
+			// (retireIfIdle still honors Held, TakenOver, and unread mail).
+			a.ExitTask = j.ID
+		}
 		j.State = "waiting"
 		j.Assessment = ""
 		j.Reason = ""
@@ -677,6 +848,12 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		j.Message = ""
 		j.Hold = false
 		j.Snapshot = nil
+		if j.Discussion != "" {
+			tx.onDiscussionTurnRetried(j)
+		}
+		if tx.capacityUsed() > 6 {
+			return nil, errors.New("team limit is six workers")
+		}
 	case "pause":
 		if j.Loop != nil && (j.State == "review" || j.State == "running" || j.State == "assigned" || j.State == "preparing") {
 			if rev := tx.task(j.ReviewTask); rev != nil && rev.State == "done" {
@@ -791,6 +968,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, err
 		}
 	case "publish":
+		if j.Discussion != "" {
+			return nil, errors.New("discussion turns are immutable; use discuss.continue with guidance instead")
+		}
 		if j.ReviewOf != "" || j.ReviewerQueue != "" {
 			return nil, errors.New("coverage evidence is pinned to its reviewed result")
 		}

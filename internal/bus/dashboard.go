@@ -14,7 +14,11 @@ import (
 	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
-const dashboardEventLimit = 200
+const (
+	dashboardEventLimit = 200
+	dashboardChatLimit  = 500
+	maxChatSummaryBytes = 8192
+)
 
 // Look up the root key only to distinguish a stored fallback label from a
 // native session ID, including teams created by previous service versions.
@@ -71,16 +75,26 @@ func (b *Broker) ListDashboard(ctx context.Context) ([]board.Summary, error) {
 				Loop                    *struct{ Paused bool }
 				Hold                    bool
 			}
+			Discussions []struct {
+				State string
+			}
 		}
 		if err := json.Unmarshal(raw, &t); err != nil {
 			return nil, err
 		}
-		if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 {
+		if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 && len(t.Discussions) == 0 {
 			continue
+		}
+		activeDiscussions := 0
+		for _, d := range t.Discussions {
+			if discussionStateLive(d.State) {
+				activeDiscussions++
+			}
 		}
 		summary := board.Summary{
 			ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
-			Plans: len(t.PlanVersions), TeamTitle: t.TeamTitle, MainAgent: t.MainAgent, MainSession: t.MainSession,
+			Plans: len(t.PlanVersions), Discussions: len(t.Discussions), ActiveDiscussions: activeDiscussions,
+			TeamTitle: t.TeamTitle, MainAgent: t.MainAgent, MainSession: t.MainSession,
 			Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 		}
 		for _, j := range t.Tasks {
@@ -184,7 +198,7 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := json.Unmarshal(raw, &t); err != nil {
 		return board.Snapshot{}, err
 	}
-	if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 {
+	if len(t.Tasks) == 0 && len(t.PlanVersions) == 0 && len(t.Discussions) == 0 {
 		return board.Snapshot{}, errors.New("dashboard team has no tasks or plans")
 	}
 
@@ -205,6 +219,15 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := rows.Err(); err != nil {
 		return board.Snapshot{}, err
 	}
+	page, err := projectTeamChatPage(ctx, db, &t, "", "", dashboardChatLimit, true)
+	if err != nil {
+		return board.Snapshot{}, err
+	}
+	snapshot.Chat = page.messages
+	snapshot.ChatTotal = page.total
+	snapshot.ChatStatusTotal = page.statusTotal
+	snapshot.ChatTruncated = page.hasMore
+	snapshot.ChatCursor = page.cursor
 	if err := db.Commit(); err != nil {
 		return board.Snapshot{}, err
 	}
@@ -214,18 +237,169 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	return snapshot, nil
 }
 
+// ReadDashboardMessage returns the full persisted text of a user-visible team
+// message for read-only dashboard preview without modifying delivery state.
+func (b *Broker) ReadDashboardMessage(ctx context.Context, teamID, messageID string) (string, error) {
+	if teamID == "" || messageID == "" {
+		return "", errors.New("specify team and message ref")
+	}
+	var body string
+	err := b.db.QueryRowContext(ctx, `SELECT body FROM messages
+		WHERE team=? AND id=?
+		  AND kind IN ('task.assign','message.question','message.send','message.reply','decision.request','decision.response')`,
+		teamID, messageID).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errors.New("unknown dashboard message")
+	}
+	if err != nil {
+		return "", err
+	}
+	return body, nil
+}
+
+// ReadDashboardChatPage returns one bounded chronological page of historical
+// team chat messages strictly older than before or strictly newer than after
+// (or the latest page when both are empty), using the exact same projection
+// and ordering as WatchDashboard.
+func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before, after string, limit int) (board.ChatPage, error) {
+	if teamID == "" {
+		return board.ChatPage{}, errors.New("specify team")
+	}
+	db, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return board.ChatPage{}, err
+	}
+	defer func() { _ = db.Rollback() }()
+	var raw []byte
+	var key string
+	if err := db.QueryRowContext(ctx, dashboardTeams+" WHERE t.id=?", teamID).Scan(&raw, &key); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return board.ChatPage{}, errors.New("unknown dashboard team")
+		}
+		return board.ChatPage{}, err
+	}
+	var t team
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return board.ChatPage{}, err
+	}
+	page, err := projectTeamChatPage(ctx, db, &t, before, after, limit, false)
+	if err != nil {
+		return board.ChatPage{}, err
+	}
+	if err := db.Commit(); err != nil {
+		return board.ChatPage{}, err
+	}
+	return board.ChatPage{
+		Messages:   page.messages,
+		Total:      page.total,
+		Version:    t.DashboardVersion,
+		HasMore:    page.hasMore,
+		Cursor:     page.cursor,
+		HasNewer:   page.hasNewer,
+		NextCursor: page.nextCursor,
+	}, nil
+}
+
 func (t *team) dashboardSnapshot(home string) board.Snapshot {
+	activeDiscussions := 0
+	for _, d := range t.Discussions {
+		if d.live() {
+			activeDiscussions++
+		}
+	}
 	snapshot := board.Snapshot{Team: board.Summary{
 		ID: t.ID, Title: t.SessionTitle, Directory: t.Root, Session: t.RexSession, Origin: t.OriginBlock,
-		Plans: len(t.PlanVersions), TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
+		Plans: len(t.PlanVersions), Discussions: len(t.Discussions), ActiveDiscussions: activeDiscussions,
+		TeamTitle: t.publicTitle(), MainAgent: t.MainAgent, MainSession: t.MainSession,
 		Version: t.DashboardVersion, Created: t.DashboardCreated, Updated: t.DashboardUpdated, Finished: t.DashboardFinished,
 	}}
 	index := make(map[string]*task, len(t.Tasks))
 	for _, j := range t.Tasks {
 		index[j.ID] = j
 	}
+	discIndex := make(map[string]*discussion, len(t.Discussions))
+	for _, d := range t.Discussions {
+		discIndex[d.ID] = d
+		stalled, stallReason := d.detectStall()
+		bd := board.Discussion{
+			ID: d.ID, Title: d.Title, State: d.State, Reason: d.Reason, Mode: d.Mode,
+			Round: d.CurrentRound, MaxRounds: d.MaxRounds,
+			Stalled: stalled, StallReason: stallReason,
+			PlanRef: d.PlanRef, TopicRef: d.TopicRef, SummaryRef: d.SummaryRef,
+			Created: d.CreatedAt, Updated: d.UpdatedAt, Finished: d.FinishedAt,
+		}
+		for _, p := range d.Participants {
+			bp := board.DiscussionParticipant{
+				Key: p.Key, Member: p.Member, Focus: p.Focus, LatestStance: d.latestStance(p.Key),
+			}
+			if m := t.member(p.Member); m != nil {
+				bp.Provider, bp.Role = m.Provider, m.Role
+			}
+			bd.Participants = append(bd.Participants, bp)
+		}
+		if d.Synthesizer != nil {
+			sp := board.DiscussionParticipant{
+				Key: d.Synthesizer.Key, Member: d.Synthesizer.Member, Focus: d.Synthesizer.Focus,
+			}
+			if m := t.member(d.Synthesizer.Member); m != nil {
+				sp.Provider, sp.Role = m.Provider, m.Role
+			}
+			bd.Synthesizer = &sp
+		}
+		if d.Synthesis != nil {
+			state, reason := t.liveSynthesisState(*d.Synthesis)
+			bd.Synthesis = &board.DiscussionTurn{
+				Participant: d.Synthesis.Participant,
+				Task:        d.Synthesis.Task,
+				Round:       d.Synthesis.Round,
+				State:       state,
+				Stance:      "synthesis",
+				Summary:     d.Synthesis.Summary,
+				Reason:      reason,
+				ResultRef:   d.Synthesis.ResultRef,
+				CompletedAt: d.Synthesis.CompletedAt,
+			}
+		}
+		for _, syn := range d.SynthesisHistory {
+			state, reason := t.liveSynthesisState(syn)
+			bd.SynthesisHistory = append(bd.SynthesisHistory, board.DiscussionTurn{
+				Participant: syn.Participant,
+				Task:        syn.Task,
+				Round:       syn.Round,
+				State:       state,
+				Stance:      "synthesis",
+				Summary:     syn.Summary,
+				Reason:      reason,
+				ResultRef:   syn.ResultRef,
+				CompletedAt: syn.CompletedAt,
+			})
+		}
+		for _, g := range d.Guidance {
+			bd.Guidance = append(bd.Guidance, board.DiscussionGuidance{
+				BeforeRound: g.BeforeRound, Ref: g.Ref, PlanRef: g.PlanRef, CreatedAt: g.CreatedAt,
+			})
+		}
+		for _, rd := range d.Rounds {
+			brd := board.DiscussionRound{Round: rd.Round, DocRef: rd.DocRef, FinishedAt: rd.FinishedAt}
+			for _, turn := range rd.Turns {
+				state, reason := t.liveTurnState(turn)
+				brd.Turns = append(brd.Turns, board.DiscussionTurn{
+					Participant: turn.Participant, Task: turn.Task, State: state,
+					Stance: turn.Stance, Summary: turn.Summary, Reason: reason,
+					ResultRef: turn.ResultRef, CompletedAt: turn.CompletedAt,
+					CompletedOrder: turn.CompletedOrder,
+				})
+			}
+			bd.Rounds = append(bd.Rounds, brd)
+		}
+		snapshot.Discussions = append(snapshot.Discussions, bd)
+	}
 	for _, d := range t.Documents {
-		item := board.Document{Ref: d.Ref, Name: filepath.Base(d.Path), Path: filepath.Join(home, d.Path), Kind: d.Kind, Title: d.Title, Digest: d.Digest, Task: d.Task, Verification: d.Verification}
+		item := board.Document{Ref: d.Ref, Name: filepath.Base(d.Path), Path: filepath.Join(home, d.Path), Kind: d.Kind, Title: d.Title, Digest: d.Digest, Discussion: d.Discussion, Task: d.Task, Verification: d.Verification}
+		if disc := discIndex[d.Discussion]; disc != nil {
+			item.State = cmp.Or(d.State, disc.State)
+			item.Title = cmp.Or(d.Title, disc.Title)
+		}
 		if v := t.PlanVersions[d.PlanRef]; v != nil {
 			item.Plan, item.Version, item.State, item.ApprovedBy = v.ID, v.Version, v.State, v.ApprovedBy
 			if name, err := filepath.Rel(filepath.Dir(t.planPath(v.Ref)), d.Path); err == nil && filepath.IsLocal(name) {
@@ -255,6 +429,7 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 		item := board.Task{
 			ID: j.ID, Key: j.Key, Title: j.dashboardTitle(), State: j.State, Worker: j.Worker, Reason: j.Reason,
 			Parent: j.ParentTask, Execution: j.Execution, Branch: j.TargetBranch,
+			Discussion: j.Discussion, DiscussionRound: j.DiscussionRound, Participant: j.ParticipantKey, Stance: j.Stance,
 			Hold: j.Hold, Dependencies: j.Dependencies,
 			Created: j.DashboardCreated, Assigned: j.DashboardAssigned, Started: j.DashboardStarted, Finished: j.DashboardFinished,
 		}

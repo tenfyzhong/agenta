@@ -11,6 +11,7 @@ type Document struct {
 	Version      int    `json:"version,omitempty"`
 	State        string `json:"state,omitempty"`
 	Plan         string `json:"plan,omitempty"`
+	Discussion   string `json:"discussion,omitempty"`
 	Task         string `json:"task,omitempty"`
 	Batch        string `json:"batch,omitempty"`
 	Verification string `json:"verification,omitempty"`
@@ -18,35 +19,141 @@ type Document struct {
 	Acknowledged bool   `json:"acknowledged,omitempty"`
 }
 type Snapshot struct {
-	Documents []Document `json:"documents,omitempty"`
-	Team      Summary    `json:"team"`
-	Tasks     []Task     `json:"tasks"`
-	Workers   []Worker   `json:"workers"`
-	Events    []Event    `json:"events"`
+	Documents       []Document    `json:"documents,omitempty"`
+	Discussions     []Discussion  `json:"discussions,omitempty"`
+	Chat            []ChatMessage `json:"chat,omitempty"`
+	ChatTotal       int           `json:"chat_total,omitempty"`
+	ChatStatusTotal int           `json:"chat_status_total,omitempty"`
+	ChatTruncated   bool          `json:"chat_truncated,omitempty"`
+	ChatCursor      string        `json:"chat_cursor,omitempty"`
+	Team            Summary       `json:"team"`
+	Tasks           []Task        `json:"tasks"`
+	Workers         []Worker      `json:"workers"`
+	Events          []Event       `json:"events"`
+}
+
+// ChatPage returns one chronological slice of historical team chat messages
+// ordered oldest-to-newest before or after an optional cursor.
+type ChatPage struct {
+	Messages   []ChatMessage `json:"messages"`
+	Total      int           `json:"total"`
+	Version    int64         `json:"version,omitempty"`
+	HasMore    bool          `json:"has_more"`
+	Cursor     string        `json:"cursor,omitempty"`
+	HasNewer   bool          `json:"has_newer,omitempty"`
+	NextCursor string        `json:"next_cursor,omitempty"`
+}
+
+// ChatMessage represents one chronological message or live activity bubble in
+// the team's unified IM collaboration stream.
+type ChatMessage struct {
+	ID             string `json:"id"`
+	Seq            int64  `json:"seq,omitempty"`
+	Time           int64  `json:"time,omitempty"`
+	Kind           string `json:"kind"` // "topic", "guidance", "assign", "result", "message", "reply", "status"
+	Sender         string `json:"sender"`
+	SenderName     string `json:"sender_name,omitempty"`
+	SenderProvider string `json:"sender_provider,omitempty"`
+	SenderRole     string `json:"sender_role,omitempty"`
+	Recipient      string `json:"recipient,omitempty"`
+	RecipientName  string `json:"recipient_name,omitempty"`
+	TaskID         string `json:"task_id,omitempty"`
+	DiscussionID   string `json:"discussion_id,omitempty"`
+	Round          int    `json:"round,omitempty"`
+	Stance         string `json:"stance,omitempty"`
+	State          string `json:"state,omitempty"`
+	Commit         string `json:"commit,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Summary        string `json:"summary,omitempty"`
+	DocRef         string `json:"doc_ref,omitempty"`
+	Truncated      bool   `json:"truncated,omitempty"`
+	Cursor         string `json:"cursor,omitempty"`
+}
+
+type Discussion struct {
+	ID               string                  `json:"id"`
+	Title            string                  `json:"title"`
+	State            string                  `json:"state"`
+	Reason           string                  `json:"reason,omitempty"`
+	Mode             string                  `json:"mode"`
+	Round            int                     `json:"round"`
+	MaxRounds        int                     `json:"max_rounds"`
+	Stalled          bool                    `json:"stalled,omitempty"`
+	StallReason      string                  `json:"stall_reason,omitempty"`
+	PlanRef          string                  `json:"plan_ref,omitempty"`
+	TopicRef         string                  `json:"topic_ref,omitempty"`
+	SummaryRef       string                  `json:"summary_ref,omitempty"`
+	Participants     []DiscussionParticipant `json:"participants,omitempty"`
+	Synthesizer      *DiscussionParticipant  `json:"synthesizer,omitempty"`
+	Synthesis        *DiscussionTurn         `json:"synthesis,omitempty"`
+	SynthesisHistory []DiscussionTurn        `json:"synthesis_history,omitempty"`
+	Guidance         []DiscussionGuidance    `json:"guidance,omitempty"`
+	Rounds           []DiscussionRound       `json:"rounds,omitempty"`
+	Created          int64                   `json:"created,omitempty"`
+	Updated          int64                   `json:"updated,omitempty"`
+	Finished         int64                   `json:"finished,omitempty"`
+}
+
+type DiscussionParticipant struct {
+	Key          string `json:"key"`
+	Member       string `json:"member"`
+	Provider     string `json:"provider,omitempty"`
+	Role         string `json:"role,omitempty"`
+	Focus        string `json:"focus,omitempty"`
+	LatestStance string `json:"latest_stance,omitempty"`
+}
+
+type DiscussionRound struct {
+	Round      int              `json:"round"`
+	DocRef     string           `json:"doc_ref,omitempty"`
+	Turns      []DiscussionTurn `json:"turns,omitempty"`
+	FinishedAt int64            `json:"finished_at,omitempty"`
+}
+
+type DiscussionGuidance struct {
+	BeforeRound int    `json:"before_round"`
+	Ref         string `json:"ref"`
+	PlanRef     string `json:"plan_ref,omitempty"`
+	CreatedAt   int64  `json:"created_at,omitempty"`
+}
+
+type DiscussionTurn struct {
+	Participant    string `json:"participant"`
+	Task           string `json:"task"`
+	Round          int    `json:"round,omitempty"`
+	State          string `json:"state"`
+	Stance         string `json:"stance,omitempty"`
+	Summary        string `json:"summary,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	ResultRef      string `json:"result_ref,omitempty"`
+	CompletedAt    int64  `json:"completed_at,omitempty"`
+	CompletedOrder int    `json:"completed_order,omitempty"`
 }
 
 // Times in the protocol are Unix seconds. Zero means unknown.
 type Summary struct {
-	Plans       int    `json:"plans,omitempty"`
-	ID          string `json:"id"`
-	Title       string `json:"title"` // Original conversation title.
-	TeamTitle   string `json:"team_title"`
-	MainAgent   string `json:"main_agent"`
-	MainSession string `json:"main_session"`
-	Directory   string `json:"directory"`
-	Session     string `json:"session"`
-	Origin      string `json:"origin"`
-	Version     int64  `json:"version"`
-	Created     int64  `json:"created"`
-	Updated     int64  `json:"updated"`
-	Finished    int64  `json:"finished"`
-	Total       int    `json:"total"`
-	Done        int    `json:"done"`
-	Running     int    `json:"running"`
-	Blocked     int    `json:"blocked"`
-	Waiting     int    `json:"waiting"`
-	Cancelled   int    `json:"cancelled"`
-	Failed      int    `json:"failed"`
+	Plans             int    `json:"plans,omitempty"`
+	Discussions       int    `json:"discussions,omitempty"`
+	ActiveDiscussions int    `json:"active_discussions,omitempty"`
+	ID                string `json:"id"`
+	Title             string `json:"title"` // Original conversation title.
+	TeamTitle         string `json:"team_title"`
+	MainAgent         string `json:"main_agent"`
+	MainSession       string `json:"main_session"`
+	Directory         string `json:"directory"`
+	Session           string `json:"session"`
+	Origin            string `json:"origin"`
+	Version           int64  `json:"version"`
+	Created           int64  `json:"created"`
+	Updated           int64  `json:"updated"`
+	Finished          int64  `json:"finished"`
+	Total             int    `json:"total"`
+	Done              int    `json:"done"`
+	Running           int    `json:"running"`
+	Blocked           int    `json:"blocked"`
+	Waiting           int    `json:"waiting"`
+	Cancelled         int    `json:"cancelled"`
+	Failed            int    `json:"failed"`
 }
 
 // ReviewRound links the immutable candidate and review documents.
@@ -64,31 +171,35 @@ type ReviewRound struct {
 }
 
 type Task struct {
-	ReviewRound   int           `json:"review_round,omitempty"`
-	ReviewPaused  bool          `json:"review_paused,omitempty"`
-	ReviewHistory []ReviewRound `json:"review_history,omitempty"`
-	Reviewer      string        `json:"reviewer,omitempty"`
-	ID            string        `json:"id"`
-	Key           string        `json:"key"`
-	Title         string        `json:"title"`
-	State         string        `json:"state"`
-	Worker        string        `json:"worker"`
-	Reason        string        `json:"reason"`
-	Parent        string        `json:"parent"`
-	Execution     string        `json:"execution"`
-	Branch        string        `json:"branch"`
-	Commit        string        `json:"commit"`
-	Result        string        `json:"result"`
-	PlanRef       string        `json:"plan_ref,omitempty"`
-	PlanVersion   int           `json:"plan_version,omitempty"`
-	PlanPath      string        `json:"plan_path,omitempty"`
-	Hold          bool          `json:"hold"`
-	Dependencies  []string      `json:"dependencies"`
-	WaitingFor    []string      `json:"waiting_for"`
-	Created       int64         `json:"created"`
-	Assigned      int64         `json:"assigned"`
-	Started       int64         `json:"started"`
-	Finished      int64         `json:"finished"`
+	ReviewRound     int           `json:"review_round,omitempty"`
+	ReviewPaused    bool          `json:"review_paused,omitempty"`
+	ReviewHistory   []ReviewRound `json:"review_history,omitempty"`
+	Reviewer        string        `json:"reviewer,omitempty"`
+	ID              string        `json:"id"`
+	Key             string        `json:"key"`
+	Title           string        `json:"title"`
+	State           string        `json:"state"`
+	Worker          string        `json:"worker"`
+	Reason          string        `json:"reason"`
+	Parent          string        `json:"parent"`
+	Execution       string        `json:"execution"`
+	Branch          string        `json:"branch"`
+	Commit          string        `json:"commit"`
+	Result          string        `json:"result"`
+	PlanRef         string        `json:"plan_ref,omitempty"`
+	PlanVersion     int           `json:"plan_version,omitempty"`
+	PlanPath        string        `json:"plan_path,omitempty"`
+	Discussion      string        `json:"discussion,omitempty"`
+	DiscussionRound int           `json:"discussion_round,omitempty"`
+	Participant     string        `json:"participant,omitempty"`
+	Stance          string        `json:"stance,omitempty"`
+	Hold            bool          `json:"hold"`
+	Dependencies    []string      `json:"dependencies"`
+	WaitingFor      []string      `json:"waiting_for"`
+	Created         int64         `json:"created"`
+	Assigned        int64         `json:"assigned"`
+	Started         int64         `json:"started"`
+	Finished        int64         `json:"finished"`
 }
 
 type Worker struct {
@@ -129,9 +240,9 @@ func (s Summary) Progress() (percent, eligible int) {
 	return s.Done * 100 / eligible, eligible
 }
 
-// Active reports whether any task still needs execution or attention.
+// Active reports whether any task or discussion still needs execution or attention.
 func (s Summary) Active() bool {
-	return s.Running+s.Waiting+s.Blocked > 0 || s.Total == 0 && s.Plans > 0
+	return s.Running+s.Waiting+s.Blocked > 0 || s.ActiveDiscussions > 0 || s.Total == 0 && s.Plans > 0
 }
 
 func (s Summary) DisplayTitle() string {

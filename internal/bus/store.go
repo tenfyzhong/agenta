@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tenfyzhong/agenta/internal/origin"
 	"github.com/tenfyzhong/agenta/internal/workspace"
@@ -38,7 +39,7 @@ type Request struct {
 
 type Launch struct {
 	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
-	PaneProof                                                            string
+	PaneProof, ResumeSession                                             string
 	Model, Effort, Profile                                               string
 	SyncBranch, SyncFrom, SyncTo                                         string
 	TeamTitle, SessionTitle, Title, RexSession                           string
@@ -97,17 +98,20 @@ type team struct {
 	RootWakeFailures              int   `json:",omitempty"`
 	Members                       []*member
 	Tasks                         []*task
+	Discussions                   []*discussion `json:",omitempty"`
 	Documents                     map[string]document
 	Drafts                        map[string]draft
 	PlanVersions                  map[string]*planVersion `json:",omitempty"`
 
 	DashboardVersion, DashboardCreated, DashboardUpdated, DashboardFinished int64
+	DiscussionSeq                                                           int64 `json:",omitempty"`
 }
 type member struct {
 	ReviewsQueue                                             string          `json:",omitempty"`
 	LaunchUncertain                                          bool            `json:",omitempty"`
 	PaneProofHash                                            string          `json:",omitempty"`
 	FirstDelivery                                            string          `json:",omitempty"`
+	UnclaimedLaunch                                          bool            `json:",omitempty"`
 	TurnEndAfter                                             int64           `json:",omitempty"`
 	EndedTurns                                               map[string]bool `json:",omitempty"`
 	RetryDelivery                                            string
@@ -117,7 +121,10 @@ type member struct {
 	ID, Parent, Provider, Role, Mode, Queue                  string
 	Title                                                    string
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
+	ResumeSession, ResumeBlock                               string `json:",omitempty"`
+	SessionClosed                                            bool   `json:",omitempty"`
 	Online, Busy, Held, Starting                             bool
+	TakenOver                                                bool   `json:",omitempty"`
 	ExitTask                                                 string `json:",omitempty"`
 	ExitInboxSeq                                             int64  `json:",omitempty"`
 	ExitAfter                                                int64  `json:",omitempty"`
@@ -129,10 +136,14 @@ type task struct {
 	Loop                                                            *reviewLoop `json:",omitempty"`
 	Round                                                           int         `json:",omitempty"`
 	Feedback                                                        string      `json:",omitempty"`
+	Discussion, ParticipantKey, Stance                              string      `json:",omitempty"`
+	DiscussionRound                                                 int         `json:",omitempty"`
+	Synthesis                                                       bool        `json:",omitempty"`
 	ReviewerQueue, ReviewOf, ReviewTask, ReviewRef                  string      `json:",omitempty"`
 	Assessment, Verdict                                             string      `json:",omitempty"`
 	InputRevision                                                   int
 	ReadEvidence                                                    map[string]string `json:",omitempty"`
+	AssignmentRefs                                                  map[string]string `json:",omitempty"`
 	Batch, Assignment, AckedRef                                     string
 	FileTask                                                        bool
 	Changed                                                         int64
@@ -216,6 +227,7 @@ func Open(path string, host Host) (*Broker, error) {
  depth INTEGER,created INTEGER);
  CREATE INDEX IF NOT EXISTS thread_messages ON messages(team,thread,seq);
  CREATE INDEX IF NOT EXISTS task_messages ON messages(team,task,seq);
+ CREATE INDEX IF NOT EXISTS team_messages ON messages(team,seq);
  CREATE TABLE IF NOT EXISTS deliveries(
  seq INTEGER PRIMARY KEY REFERENCES messages(seq),actor TEXT,state TEXT,changed INTEGER);
  CREATE INDEX IF NOT EXISTS inbox ON deliveries(actor,state,seq);
@@ -541,6 +553,9 @@ func decode(raw json.RawMessage, v any) error {
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
 	}
+	if !utf8.Valid(raw) {
+		return errors.New("params must be valid UTF-8 JSON")
+	}
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.TrimSpace(raw)[0] != '{' {
 		return errors.New("params must be an object")
 	}
@@ -584,7 +599,7 @@ func (b *Broker) Handle(ctx context.Context, r Request) (any, error) {
 		}
 	}
 	pushReady := false
-	if r.Method == "delegate" && r.Token == "" {
+	if (r.Method == "delegate" || r.Method == "discuss.start" || r.Method == "discuss.continue") && r.Token == "" {
 		pushReady = b.probeRootPush(ctx, r)
 	}
 	registered := false
@@ -649,6 +664,8 @@ func (b *Broker) attempt(ctx context.Context, r Request, p receiveParams, pushRe
 		v, err = tx.listTemplates(r.Method, r.Params)
 	case "delegate":
 		v, err = tx.delegate(ctx, r.Params)
+	case "discuss.start", "discuss.continue", "discuss.conclude", "discuss.cancel", "discuss.list":
+		v, err = tx.manageDiscussion(ctx, r.Method, r.Params)
 	case "plan.check":
 		v, err = tx.checkCoverage(r.Params)
 	case "plan.confirm":
@@ -727,7 +744,11 @@ func (b *Broker) recover() error {
 					a.LaunchUncertain = true
 					if j := tx.task(a.Active); j != nil && a.hasUnconfirmedLaunch(j) {
 						j.Reason = launchUncertainReason
-						if _, e := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: launchUncertainReason}); e != nil {
+						if j.Discussion != "" {
+							if e := tx.onDiscussionTurnFailed(j, j.State, launchUncertainReason); e != nil {
+								return e
+							}
+						} else if _, e := tx.emit(message{From: a.ID, To: j.Owner, Task: j.ID, Execution: j.Execution, Kind: "task.blocked", Text: launchUncertainReason}); e != nil {
 							return e
 						}
 					}
@@ -741,6 +762,36 @@ func (b *Broker) recover() error {
 					if e := tx.revokeWorker(a); e != nil {
 						return e
 					}
+					// Any pending pane close interrupted by daemon shutdown or crash
+					// made takeover during downtime unobservable. Revoke its resume
+					// candidate and read ledger unconditionally on recovery.
+					if a.ResumeBlock != "" {
+						a.clearResume(true)
+						tx.dirty = true
+					}
+				} else if a.Current != "" && !a.LaunchUncertain {
+					// Open() marks in-flight 'delivering' rows as 'uncertain'. Move
+					// any assigned task stuck on an uncertain delivery to
+					// awaiting_result so late receipt or explicit retry can recover.
+					if j := tx.task(a.Active); j != nil && j.State == "assigned" && j.Message == a.Current {
+						if m, err := tx.message(j.Message); err == nil && m.Kind == "task.assign" && m.State == "uncertain" {
+							reason := uncertainDeliveryReason
+							if a.Provider == "codex" {
+								reason = uncertainWakeReason
+							}
+							if _, e := tx.awaitResult(j, reason); e != nil {
+								return e
+							}
+							tx.dirty = true
+						}
+					}
+				}
+			}
+			for block, pane := range tx.PendingCloses {
+				if !pane.CleanupOnly {
+					pane.CleanupOnly = true
+					tx.PendingCloses[block] = pane
+					tx.dirty = true
 				}
 			}
 			return nil

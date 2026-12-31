@@ -49,7 +49,7 @@ const usage = `Usage: agenta <command>
                                Inspect an operation or a single field offline.
   agenta version               Show the installed version.
 
-Topics: delegate, plan, team, receive, collect, worker, integrate.
+Topics: delegate, plan, discuss, team, receive, collect, worker, integrate.
 Run agenta help plan to prepare an approved plan for write tasks.
 `
 
