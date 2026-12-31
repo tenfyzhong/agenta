@@ -421,6 +421,21 @@ func (m *model) syncStreamSelection() {
 		return
 	}
 	if m.streamFollow {
+		visible, _, _ := m.streamVisibleAnchors()
+		if len(visible) > 0 {
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if msgs[i].Kind != "status" && visible[msgs[i].ID] {
+					m.streamSelected = msgs[i].ID
+					return
+				}
+			}
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if visible[msgs[i].ID] {
+					m.streamSelected = msgs[i].ID
+					return
+				}
+			}
+		}
 		for i := len(msgs) - 1; i >= 0; i-- {
 			if msgs[i].Kind != "status" {
 				m.streamSelected = msgs[i].ID
@@ -501,10 +516,10 @@ func (m *model) currentStreamAnchor() chatAnchor {
 	return chatAnchor{id: anchor, offset: idx - start}
 }
 
-func (m *model) restoreStreamAnchor(a chatAnchor, fallbackScroll int) {
+func (m *model) restoreStreamAnchor(a chatAnchor, fallbackScroll int) bool {
 	if a.id == "" {
 		m.clampStreamScroll(fallbackScroll)
-		return
+		return false
 	}
 	lines := m.streamLines(m.streamViewportWidth())
 	for i, line := range lines {
@@ -513,7 +528,7 @@ func (m *model) restoreStreamAnchor(a chatAnchor, fallbackScroll int) {
 		}
 		if a.offset < 0 {
 			m.clampStreamScroll(max(0, i+a.offset))
-			return
+			return true
 		}
 		end := i
 		for end+1 < len(lines) && lines[end+1].anchor == a.id {
@@ -521,9 +536,10 @@ func (m *model) restoreStreamAnchor(a chatAnchor, fallbackScroll int) {
 		}
 		off := min(a.offset, max(0, end-i))
 		m.clampStreamScroll(i + off)
-		return
+		return true
 	}
 	m.clampStreamScroll(fallbackScroll)
+	return false
 }
 
 func (m *model) clampStreamScroll(target int) {

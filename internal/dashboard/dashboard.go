@@ -473,7 +473,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.prependOlderChatPage(msg.page, msg.snapVersion)
 		}
 		if preserve {
-			m.restoreStreamAnchor(anchor, prevScroll)
+			if !m.restoreStreamAnchor(anchor, prevScroll) && msg.newer {
+				// Forward paging evicted or dropped the old buffer (so the old
+				// anchor is gone); position cleanly at the first surviving
+				// forward row instead of clamping prevScroll to the bottom.
+				if firstID := firstHistoryID(m.allStreamMessages()); firstID != "" {
+					m.restoreStreamAnchor(chatAnchor{id: firstID, offset: 0}, 0)
+				} else {
+					m.clampStreamScroll(0)
+				}
+			}
 			m.ensureStreamSelectionVisible()
 		} else if m.inTeamChat() {
 			if !msg.newer && m.streamDetached {

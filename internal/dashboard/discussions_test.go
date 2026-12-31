@@ -2502,4 +2502,108 @@ func TestChatStreamRound5PaginationInvariants(t *testing.T) {
 			t.Fatalf("expected 'showing 6 of 20' in detached heading:\n%s", view)
 		}
 	})
+
+	t.Run("forward_reattach_with_missing_anchor_lands_on_first_surviving_forward_row", func(t *testing.T) {
+		all := makeMsgs(20)
+		// Initial V1 live snapshot: m-15..m-20 (6 rows), total 20.
+		snap1 := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Forward Anchor", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[14:20]...),
+			ChatTotal:     20,
+			ChatTruncated: true,
+			ChatCursor:    all[14].Cursor,
+		}
+		client := &chatClient{snap: snap1}
+		client.pageFn = func(before, after string, _ int) board.ChatPage {
+			if before == all[14].Cursor {
+				return board.ChatPage{Messages: all[0:14], Total: 20, HasMore: false, Version: 1}
+			}
+			if after == all[13].Cursor {
+				return board.ChatPage{Messages: all[14:20], Total: 20, HasMore: true, Cursor: all[14].Cursor, HasNewer: false, Version: 2}
+			}
+			return board.ChatPage{}
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.streamMaxBuffer = 14
+		m.width, m.height = 100, 14
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
+
+		// 1. Detach back to #1..14 at V1.
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		if !m.streamDetached || !m.streamHasNewer {
+			t.Fatalf("expected detached #1..14 with HasNewer=true, got detached=%v hasNewer=%v", m.streamDetached, m.streamHasNewer)
+		}
+
+		// 2. Status-only update advances Team.Version from 1 -> 2 while detached.
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Forward Anchor", Version: 2},
+			Chat:          append([]board.ChatMessage(nil), all[14:20]...),
+			ChatTotal:     20,
+			ChatTruncated: true,
+			ChatCursor:    all[14].Cursor,
+		}})
+
+		// 3. Scroll down to bottom of detached #1..14, then press Down to fetch #15..20.
+		lines := m.streamLines(m.streamViewportWidth())
+		m.streamFollow = false
+		m.scroll = max(0, len(lines)-m.pageSize())
+		m.syncStreamSelectionToViewport()
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyDown}))
+
+		if m.streamDetached || m.streamHasNewer {
+			t.Fatalf("expected reattached live window, got detached=%v hasNewer=%v", m.streamDetached, m.streamHasNewer)
+		}
+		view := ansi.Strip(strings.Join(m.streamView(100, 10), "\n"))
+		if !strings.Contains(view, "row 15") {
+			t.Fatalf("forward reattach with dropped anchor skipped first forward row 15:\n%s", view)
+		}
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+		if m.panel != previewPanel || m.previewBody != "row 15" {
+			t.Fatalf("Enter after forward reattach opened %q, want row 15", m.previewBody)
+		}
+	})
+
+	t.Run("live_follow_selects_visible_tail_card_when_statuses_fill_short_viewport", func(t *testing.T) {
+		chat := []board.ChatMessage{
+			{ID: "res-1", Seq: 1, Kind: "result", Sender: "w1", SenderName: "Worker", Summary: "Offscreen historical result"},
+		}
+		for i := 1; i <= 6; i++ {
+			chat = append(chat, board.ChatMessage{
+				ID:      fmt.Sprintf("status:t%d", i),
+				Kind:    "status",
+				State:   "running",
+				Title:   fmt.Sprintf("Active Task %d", i),
+				Summary: fmt.Sprintf("Working status %d", i),
+			})
+		}
+		snap := board.Snapshot{
+			Team: board.Summary{ID: "g1", Title: "Status Tail", Version: 1, Total: 6, Running: 6},
+			Chat: chat,
+		}
+		client := &chatClient{snap: snap}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.width, m.height = 100, 30
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		// Shrink viewport so trailing status cards fill the entire screen and res-1 is off-screen.
+		m.send(tea.WindowSizeMsg{Width: 100, Height: 12})
+		viewResize := ansi.Strip(strings.Join(m.streamView(100, 8), "\n"))
+		if strings.Contains(viewResize, "Offscreen historical result") {
+			t.Fatalf("test setup expected res-1 to be off-screen on short viewport:\n%s", viewResize)
+		}
+		if m.streamSelected == "res-1" {
+			t.Fatalf("resize in live follow kept off-screen res-1 selected while only statuses are visible")
+		}
+		// Press G explicitly and verify Enter opens a visible status card, NOT off-screen res-1.
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+		if m.streamSelected == "res-1" {
+			t.Fatalf("G in live follow selected off-screen res-1 while only statuses are visible")
+		}
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
+		if m.panel != previewPanel || !strings.Contains(m.previewBody, "Working status") {
+			t.Fatalf("Enter on short live-tail viewport opened off-screen %q instead of visible status", m.previewBody)
+		}
+	})
 }
