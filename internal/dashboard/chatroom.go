@@ -342,7 +342,7 @@ func (m *model) chatVisibleAnchors() (visible map[string]bool, visStart, totalLi
 	if m.chatFollow {
 		visStart = max(0, totalLines-bodyRoom)
 	} else {
-		visStart = max(0, min(m.scroll, totalLines-1))
+		visStart = max(0, min(m.scroll, max(0, totalLines-bodyRoom)))
 	}
 	visEnd := min(totalLines, visStart+bodyRoom)
 	visible = make(map[string]bool)

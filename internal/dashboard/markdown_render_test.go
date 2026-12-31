@@ -742,6 +742,59 @@ func TestMermaidFlowchartHeaderStatementsBidirAndMultiEdges(t *testing.T) {
 			}
 		}
 	}
+
+	// 9. Undirected dashed (-.-) and thick (===) operators must NEVER render arrowheads
+	// in horizontal, vertical, or multi-edge summary paths!
+	for _, tc := range []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"lr-dashed-undir", "```mermaid\nflowchart LR\n  A -.- B\n```", "┄"},
+		{"td-dashed-undir", "```mermaid\nflowchart TD\n  A -.- B\n```", "┆"},
+		{"lr-thick-undir", "```mermaid\nflowchart LR\n  A === B\n```", "═"},
+		{"td-thick-undir", "```mermaid\nflowchart TD\n  A === B\n```", "║"},
+		{"summary-dashed-thick-undir", "```mermaid\nflowchart TD\n  A -.- B\n  A === C\n```", "┄┄┄"},
+	} {
+		lines, _ := renderMarkdownLines(tc.src, 60, 0)
+		assertWidthAndSafety(t, tc.name, lines, 60)
+		plain := stripLines(lines)
+		for _, badArrow := range []string{"▶", "◀", "▼", "▲"} {
+			if strings.Contains(plain, badArrow) {
+				t.Fatalf("%s: undirected link rendered arrowhead %q:\n%s", tc.name, badArrow, plain)
+			}
+		}
+		if !strings.Contains(plain, tc.want) {
+			t.Fatalf("%s: missing expected stroke %q:\n%s", tc.name, tc.want, plain)
+		}
+	}
+
+	// 10. Variable-length Mermaid link operators (lengths 1..3 with and without heads)
+	// must parse as complete operators without inventing a stray ">" node!
+	for _, op := range []string{
+		"-->", "--->", "---->",
+		"---", "----", "-----",
+		"<-->", "<--->", "<---->",
+		"-.->", "-..->", "-...->",
+		"-.-", "-..-", "-...-",
+		"<-.->", "<-..->", "<-...->",
+		"==>", "===>", "====>",
+		"===", "====", "=====",
+		"<==>", "<===>", "<====>",
+	} {
+		src := fmt.Sprintf("```mermaid\nflowchart LR\n  A %s B\n  B --> C\n```", op)
+		lines, _ := renderMarkdownLines(src, 80, 0)
+		assertWidthAndSafety(t, "varlen-"+op, lines, 80)
+		plain := stripLines(lines)
+		if strings.Contains(plain, "│ > │") {
+			t.Fatalf("operator %q leaked stray '>' node:\n%s", op, plain)
+		}
+		for _, node := range []string{"│ A │", "│ B │", "│ C │"} {
+			if !strings.Contains(plain, node) {
+				t.Fatalf("operator %q lost node %q:\n%s", op, node, plain)
+			}
+		}
+	}
 }
 
 func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {

@@ -684,7 +684,7 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		}
 	case " ", "z":
 		if m.panel == chatPanel {
-			return m.toggleStreamMessageFold(m.streamSelected)
+			return m.toggleStreamMessageFold(m.streamTargetAnchor())
 		}
 		if m.panel == discussionChatPanel {
 			return m.toggleChatCardFold(m.chatTargetAnchor())

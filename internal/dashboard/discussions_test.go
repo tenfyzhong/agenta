@@ -2909,6 +2909,56 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 	if m2.panel != previewPanel || m2.previewBody != "FIRST_CLICK_TARGET_BODY" {
 		t.Fatalf("Enter after clicking m1 opened %q, want FIRST_CLICK_TARGET_BODY", m2.previewBody)
 	}
+
+	// 3. Unified Chat (chatPanel) must NEVER fold off-screen messages on zero-row (100x5)
+	// or divider-only (1-row viewport on inter-card divider) viewports!
+	mStreamZero := newModel(t.Context(), client2, "g1", false)
+	t.Cleanup(mStreamZero.cancel)
+	mStreamZero.width, mStreamZero.height = 100, 5
+	mStreamZero.send(snapshotMsg{team: "g1", generation: mStreamZero.generation, snapshot: snap2})
+	if mStreamZero.chatBodyRoom() != 0 {
+		t.Fatalf("expected 0 body rows in chatPanel at 100x5, got %d", mStreamZero.chatBodyRoom())
+	}
+	mStreamZero.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	mStreamZero.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	mStreamZero.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	if len(mStreamZero.streamCollapsed) != 0 || mStreamZero.streamCollapseVer != 0 {
+		t.Fatalf("Space folded hidden message in chatPanel at 100x5: collapsed=%v ver=%d", mStreamZero.streamCollapsed, mStreamZero.streamCollapseVer)
+	}
+	mStreamZero.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	if len(mStreamZero.streamCollapsed) != 0 || mStreamZero.streamCollapseVer != 0 {
+		t.Fatalf("z folded hidden message in chatPanel at 100x5: collapsed=%v ver=%d", mStreamZero.streamCollapsed, mStreamZero.streamCollapseVer)
+	}
+
+	// Divider-only 1-row viewport in chatPanel (height=6 -> chatBodyRoom()==1 positioned on divider row).
+	mStreamDiv := newModel(t.Context(), client2, "g1", false)
+	t.Cleanup(mStreamDiv.cancel)
+	mStreamDiv.width, mStreamDiv.height = 100, 6
+	mStreamDiv.send(snapshotMsg{team: "g1", generation: mStreamDiv.generation, snapshot: snap2})
+	if mStreamDiv.chatBodyRoom() != 1 {
+		t.Fatalf("expected 1 body row in chatPanel at 100x6, got %d", mStreamDiv.chatBodyRoom())
+	}
+	sLines := mStreamDiv.streamLines(mStreamDiv.streamViewportWidth())
+	divRow := -1
+	for i, l := range sLines {
+		if l.anchor == "" {
+			divRow = i
+			break
+		}
+	}
+	if divRow < 0 {
+		t.Fatalf("expected an inter-card divider row in chatPanel")
+	}
+	mStreamDiv.streamFollow = false
+	mStreamDiv.scroll = divRow
+	mStreamDiv.handleKey(tea.KeyMsg{Type: tea.KeySpace})
+	if len(mStreamDiv.streamCollapsed) != 0 || mStreamDiv.streamCollapseVer != 0 {
+		t.Fatalf("Space folded off-screen message on divider-only viewport: collapsed=%v ver=%d", mStreamDiv.streamCollapsed, mStreamDiv.streamCollapseVer)
+	}
+	mStreamDiv.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	if len(mStreamDiv.streamCollapsed) != 0 || mStreamDiv.streamCollapseVer != 0 {
+		t.Fatalf("z folded off-screen message on divider-only viewport: collapsed=%v ver=%d", mStreamDiv.streamCollapsed, mStreamDiv.streamCollapseVer)
+	}
 }
 
 func TestCollapsingTallCardSchedulesNewlyRevealedDeferredDocs(t *testing.T) {

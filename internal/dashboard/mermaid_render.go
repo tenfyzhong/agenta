@@ -439,7 +439,14 @@ const (
 	edgeSolid edgeStyle = iota
 	edgeDashed
 	edgeThick
-	edgeUndirected
+)
+
+type edgeArrow uint8
+
+const (
+	arrowForward edgeArrow = iota
+	arrowBidir
+	arrowNone
 )
 
 type mermaidNode struct {
@@ -454,7 +461,7 @@ type mermaidEdge struct {
 	to     string
 	label  string
 	style  edgeStyle
-	bidir  bool
+	arrow  edgeArrow
 	isBack bool
 }
 
@@ -651,7 +658,7 @@ type parsedEdgeOp struct {
 	start, end int
 	label      string
 	style      edgeStyle
-	bidir      bool
+	arrow      edgeArrow
 }
 
 // edgeScanState memoizes missing inline-edge terminators for a single
@@ -660,7 +667,9 @@ type edgeScanState struct {
 	noSolidArrow  bool
 	noSolidLine   bool
 	noDashedArrow bool
+	noDashedLine  bool
 	noThickArrow  bool
+	noThickLine   bool
 	noPipe        bool
 }
 
@@ -711,7 +720,7 @@ func parseFlowStatement(g *mermaidGraph, stmt, curSub string) {
 						to:    dst.id,
 						label: strings.TrimSpace(op.label),
 						style: op.style,
-						bidir: op.bidir,
+						arrow: op.arrow,
 					}) {
 						return
 					}
@@ -801,77 +810,166 @@ func findNextEdgeOp(s string, from int, st *edgeScanState) (parsedEdgeOp, bool) 
 
 func matchEdgeAt(s string, i int, st *edgeScanState) (parsedEdgeOp, bool) {
 	rest := s[i:]
-	// Check inline labeled forms: -- label -->, -. label .->, == label ==>
+	// Check inline labeled forms: -- label --> / ---, -. label .-> / .-, == label ==> / ===
 	if strings.HasPrefix(rest, "-- ") {
 		if !st.noSolidArrow {
 			if idx := strings.Index(rest[3:], " -->"); idx >= 0 {
-				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeSolid}, true
+				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeSolid, arrow: arrowForward}, true
 			}
 			st.noSolidArrow = true
 		}
 		if !st.noSolidLine {
 			if idx := strings.Index(rest[3:], " ---"); idx >= 0 {
-				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeUndirected}, true
+				end := i + 3 + idx + 4
+				for end < len(s) && s[end] == '-' {
+					end++
+				}
+				arrow := arrowNone
+				if end < len(s) && s[end] == '>' {
+					end++
+					arrow = arrowForward
+				}
+				return parsedEdgeOp{start: i, end: end, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeSolid, arrow: arrow}, true
 			}
 			st.noSolidLine = true
 		}
 	}
-	if strings.HasPrefix(rest, "-. ") && !st.noDashedArrow {
-		if idx := strings.Index(rest[3:], " .->"); idx >= 0 {
-			return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeDashed}, true
+	if strings.HasPrefix(rest, "-. ") {
+		if !st.noDashedArrow {
+			if idx := strings.Index(rest[3:], " .->"); idx >= 0 {
+				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeDashed, arrow: arrowForward}, true
+			}
+			st.noDashedArrow = true
 		}
-		st.noDashedArrow = true
+		if !st.noDashedLine {
+			if idx := strings.Index(rest[3:], " .-"); idx >= 0 {
+				end := i + 3 + idx + 3
+				arrow := arrowNone
+				if end < len(s) && s[end] == '>' {
+					end++
+					arrow = arrowForward
+				}
+				return parsedEdgeOp{start: i, end: end, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeDashed, arrow: arrow}, true
+			}
+			st.noDashedLine = true
+		}
 	}
-	if strings.HasPrefix(rest, "== ") && !st.noThickArrow {
-		if idx := strings.Index(rest[3:], " ==>"); idx >= 0 {
-			return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeThick}, true
+	if strings.HasPrefix(rest, "== ") {
+		if !st.noThickArrow {
+			if idx := strings.Index(rest[3:], " ==>"); idx >= 0 {
+				return parsedEdgeOp{start: i, end: i + 3 + idx + 4, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeThick, arrow: arrowForward}, true
+			}
+			st.noThickArrow = true
 		}
-		st.noThickArrow = true
+		if !st.noThickLine {
+			if idx := strings.Index(rest[3:], " ==="); idx >= 0 {
+				end := i + 3 + idx + 4
+				for end < len(s) && s[end] == '=' {
+					end++
+				}
+				arrow := arrowNone
+				if end < len(s) && s[end] == '>' {
+					end++
+					arrow = arrowForward
+				}
+				return parsedEdgeOp{start: i, end: end, label: strings.TrimSpace(rest[3 : 3+idx]), style: edgeThick, arrow: arrow}, true
+			}
+			st.noThickLine = true
+		}
 	}
 
-	type opSpec struct {
-		token string
-		style edgeStyle
-		bidir bool
+	// Parse variable-length Mermaid link operators as a complete token before
+	// deciding stroke style and direction (supports lengths 1..N with/without heads):
+	//   solid:  -->, --->, ---->, ---, ----, <--> , <--->
+	//   dashed: -.->, -..->, -.-, -..-, <-.->, <-..->
+	//   thick:  ==>, ===>, ====>, ===, ====, <==>, <===>
+	pos := i
+	leftHead := false
+	if pos < len(s) && s[pos] == '<' {
+		leftHead = true
+		pos++
 	}
-	specs := []opSpec{
-		{"<-->", edgeSolid, true},
-		{"<==>", edgeThick, true},
-		{"<-.->", edgeDashed, true},
-		{"-.->", edgeDashed, false},
-		{"-.-", edgeDashed, false},
-		{"===>", edgeThick, false},
-		{"==>", edgeThick, false},
-		{"--->", edgeSolid, false},
-		{"-->", edgeSolid, false},
-		{"---", edgeUndirected, false},
-		{"===", edgeThick, false},
-	}
-	for _, sp := range specs {
-		if strings.HasPrefix(rest, sp.token) {
-			end := i + len(sp.token)
-			// Skip optional extra - or = chars in long arrows like ---->
-			for end < len(s) && (sp.token == "---" && s[end] == '-') {
-				end++
-			}
-			label := ""
-			// Support trailing |label|
-			if !st.noPipe {
-				after := strings.TrimLeft(s[end:], " ")
-				if strings.HasPrefix(after, "|") {
-					if closePipe := strings.IndexByte(after[1:], '|'); closePipe >= 0 {
-						label = unquoteLabel(strings.TrimSpace(after[1 : 1+closePipe]))
-						ws := len(s[end:]) - len(after)
-						end += ws + closePipe + 2
-					} else {
-						st.noPipe = true
-					}
-				}
-			}
-			return parsedEdgeOp{start: i, end: end, label: label, style: sp.style, bidir: sp.bidir}, true
+	var (
+		style   edgeStyle
+		matched bool
+	)
+	switch {
+	case pos+2 <= len(s) && s[pos] == '-' && s[pos+1] == '.':
+		// Dashed: - followed by >=1 dots followed by -
+		p := pos + 1
+		dots := 0
+		for p < len(s) && s[p] == '.' {
+			p++
+			dots++
+		}
+		if dots >= 1 && p < len(s) && s[p] == '-' {
+			pos = p + 1
+			style = edgeDashed
+			matched = true
+		}
+	case pos+2 <= len(s) && s[pos] == '-' && s[pos+1] == '-':
+		// Solid: >=2 dashes (if directed/bidir) or >=3 dashes (if undirected)
+		startDash := pos
+		for pos < len(s) && s[pos] == '-' {
+			pos++
+		}
+		dashes := pos - startDash
+		rightHead := pos < len(s) && s[pos] == '>'
+		if rightHead || (!leftHead && dashes >= 3) {
+			style = edgeSolid
+			matched = true
+		}
+	case pos+2 <= len(s) && s[pos] == '=' && s[pos+1] == '=':
+		// Thick: >=2 equals (if directed/bidir) or >=3 equals (if undirected)
+		startEq := pos
+		for pos < len(s) && s[pos] == '=' {
+			pos++
+		}
+		eqs := pos - startEq
+		rightHead := pos < len(s) && s[pos] == '>'
+		if rightHead || (!leftHead && eqs >= 3) {
+			style = edgeThick
+			matched = true
 		}
 	}
-	return parsedEdgeOp{}, false
+	if !matched {
+		return parsedEdgeOp{}, false
+	}
+
+	rightHead := false
+	if pos < len(s) && s[pos] == '>' {
+		rightHead = true
+		pos++
+	}
+	var arrow edgeArrow
+	switch {
+	case leftHead && rightHead:
+		arrow = arrowBidir
+	case !leftHead && rightHead:
+		arrow = arrowForward
+	case !leftHead && !rightHead:
+		arrow = arrowNone
+	default:
+		// Left '<' without matching '>' is not a valid flowchart link operator.
+		return parsedEdgeOp{}, false
+	}
+
+	end := pos
+	label := ""
+	// Support trailing |label|
+	if !st.noPipe {
+		after := strings.TrimLeft(s[end:], " ")
+		if strings.HasPrefix(after, "|") {
+			if closePipe := strings.IndexByte(after[1:], '|'); closePipe >= 0 {
+				label = unquoteLabel(strings.TrimSpace(after[1 : 1+closePipe]))
+				ws := len(s[end:]) - len(after)
+				end += ws + closePipe + 2
+			} else {
+				st.noPipe = true
+			}
+		}
+	}
+	return parsedEdgeOp{start: i, end: end, label: label, style: style, arrow: arrow}, true
 }
 
 func registerNodeToken(g *mermaidGraph, token, curSub string) *mermaidNode {
@@ -1130,7 +1228,7 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 	gapHasInline := make([]bool, len(layers)-1)
 	gapLabels := make([]string, len(layers)-1)
 	gapStyles := make([]edgeStyle, len(layers)-1)
-	gapBidir := make([]bool, len(layers)-1)
+	gapArrowsKind := make([]edgeArrow, len(layers)-1)
 	gapEdges := make([][]*mermaidEdge, len(layers)-1)
 	var extraEdges []*mermaidEdge
 	reverse := g.dir == "RL"
@@ -1149,7 +1247,7 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 			gapHasInline[li] = true
 			gapLabels[li] = clipMermaidText(edges[0].label, max(8, width/2))
 			gapStyles[li] = edges[0].style
-			gapBidir[li] = edges[0].bidir
+			gapArrowsKind[li] = edges[0].arrow
 		} else if len(edges) > 0 {
 			extraEdges = append(extraEdges, edges...)
 		}
@@ -1164,10 +1262,10 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 		if li < len(gapWidths) {
 			if gapHasInline[li] {
 				minW := 5
-				if gapBidir[li] {
+				if gapArrowsKind[li] == arrowBidir {
 					minW = 6
 				}
-				gapArrows[li] = renderHorizArrow(gapLabels[li], gapStyles[li], gapBidir[li], minW, reverse)
+				gapArrows[li] = renderHorizArrow(gapLabels[li], gapStyles[li], gapArrowsKind[li], minW, reverse)
 			} else {
 				gapArrows[li] = "   "
 			}
@@ -1252,7 +1350,7 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 	return out.lines, out.overflow, true
 }
 
-func renderHorizArrow(label string, style edgeStyle, bidir bool, width int, reverse bool) string {
+func renderHorizArrow(label string, style edgeStyle, arrow edgeArrow, width int, reverse bool) string {
 	ch := "─"
 	switch style {
 	case edgeDashed:
@@ -1260,31 +1358,35 @@ func renderHorizArrow(label string, style edgeStyle, bidir bool, width int, reve
 	case edgeThick:
 		ch = "═"
 	}
-	if bidir {
+	if arrow == arrowBidir {
 		if label == "" {
 			stem := strings.Repeat(ch, max(1, width-4))
 			return mdDiagramEdge.Render(" ◀" + stem + "▶ ")
 		}
 		return mdDiagramEdge.Render(" ◀" + ch + " " + label + " " + ch + "▶ ")
 	}
-	arrow := "▶"
-	if reverse {
-		arrow = "◀"
+	if arrow == arrowNone {
+		if label == "" {
+			stem := strings.Repeat(ch, max(1, width-2))
+			return mdDiagramEdge.Render(" " + stem + " ")
+		}
+		return mdDiagramEdge.Render(" " + ch + " " + label + " " + ch + " ")
 	}
-	if style == edgeUndirected {
-		arrow = ch
+	head := "▶"
+	if reverse {
+		head = "◀"
 	}
 	if label == "" {
 		stem := strings.Repeat(ch, max(1, width-3))
 		if reverse {
-			return mdDiagramEdge.Render(" " + arrow + stem + " ")
+			return mdDiagramEdge.Render(" " + head + stem + " ")
 		}
-		return mdDiagramEdge.Render(" " + stem + arrow + " ")
+		return mdDiagramEdge.Render(" " + stem + head + " ")
 	}
 	if reverse {
-		return mdDiagramEdge.Render(" " + arrow + ch + " " + label + " " + ch + " ")
+		return mdDiagramEdge.Render(" " + head + ch + " " + label + " " + ch + " ")
 	}
-	return mdDiagramEdge.Render(" " + ch + " " + label + " " + ch + arrow + " ")
+	return mdDiagramEdge.Render(" " + ch + " " + label + " " + ch + head + " ")
 }
 
 func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map[string]int, width, budget int) ([]string, bool) {
@@ -1481,7 +1583,7 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 				stem = "║"
 			}
 			pad := strings.Repeat(" ", cx)
-			if e.bidir {
+			if e.arrow == arrowBidir {
 				if !out.add(wrapInSub(pad + mdDiagramEdge.Render("▲"))) {
 					return out.lines, true
 				}
@@ -1497,7 +1599,7 @@ func renderVerticalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLayer map
 				}
 			}
 			head := "▼"
-			if e.style == edgeUndirected && !e.bidir {
+			if e.arrow == arrowNone {
 				head = stem
 			}
 			if !out.add(wrapInSub(pad + mdDiagramEdge.Render(head))) {
@@ -1555,17 +1657,21 @@ func formatEdgeSummary(g *mermaidGraph, e *mermaidEdge, width, maxLines int) ([]
 		dstLabel = n.label
 	}
 	dstLabel = clipMermaidText(dstLabel, labelCap)
-	op := "──▶"
+	ch := "─"
 	switch e.style {
 	case edgeDashed:
-		op = "┄┄▶"
+		ch = "┄"
 	case edgeThick:
-		op = "══▶"
-	case edgeUndirected:
-		op = "───"
+		ch = "═"
 	}
-	if e.bidir {
-		op = "◀─▶"
+	var op string
+	switch e.arrow {
+	case arrowBidir:
+		op = "◀" + ch + "▶"
+	case arrowNone:
+		op = ch + ch + ch
+	default:
+		op = ch + ch + "▶"
 	}
 	prefix := "  "
 	if e.isBack {

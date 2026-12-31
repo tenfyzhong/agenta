@@ -745,8 +745,41 @@ func (m *model) jumpStreamMessageMode(delta int, wrap bool) tea.Cmd {
 	return m.onStreamScrolled(prevFocus, dir)
 }
 
+func (m *model) streamTargetAnchor() string {
+	bodyRoom := m.chatBodyRoom()
+	if bodyRoom <= 0 {
+		return ""
+	}
+	visible, visStart, totalLines := m.streamVisibleAnchors()
+	if len(visible) == 0 {
+		return ""
+	}
+	if m.streamSelected != "" && visible[m.streamSelected] {
+		return m.streamSelected
+	}
+	lines := m.streamLines(m.streamViewportWidth())
+	visEnd := min(totalLines, visStart+bodyRoom)
+	if m.streamFollow {
+		for i := visEnd - 1; i >= visStart; i-- {
+			if lines[i].anchor != "" {
+				return lines[i].anchor
+			}
+		}
+	}
+	for _, line := range lines[visStart:visEnd] {
+		if line.anchor != "" {
+			return line.anchor
+		}
+	}
+	return ""
+}
+
 func (m *model) toggleStreamMessageFold(id string) tea.Cmd {
 	if !m.inTeamChat() || id == "" {
+		return nil
+	}
+	visible, _, _ := m.streamVisibleAnchors()
+	if !visible[id] {
 		return nil
 	}
 	if m.streamCollapsed == nil {
@@ -861,16 +894,16 @@ func (m *model) returnToStreamChat() tea.Cmd {
 func (m *model) streamVisibleAnchors() (visible map[string]bool, visStart, totalLines int) {
 	lines := m.streamLines(m.streamViewportWidth())
 	totalLines = len(lines)
-	if totalLines == 0 {
-		return nil, 0, 0
+	bodyRoom := m.chatBodyRoom()
+	if totalLines == 0 || bodyRoom <= 0 {
+		return nil, 0, totalLines
 	}
-	page := max(1, m.pageSize())
 	if m.streamFollow {
-		visStart = max(0, totalLines-page)
+		visStart = max(0, totalLines-bodyRoom)
 	} else {
-		visStart = max(0, min(m.scroll, totalLines-1))
+		visStart = max(0, min(m.scroll, max(0, totalLines-bodyRoom)))
 	}
-	visEnd := min(totalLines, visStart+page)
+	visEnd := min(totalLines, visStart+bodyRoom)
 	visible = make(map[string]bool)
 	for _, line := range lines[visStart:visEnd] {
 		if line.anchor != "" {
