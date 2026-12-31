@@ -698,6 +698,18 @@ func (g *mermaidGraph) subgraphTitle(id string) string {
 	return strings.Join(parts, " › ")
 }
 
+func isMermaidDirectionDirective(t string) bool {
+	fields := strings.Fields(t)
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "direction") {
+		return false
+	}
+	switch strings.ToUpper(fields[1]) {
+	case "TB", "TD", "BT", "RL", "LR":
+		return true
+	}
+	return false
+}
+
 func parseFlowchart(lines []string, dir string) *mermaidGraph {
 	g := newMermaidGraph(dir)
 	var subStack []string
@@ -712,13 +724,16 @@ func parseFlowchart(lines []string, dir string) *mermaidGraph {
 				return g
 			}
 			t := strings.TrimSpace(stmt)
-			if t == "" || strings.HasPrefix(t, "%%") {
+			if t == "" || strings.HasPrefix(t, "%%") || isMermaidDirectionDirective(t) {
 				continue
 			}
 			if hasPrefixFoldASCII(t, "classdef ") || hasPrefixFoldASCII(t, "class ") ||
 				hasPrefixFoldASCII(t, "style ") || hasPrefixFoldASCII(t, "linkstyle ") ||
-				hasPrefixFoldASCII(t, "click ") || hasPrefixFoldASCII(t, "direction ") {
-				continue
+				hasPrefixFoldASCII(t, "click ") {
+				var st edgeScanState
+				if _, hasEdge := findNextEdgeOp(t, 0, &st); !hasEdge {
+					continue
+				}
 			}
 			if strings.EqualFold(t, "end") {
 				if len(subStack) > 0 {
@@ -1426,7 +1441,7 @@ func tryRenderHorizontalGraph(g *mermaidGraph, layers [][]*mermaidNode, nodeLaye
 		var stacked []string
 		for ni, box := range colBoxes[li] {
 			if ni > 0 {
-				stacked = append(stacked, "")
+				stacked = append(stacked, strings.Repeat(" ", colWidths[li]))
 			}
 			for _, bl := range box {
 				pad := max(0, colWidths[li]-ansi.StringWidth(bl))
@@ -2178,44 +2193,53 @@ func renderSequenceLifelines(sd *sequenceDiagram, width, colW, budget int) ([]st
 		centers[i] = i*colW + leftPad + boxW/2
 	}
 
-	lifelineRow := func() []rune {
-		buf := make([]rune, width)
+	lifelineRow := func() []string {
+		buf := make([]string, width)
 		for i := range buf {
-			buf[i] = ' '
+			buf[i] = " "
 		}
 		for _, c := range centers {
 			if c >= 0 && c < width {
-				buf[c] = '│'
+				buf[c] = "│"
 			}
 		}
 		return buf
 	}
 
-	placeString := func(buf []rune, start int, s string) {
+	placeString := func(buf []string, start int, s string) {
 		col := start
-		for _, r := range s {
-			rw := ansi.StringWidth(string(r))
-			if rw <= 0 {
+		state := -1
+		for rest := s; len(rest) > 0; {
+			var cluster string
+			var w int
+			cluster, rest, w, state = ansi.FirstGraphemeCluster(rest, state)
+			if w <= 0 {
+				if col > start && col-1 < len(buf) {
+					for prev := col - 1; prev >= start; prev-- {
+						if buf[prev] != "" {
+							buf[prev] += cluster
+							break
+						}
+					}
+				}
 				continue
 			}
-			if col < 0 || col+rw > len(buf) {
+			if col < 0 || col+w > len(buf) {
 				break
 			}
-			buf[col] = r
-			for k := 1; k < rw; k++ {
-				buf[col+k] = 0
+			buf[col] = cluster
+			for k := 1; k < w; k++ {
+				buf[col+k] = ""
 			}
-			col += rw
+			col += w
 		}
 	}
 
-	renderCells := func(buf []rune) string {
+	renderCells := func(buf []string) string {
 		var b strings.Builder
 		b.Grow(len(buf))
-		for _, r := range buf {
-			if r != 0 {
-				b.WriteRune(r)
-			}
+		for _, cell := range buf {
+			b.WriteString(cell)
 		}
 		return b.String()
 	}
@@ -2279,22 +2303,22 @@ func renderSequenceLifelines(sd *sequenceDiagram, width, colW, budget int) ([]st
 				// Self-call loop.
 				buf1 := lifelineRow()
 				if fc+2 < width {
-					buf1[fc] = '├'
-					buf1[fc+1] = '─'
-					buf1[fc+2] = '┐'
+					buf1[fc] = "├"
+					buf1[fc+1] = "─"
+					buf1[fc+2] = "┐"
 				}
-				line1 := string(buf1)
+				line1 := renderCells(buf1)
 				if ev.text != "" && fc+4 < width {
 					avail := width - (fc + 4)
-					line1 = string(buf1[:fc+3]) + " " + mdDiagramEdge.Render(clipMermaidText(ev.text, avail))
+					line1 = renderCells(buf1[:fc+3]) + " " + mdDiagramEdge.Render(clipMermaidText(ev.text, avail))
 				}
 				buf2 := lifelineRow()
 				if fc+2 < width {
-					buf2[fc] = '◀'
-					buf2[fc+1] = '─'
-					buf2[fc+2] = '┘'
+					buf2[fc] = "◀"
+					buf2[fc+1] = "─"
+					buf2[fc+2] = "┘"
 				}
-				if !out.add(line1) || !out.add(string(buf2)) {
+				if !out.add(line1) || !out.add(renderCells(buf2)) {
 					return out.lines, true
 				}
 				continue
@@ -2312,34 +2336,34 @@ func renderSequenceLifelines(sd *sequenceDiagram, width, colW, budget int) ([]st
 				}
 			}
 			arrowBuf := lifelineRow()
-			stem := '─'
+			stem := "─"
 			if ev.dashed {
-				stem = '┄'
+				stem = "┄"
 			}
 			for x := leftC + 1; x < rightC; x++ {
 				arrowBuf[x] = stem
 			}
 			if fc < tc {
-				arrowBuf[leftC] = '├'
-				head := '▶'
+				arrowBuf[leftC] = "├"
+				head := "▶"
 				if ev.cross {
-					head = '✕'
+					head = "✕"
 				}
 				arrowBuf[rightC-1] = head
 			} else {
-				arrowBuf[rightC] = '┤'
-				head := '◀'
+				arrowBuf[rightC] = "┤"
+				head := "◀"
 				if ev.cross {
-					head = '✕'
+					head = "✕"
 				}
 				arrowBuf[leftC+1] = head
 			}
-			if !out.add(string(arrowBuf)) {
+			if !out.add(renderCells(arrowBuf)) {
 				return out.lines, true
 			}
 		}
 	}
-	out.add(string(lifelineRow()))
+	out.add(renderCells(lifelineRow()))
 	return out.lines, out.overflow
 }
 
@@ -2450,7 +2474,7 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 			return g
 		}
 		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "%%") || hasPrefixFoldASCII(t, "direction ") {
+		if t == "" || strings.HasPrefix(t, "%%") || isMermaidDirectionDirective(t) {
 			continue
 		}
 		if t == "}" {
@@ -2462,10 +2486,6 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 		curSub := ""
 		if len(subStack) > 0 {
 			curSub = subStack[len(subStack)-1]
-		}
-		// Skip known styling directives.
-		if hasPrefixFoldASCII(t, "classdef ") || hasPrefixFoldASCII(t, "class ") || hasPrefixFoldASCII(t, "style ") {
-			continue
 		}
 		// Unsupported state constructs (notes, concurrency bars, stereotypes) fall
 		// back cleanly to the framed source view rather than silently dropping content.
@@ -2559,6 +2579,11 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 				g.ensureNode(id, id, shapeRound, false, curSub, true)
 				continue
 			}
+		}
+		// Skip top-level styling directives only after structural transitions,
+		// descriptions, and bare states so states named Style/Class still parse.
+		if hasPrefixFoldASCII(t, "classdef ") || hasPrefixFoldASCII(t, "class ") || hasPrefixFoldASCII(t, "style ") {
+			continue
 		}
 		// Any remaining unrecognized statement falls back to framed source.
 		g.overflow = true
@@ -2787,27 +2812,17 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 			d.addMember(activeClass, t)
 			continue
 		}
-		if hasPrefixFoldASCII(t, "direction ") || hasPrefixFoldASCII(t, "classdef ") ||
-			hasPrefixFoldASCII(t, "style ") || hasPrefixFoldASCII(t, "cssclass ") {
-			continue
-		}
-		if hasPrefixFoldASCII(t, "class ") {
-			rest := strings.TrimSpace(t[6:])
-			openBrace := strings.HasSuffix(rest, "{")
-			name := stripNodeClassSuffix(strings.TrimSpace(strings.TrimSuffix(rest, "{")))
-			b := d.ensureBox(name)
-			if openBrace {
-				activeClass = b
-			}
+		if isMermaidDirectionDirective(t) {
 			continue
 		}
 		// Split optional label at the first unquoted non-`:::` colon before
 		// matching relation operators outside quoted cardinality strings so
 		// ranges like "0..*" are never mistaken for the ".." relation operator.
-		header, label := t, ""
+		header, label, hasColon := t, "", false
 		if colon := indexMermaidColon(t); colon >= 0 {
 			header = strings.TrimSpace(t[:colon])
 			label = strings.TrimSpace(t[colon+1:])
+			hasColon = true
 		}
 		matchedRel := false
 		inQuote := byte(0)
@@ -2830,13 +2845,29 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 		if matchedRel {
 			continue
 		}
-		// Inline member: ClassName : +member
-		if colon := indexMermaidColon(t); colon > 0 {
-			name := stripNodeClassSuffix(firstWord(strings.TrimSpace(t[:colon])))
-			member := strings.TrimSpace(t[colon+1:])
-			if b := d.ensureBox(name); b != nil && member != "" {
-				d.addMember(b, member)
+		// Inline member: ClassName : +member (single identifier before ':').
+		if hasColon && header != "" && !strings.ContainsAny(header, " \t") {
+			name := stripNodeClassSuffix(header)
+			if b := d.ensureBox(name); b != nil && label != "" {
+				d.addMember(b, label)
 			}
+			continue
+		}
+		// Class declaration: `class Name` or `class Name {`
+		if hasPrefixFoldASCII(t, "class ") {
+			rest := strings.TrimSpace(t[6:])
+			openBrace := strings.HasSuffix(rest, "{")
+			name := stripNodeClassSuffix(strings.TrimSpace(strings.TrimSuffix(rest, "{")))
+			b := d.ensureBox(name)
+			if openBrace {
+				activeClass = b
+			}
+			continue
+		}
+		// Skip top-level styling directives after structural relations and
+		// single-identifier inline members so classes named Style/Direction work.
+		if hasPrefixFoldASCII(t, "classdef ") || hasPrefixFoldASCII(t, "style ") || hasPrefixFoldASCII(t, "cssclass ") {
+			continue
 		}
 	}
 	return d

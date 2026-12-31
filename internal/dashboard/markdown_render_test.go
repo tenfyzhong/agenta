@@ -1551,6 +1551,166 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		}
 	}
 
+	// Whitespace equivalence for classes/states/nodes named after styling directives
+	// (e.g. Style, Direction, Click) must match compact syntax identically.
+	styleSpacedClass := strings.Join([]string{
+		"```mermaid",
+		"classDiagram",
+		"  direction LR",
+		"  classDef accent fill:#f00",
+		"  style Widget fill:#0f0",
+		`  cssClass "Widget" accent`,
+		"  class Style",
+		"  class Widget",
+		"  Style --> Widget : spaced",
+		"  Style : +theme",
+		"```",
+	}, "\n")
+	styleCompactClass := strings.Join([]string{
+		"```mermaid",
+		"classDiagram",
+		"  direction LR",
+		"  classDef accent fill:#f00",
+		"  style Widget fill:#0f0",
+		`  cssClass "Widget" accent`,
+		"  class Style",
+		"  class Widget",
+		"  Style-->Widget : spaced",
+		"  Style: +theme",
+		"```",
+	}, "\n")
+	spLines, _ := renderMarkdownLines(styleSpacedClass, 72, 0)
+	cpLines, _ := renderMarkdownLines(styleCompactClass, 72, 0)
+	spPlain, cpPlain := stripLines(spLines), stripLines(cpLines)
+	if spPlain != cpPlain {
+		t.Fatalf("classDiagram spaced vs compact Style diverged:\n--- spaced ---\n%s\n--- compact ---\n%s", spPlain, cpPlain)
+	}
+	for _, want := range []string{"Style", "Widget", "+theme", "Style --> Widget : spaced"} {
+		if !strings.Contains(spPlain, want) {
+			t.Fatalf("classDiagram Style missing %q:\n%s", want, spPlain)
+		}
+	}
+	for _, bad := range []string{"classDef", "cssClass", "fill:#0f0", "direction"} {
+		if strings.Contains(spPlain, bad) {
+			t.Fatalf("classDiagram Style leaked directive %q:\n%s", bad, spPlain)
+		}
+	}
+
+	// Sibling check: stateDiagram-v2 and flowchart TD with nodes named Style/Click/Direction.
+	styleStateSrc := strings.Join([]string{
+		"```mermaid",
+		"stateDiagram-v2",
+		"  direction LR",
+		"  classDef hot fill:#f00",
+		"  style Next fill:#0f0",
+		"  Style --> Next : apply",
+		"  Style : active",
+		"```",
+	}, "\n")
+	ssLines, _ := renderMarkdownLines(styleStateSrc, 72, 0)
+	ssPlain := stripLines(ssLines)
+	for _, want := range []string{"Style: active", "Next", "apply"} {
+		if !strings.Contains(ssPlain, want) {
+			t.Fatalf("stateDiagram Style missing %q:\n%s", want, ssPlain)
+		}
+	}
+	styleFlowSrc := strings.Join([]string{
+		"```mermaid",
+		"flowchart TD",
+		"  direction LR",
+		"  style Style fill:#f00",
+		`  click Click "https://example.com"`,
+		"  Style --> Click",
+		"```",
+	}, "\n")
+	sfLines, _ := renderMarkdownLines(styleFlowSrc, 72, 0)
+	sfPlain := stripLines(sfLines)
+	for _, want := range []string{"│ Style │", "│ Click │"} {
+		if !strings.Contains(sfPlain, want) {
+			t.Fatalf("flowchart Style/Click missing %q:\n%s", want, sfPlain)
+		}
+	}
+
+	// Unequal stack heights in flowchart LR and RL: spacer between stacked nodes
+	// must be padded to colWidths[li] so box borders and label rows stay aligned.
+	for _, dir := range []string{"LR", "RL"} {
+		lrSrc := strings.Join([]string{
+			"```mermaid",
+			"flowchart " + dir,
+			"  A --> C",
+			"  B --> C",
+			"  C --> D",
+			"```",
+		}, "\n")
+		lrLines, _ := renderMarkdownLines(lrSrc, 80, 0)
+		assertWidthAndSafety(t, "unequal-stack-"+dir, lrLines, 80)
+		var rows []string
+		for _, l := range lrLines {
+			rows = append(rows, ansi.Strip(l))
+		}
+		for _, node := range []string{"C", "D"} {
+			needle := "│ " + node + " │"
+			found := -1
+			for i, r := range rows {
+				if col := strings.Index(r, needle); col >= 0 {
+					found = i
+					// Box top and bottom borders immediately above and below must start at the exact same visual column!
+					midVisCol := ansi.StringWidth(r[:col])
+					if i == 0 || i+1 >= len(rows) {
+						t.Fatalf("unequal-stack-%s: %q at boundary row %d:\n%s", dir, needle, i, strings.Join(rows, "\n"))
+					}
+					topByte := strings.Index(rows[i-1], "┌───┐")
+					botByte := strings.Index(rows[i+1], "└───┘")
+					// Find the border box matching midVisCol on rows[i-1] and rows[i+1].
+					hasBorderAt := func(row, border string, wantVisCol int) bool {
+						for off := 0; off < len(row); {
+							idx := strings.Index(row[off:], border)
+							if idx < 0 {
+								return false
+							}
+							pos := off + idx
+							if ansi.StringWidth(row[:pos]) == wantVisCol {
+								return true
+							}
+							off = pos + len(border)
+						}
+						return false
+					}
+					if topByte < 0 || botByte < 0 || !hasBorderAt(rows[i-1], "┌───┐", midVisCol) || !hasBorderAt(rows[i+1], "└───┘", midVisCol) {
+						t.Fatalf("unequal-stack-%s: box %q misaligned at visual col %d:\n%s",
+							dir, node, midVisCol, strings.Join(rows, "\n"))
+					}
+					break
+				}
+			}
+			if found < 0 {
+				t.Fatalf("unequal-stack-%s: missing box %q:\n%s", dir, needle, strings.Join(rows, "\n"))
+			}
+		}
+	}
+
+	// Wide and compact sequenceDiagram must both preserve combining marks
+	// (e.g. Cafe + U+0301) and ZWJ emoji grapheme clusters without stripping!
+	cafe := "Cafe\u0301"
+	family := "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 ok"
+	seqGraphemeSrc := strings.Join([]string{
+		"```mermaid",
+		"sequenceDiagram",
+		"  A->>B: " + cafe,
+		"  B-->>A: " + family,
+		"```",
+	}, "\n")
+	for _, width := range []int{80, 30} {
+		gLines, _ := renderMarkdownLines(seqGraphemeSrc, width, 0)
+		assertWidthAndSafety(t, fmt.Sprintf("seq-grapheme-w%d", width), gLines, width)
+		gPlain := stripLines(gLines)
+		for _, want := range []string{cafe, family} {
+			if !strings.Contains(gPlain, want) {
+				t.Fatalf("seq-grapheme width=%d missing %q:\n%s", width, want, gPlain)
+			}
+		}
+	}
+
 	// 4. ER diagram with colon directly attached to entity name (`ORDER: places`)
 	// AND quoted entity names containing spaces/colons on either side!
 	erSrc := "```mermaid\nerDiagram\n  CUSTOMER ||--o{ ORDER: places\n```"

@@ -195,6 +195,59 @@ func (m *model) ensureChatSelectionVisible() {
 	}
 }
 
+func (m *model) chatInitialCardIndex(anchors []string, delta int) int {
+	lines := m.chatLines()
+	visStart, visEnd := renderedDocRange(len(lines), m.scroll, m.chatBodyRoom())
+	base := -1
+	if visStart < visEnd {
+		if delta < 0 || m.chatFollow {
+			for i := visEnd - 1; i >= visStart; i-- {
+				if idx := slices.Index(anchors, lines[i].anchor); idx >= 0 {
+					base = idx
+					break
+				}
+			}
+		} else {
+			for i := visStart; i < visEnd; i++ {
+				if idx := slices.Index(anchors, lines[i].anchor); idx >= 0 {
+					base = idx
+					break
+				}
+			}
+		}
+	}
+	if base < 0 {
+		if delta >= 0 {
+			for i := visStart; i < len(lines); i++ {
+				if idx := slices.Index(anchors, lines[i].anchor); idx >= 0 {
+					base = idx
+					break
+				}
+			}
+			if base < 0 {
+				base = len(anchors) - 1
+			}
+		} else {
+			for i := min(visEnd-1, len(lines)-1); i >= 0; i-- {
+				if idx := slices.Index(anchors, lines[i].anchor); idx >= 0 {
+					base = idx
+					break
+				}
+			}
+			if base < 0 {
+				base = 0
+			}
+		}
+	}
+	if delta > 0 {
+		return max(0, min(base+delta-1, len(anchors)-1))
+	}
+	if delta < 0 {
+		return max(0, min(base+delta+1, len(anchors)-1))
+	}
+	return base
+}
+
 func (m *model) jumpChatCard(delta int) tea.Cmd {
 	if m.panel != discussionChatPanel {
 		return nil
@@ -206,11 +259,7 @@ func (m *model) jumpChatCard(delta int) tea.Cmd {
 	prevFocus := m.chatVisibleFocusKey()
 	cur := slices.Index(anchors, m.chatSelected)
 	if cur < 0 {
-		if delta >= 0 {
-			cur = 0
-		} else {
-			cur = len(anchors) - 1
-		}
+		cur = m.chatInitialCardIndex(anchors, delta)
 	} else {
 		cur = max(0, min(cur+delta, len(anchors)-1))
 	}

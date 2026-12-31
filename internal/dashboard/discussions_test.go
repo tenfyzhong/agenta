@@ -2819,6 +2819,81 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 		t.Fatalf("Space at live tail should fold a visible tail card, collapsed=%v visible=%v", m.chatCollapsed, visible)
 	}
 
+	// Opening a long discussion chatroom at live tail leaves chatSelected empty:
+	// first J must select a visible tail card (NOT off-screen topic), and K/counts
+	// from unselected live-tail or mid-scroll positions must start from visible cards.
+	openAtTail := func() *model {
+		mt := newModel(t.Context(), &chatClient{snap: snap, bodies: client.bodies}, "g1", false)
+		t.Cleanup(mt.cancel)
+		mt.width, mt.height = 100, 18
+		mt.send(snapshotMsg{team: "g1", generation: mt.generation, snapshot: snap})
+		mt.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+		drainAllChatWaves(t, mt, mt.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
+		return mt
+	}
+
+	mTailJ := openAtTail()
+	tailVis, _, _ := mTailJ.chatVisibleAnchors()
+	mTailJ.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
+	if mTailJ.chatSelected == "topic" || !tailVis[mTailJ.chatSelected] {
+		t.Fatalf("first J at live tail jumped off-screen: selected=%q scroll=%d visible=%v", mTailJ.chatSelected, mTailJ.scroll, tailVis)
+	}
+
+	// Counted 2K from unselected live tail must step backward from the visible tail card.
+	mTail2K := openAtTail()
+	anchors := mTail2K.chatCollapsibleAnchors()
+	mTail2K.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	mTail2K.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'K'}})
+	wantTail2K := anchors[max(0, len(anchors)-2)]
+	if mTail2K.chatSelected != wantTail2K {
+		t.Fatalf("2K at unselected live tail: got %q, want %q (anchors=%v)", mTail2K.chatSelected, wantTail2K, anchors)
+	}
+
+	// Manual scroll to middle while unselected: J/2J start from first visible card,
+	// K/2K start from last visible card, never jumping to global ends.
+	mMid := openAtTail()
+	midLines := mMid.chatLines()
+	midIdx := -1
+	for i, line := range midLines {
+		if line.anchor == anchors[2] {
+			midIdx = i
+			break
+		}
+	}
+	if midIdx < 0 {
+		t.Fatalf("could not find anchor %q in chat lines", anchors[2])
+	}
+	mMid.chatFollow = false
+	mMid.chatSelected = ""
+	mMid.clampChatScroll(midIdx)
+	mMid.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
+	if mMid.chatSelected != anchors[2] {
+		t.Fatalf("first J at mid-scroll unselected: got %q, want %q", mMid.chatSelected, anchors[2])
+	}
+	mMid.chatSelected = ""
+	mMid.clampChatScroll(midIdx)
+	mMid.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	mMid.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'J'}})
+	if mMid.chatSelected != anchors[3] {
+		t.Fatalf("2J at mid-scroll unselected: got %q, want %q", mMid.chatSelected, anchors[3])
+	}
+	mMid.chatSelected = ""
+	mMid.clampChatScroll(midIdx)
+	midVis, _, _ := mMid.chatVisibleAnchors()
+	lastMidIdx := -1
+	for i := len(anchors) - 1; i >= 0; i-- {
+		if midVis[anchors[i]] {
+			lastMidIdx = i
+			break
+		}
+	}
+	mMid.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	mMid.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'K'}})
+	wantMid2K := anchors[max(0, lastMidIdx-1)]
+	if mMid.chatSelected != wantMid2K {
+		t.Fatalf("2K at mid-scroll unselected: got %q, want %q (lastMidIdx=%d anchors=%v)", mMid.chatSelected, wantMid2K, lastMidIdx, anchors)
+	}
+
 	// M10: In a tiny 1-2 row viewport showing ONLY the concluded footer (or ONLY header metadata at Home),
 	// Space/z must leave fold state completely unchanged instead of folding an invisible card!
 	snapTiny := discussionSnapshot()
