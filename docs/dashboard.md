@@ -210,6 +210,11 @@ In either preview, press `p` to open a read-only copy in your default editor
 standard terminal viewer). Clicking a `Plan` or `Assignment` link in task
 or worker details opens the editor directly. The original file is never modified.
 
+For an automatic review loop, select the write task to see the current
+round, reviewer and previous verdicts with commit prefixes and report refs.
+The attention filter includes paused loops. Inspect the write task with
+`agenta call read` before using `resume`.
+
 Dashboard updates carry document metadata. A preview reads and checks the
 selected local file only when opened. Viewing it does not confirm a worker
 read or acknowledge a result on behalf of the parent.

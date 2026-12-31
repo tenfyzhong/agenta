@@ -155,6 +155,20 @@ func (m *model) taskDetailLines(task board.Task) []docLine {
 		{text: primary.Render(CleanText(m.taskLabel(task.ID)))},
 		{text: detail("Status", state)},
 	}
+	if task.ReviewRound > 0 {
+		label := fmt.Sprintf("%d · %s", task.ReviewRound, m.workerName(m.findWorker(task.Reviewer)))
+		if task.ReviewPaused {
+			label += " · paused"
+		}
+		rows = append(rows, docLine{text: detail("Review round", label)})
+		for i, round := range task.ReviewHistory {
+			value := fallback(round.Verdict, "pending") + " · " + shortID(round.Commit)
+			if round.Report != "" {
+				value += " · " + round.Report
+			}
+			rows = append(rows, docLine{text: detail(fmt.Sprintf("Round %d", i+1), value)})
+		}
+	}
 	if task.Reason != "" {
 		rows = append(rows, docLine{text: detail("Reason", task.Reason)})
 	}

@@ -240,7 +240,9 @@ reference, then run `agenta call delegate < tasks.json` from the workspace.
 
 The response maps submission keys to persistent task IDs. Use those IDs for
 later calls. `review: true` requires parent acceptance via `accept` before
-integration.
+integration. For writes with sources, use `reviewer` to select a separate
+agent and `review_loop: {"mode":"until_pass"}` for
+[automatic corrections](plans.md#automatic-corrections).
 A worker may delegate within its permission level. The root is depth zero.
 Agenta allows two delegation levels and six simultaneous workers per
 team. Only the delegating parent can cancel its task.

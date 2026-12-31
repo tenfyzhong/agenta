@@ -559,6 +559,11 @@ func (m *model) taskRow(task board.Task, width int) string {
 	active := task.ID == m.task && m.list == tasksPanel
 	state := taskStyle(task).Render(CleanText(stateLabel(task.State)))
 	title := m.taskLabel(task.ID)
+	if task.ReviewPaused {
+		state = notice.Render("Paused") + " " + state
+	} else if task.ReviewRound > 0 {
+		state += fmt.Sprintf(" R%d", task.ReviewRound)
+	}
 	if task.Hold && task.State != "paused" {
 		state = notice.Render("Held") + " " + state
 	}

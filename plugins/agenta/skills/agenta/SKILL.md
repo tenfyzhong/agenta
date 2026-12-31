@@ -5,13 +5,14 @@ description: Delegate tasks to agy (Antigravity), Codex, Claude Code, OpenCode, 
 
 # Agenta
 
-Use Agenta CLI for delegation. Preserve the requested agent, workspace and conversation. Do not launch delegated agents directly.
+Delegate only via Agenta CLI. Keep the requested agent, workspace and conversation.
 
 - Read-only task — `agenta help delegate`
-- Implementation — `agenta help plan`. Keep the verbatim request in `sources/`, task excerpts in `sources/scoped/` and full audits in `sources/reference/`. Map requirements to task `checks` and collect the independent review.
+- Implementation — `agenta help plan`. Put the verbatim request in `sources/`, excerpts in `sources/scoped/` and audits in `sources/reference/`. Map requirements to `checks` and collect the review.
+- Until LGTM — delegate with `review_loop: {"mode":"until_pass"}` and the requested `reviewer`.
 - Parallel or dependent tasks — `agenta help team`
-- Resume or inspect work — `agenta help receive`
-- Gather results — `agenta help collect`
+- Resume — `agenta help receive`
+- Results — `agenta help collect`
 - Managed worker — `agenta call receive` or its restricted CLI bridge
 
-Load only the current topic and follow the returned `wake_mode` and `next` instructions without polling loops. Verify results before reporting completion.
+Load only the relevant topic. Follow `wake_mode` and `next` without polling. Verify results.

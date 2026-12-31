@@ -558,6 +558,14 @@ func Verify(ctx context.Context, dir, mode, base string) (string, error) {
 	return "", fmt.Errorf("commit %s lacks a valid Signed-off-by trailer", head)
 }
 
+// CommitTree identifies content independently of amend metadata.
+func CommitTree(ctx context.Context, dir, commit string) (string, error) {
+	if !commitID(commit) {
+		return "", errors.New("invalid candidate commit")
+	}
+	return git(ctx, dir, "rev-parse", "--verify", commit+"^{tree}")
+}
+
 func validSignoff(value string) bool {
 	name, address, ok := strings.Cut(strings.TrimSpace(value), " <")
 	if !ok || name == "" || !strings.HasSuffix(address, ">") {

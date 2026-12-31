@@ -12,6 +12,10 @@ import (
 )
 
 type message struct {
+	ReviewRound      int                 `json:"review_round,omitempty"`
+	ReviewBase       string              `json:"review_base,omitempty"`
+	ReviewCommit     string              `json:"review_commit,omitempty"`
+	PreviousCommit   string              `json:"previous_commit,omitempty"`
 	CandidateDir     string              `json:"candidate_dir,omitempty"`
 	Feedback         string              `json:"feedback_ref,omitempty"`
 	ReviewOf         string              `json:"review_of,omitempty"`
@@ -313,8 +317,16 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			m.Title = j.Title
 			m.ReviewOf = j.ReviewOf
 			m.Feedback = j.Feedback
+			m.ReviewRound = j.reviewRound()
 			if target := tx.task(j.ReviewOf); target != nil {
 				m.CandidateDir = tx.member(target.Worker).Dir
+				if j.Round > 0 {
+					round := target.Loop.History[j.Round-1]
+					m.ReviewBase, m.ReviewCommit = round.Base, round.Commit
+					if j.Round > 1 {
+						m.PreviousCommit = target.Loop.History[j.Round-2].Commit
+					}
+				}
 			}
 			m.Mode = j.Mode
 			m.Role, m.RoleInstructions = tx.me.Role, tx.me.RoleInstructions

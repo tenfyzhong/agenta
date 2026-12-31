@@ -171,7 +171,10 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 		a.ExitInboxSeq = tx.latestActorSeq(a.ID)
 	}
 	if j.ReviewerQueue != "" {
-		tx.queueReview(j)
+		err = tx.submitCandidate(ctx, j)
+	} else if j.Round > 0 {
+		// Automatic review results stay in the batch without waking the parent.
+		err = tx.finishReview(j)
 	} else if j.State != "pending_integration" || j.ParentTask != "" {
 		err = tx.resultNotice(j)
 		if err == nil && j.ReviewOf != "" {
@@ -513,6 +516,9 @@ func (tx *transaction) redeliver(j *task) error {
 	}
 	j.Assessment = ""
 	j.Message, j.State = m.ID, "assigned"
+	if (j.Loop != nil || j.Round > 0) && a.manualInbox() {
+		a.ExitTask = j.ID
+	}
 	return nil
 }
 
@@ -530,6 +536,15 @@ func (tx *transaction) cancelChildren(parent *task) error {
 		}
 	}
 	return nil
+}
+
+// Both retry and supersession release the old blocked delivery. The normal
+// grace period still protects a busy worker or a human takeover.
+func (j *task) releaseBlockedSession(a *member) {
+	if (j.Loop != nil || j.Round > 0) && (j.State == "blocked" || j.State == "failed") &&
+		a != nil && a.Online && a.manualInbox() && a.Active == "" && a.Current == "" {
+		a.ExitTask = j.ID
+	}
 }
 
 func (tx *transaction) cancelTask(j *task) error {
@@ -552,6 +567,10 @@ func (tx *transaction) cancelTask(j *task) error {
 		return err
 	}
 	a := tx.member(j.Worker)
+	j.releaseBlockedSession(a)
+	if j.Loop != nil {
+		j.Loop.Paused, j.Loop.OwnerPaused = false, false
+	}
 	if a.hasUnconfirmedLaunch(j) {
 		j.State = "cancelled"
 		return tx.releaseUnconfirmedLaunch(j, a)
@@ -622,6 +641,10 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			}
 		}
 	case "retry":
+		j.releaseBlockedSession(a)
+		if j.Loop != nil && j.Loop.Paused && j.State == "review" {
+			return nil, errors.New("resume the paused review loop")
+		}
 		if j.State == "review" && j.ReviewTask != "" {
 			if err := tx.retryGaps(j, a); err != nil {
 				return nil, err
@@ -655,16 +678,32 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		j.Hold = false
 		j.Snapshot = nil
 	case "pause":
+		if j.Loop != nil && (j.State == "review" || j.State == "running" || j.State == "assigned" || j.State == "preparing") {
+			if rev := tx.task(j.ReviewTask); rev != nil && rev.State == "done" {
+				return nil, errors.New("review already settled")
+			}
+			j.Loop.Paused, j.Loop.OwnerPaused = true, true
+			break
+		}
 		if j.State != "waiting" {
 			return nil, errors.New("only queued tasks can be paused")
 		}
 		j.State = "paused"
 	case "resume":
+		if j.Loop != nil && j.Loop.Paused && j.State != "paused" {
+			if err := tx.resumeLoop(ctx, j); err != nil {
+				return nil, err
+			}
+			break
+		}
 		if j.State != "paused" {
 			return nil, errors.New("task is not paused")
 		}
 		j.State = "waiting"
 	case "accept":
+		if j.Loop != nil && j.Loop.Paused {
+			return nil, errors.New("resume the paused review loop")
+		}
 		if j.ReviewerQueue != "" {
 			rev := tx.task(j.ReviewTask)
 			if rev == nil || rev.State != "done" || rev.Verdict != "pass" || rev.ReviewRef != j.Result.Ref {
@@ -673,6 +712,11 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		}
 		if j.State != "review" || j.Hold {
 			return nil, errors.New("task is not ready for acceptance")
+		}
+		if j.Loop != nil {
+			if err := tx.verifyCandidate(ctx, j); err != nil {
+				return nil, err
+			}
 		}
 		if err := tx.setResultNotice(j, "task.review", "cancelled"); err != nil {
 			return nil, err
@@ -686,25 +730,9 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 			return nil, err
 		}
 		if j.Hold && (j.State == "done" || j.State == "review" || j.State == "integration_blocked" || j.State == "pending_integration") {
-			if err := tx.retireResultNotices(j); err != nil {
+			if err := tx.requeueCandidate(j); err != nil {
 				return nil, err
 			}
-			if err := tx.cancelChildren(j); err != nil {
-				return nil, err
-			}
-			if err := tx.retireIntegrationNotice(j); err != nil {
-				return nil, err
-			}
-			j.IntegrationHead, j.IntegrationBatch, j.AppliedCommit = "", "", ""
-			j.Result, j.AckedRef, j.ReadEvidence = version{}, "", nil
-			j.Assessment, j.ReviewTask, j.Feedback = "", "", ""
-			j.Conflict = nil
-			j.State = "waiting"
-			j.Hold = false
-			j.Reason = ""
-			j.Worker = ""
-			j.Message = ""
-			j.Snapshot = nil
 			break
 		}
 		if !j.Hold || a == nil || a.Active != j.ID {
@@ -714,20 +742,24 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		if !ready {
 			return nil, errors.New("dependencies are not ready")
 		}
-		_, head, e := tx.host.Prepare(ctx, Launch{Root: tx.Root, Member: a.ID, Team: tx.ID, Mode: j.Mode}, commits(updated))
+		dir, head, e := tx.host.Prepare(ctx, Launch{Root: tx.Root, Member: a.ID, Team: tx.ID, Mode: j.Mode}, commits(updated))
 		if e != nil {
 			return nil, e
 		}
-		j.Base = head
+		base, e := tx.preparedBase(ctx, j, a, dir, head, commits(updated))
+		if e != nil {
+			return nil, e
+		}
+		j.Base = base
 		snapshot, e := json.Marshal(updated)
 		if e != nil {
 			return nil, e
 		}
-		if _, e = tx.db.Exec("UPDATE runs SET snapshot=?,base=? WHERE id=? AND team=?", snapshot, head, j.Execution, tx.ID); e != nil {
+		if _, e = tx.db.Exec("UPDATE runs SET snapshot=?,base=? WHERE id=? AND team=?", snapshot, base, j.Execution, tx.ID); e != nil {
 			return nil, e
 		}
 		j.Snapshot = updated
-		j.InputRevision++
+		j.renewInputs()
 		j.Assessment = ""
 		j.Hold = false
 		j.Reason = ""
@@ -791,4 +823,43 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 	}
 	tx.dirty = true
 	return object{"task": j.ID, "state": j.State, "ref": j.Result.Ref}, nil
+}
+
+// Retire notices and superseded review work together. Unintegrated candidates
+// stay on the same checkout so the next review still covers the full diff.
+func (tx *transaction) requeueCandidate(j *task) error {
+	if err := tx.retireResultNotices(j); err != nil {
+		return err
+	}
+	if err := tx.cancelChildren(j); err != nil {
+		return err
+	}
+	if err := tx.retireIntegrationNotice(j); err != nil {
+		return err
+	}
+	j.IntegrationHead, j.IntegrationBatch, j.AppliedCommit = "", "", ""
+	var feedback string
+	if j.Loop != nil {
+		j.renewInputs()
+		if j.State == "done" {
+			j.Loop.Writer = ""
+			j.Loop.Dependencies = nil
+		} else {
+			// The review may not have finished. In that case give the writer
+			// its own superseded report as context for the new inputs.
+			feedback = j.Loop.latest().Report
+			if feedback == "" {
+				feedback = j.Result.Ref
+			}
+		}
+	}
+	j.resetCandidate(feedback)
+	j.Conflict = nil
+	j.State = "waiting"
+	j.Hold = false
+	j.Reason = ""
+	j.Worker = ""
+	j.Message = ""
+	j.Snapshot = nil
+	return nil
 }
