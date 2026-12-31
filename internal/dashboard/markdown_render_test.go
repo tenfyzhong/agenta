@@ -971,12 +971,49 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		t.Fatalf("sequence message with -->> in text mis-parsed:\n%s", seqPlain)
 	}
 
-	// 2. State transition must NOT overwrite explicit `state "Label" as id`.
+	// 2. State transition must NOT overwrite explicit `state "Label" as id`,
+	// quoted descriptions containing " as " must match alias outside quotes,
+	// and state descriptions containing "-->" after colon must stay descriptions!
 	stateSrc := "```mermaid\nstateDiagram-v2\n  state \"Idle State\" as s1\n  s1 --> s2 : wake\n```"
 	stLines, _ := renderMarkdownLines(stateSrc, 72, 0)
 	stPlain := stripLines(stLines)
 	if !strings.Contains(stPlain, "Idle State") {
 		t.Fatalf("state transition overwrote explicit label 'Idle State':\n%s", stPlain)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		lines     []string
+		wantS1Lbl string
+	}{
+		{
+			name:      "quoted_as_inside_state_label",
+			lines:     []string{`state "Save as draft" as s1`, `s1 --> s2 : wake`},
+			wantS1Lbl: "Save as draft",
+		},
+		{
+			name:      "arrow_inside_state_description_after_colon",
+			lines:     []string{`s1 : tap --> confirm`, `s1 --> s2 : wake`},
+			wantS1Lbl: "s1: tap --> confirm",
+		},
+	} {
+		g := parseStateDiagram(tc.lines)
+		if len(g.nodes) != 2 || g.nodes[0].id != "s1" || g.nodes[1].id != "s2" {
+			t.Fatalf("%s: expected exactly nodes [s1, s2], got %+v", tc.name, g.nodes)
+		}
+		if g.nodes[0].label != tc.wantS1Lbl || g.nodes[1].label != "s2" {
+			t.Fatalf("%s: got labels (%q, %q), want (%q, %q)", tc.name, g.nodes[0].label, g.nodes[1].label, tc.wantS1Lbl, "s2")
+		}
+		if len(g.edges) != 1 || g.edges[0].from != "s1" || g.edges[0].to != "s2" || g.edges[0].label != "wake" {
+			t.Fatalf("%s: expected sole edge s1->s2 (wake), got %+v", tc.name, g.edges)
+		}
+		md := "```mermaid\nstateDiagram-v2\n  " + strings.Join(tc.lines, "\n  ") + "\n```"
+		rendered, _ := renderMarkdownLines(md, 72, 0)
+		assertWidthAndSafety(t, tc.name, rendered, 72)
+		plain := stripLines(rendered)
+		if !strings.Contains(plain, "│ "+tc.wantS1Lbl+" │") || !strings.Contains(plain, "│ s2 │") || !strings.Contains(plain, "wake") {
+			t.Fatalf("%s: rendered state diagram missing expected literal labels:\n%s", tc.name, plain)
+		}
 	}
 
 	// 3. Class diagram with quoted cardinality multiplicities, including "0..*" ranges on either side!

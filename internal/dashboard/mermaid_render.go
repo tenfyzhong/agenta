@@ -151,6 +151,42 @@ func (o *mermaidOut) add(line string) bool {
 	return true
 }
 
+// indexFoldASCIIUnquoted returns the first byte index of ASCII needle in s
+// outside double-quoted strings using ASCII-only case folding.
+func indexFoldASCIIUnquoted(s, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	inQuote := byte(0)
+	for i := 0; i <= len(s)-n; i++ {
+		if advanceMermaidQuote(s, i, &inQuote) {
+			continue
+		}
+		matched := true
+		for j := 0; j < n; j++ {
+			a, b := s[i+j], needle[j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
 // indexFoldASCII returns the first byte index of ASCII needle in s using
 // ASCII-only case folding so the returned index is always valid in s even when
 // s contains Unicode runes whose full case-folding changes UTF-8 byte length.
@@ -1782,7 +1818,7 @@ func parseSequenceDiagram(lines []string) *sequenceDiagram {
 			isActor := hasPrefixFoldASCII(t, "actor ")
 			rest := strings.TrimSpace(t[strings.IndexByte(t, ' ')+1:])
 			id, alias := rest, rest
-			if idx := indexFoldASCII(rest, " as "); idx > 0 {
+			if idx := indexFoldASCIIUnquoted(rest, " as "); idx > 0 {
 				id = strings.TrimSpace(rest[:idx])
 				alias = strings.TrimSpace(rest[idx+4:])
 			}
@@ -2232,48 +2268,55 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 		if len(subStack) > 0 {
 			curSub = subStack[len(subStack)-1]
 		}
-		// Composite state: state Name {
+		// Composite state: state Name { or state "Label" as ID {
 		if hasPrefixFoldASCII(t, "state ") && strings.HasSuffix(t, "{") {
-			name := strings.TrimSpace(t[6 : len(t)-1])
-			g.ensureSubgraph(name, unquoteLabel(name))
-			subStack = append(subStack, name)
+			rest := strings.TrimSpace(t[6 : len(t)-1])
+			subID, subTitle := rest, unquoteLabel(rest)
+			if idx := indexFoldASCIIUnquoted(rest, " as "); idx > 0 {
+				subTitle = unquoteLabel(strings.TrimSpace(rest[:idx]))
+				subID = strings.TrimSpace(rest[idx+4:])
+			}
+			g.ensureSubgraph(subID, subTitle)
+			subStack = append(subStack, subID)
 			continue
 		}
 		// state "Label" as ID
 		if hasPrefixFoldASCII(t, "state ") {
 			rest := strings.TrimSpace(t[6:])
-			if idx := indexFoldASCII(rest, " as "); idx > 0 {
+			if idx := indexFoldASCIIUnquoted(rest, " as "); idx > 0 {
 				lbl := unquoteLabel(strings.TrimSpace(rest[:idx]))
 				id := strings.TrimSpace(rest[idx+4:])
 				g.ensureNode(id, lbl, shapeRound, true, curSub)
 				continue
 			}
 		}
-		// Transition: A --> B : label
-		if arrow := strings.Index(t, "-->"); arrow > 0 {
-			fromRaw := strings.TrimSpace(t[:arrow])
-			rest := strings.TrimSpace(t[arrow+3:])
-			toRaw, label := rest, ""
-			if colon := strings.IndexByte(rest, ':'); colon >= 0 {
-				toRaw = strings.TrimSpace(rest[:colon])
-				label = strings.TrimSpace(rest[colon+1:])
+		// Classify by first structural delimiter: split at the first unquoted
+		// colon first so arrow-like tokens inside state descriptions
+		// (`s1 : tap --> confirm`) are never mistaken for transitions.
+		header, afterColon, hasColon := t, "", false
+		if colon := indexUnquoted(t, ":"); colon >= 0 {
+			header = strings.TrimSpace(t[:colon])
+			afterColon = strings.TrimSpace(t[colon+1:])
+			hasColon = true
+		}
+		// Transition: A --> B [: label]
+		if arrow := indexUnquoted(header, "-->"); arrow > 0 {
+			fromRaw := strings.TrimSpace(header[:arrow])
+			toRaw := strings.TrimSpace(header[arrow+3:])
+			if fromRaw != "" && toRaw != "" {
+				fromID, fromLabel, fromShape := stateEndpoint(fromRaw, true)
+				toID, toLabel, toShape := stateEndpoint(toRaw, false)
+				g.ensureNode(fromID, fromLabel, fromShape, fromRaw == "[*]", curSub)
+				g.ensureNode(toID, toLabel, toShape, toRaw == "[*]", curSub)
+				if !g.addEdge(&mermaidEdge{from: fromID, to: toID, label: afterColon, style: edgeSolid}) {
+					return g
+				}
+				continue
 			}
-			fromID, fromLabel, fromShape := stateEndpoint(fromRaw, true)
-			toID, toLabel, toShape := stateEndpoint(toRaw, false)
-			g.ensureNode(fromID, fromLabel, fromShape, fromRaw == "[*]", curSub)
-			g.ensureNode(toID, toLabel, toShape, toRaw == "[*]", curSub)
-			if !g.addEdge(&mermaidEdge{from: fromID, to: toID, label: label, style: edgeSolid}) {
-				return g
-			}
-			continue
 		}
 		// State description: StateID : description
-		if colon := strings.IndexByte(t, ':'); colon > 0 {
-			id := strings.TrimSpace(t[:colon])
-			desc := strings.TrimSpace(t[colon+1:])
-			if id != "" && desc != "" {
-				g.ensureNode(id, id+": "+desc, shapeRound, true, curSub)
-			}
+		if hasColon && header != "" && afterColon != "" {
+			g.ensureNode(header, header+": "+afterColon, shapeRound, true, curSub)
 		}
 	}
 	return g
@@ -2481,7 +2524,7 @@ func parseERDiagram(lines []string) *boxRelationDiagram {
 		}
 		// ER relation: ENTITY1 ||--o{ ENTITY2 : label (also ENTITY2: label)
 		header, label := t, ""
-		if colon := strings.IndexByte(t, ':'); colon >= 0 {
+		if colon := indexUnquoted(t, ":"); colon >= 0 {
 			header = strings.TrimSpace(t[:colon])
 			label = unquoteLabel(strings.TrimSpace(t[colon+1:]))
 		}
