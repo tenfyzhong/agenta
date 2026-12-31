@@ -171,6 +171,7 @@ func (tx *transaction) finish(ctx context.Context, text string, p report) (any, 
 		j.State = "review"
 	}
 	a.Active = ""
+	a.UnclaimedLaunch = false
 	a.releaseDelivery()
 	a.ExitTask = j.ID
 	if j.Mode == "write" {
@@ -271,6 +272,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			return nil, err
 		}
 		if m.Kind == "task.assign" {
+			a.UnclaimedLaunch = false
 			a.cancelExit()
 		}
 		a.Current = m.ID
@@ -291,6 +293,7 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		if method == "fail" {
 			state = "failed"
 		}
+		a.UnclaimedLaunch = false
 		return ok, tx.failTask(j, a, state, p.Text)
 	case "offline":
 		p.Kind = "exit"

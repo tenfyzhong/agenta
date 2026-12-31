@@ -10,6 +10,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/tenfyzhong/agenta/internal/delivery"
 )
 
 const handoffThread = "11111111-2222-3333-4444-555555555555"
@@ -392,6 +394,40 @@ func TestNativeLegacyRestartWithoutUnclaimedFlagKeepsPaneOnSuccessor(t *testing.
 				}
 			})
 		})
+	}
+}
+
+func TestNativePreReceiptReportRetryKeepsPanePastGrace(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		for _, action := range []string{"block", "fail"} {
+			t.Run(provider+"/"+action, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					root, host, _ := setup(t)
+					terminal := &exitHost{fakeHost: host}
+					root.b.host = terminal
+					first := root.call("delegate", obj{"agent": provider, "task": "first"})
+					root.tick()
+					launch := host.launches[0]
+					w := root.worker(launch)
+					deliveryID, _ := delivery.Parse(launch.Prompt)
+					if deliveryID == "" {
+						t.Fatalf("missing delivery ID in prompt: %q", launch.Prompt)
+					}
+					w.call(action, obj{"delivery": deliveryID, "text": "pre-receipt " + action})
+					root.call("retry", obj{"task": first["task"]})
+					root.tick()
+					time.Sleep(4 * time.Second)
+					root.tick()
+					if len(terminal.closed) > 0 {
+						t.Fatalf("closed %s pane after pre-receipt %s without turn-end evidence: %v", provider, action, terminal.closed)
+					}
+					w.call("read", obj{"ref": "self"})
+					if ev := w.take(); ev["task"] != first["task"] {
+						t.Fatalf("expected retried task %s on original pane, got %+v", first["task"], ev)
+					}
+				})
+			})
+		}
 	}
 }
 
