@@ -1690,9 +1690,11 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 	}
 
 	// Wide and compact sequenceDiagram must both preserve combining marks
-	// (e.g. Cafe + U+0301) and ZWJ emoji grapheme clusters without stripping!
+	// (e.g. Cafe + U+0301) and ZWJ emoji grapheme clusters without stripping
+	// across compact/wide thresholds, self-calls, and normal arrows!
 	cafe := "Cafe\u0301"
-	family := "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466 ok"
+	fam := "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"
+	family := fam + " ok"
 	seqGraphemeSrc := strings.Join([]string{
 		"```mermaid",
 		"sequenceDiagram",
@@ -1707,6 +1709,70 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		for _, want := range []string{cafe, family} {
 			if !strings.Contains(gPlain, want) {
 				t.Fatalf("seq-grapheme width=%d missing %q:\n%s", width, want, gPlain)
+			}
+		}
+	}
+
+	// Self-call and double-ZWJ normal arrow across compact/wide thresholds (30, 32, 40, 44).
+	seqSelfZWJ := strings.Join([]string{
+		"```mermaid",
+		"sequenceDiagram",
+		"  A->>B: ping",
+		"  B->>B: " + fam + " OK",
+		"```",
+	}, "\n")
+	for _, width := range []int{30, 40, 44} {
+		lines, _ := renderMarkdownLines(seqSelfZWJ, width, 0)
+		assertWidthAndSafety(t, fmt.Sprintf("seq-self-zwj-w%d", width), lines, width)
+		plain := stripLines(lines)
+		if !strings.Contains(plain, fam+" OK") {
+			t.Fatalf("seq-self-zwj width=%d lost grapheme label %q:\n%s", width, fam+" OK", plain)
+		}
+	}
+	seqDoubleZWJ := strings.Join([]string{
+		"```mermaid",
+		"sequenceDiagram",
+		"  A->>B: " + fam + fam + " OK",
+		"```",
+	}, "\n")
+	for _, width := range []int{30, 32, 40, 44} {
+		lines, _ := renderMarkdownLines(seqDoubleZWJ, width, 0)
+		assertWidthAndSafety(t, fmt.Sprintf("seq-double-zwj-w%d", width), lines, width)
+		plain := stripLines(lines)
+		if !strings.Contains(plain, fam+fam+" OK") {
+			t.Fatalf("seq-double-zwj width=%d lost grapheme label %q:\n%s", width, fam+fam+" OK", plain)
+		}
+	}
+	// Genuine column overflow on multi-ZWJ text must truncate at a whole grapheme boundary with "…".
+	clipped := clipMermaidText(strings.Repeat(fam, 6), 5)
+	if !strings.HasSuffix(clipped, "…") || strings.Contains(strings.TrimSuffix(clipped, "…"), "\u200d…") || ansi.StringWidth(clipped) > 5 {
+		t.Fatalf("clipMermaidText split ZWJ cluster or exceeded 5 cols: %q (width=%d)", clipped, ansi.StringWidth(clipped))
+	}
+	if strings.TrimSuffix(clipped, "…") != fam+fam {
+		t.Fatalf("clipMermaidText(6*fam, 5) = %q, want 2 intact clusters + ellipsis", clipped)
+	}
+
+	// sequenceDiagram participants whose names start with directive keywords
+	// (e.g. AutoNumberService, Activate) must keep all outgoing messages intact.
+	autoNumSeq := strings.Join([]string{
+		"```mermaid",
+		"sequenceDiagram",
+		"  autonumber",
+		"  Client->>AutoNumberService: create",
+		"  activate AutoNumberService",
+		"  AutoNumberService->>DB: insert",
+		"  DB-->>AutoNumberService: id",
+		"  AutoNumberService-->>Client: reply",
+		"  deactivate AutoNumberService",
+		"```",
+	}, "\n")
+	for _, width := range []int{44, 88} {
+		lines, _ := renderMarkdownLines(autoNumSeq, width, 0)
+		assertWidthAndSafety(t, fmt.Sprintf("seq-autonumber-id-w%d", width), lines, width)
+		plain := stripLines(lines)
+		for _, want := range []string{"create", "insert", "id", "reply"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("seq-autonumber-id width=%d missing %q:\n%s", width, want, plain)
 			}
 		}
 	}

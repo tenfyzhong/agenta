@@ -30,18 +30,38 @@ func clipMermaidBytes(s string, maxBytes int) (string, bool) {
 	return s[:cut], true
 }
 
-// clipMermaidText truncates s to at most maxCols display columns in O(maxCols)
-// time by pre-clipping UTF-8 bytes before measuring width.
+// clipMermaidText truncates s to at most maxCols display columns along whole
+// grapheme-cluster boundaries so combining marks and ZWJ emoji never split,
+// while capping scanned bytes for adversarial inputs with explicit "…" truncation.
 func clipMermaidText(s string, maxCols int) string {
-	maxCols = max(4, maxCols)
-	clipped, cut := clipMermaidBytes(s, maxCols*4)
-	if cut {
-		return ansi.Truncate(clipped, maxCols, "…")
+	maxCols = max(1, maxCols)
+	safetyBytes := max(maxCols*64, 4096)
+	window, preCut := clipMermaidBytes(s, safetyBytes)
+	totalW := 0
+	fitEnd := 0
+	state := -1
+	for rest := window; len(rest) > 0; {
+		_, nextRest, w, nextState := ansi.FirstGraphemeCluster(rest, state)
+		nextEnd := len(window) - len(nextRest)
+		// If preCut clipped the input and this is the final chunk, stop before
+		// it so we never emit a split ZWJ/combining cluster.
+		if preCut && len(nextRest) == 0 {
+			return window[:fitEnd] + "…"
+		}
+		if totalW+w > maxCols {
+			return window[:fitEnd] + "…"
+		}
+		totalW += w
+		if totalW <= maxCols-1 {
+			fitEnd = nextEnd
+		}
+		rest = nextRest
+		state = nextState
 	}
-	if ansi.StringWidth(clipped) <= maxCols {
-		return clipped
+	if preCut {
+		return window[:fitEnd] + "…"
 	}
-	return ansi.Truncate(clipped, maxCols, "…")
+	return window
 }
 
 // wrapMermaidBounded wraps s to width (preferring word boundaries) while
@@ -52,8 +72,23 @@ func wrapMermaidBounded(s string, width, maxLines int) ([]string, bool) {
 	if maxLines <= 0 {
 		maxLines = maxMermaidRenderedLines
 	}
-	preClipBytes := max(width*4, maxLines*width*4)
+	preClipBytes := max(4096, maxLines*width*32)
 	clipped, wasClipped := clipMermaidBytes(s, preClipBytes)
+	if wasClipped {
+		// Drop the final grapheme chunk so a byte cap never leaves a split ZWJ sequence.
+		lastEnd := 0
+		state := -1
+		for rest := clipped; len(rest) > 0; {
+			_, nextRest, _, nextState := ansi.FirstGraphemeCluster(rest, state)
+			if len(nextRest) == 0 {
+				break
+			}
+			lastEnd = len(clipped) - len(nextRest)
+			rest = nextRest
+			state = nextState
+		}
+		clipped = clipped[:lastEnd]
+	}
 	wordWrapped := ansi.Wordwrap(clipped, width, "")
 	var parts []string
 	truncated := wasClipped
@@ -2016,9 +2051,6 @@ func parseSequenceDiagram(lines []string) *sequenceDiagram {
 		}
 		t := strings.TrimSpace(raw)
 		if t == "" || strings.HasPrefix(t, "%%") {
-			continue
-		}
-		if hasPrefixFoldASCII(t, "autonumber") || hasPrefixFoldASCII(t, "activate ") || hasPrefixFoldASCII(t, "deactivate ") {
 			continue
 		}
 		// participant / actor declarations.
