@@ -14,7 +14,11 @@ import (
 	"github.com/tenfyzhong/agenta/internal/origin"
 )
 
-const dashboardEventLimit = 200
+const (
+	dashboardEventLimit = 200
+	dashboardChatLimit  = 500
+	maxChatSummaryBytes = 8192
+)
 
 // Look up the root key only to distinguish a stored fallback label from a
 // native session ID, including teams created by previous service versions.
@@ -215,6 +219,11 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := rows.Err(); err != nil {
 		return board.Snapshot{}, err
 	}
+	chat, err := projectTeamChat(ctx, db, &t)
+	if err != nil {
+		return board.Snapshot{}, err
+	}
+	snapshot.Chat = chat
 	if err := db.Commit(); err != nil {
 		return board.Snapshot{}, err
 	}

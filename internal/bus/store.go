@@ -39,7 +39,7 @@ type Request struct {
 
 type Launch struct {
 	Team, Member, Task, Root, Dir, Provider, Mode, Token, Prompt, Anchor string
-	PaneProof                                                            string
+	PaneProof, ResumeSession                                             string
 	Model, Effort, Profile                                               string
 	SyncBranch, SyncFrom, SyncTo                                         string
 	TeamTitle, SessionTitle, Title, RexSession                           string
@@ -120,6 +120,7 @@ type member struct {
 	ID, Parent, Provider, Role, Mode, Queue                  string
 	Title                                                    string
 	Block, Session, Dir, Turn, Current, Active, TurnDelivery string
+	ResumeSession                                            string `json:",omitempty"`
 	Online, Busy, Held, Starting                             bool
 	TakenOver                                                bool   `json:",omitempty"`
 	ExitTask                                                 string `json:",omitempty"`

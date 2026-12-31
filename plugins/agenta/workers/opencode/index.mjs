@@ -1,13 +1,19 @@
 import { deliveryID, lifecycleReport, parseDelivery, publicReply, reportTakeover, run, setDeliveryTitle } from '../../process.mjs';
 
-export function openCodeLifecycle(context, invoke = run, { managed = !!process.env.AGENTA_TOKEN } = {}) {
+export function openCodeLifecycle(context, invoke = run, {
+    managed = !!process.env.AGENTA_TOKEN,
+    polling = managed,
+    pollIntervalMs = 1000,
+} = {}) {
     let session;
     let active;
     let last;
     let closed = false;
     let requested = false;
+    let takenOver = false;
     let offered;
     let submitted;
+    let timer;
     const acknowledged = new Set();
     const disposers = [];
     const notify = (error) => context.ui.toast?.show({
@@ -21,6 +27,17 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
             return handler(data);
         }));
     };
+
+    function startPolling() {
+        if (!polling || closed || takenOver || timer) return;
+        timer = setInterval(() => { void receiveNext(false); }, pollIntervalMs);
+        timer.unref?.();
+    }
+
+    function stopPolling() {
+        clearInterval(timer);
+        timer = undefined;
+    }
 
     on('session.inbox.delivered', async ({ sessionID, inboxID }) => {
         const route = context.ui.router.current();
@@ -36,6 +53,8 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
         }
         const assignment = parseDelivery(text);
         if (!assignment) {
+            takenOver = true;
+            stopPolling();
             if (managed) await reportTakeover(report, session, last);
             return;
         }
@@ -44,6 +63,7 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
         active = { turn: inboxID, assistants: new Set(), parts: new Map(), remaining: 60000 };
         acknowledged.add(inboxID);
         if (acknowledged.size > 128) acknowledged.delete(acknowledged.values().next().value);
+        startPolling();
         if (managed) void setDeliveryTitle(assignment.title, title => context.client?.session?.update?.({ sessionID, title }));
         await report('start', session, active.turn, text);
     });
@@ -67,6 +87,7 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
         last.parts.clear();
         last.assistants.clear();
         await report(kind, session, last.turn, reply);
+        if (polling && !takenOver) void receiveNext(false);
     }
     on('session.execution.succeeded', () => finish('stop'));
     on('session.execution.failed', () => finish('interrupt'));
@@ -79,15 +100,15 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
             && context.data.session.status?.(session) === 'idle';
     }
 
-    async function receiveNext() {
-        if (requested || !ready()) return;
+    async function receiveNext(manual = true) {
+        if (requested || (!manual && takenOver) || !ready()) return;
         requested = true;
         try {
             if (!offered) {
                 const next = await invoke(['call', 'next'], {});
                 if (deliveryID(next?.prompt)) offered = next.prompt;
             }
-            if (!offered || !ready()) return;
+            if (!offered || (!manual && takenOver) || !ready()) return;
             submitted = deliveryID(offered);
             const text = offered;
             offered = undefined;
@@ -108,13 +129,14 @@ export function openCodeLifecycle(context, invoke = run, { managed = !!process.e
             palette: true,
             slash: { name: 'agenta-inbox' },
             enabled: ready,
-            run: receiveNext,
+            run: () => receiveNext(true),
         }],
     }));
 
     const close = async () => {
         if (closed) return;
         closed = true;
+        stopPolling();
         for (const dispose of disposers) if (typeof dispose === 'function') dispose();
         if (session && (active || last)) await report('exit', session, (active ?? last).turn);
     };

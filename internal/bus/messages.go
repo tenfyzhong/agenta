@@ -294,7 +294,11 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 					return nil, false, errors.New("delivery belongs to a different native session")
 				}
 				if !a.Busy {
+					if a.Session == "" && a.ResumeSession != "" && nativeSession != a.ResumeSession {
+						a.PlanReads = nil
+					}
 					a.Session = nativeSession
+					a.ResumeSession = ""
 				}
 			}
 			if !a.Busy && a.Session != "" {

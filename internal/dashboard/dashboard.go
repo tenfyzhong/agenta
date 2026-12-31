@@ -31,7 +31,8 @@ func Run(ctx context.Context, client Client, team string, showHistory bool) erro
 type panel uint8
 
 const (
-	tasksPanel panel = iota
+	chatPanel panel = iota
+	tasksPanel
 	workersPanel
 	detailsPanel
 	graphPanel
@@ -45,33 +46,44 @@ const (
 )
 
 type model struct {
-	fileIndex       int
-	fileQuery       []rune
-	discIndex       int
-	discQuery       []rune
-	chatDiscID      string
-	chatCompact     bool
-	chatFollow      bool
-	chatSavedScroll int
-	chatSavedFollow bool
-	chatSavedAnchor chatAnchor
-	chatHasSaved    bool
-	chatBodies      map[string]string
-	chatTruncated   map[string]bool
-	chatBodyOrder   []string
-	chatBodyBytes   int
-	chatWorkSet     map[string]bool
-	chatDeferred    map[string]bool
-	chatErrors      map[string]string
-	chatPending     map[string]bool
-	chatBodyVersion int64
-	chatCacheKey    chatLayoutKey
-	chatCachedLines []docLine
-	previewFrom     panel
-	previewDoc      board.Document
-	previewBody     string
-	previewRows     []docLine
-	previewWidth    int
+	fileIndex           int
+	fileQuery           []rune
+	discIndex           int
+	discQuery           []rune
+	streamQuery         []rune
+	streamSelected      string
+	streamCompact       bool
+	streamFollow        bool
+	streamSavedScroll   int
+	streamSavedFollow   bool
+	streamSavedAnchor   chatAnchor
+	streamSavedSelected string
+	streamHasSaved      bool
+	streamCacheKey      streamLayoutKey
+	streamCachedLines   []docLine
+	chatDiscID          string
+	chatCompact         bool
+	chatFollow          bool
+	chatSavedScroll     int
+	chatSavedFollow     bool
+	chatSavedAnchor     chatAnchor
+	chatHasSaved        bool
+	chatBodies          map[string]string
+	chatTruncated       map[string]bool
+	chatBodyOrder       []string
+	chatBodyBytes       int
+	chatWorkSet         map[string]bool
+	chatDeferred        map[string]bool
+	chatErrors          map[string]string
+	chatPending         map[string]bool
+	chatBodyVersion     int64
+	chatCacheKey        chatLayoutKey
+	chatCachedLines     []docLine
+	previewFrom         panel
+	previewDoc          board.Document
+	previewBody         string
+	previewRows         []docLine
+	previewWidth        int
 
 	ctx       context.Context
 	request   context.Context
@@ -173,13 +185,16 @@ func (m *model) setTeam(team string) {
 	m.snapshot = board.Snapshot{}
 	m.workerNames = nil
 	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
-	m.discIndex, m.discQuery, m.previewFrom = 0, nil, tasksPanel
+	m.discIndex, m.discQuery, m.previewFrom = 0, nil, chatPanel
+	m.streamQuery, m.streamSelected, m.streamCompact, m.streamFollow = nil, "", false, true
+	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamHasSaved = 0, false, chatAnchor{}, "", false
+	m.streamCacheKey, m.streamCachedLines = streamLayoutKey{}, nil
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
 	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
 	m.chatBodies, m.chatTruncated, m.chatBodyOrder, m.chatBodyBytes = nil, nil, nil, 0
 	m.chatWorkSet, m.chatDeferred, m.chatErrors, m.chatPending = nil, nil, nil, nil
 	m.chatBodyVersion, m.chatCacheKey, m.chatCachedLines = 0, chatLayoutKey{}, nil
-	m.panel, m.list, m.scroll = tasksPanel, tasksPanel, 0
+	m.panel, m.list, m.scroll = chatPanel, chatPanel, 0
 	m.task, m.worker, m.notice = "", "", ""
 	m.editing, m.attention, m.query = false, false, nil
 	m.readingTerms, m.terminalStates, m.nextTerminals = false, nil, time.Time{}
@@ -257,16 +272,26 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		var anchor chatAnchor
 		prevScroll := m.scroll
-		preserveAnchor := m.panel == discussionChatPanel && !m.chatFollow
-		if preserveAnchor {
+		preserveChatAnchor := m.team != "" && m.panel == discussionChatPanel && !m.chatFollow
+		preserveStreamAnchor := m.inTeamChat() && !m.streamFollow
+		if preserveChatAnchor {
 			anchor = m.currentChatAnchor()
+		} else if preserveStreamAnchor {
+			anchor = m.currentStreamAnchor()
 		}
 		m.width, m.height = msg.Width, msg.Height
-		if m.panel == discussionChatPanel {
-			if preserveAnchor {
+		if m.team != "" && m.panel == discussionChatPanel {
+			if preserveChatAnchor {
 				m.restoreChatAnchor(anchor, prevScroll)
 			} else {
 				m.clampOrSnapChatScroll()
+			}
+			return m, m.loadChatDocs()
+		} else if m.inTeamChat() {
+			if preserveStreamAnchor {
+				m.restoreStreamAnchor(anchor, prevScroll)
+			} else {
+				m.clampOrSnapStreamScroll()
 			}
 			return m, m.loadChatDocs()
 		} else if m.team != "" && m.loaded && !m.browsing() && m.panel != m.list && m.panel != discussionsPanel {
@@ -295,20 +320,33 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var anchor chatAnchor
 		prevScroll := m.scroll
-		preserveAnchor := m.panel == discussionChatPanel && !m.chatFollow
-		if preserveAnchor {
+		preserveChatAnchor := m.panel == discussionChatPanel && !m.chatFollow
+		preserveStreamAnchor := m.panel == chatPanel && !m.streamFollow
+		if preserveChatAnchor {
 			anchor = m.currentChatAnchor()
+		} else if preserveStreamAnchor {
+			anchor = m.currentStreamAnchor()
 		}
 		m.snapshot, m.version = msg.snapshot, msg.snapshot.Team.Version
 		m.indexLabels()
 		m.connected()
 		m.syncSelection()
+		m.syncStreamSelection()
 		cmds := []tea.Cmd{m.refresh(), m.readTerminals()}
 		if m.panel == discussionChatPanel {
-			if preserveAnchor {
+			if preserveChatAnchor {
 				m.restoreChatAnchor(anchor, prevScroll)
 			} else {
 				m.snapChatScroll()
+			}
+			if cmd := m.loadChatDocs(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else if m.panel == chatPanel {
+			if preserveStreamAnchor {
+				m.restoreStreamAnchor(anchor, prevScroll)
+			} else {
+				m.snapStreamScroll()
 			}
 			if cmd := m.loadChatDocs(); cmd != nil {
 				cmds = append(cmds, cmd)
@@ -363,9 +401,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.team == m.team {
 			var anchor chatAnchor
 			prevScroll := m.scroll
-			preserveAnchor := m.panel == discussionChatPanel && !m.chatFollow
-			if preserveAnchor {
+			preserveChatAnchor := m.panel == discussionChatPanel && !m.chatFollow
+			preserveStreamAnchor := m.panel == chatPanel && !m.streamFollow
+			if preserveChatAnchor {
 				anchor = m.currentChatAnchor()
+			} else if preserveStreamAnchor {
+				anchor = m.currentStreamAnchor()
 			}
 			delete(m.chatPending, msg.ref)
 			if msg.err != nil {
@@ -378,12 +419,20 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.storeChatBody(msg.ref, msg.body)
 			}
 			m.chatBodyVersion++
-			if preserveAnchor {
-				m.restoreChatAnchor(anchor, prevScroll)
-			} else {
-				m.clampOrSnapChatScroll()
-			}
 			if m.panel == discussionChatPanel {
+				if preserveChatAnchor {
+					m.restoreChatAnchor(anchor, prevScroll)
+				} else {
+					m.clampOrSnapChatScroll()
+				}
+				return m, m.loadChatDocs()
+			}
+			if m.panel == chatPanel {
+				if preserveStreamAnchor {
+					m.restoreStreamAnchor(anchor, prevScroll)
+				} else {
+					m.clampOrSnapStreamScroll()
+				}
 				return m, m.loadChatDocs()
 			}
 		}
@@ -496,8 +545,20 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 			}
 			return m.loadChatDocs()
 		}
+		if m.panel == chatPanel {
+			anchor := m.currentStreamAnchor()
+			prevScroll := m.scroll
+			m.streamCompact = !m.streamCompact
+			clear(m.chatDeferred)
+			if m.streamFollow {
+				m.snapStreamScroll()
+			} else {
+				m.restoreStreamAnchor(anchor, prevScroll)
+			}
+			return m.loadChatDocs()
+		}
 	case "R":
-		if m.panel == discussionChatPanel {
+		if m.panel == discussionChatPanel || m.panel == chatPanel {
 			return m.retryChatDocs()
 		}
 	case "s":
@@ -506,6 +567,9 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		}
 	case "a", "q", "h":
 		if k != "a" && m.panel == previewPanel {
+			if m.previewFrom == chatPanel {
+				return m.returnToStreamChat()
+			}
 			if m.previewFrom == discussionChatPanel {
 				return m.returnToDiscussionChat()
 			}
@@ -524,15 +588,40 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		}
 		if k != "a" && m.panel != m.list {
 			m.switchView(m.list)
+			if m.panel == chatPanel {
+				m.clampOrSnapStreamScroll()
+				return m.loadChatDocs()
+			}
 			break
 		}
 		m.setTeam("")
 		return m.refresh()
 	case "tab", "shift+tab":
-		if m.list == workersPanel {
-			m.switchView(tasksPanel)
+		next := tasksPanel
+		if k == "shift+tab" {
+			switch m.list {
+			case chatPanel:
+				next = workersPanel
+			case tasksPanel:
+				next = chatPanel
+			default:
+				next = tasksPanel
+			}
 		} else {
-			m.switchView(workersPanel)
+			switch m.list {
+			case chatPanel:
+				next = tasksPanel
+			case tasksPanel:
+				next = workersPanel
+			default:
+				next = chatPanel
+			}
+		}
+		m.switchView(next)
+		if next == chatPanel {
+			m.syncStreamSelection()
+			m.clampOrSnapStreamScroll()
+			return m.loadChatDocs()
 		}
 	case "l", "o", "d":
 		m.switchView(detailsPanel)
@@ -546,10 +635,13 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		m.syncSelection()
 	case "/":
 		m.editing = true
-		if !m.browsing() && m.panel != discussionsPanel {
+		if !m.browsing() && m.panel != discussionsPanel && m.panel != chatPanel {
 			m.switchView(m.list)
 		}
 	case "enter":
+		if m.panel == chatPanel {
+			return m.openStreamMessagePreview()
+		}
 		if m.panel == discussionsPanel {
 			return m.openDiscussionChat()
 		}
@@ -573,8 +665,14 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			prevFocus := ""
 			if m.panel == discussionChatPanel {
 				prevFocus = m.chatVisibleFocusKey()
+			} else if m.inTeamChat() {
+				prevFocus = m.streamVisibleFocusKey()
 			}
 			m.moveBy(-3)
+			if m.inTeamChat() {
+				m.syncStreamSelectionToViewport()
+				return m.onStreamScrolled(prevFocus)
+			}
 			return m.onChatScrolled(prevFocus)
 		}
 	case tea.MouseButtonWheelDown:
@@ -582,8 +680,14 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			prevFocus := ""
 			if m.panel == discussionChatPanel {
 				prevFocus = m.chatVisibleFocusKey()
+			} else if m.inTeamChat() {
+				prevFocus = m.streamVisibleFocusKey()
 			}
 			m.moveBy(3)
+			if m.inTeamChat() {
+				m.syncStreamSelectionToViewport()
+				return m.onStreamScrolled(prevFocus)
+			}
 			return m.onChatScrolled(prevFocus)
 		}
 	case tea.MouseButtonLeft:
@@ -617,7 +721,7 @@ func (m *model) switchView(p panel) {
 	}
 	m.panel = p
 	m.scroll = 0
-	if p == tasksPanel || p == workersPanel {
+	if p == chatPanel || p == tasksPanel || p == workersPanel {
 		m.list = p
 	}
 }

@@ -24,6 +24,8 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 	prevFocus := ""
 	if m.panel == discussionChatPanel {
 		prevFocus = m.chatVisibleFocusKey()
+	} else if m.inTeamChat() {
+		prevFocus = m.streamVisibleFocusKey()
 	}
 	switch key {
 	case "g":
@@ -41,6 +43,16 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 		m.moveBy(step)
 	case "k", "up":
 		m.moveBy(-step)
+	case "J", "]":
+		if m.inTeamChat() {
+			return m.jumpStreamMessage(step), true
+		}
+		return nil, false
+	case "K", "[":
+		if m.inTeamChat() {
+			return m.jumpStreamMessage(-step), true
+		}
+		return nil, false
 	case "ctrl+f", "pgdown":
 		m.moveBy(step * m.pageSize())
 	case "ctrl+b", "pgup":
@@ -54,6 +66,10 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 	}
 	if m.panel == discussionChatPanel {
 		return m.onChatScrolled(prevFocus), true
+	}
+	if m.inTeamChat() {
+		m.syncStreamSelectionToViewport()
+		return m.onStreamScrolled(prevFocus), true
 	}
 	return nil, true
 }
@@ -73,6 +89,13 @@ func (m *model) goToRow(row int) {
 			m.chatFollow = false
 		}
 	}
+	if m.inTeamChat() {
+		if row == 0 {
+			m.streamFollow = true
+		} else if row == 1 {
+			m.streamFollow = false
+		}
+	}
 }
 
 func (m *model) moveBy(delta int) {
@@ -81,6 +104,9 @@ func (m *model) moveBy(delta int) {
 	})
 	if m.panel == discussionChatPanel && delta < 0 {
 		m.chatFollow = false
+	}
+	if m.inTeamChat() && delta < 0 {
+		m.streamFollow = false
 	}
 }
 
@@ -114,6 +140,9 @@ func (m *model) moveSelection(update func(index, length int) int) {
 		m.scroll = next
 		if m.panel == discussionChatPanel {
 			m.chatFollow = next >= last
+		}
+		if m.inTeamChat() {
+			m.streamFollow = next >= last
 		}
 	}
 }

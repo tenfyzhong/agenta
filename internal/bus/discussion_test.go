@@ -87,11 +87,11 @@ func confirmAllRequired(w client, ev obj) []obj {
 
 func TestDiscussionValidation(t *testing.T) {
 	r, _, _ := setupDiscussion(t)
-	// Too few participants.
+	// Too few participants (0).
 	r.bad("discuss.start", obj{
 		"title":        "Too Small",
 		"topic":        "Discuss caching",
-		"participants": []obj{{"key": "arch", "agent": "codex"}},
+		"participants": []obj{},
 	})
 	// Duplicate participant keys.
 	r.bad("discuss.start", obj{
@@ -949,7 +949,7 @@ func TestDiscussionCrashOrphanFilesDoNotBlockReplay(t *testing.T) {
 }
 
 func TestDiscussionManualInboxExplicitBlockFailRetryHandoff(t *testing.T) {
-	for _, provider := range []string{"claude", "agy", "opencode"} {
+	for _, provider := range []string{"claude", "agy"} {
 		for _, method := range []string{"block", "fail"} {
 			t.Run(provider+"/"+method, func(t *testing.T) {
 				r, h, _ := setupDiscussion(t)

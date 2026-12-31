@@ -64,7 +64,16 @@ to fit the longest ID across both views, moving **ID** and **Progress** to
 the right. If a session ID is too long for the column, select the team to
 see its full session ID below the list.
 
-Press Enter to open the team. The header and `agenta status --team <team-id>`
+Press Enter to open a team. Every team opens directly into its unified **Chat**
+IM stream showing all back-and-forth communication—`delegate` prompts and
+results, direct peer/root `send`/`reply` messages, `discuss.*` topics,
+guidance and turns, plus live `Working…` / `Queued…` / `Awaiting Reply`
+bubbles—in chronological order with full scrollable history. On wide terminals,
+a compact left sidebar lists live workers and task progress alongside the IM
+stream. Press `Tab` (or `Shift+Tab`) to cycle between **Chat**, **Tasks**, and
+**Workers**.
+
+The header and `agenta status --team <team-id>`
 label both **Team title** and **Main session title**, even when they match.
 The team title follows the same fallback rules as the picker. The main
 session title shows the saved conversation name or `—` if unavailable.
@@ -80,7 +89,8 @@ seconds. Long IDs move to a separate line when needed.
 The task table shows the task, status, assigned worker and elapsed time.
 The worker table shows each worker and its task, model and activity.
 Column headings stay visible while you scroll. Narrow windows hide optional
-columns and show one table at a time. Press Tab to switch tables.
+columns and show one table at a time. Press Tab to cycle between Chat, Tasks
+and Workers.
 
 See [Native conversations](#native-conversations) for ID and title lookup.
 
@@ -163,13 +173,15 @@ or the first `g` of a command.
 
 | Key | Action |
 | --- | --- |
-| `j` / `k`, down / up | Move the selection or scroll down / up |
-| `gg` / `G`, Home / End | Jump to the first / last row |
+| `j` / `k`, down / up | Move the selection or scroll down / up (pauses live tail in Chat) |
+| `J` / `K` or `]` / `[` | Jump to the next / previous message card in Chat |
+| `gg` / `G`, Home / End | Jump to the first / last row (`G` snaps back to live tail in Chat) |
 | `Ctrl+F` / `Ctrl+B`, Page Down / Page Up | Move forward / backward one visible page |
 | `l` or `o` | Open a team or inspect the selected task or worker |
 | `h` | Go back one level inside a team. In the team list, toggle history. |
-| `Tab` | Switch between tasks and workers. Wide terminals show both lists. |
-| `Enter` | Open the selected team or focus the selected worker's Rex pane |
+| `Tab` / `Shift+Tab` | Cycle between Chat (IM stream), Tasks and Workers |
+| `Enter` | Open the selected team, open full message preview in Chat, or focus the selected worker's Rex pane in Tasks/Workers |
+| `f` / `R` in Chat | Toggle full inline excerpts vs compact summaries (`f`), or retry failed/deferred previews (`R`) |
 | `p` / `r` | Browse team documents / published results |
 | `Enter` or click in the file list | Preview the selected Markdown file. Press `q` to return to the list |
 | `p` in a preview | Open the previewed document or result read-only in your default editor |

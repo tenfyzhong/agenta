@@ -408,7 +408,7 @@ test('OpenCode reports interrupt and takeover for the active turn on manual prom
     await close();
 });
 
-test('OpenCode fetches a follow-up only after an explicit idle-session command', async () => {
+test('OpenCode fetches a follow-up only after an explicit idle-session command when polling is disabled', async () => {
     const events = new Map();
     const prompts = [];
     let command;
@@ -430,7 +430,7 @@ test('OpenCode fetches a follow-up only after an explicit idle-session command',
             return { prompt: 'Validate access checks\nAgenta delivery next2. Read the task.' };
         }
         return {};
-    });
+    }, { managed: true, polling: false });
     await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'message' } });
     await events.get('session.execution.succeeded')({ data: { sessionID: 'session' } });
     running = true;
@@ -441,6 +441,56 @@ test('OpenCode fetches a follow-up only after an explicit idle-session command',
     await command.run();
     assert.equal(requested, 1);
     assert.deepEqual(prompts, [{ sessionID: 'session', text: 'Validate access checks\nAgenta delivery next2. Read the task.' }]);
+    await close();
+});
+
+test('OpenCode auto-polls follow-up turns when idle and stops auto-polling after manual takeover', async () => {
+    const events = new Map();
+    const prompts = [];
+    let running = true;
+    let requested = 0;
+    const pending = { type: 'user', text: 'Agenta delivery first. Read the task.' };
+    const context = {
+        ui: { router: { current: () => ({ type: 'session', sessionID: 'session' }) } },
+        data: {
+            on(name, handler) { events.set(name, handler); return () => events.delete(name); },
+            session: {
+                status: () => running ? 'running' : 'idle',
+                message: { get: () => pending },
+            },
+        },
+        client: { session: { async prompt(params) { prompts.push(params); } } },
+    };
+    const close = openCodeLifecycle(context, async (args) => {
+        if (args[0] === 'call' && args[1] === 'next') {
+            requested++;
+            if (requested === 1) {
+                return { prompt: 'Round two\nAgenta delivery next2. Read the task.' };
+            }
+            return { prompt: 'Round three\nAgenta delivery next3. Read the task.' };
+        }
+        return {};
+    }, { managed: true, polling: true, pollIntervalMs: 15 });
+
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'msg1' } });
+    await events.get('session.execution.succeeded')({ data: { sessionID: 'session' } });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(requested, 0, 'must not auto-poll while OpenCode session status is running');
+
+    running = false;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(requested, 1);
+    assert.deepEqual(prompts, [{ sessionID: 'session', text: 'Round two\nAgenta delivery next2. Read the task.' }]);
+
+    // Deliver the auto-polled turn, finish it, then simulate manual human takeover.
+    pending.text = 'Round two\nAgenta delivery next2. Read the task.';
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'msg2' } });
+    await events.get('session.execution.succeeded')({ data: { sessionID: 'session' } });
+    pending.text = 'human takes over the pane';
+    await events.get('session.inbox.delivered')({ data: { sessionID: 'session', inboxID: 'manual1' } });
+    const before = requested;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(requested, before, 'auto-polling must stop after manual takeover');
     await close();
 });
 

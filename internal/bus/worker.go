@@ -337,8 +337,11 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 			a.cancelExit()
 		}
 		if p.Session != "" && a.Session != p.Session && (!native || id != "") {
+			if a.ResumeSession == "" || p.Session != a.ResumeSession {
+				a.PlanReads = nil
+			}
 			a.Session = p.Session
-			a.PlanReads = nil
+			a.ResumeSession = ""
 		}
 		a.Online = true
 		a.Busy = true
@@ -452,11 +455,22 @@ func (tx *transaction) worker(ctx context.Context, method string, raw json.RawMe
 		}
 		return res, nil
 	case "interrupt", "exit":
+		wasBusy := a.Busy
 		a.Busy = false
 		tx.dirty = true
 		if p.Kind == "exit" {
+			var resumeSession string
+			var resumeReads map[string]planRead
+			if !wasBusy && a.Active == "" && !a.TakenOver && a.Session != "" && a.supportsResume() {
+				resumeSession = a.Session
+				resumeReads = a.PlanReads
+			}
 			if err := tx.markOffline(a); err != nil {
 				return nil, err
+			}
+			if resumeSession != "" {
+				a.ResumeSession = resumeSession
+				a.PlanReads = resumeReads
 			}
 		}
 		if j := tx.task(a.Active); j != nil {
@@ -506,6 +520,7 @@ func (tx *transaction) markOffline(a *member) error {
 		}
 	}
 	a.Session, a.Turn, a.TurnDelivery = "", "", ""
+	a.ResumeSession = ""
 	a.UnclaimedLaunch = false
 	a.LaunchUncertain, a.PaneProofHash = false, ""
 	a.TakenOver = false
@@ -751,6 +766,10 @@ func (tx *transaction) control(ctx context.Context, method string, raw json.RawM
 		}
 		if err := tx.retireFailureNotices(j); err != nil {
 			return nil, err
+		}
+		if a != nil && !a.Online && a.Session == "" {
+			a.ResumeSession = ""
+			a.PlanReads = nil
 		}
 		if a != nil && a.Online && a.needsFreshLaunchForFollowUp() && a.Active == "" && !a.TakenOver {
 			// Hand off retried work on a worker that cannot auto-wake by

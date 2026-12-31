@@ -198,6 +198,66 @@ func TestCommandRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
+func TestCommandWithResume(t *testing.T) {
+	const binary = "/a path/agenta"
+	const prompt = "Discuss architecture\nAgenta delivery abc123. Read the task."
+
+	for _, tc := range []struct {
+		provider string
+		mode     string
+		session  string
+		want     []string
+	}{
+		{"agy", "read", "conv-123_ABC", []string{"agy", "--mode", "plan", "--sandbox", "--resume", "conv-123_ABC", "--prompt-interactive", prompt}},
+		{"antigravity", "write", "conv-456", []string{"agy", "--resume", "conv-456", "--prompt-interactive", prompt}},
+		{"claude", "read", "550e8400-e29b-41d4-a716-446655440000", []string{"claude", "--resume", "550e8400-e29b-41d4-a716-446655440000", "--permission-mode", "plan", prompt}},
+		{"claude-code", "write", "sess_01", []string{"claude", "--resume", "sess_01", "--permission-mode", "manual", prompt}},
+	} {
+		t.Run(tc.provider+"/"+tc.mode, func(t *testing.T) {
+			argv, err := CommandWithResume(tc.provider, binary, prompt, tc.mode, tc.session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var present []string
+			for _, value := range argv {
+				if slices.Contains(tc.want, value) {
+					present = append(present, value)
+				}
+			}
+			if !slices.Equal(present, tc.want) || argv[0] != tc.want[0] || argv[len(argv)-1] != prompt {
+				t.Fatalf("unexpected argv: %q", argv)
+			}
+			if strings.HasPrefix(tc.provider, "claude") {
+				if !slices.Contains(argv, "--settings") {
+					t.Fatalf("missing hooks settings on resumed claude command: %q", argv)
+				}
+				if slices.Contains(argv, "--name") {
+					t.Fatalf("resumed claude command should not overwrite session name: %q", argv)
+				}
+			}
+		})
+	}
+
+	// Reject unsupported provider or invalid resume session IDs.
+	for _, tc := range []struct {
+		provider string
+		session  string
+	}{
+		{"codex", "thread-1"},
+		{"agy", "-badflag"},
+		{"agy", "bad id"},
+		{"agy", "bad/path"},
+		{"agy", "bad\nid"},
+		{"claude", "-badflag"},
+		{"claude", "bad id"},
+		{"claude", "bad\x00id"},
+	} {
+		if _, err := CommandWithResume(tc.provider, binary, prompt, "read", tc.session); err == nil {
+			t.Errorf("CommandWithResume(%q, %q) unexpectedly succeeded", tc.provider, tc.session)
+		}
+	}
+}
+
 func TestTrustArgsScopesCodexWorkspaceTrust(t *testing.T) {
 	root := t.TempDir()
 	target := filepath.Join(root, "git.pingcap.cn", "meshx", ".git", "wtm", "real project")

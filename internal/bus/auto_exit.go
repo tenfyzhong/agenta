@@ -26,7 +26,17 @@ func (a *member) cancelExit() {
 
 func (a *member) manualInbox() bool {
 	switch a.Provider {
-	case "agy", "antigravity", "claude", "opencode":
+	case "agy", "antigravity", "claude":
+		return true
+	}
+	return false
+}
+
+// supportsResume reports whether an offline worker pane can resume the same
+// upstream conversation/session ID on its next launch.
+func (a *member) supportsResume() bool {
+	switch a.Provider {
+	case "agy", "antigravity", "claude":
 		return true
 	}
 	return false
@@ -206,8 +216,18 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	}
 	// Persist the exact pane with the offline transition. A later assignment
 	// can safely start a new process even if Rex is temporarily unavailable.
+	var resumeSession string
+	var resumeReads map[string]planRead
+	if a.supportsResume() && a.Session != "" && !a.TakenOver {
+		resumeSession = a.Session
+		resumeReads = a.PlanReads
+	}
 	if err := tx.markOffline(a); err != nil {
 		return err
+	}
+	if resumeSession != "" {
+		a.ResumeSession = resumeSession
+		a.PlanReads = resumeReads
 	}
 	if tx.PendingCloses == nil {
 		tx.PendingCloses = make(map[string]workerClose)

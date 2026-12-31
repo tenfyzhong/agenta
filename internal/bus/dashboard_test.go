@@ -493,3 +493,109 @@ func TestDashboardDiscussionProjection(t *testing.T) {
 		t.Fatalf("summary document missing from dashboard documents: %+v", finalSnap.Documents)
 	}
 }
+
+func TestDashboardSnapshotProjectsUnifiedChatStream(t *testing.T) {
+	t.Run("delegate_and_peer_messages_chronological", func(t *testing.T) {
+		root, host, _ := setup(t)
+		root.r.MainAgent = "Codex"
+		d1 := root.call("delegate", obj{
+			"agent": "codex",
+			"title": "Compare Storage Engines",
+			"task":  "Compare SQLite WAL vs BoltDB for local queue state.",
+		})
+		teamID := d1["team"].(string)
+		root.tick()
+		l := host.launches[0]
+		w := root.worker(l)
+		w.call("event", obj{"kind": "start", "session": "s1", "turn": "t1", "text": l.Prompt})
+		ev1 := w.take()
+		w.call("complete", obj{"delivery": ev1["id"], "summary": "SQLite WAL wins on concurrent reads."})
+		w.call("event", obj{"kind": "stop", "session": "s1", "turn": "t1"})
+
+		// Direct message + reply between Main and Worker.
+		q := root.call("send", obj{"to": l.Member, "task": l.Task, "text": "What about write fsync latency?"})
+		w.take()
+		w.call("send", obj{"reply_to": q["id"], "text": "WAL normal sync keeps latency under 1ms."})
+
+		// Follow-up delegate on same queue, currently running.
+		root.call("delegate", obj{
+			"queue": d1["queue"],
+			"title": "Benchmark 10k Rows",
+			"task":  "Estimate 10k row scan memory.",
+		})
+		root.tick()
+		w.take()
+
+		snap := dashboardSnapshot(t, root.b, teamID)
+		var kinds []string
+		for _, msg := range snap.Chat {
+			kinds = append(kinds, msg.Kind)
+		}
+		wantKinds := []string{"assign", "result", "message", "reply", "assign", "status"}
+		if strings.Join(kinds, ",") != strings.Join(wantKinds, ",") {
+			t.Fatalf("unexpected chat sequence %v, want %v; chat=%+v", kinds, wantKinds, snap.Chat)
+		}
+		if snap.Chat[0].SenderName != "Codex" || snap.Chat[0].DocRef == "" || !strings.Contains(snap.Chat[0].Summary, "Compare SQLite WAL") {
+			t.Fatalf("unexpected first assign message: %+v", snap.Chat[0])
+		}
+		if snap.Chat[1].DocRef == "" || !strings.Contains(snap.Chat[1].Summary, "SQLite WAL wins") {
+			t.Fatalf("unexpected first result message: %+v", snap.Chat[1])
+		}
+		if !strings.Contains(snap.Chat[2].Summary, "fsync latency") || !strings.Contains(snap.Chat[3].Summary, "under 1ms") {
+			t.Fatalf("missing direct message/reply: %+v / %+v", snap.Chat[2], snap.Chat[3])
+		}
+		if snap.Chat[5].Kind != "status" || snap.Chat[5].State != "running" {
+			t.Fatalf("expected live running tail status, got %+v", snap.Chat[5])
+		}
+	})
+
+	t.Run("one_on_one_discussion_projects_topic_turns_guidance_without_boilerplate", func(t *testing.T) {
+		root, host, _ := setupDiscussion(t)
+		started := root.call("discuss.start", obj{
+			"title":      "Cache Strategy Chat",
+			"topic":      "Should we add an in-memory LRU cache?",
+			"max_rounds": 3,
+			"participants": []obj{
+				{"key": "partner", "agent": "pi", "focus": "Memory bounds"},
+			},
+		})
+		teamID := started["team"].(string)
+		discID := started["discussion"].(string)
+		root.tick()
+		w := root.worker(host.launches[0])
+		ev1 := w.take()
+		confirmAllRequired(w, ev1)
+		w.call("complete", obj{"delivery": ev1["id"], "summary": "Propose 32 MiB byte-bounded LRU", "stance": "propose"})
+
+		// In awaiting_reply state: topic -> result -> awaiting_reply status (NO boilerplate task.assign).
+		snap1 := dashboardSnapshot(t, root.b, teamID)
+		var kinds1 []string
+		for _, msg := range snap1.Chat {
+			kinds1 = append(kinds1, msg.Kind)
+		}
+		if strings.Join(kinds1, ",") != "topic,result,status" {
+			t.Fatalf("unexpected 1v1 awaiting_reply chat kinds %v: %+v", kinds1, snap1.Chat)
+		}
+		if snap1.Chat[1].Stance != "propose" || snap1.Chat[1].DocRef == "" || snap1.Chat[1].DiscussionID != discID {
+			t.Fatalf("unexpected discussion turn chat item: %+v", snap1.Chat[1])
+		}
+		if snap1.Chat[2].State != "awaiting_reply" {
+			t.Fatalf("expected awaiting_reply tail status, got %+v", snap1.Chat[2])
+		}
+
+		// Continue with guidance -> topic -> R1 result -> guidance -> live R2 status.
+		root.call("discuss.continue", obj{"discussion": discID, "guidance": "What eviction key should we use?"})
+		root.tick()
+		snap2 := dashboardSnapshot(t, root.b, teamID)
+		var kinds2 []string
+		for _, msg := range snap2.Chat {
+			kinds2 = append(kinds2, msg.Kind)
+		}
+		if strings.Join(kinds2, ",") != "topic,result,guidance,status" {
+			t.Fatalf("unexpected continued discussion chat kinds %v: %+v", kinds2, snap2.Chat)
+		}
+		if snap2.Chat[2].DocRef == "" || snap2.Chat[2].Round != 2 {
+			t.Fatalf("unexpected guidance chat item: %+v", snap2.Chat[2])
+		}
+	})
+}

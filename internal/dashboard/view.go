@@ -92,6 +92,8 @@ func (m *model) pageSize() int {
 		if len(m.pickerTeams) > 0 {
 			room -= len(table.selectedSession(m.pickerTeams[m.picker], room-1))
 		}
+	case m.panel == chatPanel:
+		room--
 	case m.panel == m.list:
 		room -= len(m.overviewPreview(width, room))
 		room -= tableHeadingCount(room)
@@ -115,6 +117,8 @@ func (m *model) View() string {
 			if m.problem != nil {
 				body = append(body, CleanText(m.problem.Error()))
 			}
+		case m.panel == chatPanel:
+			body = m.streamView(width, room)
 		case m.panel == tasksPanel || m.panel == workersPanel:
 			body = m.overview(width, room)
 		case m.panel == discussionsPanel:
@@ -223,6 +227,16 @@ func (m *model) controls() string {
 		}
 		keys = "Esc/q Quit   h " + action + "   j/k Move   l/o/Enter Open"
 		hints = []string{search, "gg/G Top/End", "Ctrl+F/B Page", "? Help"}
+	case m.panel == chatPanel:
+		mode := "Compact"
+		if m.streamCompact {
+			mode = "Full"
+		}
+		keys = "q Teams   j/k Scroll   J/K Msg   Enter Open"
+		hints = []string{"Tab Tasks", search, "f " + mode, "G Tail", "p Docs", "r Results", "c Discuss", "? Help"}
+		if len(m.chatErrors) > 0 || len(m.chatDeferred) > 0 {
+			hints = append([]string{"R Retry"}, hints...)
+		}
 	case m.panel == m.list:
 		keys = "h/Esc/q Back   j/k Move   l Details   Tab Switch"
 		hints = []string{"p Docs", "r Results", "c Discussions", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}

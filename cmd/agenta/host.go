@@ -111,6 +111,7 @@ func (host) WorkerPaneSession(ctx context.Context, block string, pid int, previo
 type ticketData struct {
 	Provider, Mode, Token, Prompt, Socket, Dir string
 	PaneProof                                  string
+	ResumeSession                              string `json:",omitempty"`
 	Model, Effort, Profile                     string
 }
 
@@ -140,8 +141,8 @@ func (h host) Rename(ctx context.Context, block, title string) error {
 func (h host) Start(ctx context.Context, l bus.Launch) (string, string, error) {
 	data, err := json.Marshal(ticketData{
 		Provider: l.Provider, Mode: l.Mode, Token: l.Token,
-		PaneProof: l.PaneProof,
-		Model:     l.Model, Effort: l.Effort, Profile: l.Profile,
+		PaneProof: l.PaneProof, ResumeSession: l.ResumeSession,
+		Model: l.Model, Effort: l.Effort, Profile: l.Profile,
 		Prompt: l.Prompt, Socket: h.socket, Dir: l.Dir,
 	})
 	if err != nil {
@@ -300,7 +301,7 @@ func workerCommand(t ticketData, binary string) (*providerCommand, error) {
 	case "pi", "omp", "opencode":
 		args, err = extensions.Command(t.Provider, t.Provider, t.Prompt, t.Mode)
 	default:
-		args, err = native.Command(t.Provider, binary, t.Prompt, t.Mode)
+		args, err = native.CommandWithResume(t.Provider, binary, t.Prompt, t.Mode, t.ResumeSession)
 		if err == nil && t.Dir != "" {
 			var trust []string
 			trust, err = native.TrustArgs(t.Provider, t.Dir)

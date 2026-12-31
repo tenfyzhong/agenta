@@ -272,14 +272,14 @@ func TestDashboardDiscussionPanelAndLiveChatroom(t *testing.T) {
 		t.Fatalf("expected 'q' in summary preview to return to discussionChatPanel, got %d", m.panel)
 	}
 
-	// Press 'q' in chatroom -> back to discussionsPanel -> 'q' -> back to tasksPanel.
+	// Press 'q' in chatroom -> back to discussionsPanel -> 'q' -> back to chatPanel.
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
 	if m.panel != discussionsPanel {
 		t.Fatalf("expected 'q' in chatroom to return to discussionsPanel, got %d", m.panel)
 	}
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
-	if m.panel != tasksPanel {
-		t.Fatalf("expected 'q' in discussionsPanel to return to tasksPanel, got %d", m.panel)
+	if m.panel != chatPanel {
+		t.Fatalf("expected 'q' in discussionsPanel to return to chatPanel, got %d", m.panel)
 	}
 }
 

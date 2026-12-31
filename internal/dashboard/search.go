@@ -10,6 +10,9 @@ func (m *model) searchQuery() []rune {
 	if m.team == "" {
 		return m.pickerQuery
 	}
+	if m.panel == chatPanel {
+		return m.streamQuery
+	}
 	if m.panel == discussionsPanel {
 		return m.discQuery
 	}
@@ -25,6 +28,9 @@ func (m *model) hasSearch() bool {
 
 func (m *model) handleSearch(key tea.KeyMsg) {
 	query := &m.query
+	if m.panel == chatPanel {
+		query = &m.streamQuery
+	}
 	if m.panel == discussionsPanel {
 		query = &m.discQuery
 	}
@@ -51,6 +57,16 @@ func (m *model) handleSearch(key tea.KeyMsg) {
 		}
 		*query = append(*query, runes[:min(len(runes), max(0, 120-len(*query)))]...)
 	}
+	if m.team == "" {
+		m.updateTeamPicker(m.selectedTeam())
+		return
+	}
+	if m.panel == chatPanel {
+		m.streamFollow = false
+		m.scroll = 0
+		m.syncStreamSelection()
+		return
+	}
 	if m.panel == discussionsPanel {
 		m.discIndex = 0
 		return
@@ -59,15 +75,18 @@ func (m *model) handleSearch(key tea.KeyMsg) {
 		m.fileIndex = 0
 		return
 	}
-	if m.team == "" {
-		m.updateTeamPicker(m.selectedTeam())
-	} else {
-		m.syncSelection()
-	}
+	m.syncSelection()
 }
 
 func (m *model) nextMatch(delta int) {
-	if !m.hasSearch() || (m.team != "" && m.panel != m.list) {
+	if !m.hasSearch() {
+		return
+	}
+	if m.inTeamChat() {
+		_ = m.jumpStreamMessage(delta)
+		return
+	}
+	if m.team != "" && m.panel != m.list {
 		return
 	}
 	m.moveSelection(func(index, length int) int {

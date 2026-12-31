@@ -159,6 +159,7 @@ func fixtureModel(t *testing.T) *model {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	m := newModel(ctx, &fixtureClient{}, "g1", false)
+	m.switchView(tasksPanel)
 	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: fixtureSnapshot()})
 	return m
 }
@@ -203,7 +204,7 @@ func TestFocusAndWorkerView(t *testing.T) {
 	if got := m.client.(*fixtureClient).focused; got != [2]string{"session:1", "block:1"} {
 		t.Fatalf("focus = %v", got)
 	}
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.send(tea.KeyMsg{Type: tea.KeyShiftTab})
 	m.key('j')
 	m.key('j')
 	if cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil || !strings.Contains(m.notice, "No worker") {
@@ -313,7 +314,7 @@ func TestTeamPickerOpenShortcut(t *testing.T) {
 		}
 		m.key('/')
 		m.key('o')
-		if string(m.query) != "o" {
+		if string(m.searchQuery()) != "o" {
 			t.Fatal("o was not entered into the search field")
 		}
 	}
@@ -688,6 +689,7 @@ func TestOpenAssignmentWithoutImplementationPlan(t *testing.T) {
 		m.key('h')
 		m.send(tea.KeyMsg{Type: tea.KeyTab})
 	}
+	m.send(tea.KeyMsg{Type: tea.KeyTab})
 	m.key('j')
 	m.key('j')
 	m.key('d')

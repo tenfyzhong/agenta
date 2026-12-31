@@ -368,7 +368,7 @@ func (m *model) storeChatBody(ref, body string) {
 
 	// Build priority ranks from the current viewport working set so eviction
 	// never displaces a higher-priority visible doc in favor of a lower-priority one.
-	desired := m.chatPriorityRefs(m.activeChatDiscussion())
+	desired := m.activePriorityRefs()
 	rank := make(map[string]int, len(desired))
 	for i, r := range desired {
 		rank[r] = i
@@ -466,12 +466,21 @@ func (m *model) isChatRefLoading(ref string) bool {
 	return m.chatPending[ref] || (m.chatWorkSet[ref] && !m.chatDeferred[ref])
 }
 
+func (m *model) activePriorityRefs() []string {
+	if m.inTeamChat() {
+		return m.streamPriorityRefs()
+	}
+	if m.team != "" && m.panel == discussionChatPanel {
+		return m.chatPriorityRefs(m.activeChatDiscussion())
+	}
+	return nil
+}
+
 func (m *model) loadChatDocs() tea.Cmd {
-	if m.panel != discussionChatPanel {
+	if m.team == "" || (m.panel != discussionChatPanel && m.panel != chatPanel) {
 		return nil
 	}
-	d := m.activeChatDiscussion()
-	if d.ID == "" {
+	if m.panel == discussionChatPanel && m.activeChatDiscussion().ID == "" {
 		return nil
 	}
 	if m.chatBodies == nil {
@@ -481,7 +490,7 @@ func (m *model) loadChatDocs() tea.Cmd {
 		m.chatPending = make(map[string]bool)
 	}
 
-	desired := m.chatPriorityRefs(d)
+	desired := m.activePriorityRefs()
 	nextWorkSet := make(map[string]bool, len(desired))
 	for _, ref := range desired {
 		if _, ok := m.findDocument(ref); ok {

@@ -21,12 +21,13 @@ const (
 	discussionModeParallel   = "parallel"
 	discussionModeSequential = "sequential"
 
-	discussionStateRunning   = "running"
-	discussionStateConverged = "converged"
-	discussionStateMaxRounds = "max_rounds"
-	discussionStateBlocked   = "blocked"
-	discussionStateConcluded = "concluded"
-	discussionStateCancelled = "cancelled"
+	discussionStateRunning       = "running"
+	discussionStateAwaitingReply = "awaiting_reply"
+	discussionStateConverged     = "converged"
+	discussionStateMaxRounds     = "max_rounds"
+	discussionStateBlocked       = "blocked"
+	discussionStateConcluded     = "concluded"
+	discussionStateCancelled     = "cancelled"
 
 	maxDiscussionTopicBytes  = 32768
 	maxDiscussionFocusBytes  = 2048
@@ -153,7 +154,7 @@ type discussionDelivery struct {
 }
 
 func discussionStateLive(state string) bool {
-	return state == discussionStateRunning || state == discussionStateBlocked
+	return state == discussionStateRunning || state == discussionStateBlocked || state == discussionStateAwaitingReply
 }
 
 func (d *discussion) live() bool {
@@ -178,7 +179,7 @@ func isBlockingTurnState(state string) bool {
 // syncDiscussionState reconciles a live discussion's state and reason strictly
 // from its current round's live turn states (Single Source of Truth).
 func (tx *transaction) syncDiscussionState(d *discussion) {
-	if d == nil || !d.live() {
+	if d == nil || (d.State != discussionStateRunning && d.State != discussionStateBlocked) {
 		return
 	}
 	rd := d.roundEntry(d.CurrentRound)
@@ -456,14 +457,14 @@ func (tx *transaction) startDiscussion(_ context.Context, raw json.RawMessage) (
 		maxRounds = 3
 	}
 	minRounds := 2
-	if p.PlanRef != "" {
+	if p.PlanRef != "" || len(p.Participants) == 1 {
 		minRounds = 1
 	}
 	if maxRounds < minRounds || maxRounds > 6 {
 		return nil, fmt.Errorf("max_rounds must be between %d and 6", minRounds)
 	}
-	if len(p.Participants) < 2 || len(p.Participants) > 6 {
-		return nil, errors.New("provide between 2 and 6 participants")
+	if len(p.Participants) < 1 || len(p.Participants) > 6 {
+		return nil, errors.New("provide between 1 and 6 participants")
 	}
 	if tx.capacityUsed()+len(p.Participants) > 6 {
 		return nil, errors.New("team limit is six workers")
@@ -580,18 +581,24 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 	if d == nil || d.Owner != tx.me.ID {
 		return nil, errors.New("unknown discussion")
 	}
-	if d.State != discussionStateMaxRounds && d.State != discussionStateConverged {
-		return nil, errors.New("continue requires a discussion in max_rounds or converged state")
+	if d.State != discussionStateMaxRounds && d.State != discussionStateConverged && d.State != discussionStateAwaitingReply {
+		return nil, errors.New("continue requires a discussion in awaiting_reply, max_rounds, or converged state")
 	}
 	if strings.TrimSpace(p.Guidance) == "" || !utf8.ValidString(p.Guidance) || strings.ContainsRune(p.Guidance, 0) || len(p.Guidance) > maxDiscussionTopicBytes {
 		return nil, errors.New("guidance must be 1 to 32768 bytes of UTF-8 text")
 	}
-	rounds := p.Rounds
-	if rounds == 0 {
-		rounds = 2
-	}
-	if rounds < 1 || rounds > 3 || d.CurrentRound+rounds > maxDiscussionTotalRounds {
-		return nil, fmt.Errorf("rounds must be 1 to 3 and total rounds cannot exceed %d", maxDiscussionTotalRounds)
+	newMaxRounds := d.MaxRounds
+	if d.State == discussionStateAwaitingReply && p.Rounds == 0 && d.CurrentRound < d.MaxRounds {
+		// Keep the existing round budget when replying within a 1v1 discussion.
+	} else {
+		rounds := p.Rounds
+		if rounds == 0 {
+			rounds = 2
+		}
+		if rounds < 1 || rounds > 3 || d.CurrentRound+rounds > maxDiscussionTotalRounds {
+			return nil, fmt.Errorf("rounds must be 1 to 3 and total rounds cannot exceed %d", maxDiscussionTotalRounds)
+		}
+		newMaxRounds = d.CurrentRound + rounds
 	}
 	if p.PlanRef != "" {
 		if err := tx.checkBindablePlan(p.PlanRef); err != nil {
@@ -615,7 +622,7 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 
-	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds"); err != nil {
+	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.turn_ready"); err != nil {
 		return nil, err
 	}
 	if d.SummaryRef != "" {
@@ -628,7 +635,7 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 		PlanRef:     p.PlanRef,
 		CreatedAt:   now,
 	})
-	d.MaxRounds = d.CurrentRound + rounds
+	d.MaxRounds = newMaxRounds
 	d.CurrentRound = nextRound
 	d.State = discussionStateRunning
 	d.Reason = ""
@@ -662,8 +669,13 @@ func (tx *transaction) concludeDiscussion(raw json.RawMessage) (any, error) {
 	if err := tx.cancelDiscussionTurns(d); err != nil {
 		return nil, err
 	}
-	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.blocked"); err != nil {
+	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.blocked", "discussion.turn_ready"); err != nil {
 		return nil, err
+	}
+	for _, part := range d.Participants {
+		if m := tx.member(part.Member); m != nil {
+			m.ResumeSession = ""
+		}
 	}
 	now := time.Now().Unix()
 	d.State = discussionStateConcluded
@@ -706,8 +718,13 @@ func (tx *transaction) cancelDiscussion(raw json.RawMessage) (any, error) {
 	if err := tx.cancelDiscussionTurns(d); err != nil {
 		return nil, err
 	}
-	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.blocked"); err != nil {
+	if err := tx.retireDiscussionNotices(d, "discussion.converged", "discussion.max_rounds", "discussion.blocked", "discussion.turn_ready"); err != nil {
 		return nil, err
+	}
+	for _, part := range d.Participants {
+		if m := tx.member(part.Member); m != nil {
+			m.ResumeSession = ""
+		}
 	}
 	now := time.Now().Unix()
 	if d.SummaryRef != "" {
@@ -772,7 +789,7 @@ func rootDiscussionNext(mode, mainAgent, discID string) string {
 	var wait string
 	switch mode {
 	case wakeModePush:
-		wait = "Agenta will automatically wake this session when the discussion converges, hits max_rounds, or blocks. End your turn without polling."
+		wait = "Agenta will automatically wake this session when a turn is ready, converges, hits max_rounds, or blocks. End your turn without polling."
 	case wakeModePluginWatch:
 		wait = "Agenta will automatically wake this session after agenta install; end your turn without polling, or run watch_command if wake is unavailable."
 	case wakeModeBackgroundWait:
@@ -871,7 +888,11 @@ func (tx *transaction) formatTurnInstructions(d *discussion, p discussionPartici
 		}
 		b.WriteString("Submit with agenta call complete including \"stance\" set to one of: propose, agree, concerns, object.\n")
 	} else {
-		b.WriteString("Respond directly to specific peers by participant key. State what you accept, what concerns or objections remain, and concrete revisions.\n")
+		if len(d.Participants) == 1 {
+			b.WriteString("Respond directly to the main agent's latest guidance. State what you accept, what concerns or objections remain, and concrete revisions.\n")
+		} else {
+			b.WriteString("Respond directly to specific peers by participant key. State what you accept, what concerns or objections remain, and concrete revisions.\n")
+		}
 		b.WriteString("Do not rubber-stamp. Only set \"stance\":\"agree\" if you have no remaining material objections to the emerging consensus.\n")
 		b.WriteString("Submit with agenta call complete including \"stance\" set to one of: agree, concerns, object.\n")
 	}
@@ -962,6 +983,25 @@ func (tx *transaction) advanceDiscussion(j *task) error {
 	rd.DocRef = roundRef
 	rd.FinishedAt = now
 
+	// 1v1 discussions (Main Agent <-> 1 Sub-Agent) pause after each round so the
+	// main agent can inspect the turn and reply via discuss.continue (reusing the
+	// same worker session) or finish via discuss.conclude.
+	if len(d.Participants) == 1 && rd.Round < d.MaxRounds {
+		d.State = discussionStateAwaitingReply
+		if err := tx.dashboardEvent(now, j.ID, d.Owner, "discussion.turn_ready", fmt.Sprintf("%s round %d/%d", d.Title, rd.Round, d.MaxRounds)); err != nil {
+			return err
+		}
+		_, err = tx.emit(message{
+			From:      j.Worker,
+			To:        d.Owner,
+			Kind:      "discussion.turn_ready",
+			Task:      j.ID,
+			Execution: j.Execution,
+			Text:      encodeDiscussionEvent(d, rd.DocRef, ""),
+		})
+		return err
+	}
+
 	if d.isRoundConverged(rd.Round) || rd.Round >= d.MaxRounds {
 		if d.isRoundConverged(rd.Round) {
 			d.State = discussionStateConverged
@@ -1010,7 +1050,7 @@ func (tx *transaction) onDiscussionTurnFailed(j *task, state, reason string) err
 			}
 		}
 	}
-	if !d.live() || j.DiscussionRound != d.CurrentRound {
+	if (d.State != discussionStateRunning && d.State != discussionStateBlocked) || j.DiscussionRound != d.CurrentRound {
 		return nil
 	}
 	tx.syncDiscussionState(d)

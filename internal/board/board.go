@@ -19,12 +19,37 @@ type Document struct {
 	Acknowledged bool   `json:"acknowledged,omitempty"`
 }
 type Snapshot struct {
-	Documents   []Document   `json:"documents,omitempty"`
-	Discussions []Discussion `json:"discussions,omitempty"`
-	Team        Summary      `json:"team"`
-	Tasks       []Task       `json:"tasks"`
-	Workers     []Worker     `json:"workers"`
-	Events      []Event      `json:"events"`
+	Documents   []Document    `json:"documents,omitempty"`
+	Discussions []Discussion  `json:"discussions,omitempty"`
+	Chat        []ChatMessage `json:"chat,omitempty"`
+	Team        Summary       `json:"team"`
+	Tasks       []Task        `json:"tasks"`
+	Workers     []Worker      `json:"workers"`
+	Events      []Event       `json:"events"`
+}
+
+// ChatMessage represents one chronological message or live activity bubble in
+// the team's unified IM collaboration stream.
+type ChatMessage struct {
+	ID             string `json:"id"`
+	Seq            int64  `json:"seq,omitempty"`
+	Time           int64  `json:"time,omitempty"`
+	Kind           string `json:"kind"` // "topic", "guidance", "assign", "result", "message", "reply", "status"
+	Sender         string `json:"sender"`
+	SenderName     string `json:"sender_name,omitempty"`
+	SenderProvider string `json:"sender_provider,omitempty"`
+	SenderRole     string `json:"sender_role,omitempty"`
+	Recipient      string `json:"recipient,omitempty"`
+	RecipientName  string `json:"recipient_name,omitempty"`
+	TaskID         string `json:"task_id,omitempty"`
+	DiscussionID   string `json:"discussion_id,omitempty"`
+	Round          int    `json:"round,omitempty"`
+	Stance         string `json:"stance,omitempty"`
+	State          string `json:"state,omitempty"`
+	Commit         string `json:"commit,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Summary        string `json:"summary,omitempty"`
+	DocRef         string `json:"doc_ref,omitempty"`
 }
 
 type Discussion struct {

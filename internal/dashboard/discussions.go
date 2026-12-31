@@ -67,7 +67,7 @@ func discussionStateStyle(state string) lipgloss.Style {
 	switch state {
 	case "converged", "concluded":
 		return good
-	case "running":
+	case "running", "awaiting_reply":
 		return accent
 	case "blocked", "max_rounds":
 		return notice
@@ -80,6 +80,8 @@ func discussionStateLabel(state string) string {
 	switch state {
 	case "max_rounds":
 		return "Max Rounds"
+	case "awaiting_reply":
+		return "Awaiting Reply"
 	default:
 		return wordsLabel(state)
 	}

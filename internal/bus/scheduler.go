@@ -466,6 +466,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 					TeamTitle: teamTitle, SessionTitle: tx.SessionTitle, Title: j.Title, RexSession: tx.RexSession,
 					Model: a.Model, Effort: a.Effort, Profile: a.Profile,
 				}
+				if !a.Online && a.supportsResume() {
+					l.ResumeSession = a.ResumeSession
+				}
 				if a.SyncTo != "" {
 					l.SyncBranch, l.SyncFrom, l.SyncTo = a.SyncBranch, a.SyncFrom, a.SyncTo
 				}
@@ -552,7 +555,9 @@ func (b *Broker) Tick(ctx context.Context) error {
 				a.LaunchUncertain = false
 				a.Starting = true
 				a.Online = true
-				a.PlanReads = nil
+				if l.ResumeSession == "" || a.ResumeSession != l.ResumeSession {
+					a.PlanReads = nil
+				}
 				a.Current = msg.ID
 				a.FirstDelivery = msg.ID
 				a.UnclaimedLaunch = true
