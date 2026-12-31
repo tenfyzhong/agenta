@@ -66,8 +66,12 @@ type model struct {
 	streamDetached      bool
 	streamHasNewer      bool
 	streamNewerCursor   string
+	streamBufferVersion int64
 	streamPageReqID     int64
 	streamPageLoading   int8 // 0=idle, -1=loading older, +1=loading newer
+	streamPageBusy      bool
+	streamPagePending   int8 // queued direction (-1 or +1) waiting for cancelled RPC to exit
+	streamPageCancel    context.CancelFunc
 	streamMaxBuffer     int
 	streamOlderVersion  int64
 	streamCacheKey      streamLayoutKey
@@ -209,10 +213,11 @@ func (m *model) setTeam(team string) {
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, chatPanel
 	m.streamQuery, m.streamSelected, m.streamCompact, m.streamFollow = nil, "", false, true
 	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamHasSaved = 0, false, chatAnchor{}, "", false
+	m.cancelStreamPageLoad()
 	m.streamOlder, m.streamOlderCursor, m.streamHasMore, m.streamOlderVersion = nil, "", false, 0
 	m.streamDetached, m.streamHasNewer, m.streamNewerCursor = false, false, ""
-	m.streamPageReqID++
-	m.streamPageLoading = 0
+	m.streamBufferVersion = -1
+	m.streamPageBusy, m.streamPagePending = false, 0
 	m.streamCacheKey, m.streamCachedLines = streamLayoutKey{}, nil
 	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
 	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
@@ -430,7 +435,25 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case chatPageMsg:
-		if msg.generation != m.generation || msg.team != m.team || msg.reqID != m.streamPageReqID {
+		if msg.generation != m.generation || msg.team != m.team {
+			break
+		}
+		m.streamPageBusy = false
+		if m.streamPageCancel != nil && msg.reqID == m.streamPageReqID {
+			m.streamPageCancel()
+			m.streamPageCancel = nil
+		}
+		if msg.reqID != m.streamPageReqID {
+			// Stale/cancelled RPC exited. If the user queued a new page request
+			// while waiting for cancellation, dispatch it cleanly now.
+			if pending := m.streamPagePending; pending != 0 {
+				m.streamPagePending = 0
+				m.streamPageLoading = 0
+				if pending < 0 {
+					return m, m.loadOlderChatPage()
+				}
+				return m, m.loadNewerChatPage()
+			}
 			break
 		}
 		m.streamPageLoading = 0
@@ -447,7 +470,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.newer {
 			m.appendNewerChatPage(msg.page, msg.snapVersion)
 		} else {
-			m.prependOlderChatPage(msg.page)
+			m.prependOlderChatPage(msg.page, msg.snapVersion)
 		}
 		if preserve {
 			m.restoreStreamAnchor(anchor, prevScroll)
@@ -744,7 +767,7 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			m.moveBy(-3)
 			if m.inTeamChat() {
 				m.syncStreamSelectionToViewport()
-				return m.onStreamScrolled(prevFocus)
+				return m.onStreamScrolled(prevFocus, -1)
 			}
 			return m.onChatScrolled(prevFocus)
 		}
@@ -759,7 +782,7 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			m.moveBy(3)
 			if m.inTeamChat() {
 				m.syncStreamSelectionToViewport()
-				return m.onStreamScrolled(prevFocus)
+				return m.onStreamScrolled(prevFocus, 1)
 			}
 			return m.onChatScrolled(prevFocus)
 		}

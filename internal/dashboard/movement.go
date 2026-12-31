@@ -27,6 +27,7 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 	} else if m.inTeamChat() {
 		prevFocus = m.streamVisibleFocusKey()
 	}
+	dir := 0
 	switch key {
 	case "g":
 		if pending == nil {
@@ -34,14 +35,19 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 			m.pendingG = delay
 			return tea.Tick(350*time.Millisecond, func(time.Time) tea.Msg { return delay }), true
 		}
+		dir = -1
 		m.goToRow(max(1, pending.count))
 	case "home":
+		dir = -1
 		m.goToRow(1)
 	case "G", "end":
+		dir = 1
 		m.goToRow(count)
 	case "j", "down":
+		dir = 1
 		m.moveBy(step)
 	case "k", "up":
+		dir = -1
 		m.moveBy(-step)
 	case "J", "]":
 		if m.inTeamChat() {
@@ -54,8 +60,10 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 		}
 		return nil, false
 	case "ctrl+f", "pgdown":
+		dir = 1
 		m.moveBy(step * m.pageSize())
 	case "ctrl+b", "pgup":
+		dir = -1
 		m.moveBy(-step * m.pageSize())
 	case "n":
 		if m.inTeamChat() {
@@ -75,7 +83,7 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 	}
 	if m.inTeamChat() {
 		m.syncStreamSelectionToViewport()
-		return m.onStreamScrolled(prevFocus), true
+		return m.onStreamScrolled(prevFocus, dir), true
 	}
 	return nil, true
 }

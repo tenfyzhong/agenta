@@ -22,13 +22,17 @@ type chatClient struct {
 	errs         map[string]error
 	pages        map[string]board.ChatPage
 	pageFn       func(before, after string, limit int) board.ChatPage
+	pageCtxFn    func(ctx context.Context, before, after string, limit int) (board.ChatPage, error)
 	pageCalls    []string
 	previewCalls []string
 	openedPaths  []string
 }
 
-func (c *chatClient) ChatPage(_ context.Context, _, before, after string, limit int) (board.ChatPage, error) {
+func (c *chatClient) ChatPage(ctx context.Context, _, before, after string, limit int) (board.ChatPage, error) {
 	c.pageCalls = append(c.pageCalls, before)
+	if c.pageCtxFn != nil {
+		return c.pageCtxFn(ctx, before, after, limit)
+	}
 	if c.pageFn != nil {
 		return c.pageFn(before, after, limit), nil
 	}
@@ -2195,6 +2199,233 @@ func TestChatStreamRound5PaginationInvariants(t *testing.T) {
 		}
 		if m.scroll == 0 {
 			t.Fatal("loading newer page after J at detached bottom must NOT jump viewport to scroll=0")
+		}
+	})
+
+	t.Run("two_page_stale_nonfinal_reply_does_not_resurrect_cancelled_assignment", func(t *testing.T) {
+		all := makeMsgs(15)
+		all[5].Kind = "assign"
+		all[5].ID = "m-06-cancelled"
+		// Initial live snapshot V1: m-06-cancelled..m-11 (6 rows).
+		snap1 := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Two Page Cancel", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[5:11]...),
+			ChatTotal:     11,
+			ChatTruncated: true,
+			ChatCursor:    all[5].Cursor,
+		}
+		client := &chatClient{snap: snap1}
+		client.pageFn = func(before, after string, _ int) board.ChatPage {
+			if before == all[5].Cursor {
+				// Detached window m-01..m-05 at V1.
+				return board.ChatPage{Messages: all[0:5], Total: 11, HasMore: false, Version: 1}
+			}
+			if after == all[4].Cursor {
+				// Stale nonfinal page computed at V1: m-06-cancelled..m-09 (HasNewer=true).
+				return board.ChatPage{Messages: all[5:9], Total: 11, HasMore: true, Cursor: all[5].Cursor, HasNewer: true, NextCursor: all[8].Cursor, Version: 1}
+			}
+			if after == all[8].Cursor {
+				// Final page computed at V2: m-10..m-12 (HasNewer=false).
+				return board.ChatPage{Messages: all[9:12], Total: 11, HasMore: true, Cursor: all[9].Cursor, HasNewer: false, Version: 2}
+			}
+			return board.ChatPage{}
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.streamMaxBuffer = 5
+		m.width, m.height = 100, 14
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap1})
+
+		// 1. Detach to m-01..m-05 at V1.
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		if !m.streamDetached {
+			t.Fatal("expected detached m-01..m-05")
+		}
+
+		// 2. Start nonfinal newer fetch (m-06-cancelled..m-09 at V1), do not deliver yet.
+		nonFinalCmd := m.loadNewerChatPage()
+		if nonFinalCmd == nil {
+			t.Fatal("expected nonfinal newer cmd")
+		}
+		nonFinalMsg := nonFinalCmd()
+
+		// 3. Before nonfinal arrives, V2 snapshot cancels m-06-cancelled and appends m-12 (live: m-07..m-12).
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Two Page Cancel", Version: 2},
+			Chat:          append([]board.ChatMessage(nil), all[6:12]...),
+			ChatTotal:     11,
+			ChatTruncated: true,
+			ChatCursor:    all[6].Cursor,
+		}})
+
+		// 4. Deliver stale nonfinal reply (V1), then fetch and deliver final reply (V2).
+		m.send(nonFinalMsg)
+		finalCmd := m.loadNewerChatPage()
+		if finalCmd == nil {
+			t.Fatal("expected final newer cmd")
+		}
+		m.send(finalCmd())
+
+		// 5. After reattachment, m-06-cancelled MUST NOT be present!
+		for _, msg := range m.visibleStreamMessages() {
+			if msg.ID == "m-06-cancelled" {
+				t.Fatalf("stale nonfinal page resurrected cancelled m-06-cancelled after two-page reattach: %+v", m.visibleStreamMessages())
+			}
+		}
+	})
+
+	t.Run("filtered_single_screen_detached_window_uses_motion_direction_for_paging", func(t *testing.T) {
+		all := makeMsgs(20)
+		all[10].Summary = "UNIQUE_MATCH_ROW"
+		snap := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Filter Dir", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[14:]...),
+			ChatTotal:     20,
+			ChatTruncated: true,
+			ChatCursor:    all[14].Cursor,
+		}
+		var calls []string
+		client := &chatClient{snap: snap}
+		client.pageFn = func(before, after string, _ int) board.ChatPage {
+			if before != "" {
+				calls = append(calls, "older:"+before)
+				if before == all[14].Cursor {
+					return board.ChatPage{Messages: all[8:14], Total: 20, HasMore: true, Cursor: all[8].Cursor}
+				}
+				return board.ChatPage{Messages: all[0:8], Total: 20, HasMore: false}
+			}
+			calls = append(calls, "newer:"+after)
+			return board.ChatPage{Messages: all[14:20], Total: 20, HasMore: true, Cursor: all[14].Cursor, HasNewer: false}
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.streamMaxBuffer = 6
+		m.width, m.height = 100, 16
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		// Detach to middle window m-09..m-14 with BOTH HasMore=true AND HasNewer=true!
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		if !m.streamDetached || !m.streamHasMore || !m.streamHasNewer {
+			t.Fatalf("expected detached middle window, got detached=%v hasMore=%v hasNewer=%v", m.streamDetached, m.streamHasMore, m.streamHasNewer)
+		}
+		// Apply filter matching only 1 row so scroll == last == 0.
+		m.streamQuery = []rune("UNIQUE_MATCH_ROW")
+		m.scroll = 0
+		calls = nil
+
+		// Pressing Down (j) or WheelDown must request NEWER (not older!).
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyDown}))
+		if len(calls) != 1 || !strings.HasPrefix(calls[0], "newer:") {
+			t.Fatalf("Down key at scroll==last==0 requested %v, want newer", calls)
+		}
+	})
+
+	t.Run("blocking_chatpage_rpc_is_cancelled_and_serialized_across_O_G_O", func(t *testing.T) {
+		all := makeMsgs(14)
+		snap := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Blocking RPC", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[6:]...),
+			ChatTotal:     14,
+			ChatTruncated: true,
+			ChatCursor:    all[6].Cursor,
+		}
+		var active, maxConcurrent, totalCalls int
+		started := make(chan struct{}, 4)
+		cancelled := make(chan struct{}, 4)
+		release := make(chan struct{})
+		client := &chatClient{snap: snap}
+		client.pageCtxFn = func(ctx context.Context, before, _ string, _ int) (board.ChatPage, error) {
+			totalCalls++
+			active++
+			if active > maxConcurrent {
+				maxConcurrent = active
+			}
+			defer func() { active-- }()
+			started <- struct{}{}
+			if totalCalls == 1 {
+				select {
+				case <-ctx.Done():
+					cancelled <- struct{}{}
+					return board.ChatPage{}, ctx.Err()
+				case <-release:
+					return board.ChatPage{Messages: all[0:6], Total: 14, HasMore: false}, nil
+				}
+			}
+			return board.ChatPage{Messages: all[0:6], Total: 14, HasMore: false}, nil
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.width, m.height = 100, 14
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		// First O launches blocked RPC #1.
+		cmd1 := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+		if cmd1 == nil {
+			t.Fatal("expected cmd1 for first O")
+		}
+		ch1 := make(chan tea.Msg, 1)
+		go func() { ch1 <- cmd1() }()
+		<-started
+
+		// Press G while RPC #1 is still blocked -> MUST cancel RPC #1's context!
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+
+		// Press O again BEFORE RPC #1 delivers its cancellation msg -> must NOT run concurrently!
+		cmd2 := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+		if cmd2 != nil {
+			// If a second cmd ran immediately while #1 was still active, that would stack RPCs!
+			t.Fatal("second O must wait for blocked first RPC to exit instead of stacking concurrent RPCs")
+		}
+
+		// Wait for RPC #1 to observe context cancellation and deliver its msg, which triggers queued O #2!
+		<-cancelled
+		msg1 := <-ch1
+		_, followUp := m.Update(msg1)
+		drainCmd(m, followUp)
+
+		if maxConcurrent > 1 {
+			t.Fatalf("expected serialized ChatPage RPCs (maxConcurrent=1), got %d", maxConcurrent)
+		}
+		if totalCalls != 2 {
+			t.Fatalf("expected queued second O to run after first exited (totalCalls=2), got %d", totalCalls)
+		}
+		if m.visibleStreamMessages()[0].ID != "m-01" {
+			t.Fatalf("expected queued second O to load m-01, got %s", m.visibleStreamMessages()[0].ID)
+		}
+	})
+
+	t.Run("detached_middle_window_heading_does_not_say_latest", func(t *testing.T) {
+		all := makeMsgs(20)
+		snap := board.Snapshot{
+			Team:          board.Summary{ID: "g1", Title: "Heading Label", Version: 1},
+			Chat:          append([]board.ChatMessage(nil), all[14:]...),
+			ChatTotal:     20,
+			ChatTruncated: true,
+			ChatCursor:    all[14].Cursor,
+		}
+		client := &chatClient{snap: snap}
+		client.pageFn = func(before, _ string, _ int) board.ChatPage {
+			if before == all[14].Cursor {
+				return board.ChatPage{Messages: all[8:14], Total: 20, HasMore: true, Cursor: all[8].Cursor}
+			}
+			return board.ChatPage{}
+		}
+		m := newModel(t.Context(), client, "g1", false)
+		t.Cleanup(m.cancel)
+		m.streamMaxBuffer = 6
+		m.width, m.height = 120, 16
+		m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+
+		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}}))
+		if !m.streamDetached {
+			t.Fatal("expected detached middle window")
+		}
+		view := ansi.Strip(strings.Join(m.streamView(120, 12), "\n"))
+		if strings.Contains(view, "latest 6 of 20") {
+			t.Fatalf("detached middle window must NOT say 'latest':\n%s", view)
+		}
+		if !strings.Contains(view, "showing 6 of 20") {
+			t.Fatalf("expected 'showing 6 of 20' in detached heading:\n%s", view)
 		}
 	})
 }

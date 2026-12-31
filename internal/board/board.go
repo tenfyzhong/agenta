@@ -36,6 +36,7 @@ type Snapshot struct {
 type ChatPage struct {
 	Messages   []ChatMessage `json:"messages"`
 	Total      int           `json:"total"`
+	Version    int64         `json:"version,omitempty"`
 	HasMore    bool          `json:"has_more"`
 	Cursor     string        `json:"cursor,omitempty"`
 	HasNewer   bool          `json:"has_newer,omitempty"`

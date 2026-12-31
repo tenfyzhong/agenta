@@ -291,6 +291,7 @@ func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before, afte
 	return board.ChatPage{
 		Messages:   page.messages,
 		Total:      page.total,
+		Version:    t.DashboardVersion,
 		HasMore:    page.hasMore,
 		Cursor:     page.cursor,
 		HasNewer:   page.hasNewer,
