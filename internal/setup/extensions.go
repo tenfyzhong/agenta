@@ -2,18 +2,20 @@ package setup
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/tailscale/hujson"
 	"github.com/tenfyzhong/agenta"
 )
 
-func planOpenCode(files map[string]fileEdit, path, skillPath, pkg, localPkg string) error {
+func planOpenCode(files map[string]fileEdit, path, skillPath, pkg, localPkg string, skill []byte) error {
 	before, info, err := readConfig(skillPath)
 	if err != nil {
 		return err
@@ -21,7 +23,7 @@ func planOpenCode(files map[string]fileEdit, path, skillPath, pkg, localPkg stri
 	if info != nil && !bytes.Contains(before, []byte("<!-- Managed by Agenta -->")) {
 		return fmt.Errorf("refusing to replace unmanaged skill at %s", skillPath)
 	}
-	files[skillPath] = fileEdit{before: before, after: managedSkill(), info: info}
+	files[skillPath] = fileEdit{before: before, after: managedSkill(skill), info: info}
 	before, info, err = readConfig(path)
 	if err != nil {
 		return err
@@ -67,8 +69,11 @@ func patchOpenCodeCLI(data []byte, pluginDir, localPkg, oldDir string) ([]byte, 
 			continue
 		}
 		path := "/plugins/" + strconv.Itoa(i)
-		switch record.Package {
-		case openCodeSource, localPkg, filepath.Join(localPkg, "opencode"), oldDir:
+		ref, remote := strings.CutPrefix(record.Package, openCodePrefix)
+		ref, subdir := strings.CutSuffix(ref, openCodeSuffix)
+		switch {
+		case remote && subdir && ref != "" && !strings.Contains(ref, "::"),
+			record.Package == localPkg, record.Package == filepath.Join(localPkg, "opencode"), record.Package == oldDir:
 			if install && record.Package == pluginDir && !found {
 				found = true
 				continue
@@ -96,6 +101,21 @@ func patchOpenCodeCLI(data []byte, pluginDir, localPkg, oldDir string) ([]byte, 
 	return root.Pack(), nil
 }
 
-func managedSkill() []byte {
-	return append(bytes.Clone(agenta.Skill), []byte("\n<!-- Managed by Agenta -->\n")...)
+const skillMarker = "\n<!-- Managed by Agenta -->\n"
+
+func managedSkill(skill []byte) []byte {
+	if bytes.Equal(skill, agenta.Skill) {
+		return append(bytes.Clone(skill), skillMarker...)
+	}
+	return stampedSkill(skill)
+}
+
+// A remote branch may have a different skill from the uninstalling binary.
+func stampedSkill(skill []byte) []byte {
+	return fmt.Appendf(bytes.Clone(skill), "%s<!-- sha256:%x -->\n", skillMarker, sha256.Sum256(skill))
+}
+
+func ownedSkill(data []byte) bool {
+	body, _, found := bytes.Cut(data, []byte(skillMarker))
+	return found && (bytes.Equal(data, stampedSkill(body)) || bytes.Equal(data, managedSkill(agenta.Skill)))
 }

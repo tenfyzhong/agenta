@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 type runPlugin func(context.Context, string, string, ...string) ([]byte, error)
@@ -30,7 +32,7 @@ func runPluginCommand(ctx context.Context, dir, host string, args ...string) ([]
 
 // Preview a fresh install without probing or modifying any host. On real
 // installs, report only the actions selected after checking host state.
-func (r *Result) installPlugin(ctx context.Context, home string, dry bool, run runPlugin) error {
+func (r *Result) installPlugin(ctx context.Context, home, root string, dry bool, run runPlugin) error {
 	host := r.Name
 	remote := r.Source == GitHubURL
 	dir := r.Source
@@ -52,29 +54,17 @@ func (r *Result) installPlugin(ctx context.Context, home string, dry bool, run r
 	}
 	switch host {
 	case "codex", "claude", "omp":
-		var registered bool
+		target := r.marketplace(root)
+		var current marketplace
 		if !dry {
 			var err error
-			registered, err = marketplaceRegistered(command, host, r.Source)
+			current, err = registeredMarketplace(command, host, root)
 			if err != nil {
 				return err
 			}
 		}
-		if !registered {
-			args := []string{"marketplace", "add"}
-			if remote {
-				switch host {
-				case "codex":
-					args = append(args, githubRepo, "--ref", "main")
-				case "claude":
-					args = append(args, githubRepo+"@main")
-				case "omp":
-					args = append(args, githubRepo)
-				}
-			} else {
-				args = append(args, r.Source)
-			}
-			if err := plugin(args...); err != nil {
+		if current != target {
+			if err := target.replace(host, current, command, apply); err != nil {
 				return err
 			}
 		} else if remote || host == "omp" {
@@ -92,7 +82,7 @@ func (r *Result) installPlugin(ctx context.Context, home string, dry bool, run r
 		case "omp":
 			return plugin("install", pluginSelector, "--force")
 		case "claude":
-			if !dry {
+			if current == target {
 				raw, err := command("plugin", "list", "--json")
 				if err != nil {
 					return err
@@ -109,27 +99,34 @@ func (r *Result) installPlugin(ctx context.Context, home string, dry bool, run r
 		return plugin("install", pluginSelector)
 	case "agy":
 		if remote {
-			return plugin("install", GitHubURL+"/tree/main/"+packageDir)
+			return plugin("install", GitHubURL+"/tree/"+r.Branch+"/"+packageDir)
 		}
 		return plugin("install", r.ExtensionPath)
 	case "pi":
 		source := r.ExtensionPath
 		if remote {
-			source = piSource
+			source = piPrefix + r.Branch
 		}
-		if !dry {
-			listed, err := command("list")
-			if err != nil {
-				return err
-			}
-			if hasPiPackage(listed, source) {
-				if remote {
-					return apply("update", source)
-				}
-				return nil
-			}
+		if dry {
+			return apply("install", source)
 		}
-		return apply("install", source)
+		listed, err := command("list")
+		if err != nil {
+			return err
+		}
+		if !hasPiPackage(listed, source) {
+			// Pi replaces a Git package's previous ref on install.
+			err = apply("install", source)
+		} else if remote {
+			err = apply("update", source)
+		}
+		if err != nil {
+			return err
+		}
+		if local := filepath.Join(root, packageDir); remote && hasPiPackage(listed, local) {
+			return apply("remove", local)
+		}
+		return nil
 	case "opencode":
 		// OpenCode reads its TUI registration from cli.json.
 		return nil
@@ -138,16 +135,99 @@ func (r *Result) installPlugin(ctx context.Context, home string, dry bool, run r
 	}
 }
 
-func marketplaceRegistered(command func(...string) ([]byte, error), host string, sources ...string) (bool, error) {
+type marketplace struct {
+	source, ref string
+}
+
+func (r Result) marketplace(root string) marketplace {
+	if r.Name == "omp" && r.Source == GitHubURL && r.Branch != "main" {
+		return marketplace{source: ompMarketplace(root)}
+	}
+	return marketplace{source: r.Source, ref: r.Branch}
+}
+
+func (m marketplace) add(host string) []string {
+	args := []string{"plugin", "marketplace", "add"}
+	if m.source != GitHubURL {
+		return append(args, m.source)
+	}
+	switch host {
+	case "codex":
+		return append(args, githubRepo, "--ref", m.ref)
+	case "claude":
+		return append(args, githubRepo+"@"+m.ref)
+	default:
+		return append(args, githubRepo)
+	}
+}
+
+func (m marketplace) replace(host string, old marketplace, list func(...string) ([]byte, error), apply func(...string) error) error {
+	if old.source == "" {
+		return apply(m.add(host)...)
+	}
+	plan, err := planMarketplaceRemoval(host, list, false)
+	if err != nil {
+		return err
+	}
+	if plan.uninstall != nil {
+		if err := apply(plan.uninstall...); err != nil {
+			return err
+		}
+	}
+	err = apply(plan.remove...)
+	if err == nil {
+		err = apply(m.add(host)...)
+		if err == nil {
+			return nil
+		}
+		if restore := apply(old.add(host)...); restore != nil {
+			return errors.Join(err, fmt.Errorf("restore marketplace: %w", restore))
+		}
+	}
+	if plan.uninstall != nil {
+		if restore := apply("plugin", "install", pluginSelector); restore != nil {
+			return errors.Join(err, fmt.Errorf("restore plugin: %w", restore))
+		}
+	}
+	return err
+}
+
+// Codex marketplace list omits the configured Git ref.
+func codexRef() (string, error) {
+	dir := os.Getenv("CODEX_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, ".codex")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "config.toml"))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var config struct {
+		Marketplaces map[string]struct{ Ref string }
+	}
+	if err := toml.Unmarshal(data, &config); err != nil {
+		return "", fmt.Errorf("read Codex marketplace ref: %w", err)
+	}
+	return config.Marketplaces[pluginName].Ref, nil
+}
+
+func registeredMarketplace(command func(...string) ([]byte, error), host, root string) (marketplace, error) {
 	args := []string{"plugin", "marketplace", "list"}
 	if host != "omp" {
 		args = append(args, "--json")
 	}
 	raw, err := command(args...)
 	if err != nil {
-		return false, err
+		return marketplace{}, err
 	}
-	var location string
+	var location, ref string
 	switch host {
 	case "codex":
 		var doc struct {
@@ -157,7 +237,7 @@ func marketplaceRegistered(command func(...string) ([]byte, error), host string,
 			}
 		}
 		if err := json.Unmarshal(raw, &doc); err != nil {
-			return false, fmt.Errorf("read Codex marketplaces: %w", err)
+			return marketplace{}, fmt.Errorf("read Codex marketplaces: %w", err)
 		}
 		for _, entry := range doc.Marketplaces {
 			if entry.Name == pluginName {
@@ -167,13 +247,14 @@ func marketplaceRegistered(command func(...string) ([]byte, error), host string,
 		}
 	case "claude":
 		var entries []struct {
-			Name, Source, Repo, URL, Path, InstallLocation string
+			Name, Source, Repo, URL, Path, InstallLocation, Ref string
 		}
 		if err := json.Unmarshal(raw, &entries); err != nil {
-			return false, fmt.Errorf("read Claude marketplaces: %w", err)
+			return marketplace{}, fmt.Errorf("read Claude marketplaces: %w", err)
 		}
 		for _, entry := range entries {
 			if entry.Name == pluginName {
+				ref = entry.Ref
 				if entry.Source == "github" {
 					location = entry.Repo
 				} else if entry.Source == "git" {
@@ -196,20 +277,30 @@ func marketplaceRegistered(command func(...string) ([]byte, error), host string,
 			}
 		}
 	}
-	if location == "" {
-		return false, nil
-	}
-	for _, source := range sources {
-		if source == GitHubURL {
-			switch location {
-			case githubRepo, GitHubURL, GitHubURL + ".git", "git@github.com:" + githubRepo + ".git", "github:" + githubRepo:
-				return true, nil
+	switch location {
+	case "":
+		return marketplace{}, nil
+	case githubRepo, GitHubURL, GitHubURL + ".git", "git@github.com:" + githubRepo + ".git", "github:" + githubRepo:
+		if host == "codex" {
+			ref, err = codexRef()
+			if err != nil {
+				return marketplace{}, err
 			}
-		} else if filepath.IsAbs(location) && sameDirectory(location, source) {
-			return true, nil
+		}
+		if ref == "" {
+			ref = "main"
+		}
+		return marketplace{GitHubURL, ref}, nil
+	}
+	if filepath.IsAbs(location) {
+		if sameDirectory(location, root) {
+			return marketplace{source: root}, nil
+		}
+		if host == "omp" && sameDirectory(location, ompMarketplace(root)) {
+			return marketplace{source: ompMarketplace(root)}, nil
 		}
 	}
-	return false, fmt.Errorf("%s already has an %s marketplace from %q. Remove that marketplace or use its existing plugin manager", host, pluginName, location)
+	return marketplace{}, fmt.Errorf("%s already has an %s marketplace from %q. Remove that marketplace or use its existing plugin manager", host, pluginName, location)
 }
 
 func sameDirectory(first, second string) bool {

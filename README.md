@@ -58,7 +58,7 @@ to remove selected integrations, or `agenta uninstall` to remove the
 detected plugins and shared package files. Both keep your tasks and CLI.
 
 From a source checkout,
-use `make plugin` to install the current branch's plugin. See the
+use `make plugin` to install the current branch's published plugin from GitHub. See the
 [plugin guide](docs/plugins.md) for host-specific installation and reload steps.
 
 ## Quick start

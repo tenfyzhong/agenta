@@ -14,6 +14,7 @@ import (
 	"slices"
 	"syscall"
 
+	"github.com/tenfyzhong/agenta"
 	"github.com/tenfyzhong/agenta/internal/paths"
 )
 
@@ -23,6 +24,7 @@ type Result struct {
 	ExtensionPath string
 	ConfigPath    string
 	Source        string
+	Branch        string
 	Registration  string
 	Commands      [][]string
 	Changed       bool
@@ -48,9 +50,16 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 		return nil, err
 	}
 	root := filepath.Join(config, "plugins")
-	checkout := os.Getenv("AGENTA_PLUGIN_SOURCE") == "checkout"
+	branch, skill := "main", agenta.Skill
 	files := make(map[string]fileEdit)
-	if checkout {
+	switch os.Getenv("AGENTA_PLUGIN_SOURCE") {
+	case "branch":
+		branch, skill, err = publishedBranch(ctx, clients, run)
+		if err != nil {
+			return nil, err
+		}
+	case "checkout":
+		branch = ""
 		files, err = planPlugin(root)
 		if err != nil {
 			return nil, err
@@ -66,11 +75,11 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 	oldRoots := make(map[string]fileEdit)
 	oldRootPaths := make(map[string]string)
 	source, dir := GitHubURL, packageDir
-	if checkout {
+	if branch == "" {
 		source, dir = root, filepath.Join(root, packageDir)
 	}
 	for _, host := range clients {
-		result := Result{Name: host, Path: filepath.Join(dir, skillFile), ExtensionPath: dir, Source: source}
+		result := Result{Name: host, Path: filepath.Join(dir, skillFile), ExtensionPath: dir, Source: source, Branch: branch}
 		switch host {
 		case "agy":
 			oldHooksPath = filepath.Join(home, ".gemini", "config", "hooks.json")
@@ -79,6 +88,11 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 				return nil, err
 			}
 		case "pi", "omp":
+			if host == "omp" && result.marketplace(root).source == ompMarketplace(root) {
+				if err := planOMPCatalog(files, root, branch); err != nil {
+					return nil, err
+				}
+			}
 			path, edit, err := oldRootEntry(home, host)
 			if err != nil {
 				return nil, err
@@ -91,11 +105,11 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 			}
 			result.Path = filepath.Join(base, skillFile)
 			result.ConfigPath = filepath.Join(base, "cli.json")
-			result.Registration = openCodeSource
-			if checkout {
+			result.Registration = openCodePrefix + branch + openCodeSuffix
+			if branch == "" {
 				result.Registration = dir
 			}
-			if err := planOpenCode(files, result.ConfigPath, result.Path, result.Registration, filepath.Join(root, packageDir)); err != nil {
+			if err := planOpenCode(files, result.ConfigPath, result.Path, result.Registration, filepath.Join(root, packageDir), skill); err != nil {
 				return nil, err
 			}
 		}
@@ -110,7 +124,7 @@ func configure(ctx context.Context, names []string, dryRun bool, run runPlugin) 
 	for i := range results {
 		result := &results[i]
 		result.Changed = changed
-		if err := result.installPlugin(ctx, home, dryRun, run); err != nil {
+		if err := result.installPlugin(ctx, home, root, dryRun, run); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", result.Name, err))
 			continue
 		}

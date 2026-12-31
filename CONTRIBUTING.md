@@ -50,7 +50,7 @@ link, check `type -a agenta` before moving the older executable.
 | `make install VERSION=stable` | Install the latest release from the [tap](https://github.com/tenfyzhong/homebrew-tap) after the first formula update merges. |
 | `make update VERSION=head` | Fetch and build the latest `main` branch. |
 | `make switch VERSION=local` | Link an installed local build. Also accepts `stable` or `head`. |
-| `make plugin` | Install the Agenta plugin from the checkout's current branch. See the [plugin guide](docs/plugins.md). |
+| `make plugin` | Install the Agenta plugin from the current branch on GitHub. Push the branch first. See the [plugin guide](docs/plugins.md). |
 | `make uninstall` | Uninstall through Homebrew. Agenta configuration and data remain in place. |
 
 ## Run the tests
