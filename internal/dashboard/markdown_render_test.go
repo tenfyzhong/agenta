@@ -1234,11 +1234,209 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		}
 	}
 
-	// 3. Class diagram with quoted cardinality multiplicities, including "0..*" ranges on either side!
+	// Subgraph membership must be independent of edge vs nested-declaration order
+	// (both flowchart and stateDiagram-v2, plus sibling edge-ref vs explicit decl).
+	edgeBeforeInner := strings.Join([]string{
+		"```mermaid",
+		"flowchart TD",
+		`  subgraph Outer`,
+		`    A --> B`,
+		`    subgraph Inner`,
+		`      B[Worker]`,
+		`    end`,
+		`  end`,
+		"```",
+	}, "\n")
+	edgeAfterInner := strings.Join([]string{
+		"```mermaid",
+		"flowchart TD",
+		`  subgraph Outer`,
+		`    subgraph Inner`,
+		`      B[Worker]`,
+		`    end`,
+		`    A --> B`,
+		`  end`,
+		"```",
+	}, "\n")
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"edge-before-inner", edgeBeforeInner},
+		{"edge-after-inner", edgeAfterInner},
+	} {
+		lines, _ := renderMarkdownLines(tc.src, 72, 0)
+		assertWidthAndSafety(t, tc.name, lines, 72)
+		plain := stripLines(lines)
+		for _, want := range []string{"╭─ Outer", "│ A │", "Outer › Inner", "│ Worker │"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("%s: missing %q:\n%s", tc.name, want, plain)
+			}
+		}
+	}
+
+	// Sibling subgraphs: explicit declaration claims node over earlier bare edge ref.
+	siblingFlow := strings.Join([]string{
+		"```mermaid",
+		"flowchart TD",
+		`  subgraph Left`,
+		`    A --> B`,
+		`  end`,
+		`  subgraph Right`,
+		`    B[Worker]`,
+		`  end`,
+		"```",
+	}, "\n")
+	sibLines, _ := renderMarkdownLines(siblingFlow, 72, 0)
+	assertWidthAndSafety(t, "sibling-explicit-claim", sibLines, 72)
+	sibPlain := stripLines(sibLines)
+	for _, want := range []string{"╭─ Left", "│ A │", "╭─ Right", "│ Worker │"} {
+		if !strings.Contains(sibPlain, want) {
+			t.Fatalf("sibling-explicit-claim: missing %q:\n%s", want, sibPlain)
+		}
+	}
+
+	// stateDiagram-v2: ::: class shorthand on source, target, descriptions, and
+	// bare states must never collide with the ':' description/label delimiter.
+	for _, tc := range []struct {
+		name string
+		src  string
+		want []string
+		bad  []string
+	}{
+		{
+			name: "state-styled-source",
+			src: strings.Join([]string{
+				"```mermaid",
+				"stateDiagram-v2",
+				`  classDef alert fill:#f00`,
+				`  [*] --> Crash`,
+				`  Crash:::alert --> [*]`,
+				"```",
+			}, "\n"),
+			want: []string{"● Start", "│ Crash │", "◎ End"},
+			bad:  []string{"::alert", ":::alert"},
+		},
+		{
+			name: "state-styled-both-and-label",
+			src: strings.Join([]string{
+				"```mermaid",
+				"stateDiagram-v2",
+				`  classDef alert fill:#f00`,
+				`  [*] --> Crash:::alert`,
+				`  Crash:::alert --> Recovery:::ok : recover`,
+				`  Recovery:::ok --> [*]`,
+				"```",
+			}, "\n"),
+			want: []string{"● Start", "│ Crash │", "recover", "│ Recovery │", "◎ End"},
+			bad:  []string{"::alert", "::ok", ":::alert", ":::ok"},
+		},
+		{
+			name: "state-styled-desc-and-bare",
+			src: strings.Join([]string{
+				"```mermaid",
+				"stateDiagram-v2",
+				`  state Outer:::alert {`,
+				`    Standby:::alert`,
+				`    Crash:::alert : fatal error`,
+				`  }`,
+				"```",
+			}, "\n"),
+			want: []string{"╭─ Outer", "│ Standby │", "Crash: fatal error"},
+			bad:  []string{"::alert", ":::alert"},
+		},
+	} {
+		styledLines, _ := renderMarkdownLines(tc.src, 72, 0)
+		assertWidthAndSafety(t, tc.name, styledLines, 72)
+		styledPlain := stripLines(styledLines)
+		for _, want := range tc.want {
+			if !strings.Contains(styledPlain, want) {
+				t.Fatalf("%s missing %q:\n%s", tc.name, want, styledPlain)
+			}
+		}
+		for _, bad := range tc.bad {
+			if strings.Contains(styledPlain, bad) {
+				t.Fatalf("%s leaked style token %q:\n%s", tc.name, bad, styledPlain)
+			}
+		}
+	}
+
+	// Multiple state descriptions on separate lines must preserve every
+	// description in order (and respect explicit aliases regardless of order).
+	for _, tc := range []struct {
+		name string
+		src  string
+		want []string
+	}{
+		{
+			name: "state-multi-description",
+			src: strings.Join([]string{
+				"```mermaid",
+				"stateDiagram-v2",
+				`  state Outer {`,
+				`    Idle : entry / open`,
+				`    Idle : exit / close`,
+				`  }`,
+				"```",
+			}, "\n"),
+			want: []string{"╭─ Outer", "Idle", "entry / open", "exit / close"},
+		},
+		{
+			name: "state-multi-description-with-late-alias",
+			src: strings.Join([]string{
+				"```mermaid",
+				"stateDiagram-v2",
+				`  state Outer {`,
+				`    Idle : entry / open`,
+				`    Idle : exit / close`,
+				`  }`,
+				`  state "Idle State" as Idle`,
+				"```",
+			}, "\n"),
+			want: []string{"╭─ Outer", "Idle State", "entry / open", "exit / close"},
+		},
+	} {
+		multiDescLines, _ := renderMarkdownLines(tc.src, 72, 0)
+		assertWidthAndSafety(t, tc.name, multiDescLines, 72)
+		multiDescPlain := stripLines(multiDescLines)
+		for _, want := range tc.want {
+			if !strings.Contains(multiDescPlain, want) {
+				t.Fatalf("%s missing %q:\n%s", tc.name, want, multiDescPlain)
+			}
+		}
+		if strings.Index(multiDescPlain, "entry / open") > strings.Index(multiDescPlain, "exit / close") {
+			t.Fatalf("%s out of order:\n%s", tc.name, multiDescPlain)
+		}
+	}
+
+	// stateDiagram-v2 nested composite order independence: edge before nested composite.
+	stateEdgeBeforeInner := strings.Join([]string{
+		"```mermaid",
+		"stateDiagram-v2",
+		`  state Outer {`,
+		`    A --> B`,
+		`    state Inner {`,
+		`      B : worker`,
+		`    }`,
+		`  }`,
+		"```",
+	}, "\n")
+	sebiLines, _ := renderMarkdownLines(stateEdgeBeforeInner, 72, 0)
+	assertWidthAndSafety(t, "state-edge-before-inner", sebiLines, 72)
+	sebiPlain := stripLines(sebiLines)
+	for _, want := range []string{"╭─ Outer", "│ A │", "Outer › Inner", "B: worker"} {
+		if !strings.Contains(sebiPlain, want) {
+			t.Fatalf("state-edge-before-inner missing %q:\n%s", want, sebiPlain)
+		}
+	}
+
+	// 3. Class diagram with quoted cardinality multiplicities, including "0..*" ranges on either side,
+	// plus classDef styling directives and ::: class shorthand!
 	classSrc := strings.Join([]string{
 		"```mermaid",
 		"classDiagram",
-		"  Order \"1\" --> \"*\" LineItem : owns",
+		"  classDef highlight fill:#f9f",
+		"  Order:::highlight \"1\" --> \"*\" LineItem : owns",
 		"  Order \"0..*\" --> \"1\" Customer : belongs",
 		"  Service \"1..*\" ..> \"0..*\" Repo : uses",
 		"```",
@@ -1250,8 +1448,10 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 			t.Fatalf("class diagram missing %q:\n%s", want, clPlain)
 		}
 	}
-	if strings.Contains(clPlain, `│ "*" │`) || strings.Contains(clPlain, `│ "0 │`) {
-		t.Fatalf("class diagram multiplicity range mis-parsed as class name:\n%s", clPlain)
+	for _, bad := range []string{`│ "*" │`, `│ "0 │`, "classDef", "::highlight"} {
+		if strings.Contains(clPlain, bad) {
+			t.Fatalf("class diagram leaked %q:\n%s", bad, clPlain)
+		}
 	}
 
 	// 4. ER diagram with colon directly attached to entity name (`ORDER: places`)

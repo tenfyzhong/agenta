@@ -125,6 +125,25 @@ func indexUnquoted(s, needle string) int {
 	return -1
 }
 
+// indexMermaidColon returns the byte index of the first unquoted ':' in s that
+// is not part of a ':::' class-shorthand operator.
+func indexMermaidColon(s string) int {
+	inQuote := byte(0)
+	for i := 0; i < len(s); i++ {
+		if advanceMermaidQuote(s, i, &inQuote) {
+			continue
+		}
+		if s[i] == ':' {
+			if strings.HasPrefix(s[i:], ":::") {
+				i += 2
+				continue
+			}
+			return i
+		}
+	}
+	return -1
+}
+
 type mermaidOut struct {
 	lines    []string
 	budget   int
@@ -498,10 +517,11 @@ const (
 )
 
 type mermaidNode struct {
-	id       string
-	label    string
-	shape    nodeShape
-	subgraph string
+	id          string
+	label       string
+	shape       nodeShape
+	subgraph    string
+	explicitSub bool
 }
 
 type mermaidEdge struct {
@@ -547,11 +567,54 @@ func (g *mermaidGraph) addEdge(e *mermaidEdge) bool {
 	return true
 }
 
-func (g *mermaidGraph) ensureNode(id, label string, shape nodeShape, hasExplicit bool, subID string) *mermaidNode {
+// isSubgraphAncestor reports whether ancestor strictly encloses sub
+// (with root "" treated as enclosing every non-empty subgraph).
+func (g *mermaidGraph) isSubgraphAncestor(ancestor, sub string) bool {
+	if sub == "" || ancestor == sub {
+		return false
+	}
+	if ancestor == "" {
+		return true
+	}
+	seen := make(map[string]bool)
+	for cur := sub; cur != "" && !seen[cur]; {
+		seen[cur] = true
+		sg, ok := g.subMap[cur]
+		if !ok {
+			return false
+		}
+		if sg.parent == ancestor {
+			return true
+		}
+		cur = sg.parent
+	}
+	return false
+}
+
+// assignNodeSubgraph moves n to subID and keeps subgraph node lists in sync.
+func (g *mermaidGraph) assignNodeSubgraph(n *mermaidNode, subID string) {
+	if n.subgraph == subID {
+		return
+	}
+	if n.subgraph != "" {
+		if oldSG, ok := g.subMap[n.subgraph]; ok {
+			oldSG.nodes = slices.DeleteFunc(oldSG.nodes, func(id string) bool { return id == n.id })
+		}
+	}
+	n.subgraph = subID
+	if subID != "" {
+		if sg, ok := g.subMap[subID]; ok && !slices.Contains(sg.nodes, n.id) {
+			sg.nodes = append(sg.nodes, n.id)
+		}
+	}
+}
+
+func (g *mermaidGraph) ensureNode(id, label string, shape nodeShape, hasExplicit bool, subID string, isDecl bool) *mermaidNode {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil
 	}
+	decl := hasExplicit || isDecl
 	n, ok := g.nodeMap[id]
 	if !ok {
 		if len(g.nodes) >= maxMermaidNodes {
@@ -562,14 +625,10 @@ func (g *mermaidGraph) ensureNode(id, label string, shape nodeShape, hasExplicit
 		if lbl == "" {
 			lbl = id
 		}
-		n = &mermaidNode{id: id, label: lbl, shape: shape, subgraph: subID}
+		n = &mermaidNode{id: id, label: lbl, shape: shape, explicitSub: subID != "" && decl}
 		g.nodeMap[id] = n
 		g.nodes = append(g.nodes, n)
-		if subID != "" {
-			if sg, ok := g.subMap[subID]; ok {
-				sg.nodes = append(sg.nodes, id)
-			}
-		}
+		g.assignNodeSubgraph(n, subID)
 		return n
 	}
 	if hasExplicit {
@@ -578,10 +637,24 @@ func (g *mermaidGraph) ensureNode(id, label string, shape nodeShape, hasExplicit
 		}
 		n.shape = shape
 	}
-	if n.subgraph == "" && subID != "" {
-		n.subgraph = subID
-		if sg, ok := g.subMap[subID]; ok && !slices.Contains(sg.nodes, id) {
-			sg.nodes = append(sg.nodes, id)
+	if subID != "" {
+		switch {
+		case n.subgraph == subID:
+			if decl {
+				n.explicitSub = true
+			}
+		case g.isSubgraphAncestor(n.subgraph, subID):
+			// Narrower enclosing subgraph always claims the node regardless of
+			// statement order (root -> outer -> inner).
+			g.assignNodeSubgraph(n, subID)
+			n.explicitSub = decl
+		case g.isSubgraphAncestor(subID, n.subgraph):
+			// Keep existing membership in the deeper descendant subgraph.
+		case !n.explicitSub && decl:
+			// Explicit/standalone declaration in a sibling subgraph claims a
+			// node that was only passively referenced by an earlier edge.
+			g.assignNodeSubgraph(n, subID)
+			n.explicitSub = true
 		}
 	}
 	return n
@@ -758,7 +831,7 @@ func parseFlowStatement(g *mermaidGraph, stmt, curSub string) {
 	// Standalone node declaration without edges.
 	if len(ops) == 0 {
 		for _, part := range splitAmpersand(segments[0]) {
-			registerNodeToken(g, part, curSub)
+			registerNodeToken(g, part, curSub, true)
 			if g.overflow {
 				return
 			}
@@ -770,7 +843,7 @@ func parseFlowStatement(g *mermaidGraph, stmt, curSub string) {
 	for i, seg := range segments {
 		var group []*mermaidNode
 		for _, part := range splitAmpersand(seg) {
-			if n := registerNodeToken(g, part, curSub); n != nil {
+			if n := registerNodeToken(g, part, curSub, false); n != nil {
 				group = append(group, n)
 			}
 			if g.overflow {
@@ -1042,7 +1115,7 @@ func stripNodeClassSuffix(token string) string {
 	return token
 }
 
-func registerNodeToken(g *mermaidGraph, token, curSub string) *mermaidNode {
+func registerNodeToken(g *mermaidGraph, token, curSub string, standalone bool) *mermaidNode {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return nil
@@ -1057,12 +1130,12 @@ func registerNodeToken(g *mermaidGraph, token, curSub string) *mermaidNode {
 	if openIdx <= 0 {
 		// Bare node ID (take first token if spaces).
 		id := firstWord(token)
-		return g.ensureNode(id, id, shapeRect, false, curSub)
+		return g.ensureNode(id, id, shapeRect, false, curSub, standalone)
 	}
 	id := strings.TrimSpace(token[:openIdx])
 	shapePart := strings.TrimSpace(token[openIdx:])
 	label, shape := extractNodeShape(shapePart)
-	return g.ensureNode(id, label, shape, true, curSub)
+	return g.ensureNode(id, label, shape, true, curSub, true)
 }
 
 func extractNodeShape(s string) (string, nodeShape) {
@@ -2370,6 +2443,8 @@ func renderSequenceCompact(sd *sequenceDiagram, width, budget int) ([]string, bo
 func parseStateDiagram(lines []string) *mermaidGraph {
 	g := newMermaidGraph("TD")
 	var subStack []string
+	stateDescs := make(map[string][]string)
+	totalDescs := 0
 	for _, raw := range lines {
 		if g.overflow {
 			return g
@@ -2401,10 +2476,17 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 		// Composite state: state Name { or state "Label" as ID {
 		if hasPrefixFoldASCII(t, "state ") && strings.HasSuffix(t, "{") {
 			rest := strings.TrimSpace(t[6 : len(t)-1])
-			subID, subTitle := rest, unquoteLabel(rest)
+			var subID, subTitle string
 			if idx := indexFoldASCIIUnquoted(rest, " as "); idx > 0 {
 				subTitle = unquoteLabel(strings.TrimSpace(rest[:idx]))
-				subID = strings.TrimSpace(rest[idx+4:])
+				subID = stripNodeClassSuffix(strings.TrimSpace(rest[idx+4:]))
+			} else {
+				subID = stripNodeClassSuffix(rest)
+				subTitle = unquoteLabel(subID)
+			}
+			if subID == "" {
+				g.overflow = true
+				return g
 			}
 			g.ensureSubgraph(subID, subTitle, curSub)
 			subStack = append(subStack, subID)
@@ -2415,22 +2497,30 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 			rest := strings.TrimSpace(t[6:])
 			if idx := indexFoldASCIIUnquoted(rest, " as "); idx > 0 {
 				lbl := unquoteLabel(strings.TrimSpace(rest[:idx]))
-				id := strings.TrimSpace(rest[idx+4:])
-				g.ensureNode(id, lbl, shapeRound, true, curSub)
+				id := stripNodeClassSuffix(strings.TrimSpace(rest[idx+4:]))
+				if id == "" || strings.ContainsAny(id, " \t") {
+					g.overflow = true
+					return g
+				}
+				g.ensureNode(id, lbl, shapeRound, true, curSub, true)
 				continue
 			}
 			if fields := splitQuotedFields(rest); len(fields) == 1 && fields[0] != "" {
-				g.ensureNode(fields[0], fields[0], shapeRound, false, curSub)
-				continue
+				id := stripNodeClassSuffix(fields[0])
+				if id != "" && !strings.ContainsAny(id, " \t") {
+					g.ensureNode(id, id, shapeRound, false, curSub, true)
+					continue
+				}
 			}
 			g.overflow = true
 			return g
 		}
 		// Classify by first structural delimiter: split at the first unquoted
-		// colon first so arrow-like tokens inside state descriptions
-		// (`s1 : tap --> confirm`) are never mistaken for transitions.
+		// single colon (skipping ':::' class shorthand) so arrow-like tokens
+		// inside state descriptions (`s1 : tap --> confirm`) are never mistaken
+		// for transitions while `Crash:::alert --> [*]` stays a transition.
 		header, afterColon, hasColon := t, "", false
-		if colon := indexUnquoted(t, ":"); colon >= 0 {
+		if colon := indexMermaidColon(t); colon >= 0 {
 			header = strings.TrimSpace(t[:colon])
 			afterColon = strings.TrimSpace(t[colon+1:])
 			hasColon = true
@@ -2439,26 +2529,36 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 		if arrow := indexUnquoted(header, "-->"); arrow > 0 {
 			fromRaw := strings.TrimSpace(header[:arrow])
 			toRaw := strings.TrimSpace(header[arrow+3:])
-			if fromRaw != "" && toRaw != "" {
-				fromID, fromLabel, fromShape := stateEndpoint(fromRaw, true, curSub)
-				toID, toLabel, toShape := stateEndpoint(toRaw, false, curSub)
-				g.ensureNode(fromID, fromLabel, fromShape, fromRaw == "[*]", curSub)
-				g.ensureNode(toID, toLabel, toShape, toRaw == "[*]", curSub)
+			fromID, fromLabel, fromShape, fromPseudo := stateEndpoint(fromRaw, true, curSub)
+			toID, toLabel, toShape, toPseudo := stateEndpoint(toRaw, false, curSub)
+			if fromID != "" && toID != "" {
+				g.ensureNode(fromID, fromLabel, fromShape, fromPseudo, curSub, false)
+				g.ensureNode(toID, toLabel, toShape, toPseudo, curSub, false)
 				if !g.addEdge(&mermaidEdge{from: fromID, to: toID, label: afterColon, style: edgeSolid}) {
 					return g
 				}
 				continue
 			}
 		}
-		// State description: StateID : description
-		if hasColon && header != "" && afterColon != "" {
-			g.ensureNode(header, header+": "+afterColon, shapeRound, true, curSub)
-			continue
+		// State description: StateID : description (accumulates ordered entries).
+		if hasColon && header != "" && afterColon != "" && !strings.ContainsAny(header, " \t") {
+			if id := stripNodeClassSuffix(header); id != "" {
+				if totalDescs >= maxMermaidMembers {
+					g.overflow = true
+					return g
+				}
+				g.ensureNode(id, id, shapeRound, false, curSub, true)
+				stateDescs[id] = append(stateDescs[id], afterColon)
+				totalDescs++
+				continue
+			}
 		}
-		// Bare standalone state declaration (e.g. `Standby` inside a composite).
+		// Bare standalone state declaration (e.g. `Standby` or `Standby:::alert`).
 		if !hasColon && !strings.ContainsAny(header, " \t") && header != "" {
-			g.ensureNode(header, header, shapeRound, false, curSub)
-			continue
+			if id := stripNodeClassSuffix(header); id != "" {
+				g.ensureNode(id, id, shapeRound, false, curSub, true)
+				continue
+			}
 		}
 		// Any remaining unrecognized statement falls back to framed source.
 		g.overflow = true
@@ -2477,22 +2577,38 @@ func parseStateDiagram(lines []string) *mermaidGraph {
 		if n := g.nodeMap[sg.id]; n != nil && sg.title != "" && n.label == sg.id {
 			n.label = sg.title
 		} else if len(sg.nodes) == 0 && !hasChildSub[sg.id] && g.nodeMap[sg.id] == nil {
-			g.ensureNode(sg.id, sg.title, shapeRound, true, sg.parent)
+			g.ensureNode(sg.id, sg.title, shapeRound, true, sg.parent, true)
+		}
+	}
+	// Attach ordered state descriptions after aliases resolve.
+	for _, n := range g.nodes {
+		descs := stateDescs[n.id]
+		if len(descs) == 0 {
+			continue
+		}
+		if len(descs) == 1 {
+			n.label = n.label + ": " + descs[0]
+		} else {
+			n.label = n.label + "\n" + strings.Join(descs, "\n")
 		}
 	}
 	return g
 }
 
-func stateEndpoint(raw string, isSource bool, curSub string) (id, label string, shape nodeShape) {
-	if raw == "[*]" {
+func stateEndpoint(raw string, isSource bool, curSub string) (id, label string, shape nodeShape, isPseudo bool) {
+	clean := stripNodeClassSuffix(strings.TrimSpace(raw))
+	if clean == "" || strings.ContainsAny(clean, " \t") {
+		return "", "", shapeRound, false
+	}
+	if clean == "[*]" {
 		// Scope [*] pseudostates by enclosing composite state using '*' and ':'
 		// which are reserved in Mermaid state IDs (strictly disjoint from user IDs).
 		if isSource {
-			return "*start:" + curSub, "Start", shapeStart
+			return "*start:" + curSub, "Start", shapeStart, true
 		}
-		return "*end:" + curSub, "End", shapeEnd
+		return "*end:" + curSub, "End", shapeEnd, true
 	}
-	return raw, raw, shapeRound
+	return clean, clean, shapeRound, false
 }
 
 // --- Class & ER Diagrams ---
@@ -2579,7 +2695,7 @@ func extractClassName(side string, leftOfOp bool) string {
 		if len(fields) == 0 {
 			return ""
 		}
-		return fields[len(fields)-1]
+		return stripNodeClassSuffix(fields[len(fields)-1])
 	}
 	if s[0] == '"' || s[0] == '\'' {
 		q := s[0]
@@ -2587,7 +2703,7 @@ func extractClassName(side string, leftOfOp bool) string {
 			s = strings.TrimSpace(s[closeIdx+2:])
 		}
 	}
-	return firstWord(s)
+	return stripNodeClassSuffix(firstWord(s))
 }
 
 func parseClassDiagram(lines []string) *boxRelationDiagram {
@@ -2600,7 +2716,8 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 			return d
 		}
 		t := strings.TrimSpace(raw)
-		if t == "" || strings.HasPrefix(t, "%%") || hasPrefixFoldASCII(t, "direction ") {
+		if t == "" || strings.HasPrefix(t, "%%") || hasPrefixFoldASCII(t, "direction ") ||
+			hasPrefixFoldASCII(t, "classdef ") || hasPrefixFoldASCII(t, "style ") || hasPrefixFoldASCII(t, "cssclass ") {
 			continue
 		}
 		if activeClass != nil {
@@ -2614,18 +2731,18 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 		if hasPrefixFoldASCII(t, "class ") {
 			rest := strings.TrimSpace(t[6:])
 			openBrace := strings.HasSuffix(rest, "{")
-			name := strings.TrimSpace(strings.TrimSuffix(rest, "{"))
+			name := stripNodeClassSuffix(strings.TrimSpace(strings.TrimSuffix(rest, "{")))
 			b := d.ensureBox(name)
 			if openBrace {
 				activeClass = b
 			}
 			continue
 		}
-		// Split optional label at the first unquoted colon before matching
-		// relation operators outside quoted cardinality strings so ranges like
-		// "0..*" are never mistaken for the ".." relation operator.
+		// Split optional label at the first unquoted non-`:::` colon before
+		// matching relation operators outside quoted cardinality strings so
+		// ranges like "0..*" are never mistaken for the ".." relation operator.
 		header, label := t, ""
-		if colon := indexUnquoted(t, ":"); colon >= 0 {
+		if colon := indexMermaidColon(t); colon >= 0 {
 			header = strings.TrimSpace(t[:colon])
 			label = strings.TrimSpace(t[colon+1:])
 		}
@@ -2650,8 +2767,8 @@ func parseClassDiagram(lines []string) *boxRelationDiagram {
 			}
 		}
 		// Inline member: ClassName : +member
-		if colon := strings.IndexByte(t, ':'); colon > 0 {
-			name := firstWord(strings.TrimSpace(t[:colon]))
+		if colon := indexMermaidColon(t); colon > 0 {
+			name := stripNodeClassSuffix(firstWord(strings.TrimSpace(t[:colon])))
 			member := strings.TrimSpace(t[colon+1:])
 			if b := d.ensureBox(name); b != nil && member != "" {
 				d.addMember(b, member)
