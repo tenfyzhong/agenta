@@ -2142,6 +2142,11 @@ func parseSeqMessage(sd *sequenceDiagram, line string) (seqEvent, bool) {
 		header = line[:colon]
 		text = strings.TrimSpace(line[colon+1:])
 	}
+	// Strip any Mermaid comment (%%...) from the header before scanning arrows
+	// so directive comments like `autonumber %% A->>B: example` stay ignored.
+	if cmt := strings.Index(header, "%%"); cmt >= 0 {
+		header = header[:cmt]
+	}
 
 	type arrowSpec struct {
 		token  string

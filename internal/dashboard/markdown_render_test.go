@@ -1777,6 +1777,21 @@ func TestMermaidSequenceStateClassERParserAccuracy(t *testing.T) {
 		}
 	}
 
+	// Trailing %% comment on a standalone directive must never create a fictional
+	// message or participant, while %% inside a real message body stays intact.
+	sdComment := parseSequenceDiagram([]string{
+		"autonumber %% A->>B: example",
+		"activate A %% A->>C: ignored",
+		"A->>B: hello 100%% ok",
+	})
+	if len(sdComment.participants) != 2 || sdComment.participants[0].id != "A" || sdComment.participants[1].id != "B" {
+		t.Fatalf("sequence comment directive created unexpected participants: %+v", sdComment.participants)
+	}
+	if len(sdComment.events) != 1 || sdComment.events[0].kind != seqMsg ||
+		sdComment.events[0].from != "A" || sdComment.events[0].to != "B" || sdComment.events[0].text != "hello 100%% ok" {
+		t.Fatalf("sequence comment directive created unexpected events: %+v", sdComment.events)
+	}
+
 	// 4. ER diagram with colon directly attached to entity name (`ORDER: places`)
 	// AND quoted entity names containing spaces/colons on either side!
 	erSrc := "```mermaid\nerDiagram\n  CUSTOMER ||--o{ ORDER: places\n```"
