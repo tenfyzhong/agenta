@@ -28,7 +28,7 @@ type chatClient struct {
 	openedPaths  []string
 }
 
-func (c *chatClient) ChatPage(ctx context.Context, _, before, after string, limit int) (board.ChatPage, error) {
+func (c *chatClient) ChatPage(ctx context.Context, _, task, before, after string, limit int) (board.ChatPage, error) {
 	c.pageCalls = append(c.pageCalls, before)
 	if c.pageCtxFn != nil {
 		return c.pageCtxFn(ctx, before, after, limit)
@@ -47,11 +47,21 @@ func (c *chatClient) OpenPlan(path, _ string) (*exec.Cmd, func(), error) {
 	return nil, nil, nil
 }
 
-func (c *chatClient) Watch(ctx context.Context, _ string, _ int64) (board.Snapshot, error) {
+func (c *chatClient) Watch(ctx context.Context, _, task string, _ int64) (board.Snapshot, error) {
 	if c.snap.Team.ID != "" {
-		return c.snap, nil
+		snap := c.snap
+		if task != "" {
+			snap.TaskID = task
+			snap.Chat = nil
+			for _, msg := range c.snap.Chat {
+				if msg.TaskID == task {
+					snap.Chat = append(snap.Chat, msg)
+				}
+			}
+		}
+		return snap, nil
 	}
-	return c.fixtureClient.Watch(ctx, "g1", 0)
+	return c.fixtureClient.Watch(ctx, "g1", task, 0)
 }
 
 func (c *chatClient) Preview(doc board.Document) (string, error) {
@@ -182,6 +192,7 @@ func TestDashboardDiscussionPanelAndLiveChatroom(t *testing.T) {
 	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: discussionSnapshot()})
 
 	// Task detail view displays discussion metadata.
+	m.key('t')
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	detailView := ansi.Strip(m.View())
 	for _, want := range []string{"Discussion", "dc1", "Round", "Participant", "arch", "Stance", "agree"} {
@@ -190,6 +201,8 @@ func TestDashboardDiscussionPanelAndLiveChatroom(t *testing.T) {
 		}
 	}
 
+	m.key('q')
+	m.key('q')
 	// Open discussions panel with 'c'.
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 	view := ansi.Strip(m.View())
@@ -1329,7 +1342,7 @@ func TestDetailsFromChatFocusesDisplayedTaskWorkerNotSelectedWorker(t *testing.T
 
 	// Now select unassigned Task 3 in Tasks while Worker A is selected in Workers.
 	client.focused = [2]string{}
-	m.task = "t3"
+	m.snapshot.Chat[0].TaskID = "t3"
 	m.panel, m.list = chatPanel, chatPanel
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 	drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
@@ -1341,16 +1354,16 @@ func TestDetailsFromChatFocusesDisplayedTaskWorkerNotSelectedWorker(t *testing.T
 	}
 }
 
-func TestChatStreamPreservesIntraCardScrollOffsetAcrossTabAndDetails(t *testing.T) {
+func TestChatStreamPreservesIntraCardScrollOffsetAcrossPickersAndDetails(t *testing.T) {
 	var longLines []string
 	for i := 1; i <= 30; i++ {
 		longLines = append(longLines, fmt.Sprintf("Long card line %02d with detail text", i))
 	}
 	snap := board.Snapshot{
-		Team: board.Summary{ID: "g1", Title: "Scroll Offset", Version: 1, Total: 1, Done: 1},
+		Team: board.Summary{ID: "g1", Title: "Scroll Offset", Version: 1, Total: 1, Done: 1}, Tasks: []board.Task{{ID: "t1"}},
 		Chat: []board.ChatMessage{
 			{ID: "m1", Seq: 1, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Intro message"},
-			{ID: "m2", Seq: 2, Kind: "message", Sender: "w1", SenderName: "Worker", Summary: strings.Join(longLines, "\n")},
+			{ID: "m2", Seq: 2, Kind: "message", Sender: "w1", SenderName: "Worker", TaskID: "t1", Summary: strings.Join(longLines, "\n")},
 			{ID: "m3", Seq: 3, Kind: "message", Sender: "root", SenderName: "Main", Summary: "Closing message"},
 		},
 	}
@@ -1380,15 +1393,14 @@ func TestChatStreamPreservesIntraCardScrollOffsetAcrossTabAndDetails(t *testing.
 		t.Fatalf("setup anchor = %+v, want {id:m2 offset:7}", got)
 	}
 
-	// Cycle Tab -> Tasks -> Workers -> Chat: exact mid-card offset must be preserved!
-	m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
-	m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
-	m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('t')
+	m.key('w')
+	m.key('q')
 	if m.panel != chatPanel {
-		t.Fatalf("expected chatPanel after 3 Tabs, got %v", m.panel)
+		t.Fatalf("expected chatPanel after closing pickers, got %v", m.panel)
 	}
 	if m.scroll != targetScroll {
-		t.Fatalf("Tab cycle reset intra-card scroll from %d to %d", targetScroll, m.scroll)
+		t.Fatalf("Picker round trip reset intra-card scroll from %d to %d", targetScroll, m.scroll)
 	}
 
 	// Open Details (d) then return (q): exact mid-card offset must also be preserved!
@@ -2388,9 +2400,9 @@ func TestChatStreamRound5PaginationInvariants(t *testing.T) {
 		calls = nil
 
 		// Pressing Down (j) or WheelDown must request NEWER (not older!).
-		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyDown}))
+		drainCmd(m, m.key('j'))
 		if len(calls) != 1 || !strings.HasPrefix(calls[0], "newer:") {
-			t.Fatalf("Down key at scroll==last==0 requested %v, want newer", calls)
+			t.Fatalf("j at scroll==last==0 requested %v, want newer", calls)
 		}
 	})
 
@@ -2549,7 +2561,7 @@ func TestChatStreamRound5PaginationInvariants(t *testing.T) {
 		m.streamFollow = false
 		m.scroll = max(0, len(lines)-m.pageSize())
 		m.syncStreamSelectionToViewport()
-		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyDown}))
+		drainCmd(m, m.key('j'))
 
 		if m.streamDetached || m.streamHasNewer {
 			t.Fatalf("expected reattached live window, got detached=%v hasNewer=%v", m.streamDetached, m.streamHasNewer)
@@ -2642,29 +2654,29 @@ func TestChatStreamRound5PaginationInvariants(t *testing.T) {
 			ChatCursor:    all[14].Cursor,
 		}})
 
-		// 2. Scroll to bottom of detached #1..14, press Down (defer reply!), then Tab away!
+		// 2. Scroll to bottom of detached #1..14, press j (defer reply!), then open the picker!
 		lines := m.streamLines(m.streamViewportWidth())
 		m.streamFollow = false
 		m.scroll = max(0, len(lines)-m.pageSize())
 		m.syncStreamSelectionToViewport()
-		downCmd := m.handleKey(tea.KeyMsg{Type: tea.KeyDown})
+		downCmd := m.key('j')
 		if downCmd == nil {
-			t.Fatal("expected Down to start newer page cmd")
+			t.Fatal("expected j to start newer page cmd")
 		}
-		m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+		m.key('t')
 		if m.panel != tasksPanel {
-			t.Fatalf("expected tasksPanel after Tab, got %v", m.panel)
+			t.Fatalf("expected tasksPanel after t, got %v", m.panel)
 		}
 
-		// 3. Deliver the deferred newer page reply while OFF-panel, then Shift+Tab back to Chat.
+		// 3. Deliver the deferred newer page reply while OFF-panel, then q back to Chat.
 		drainCmd(m, downCmd)
-		m.handleKey(tea.KeyMsg{Type: tea.KeyShiftTab})
+		m.key('q')
 		if m.panel != chatPanel {
-			t.Fatalf("expected chatPanel after Shift+Tab, got %v", m.panel)
+			t.Fatalf("expected chatPanel after q, got %v", m.panel)
 		}
 		view := ansi.Strip(strings.Join(m.streamView(100, 10), "\n"))
 		if !strings.Contains(view, "row 15") {
-			t.Fatalf("returning via Shift+Tab after off-panel forward reattach skipped row 15:\n%s", view)
+			t.Fatalf("returning via q after off-panel forward reattach skipped row 15:\n%s", view)
 		}
 		drainCmd(m, m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}))
 		if m.panel != previewPanel || m.previewBody != "row 15" {
@@ -3071,12 +3083,12 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 			t.Fatalf("key %q folded hidden card after dismissing notice in discussionChatPanel: collapsed=%v ver=%d", key.String(), mNoticeRoom.chatCollapsed, mNoticeRoom.chatCollapseVer)
 		}
 
-		// 4c. Discussion Chatroom at 100x10 with R notice: resnaps live tail cleanly so
+		// 4c. Discussion Chatroom at 100x7 with R notice: resnaps live tail cleanly so
 		// rendered View() matches chatTargetAnchor(); and when parked on a 1-row divider-only
 		// slice, Space and z must NEVER fold an off-screen turn!
 		mRoomNoticeTail := newModel(t.Context(), &chatClient{snap: snapZero, bodies: client.bodies}, "g1", false)
 		t.Cleanup(mRoomNoticeTail.cancel)
-		mRoomNoticeTail.width, mRoomNoticeTail.height = 100, 10
+		mRoomNoticeTail.width, mRoomNoticeTail.height = 100, 7
 		mRoomNoticeTail.send(snapshotMsg{team: "g1", generation: mRoomNoticeTail.generation, snapshot: snapZero})
 		mRoomNoticeTail.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
 		drainAllChatWaves(t, mRoomNoticeTail, mRoomNoticeTail.handleKey(tea.KeyMsg{Type: tea.KeyEnter}), 10)
@@ -3102,7 +3114,7 @@ func TestFoldTargetingNeverHitsOffscreenOrClobbersLiveTailClick(t *testing.T) {
 		}
 		mRoomNoticeTail.scroll = rDivRow
 		if mRoomNoticeTail.chatBodyRoom() != 1 {
-			t.Fatalf("expected 1 body row at 100x10 with active notice, got %d", mRoomNoticeTail.chatBodyRoom())
+			t.Fatalf("expected 1 body row at 100x7 with active notice, got %d", mRoomNoticeTail.chatBodyRoom())
 		}
 		mRoomNoticeTail.handleKey(key)
 		if len(mRoomNoticeTail.chatCollapsed) != 0 || mRoomNoticeTail.chatCollapseVer != 0 {

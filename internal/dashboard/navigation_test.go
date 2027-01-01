@@ -47,6 +47,10 @@ func TestDashboardEscapeBackAndQuit(t *testing.T) {
 		if m.send(esc) != nil || m.panel != tasksPanel || m.request != watch || m.task != "t3" {
 			t.Fatal("Esc from details should restore the filtered task list")
 		}
+		m.send(esc)
+		if m.panel != chatPanel || m.team == "" {
+			t.Fatal("Esc from task picker should restore chat")
+		}
 		if m.send(esc) == nil || m.team != "" || watch.Err() == nil || m.request.Err() != nil {
 			t.Fatal("Esc from the filtered overview should return to the team picker")
 		}
@@ -64,7 +68,7 @@ func TestDashboardBackFromSubpanels(t *testing.T) {
 	for _, list := range []panel{tasksPanel, workersPanel} {
 		m := fixtureModel(t)
 		if list == workersPanel {
-			m.send(tea.KeyMsg{Type: tea.KeyTab})
+			m.key('w')
 		} else {
 			m.key('j')
 		}
@@ -87,6 +91,10 @@ func TestDashboardBackFromSubpanels(t *testing.T) {
 			if !strings.Contains(m.controls(), "q Back") || strings.Contains(m.controls(), "q Quit") {
 				t.Errorf("wrong team controls at %d columns: %s", width, m.controls())
 			}
+		}
+		m.key('q')
+		if m.panel != chatPanel || m.team == "" {
+			t.Fatal("q should restore conversation")
 		}
 		m.key('q')
 		if m.team != "" || m.ctx.Err() != nil {

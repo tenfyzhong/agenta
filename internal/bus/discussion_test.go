@@ -1797,7 +1797,7 @@ func TestDiscussionCancelAfterConvergenceClearsSummaryAndRejectsSummaryNUL(t *te
 	if fullCancelled["ref"] == oldSumRef {
 		t.Fatalf("read(full) after cancel served stale converged summary %s", oldSumRef)
 	}
-	snap, err := r.b.WatchDashboard(context.Background(), teamID, 0, 0)
+	snap, err := r.b.WatchDashboard(context.Background(), teamID, "", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3024,7 +3024,7 @@ func TestDiscussionFinalRoundFunnelStallDetectionAndSynthesizerArbiter(t *testin
 	}
 
 	// Verify dashboard snapshot & chat projection include Stalled + Synthesis.
-	snap, err := r.b.WatchDashboard(t.Context(), teamID, 0, 0)
+	snap, err := r.b.WatchDashboard(t.Context(), teamID, "", 0, 0)
 	if err != nil {
 		t.Fatalf("WatchDashboard: %v", err)
 	}
@@ -3752,7 +3752,7 @@ func TestDiscussionContinuePreservesPriorSynthesisInRequiredAndBoard(t *testing.
 	assertHasSynthRef("retried R3 after continue", evA3Retry)
 
 	// Verify WatchDashboard exposes archived SynthesisHistory with Round=2.
-	snap, err := r.b.WatchDashboard(t.Context(), teamID, 0, 0)
+	snap, err := r.b.WatchDashboard(t.Context(), teamID, "", 0, 0)
 	if err != nil {
 		t.Fatalf("WatchDashboard: %v", err)
 	}

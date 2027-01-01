@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/tenfyzhong/agenta/internal/board"
@@ -71,14 +72,6 @@ func (m *model) frame(width, height int) (header, footer []string, table teamTab
 		header = append(header, status)
 	}
 	if m.team != "" && m.loaded {
-		// Reserve progress, a panel heading and one item, plus table columns.
-		rows := m.teamDetails(width)
-		reserved := 3
-		if m.panel == tasksPanel || m.panel == workersPanel {
-			reserved++
-		}
-		limit := max(0, height-len(header)-len(footer)-reserved)
-		header = append(header, rows[:min(limit, len(rows))]...)
 		header = append(header, m.progress(width))
 	}
 	return header, footer, table
@@ -237,12 +230,11 @@ func (m *model) controls() string {
 		keys = "Esc/q Quit   h " + action + "   j/k Move   l/o/Enter Open"
 		hints = []string{search, "gg/G Top/End", "Ctrl+F/B Page", "? Help"}
 	case m.panel == chatPanel:
-		mode := "Compact"
-		if m.streamCompact {
-			mode = "Full"
+		keys = "↑↓ Task   j/k Scroll   d Details   w Workers   ? Help"
+		if m.width < 54 {
+			keys = "↑↓ Task  j/k Scroll  d Info  ? Help"
 		}
-		keys = "q Teams   j/k Scroll   J/K Msg   Space/z Fold   Enter Open"
-		hints = []string{"x Actions", "Tab Tasks", search, "f " + mode, "G Tail", "p Docs", "r Results", "c Discuss", "? Help"}
+		hints = []string{search, "q Teams", "t Tasks", "i Team", "x Actions"}
 		if m.streamHasMore {
 			hints = append([]string{"O Older"}, hints...)
 		}
@@ -250,8 +242,16 @@ func (m *model) controls() string {
 			hints = append([]string{"R Retry"}, hints...)
 		}
 	case m.panel == m.list:
-		keys = "h/Esc/q Back   j/k Move   l Details   Tab Switch"
-		hints = []string{"x Actions", "p Docs", "r Results", "c Discussions", "Enter Focus", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+		if m.panel == workersPanel {
+			keys = "h/Esc/q Back   j/k Move   d Details   Enter Focus"
+		} else {
+			keys = "Enter Task Chat   h/Esc/q Back   j/k Move   d Details"
+			if m.width < ansi.StringWidth(keys) {
+				keys = "Enter Task Chat  q Back"
+				hints = []string{"d Details", "j/k Move"}
+			}
+		}
+		hints = append(hints, "x Actions", "p Docs", "r Results", "c Discussions", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page")
 	case m.panel == discussionsPanel:
 		keys = "q Back   j/k Move   Enter Chatroom   x Actions   / Search   p Docs   r Results"
 	case m.panel == discussionChatPanel:
@@ -270,20 +270,31 @@ func (m *model) controls() string {
 		keys = "q Back   j/k Scroll   p Editor   Ctrl+F/B Page"
 	case m.panel == detailsPanel:
 		keys = "h/Esc/q Back   j/k Scroll   p Docs   r Results   Enter Focus"
+		if !m.detailsShowsWorker() {
+			keys = "h/Esc/q Back   j/k Files   Enter Preview   PgUp/PgDn Scroll"
+		}
 		hints = []string{"x Actions", "gg/G Top/End", "Ctrl+F/B Page", "? Help", "a Teams", "g Graph", "e Events"}
 	default:
 		keys = "h/Esc/q Back   j/k Scroll   gg/G Top/End"
 		hints = []string{"Ctrl+F/B Page", "? Help", "a Teams", "d Details", "g Graph", "e Events"}
 	}
-	if m.team != "" || m.editing {
+	if m.team != "" && m.panel != chatPanel || m.editing {
 		hints = append(hints, "Ctrl+D/Ctrl+C Quit")
 	}
 	for _, hint := range hints {
-		if len(keys)+3+len(hint) <= m.width {
+		if ansi.StringWidth(keys)+3+ansi.StringWidth(hint) <= m.width {
 			keys += "   " + hint
 		}
 	}
 	return keys
+}
+
+func (m *model) pickerRange(table teamTable, room int) (int, int) {
+	if len(m.pickerTeams) == 0 {
+		return 0, 0
+	}
+	main := table.selectedSession(m.pickerTeams[m.picker], room-1)
+	return rowRange(len(m.pickerTeams), m.picker, room-len(main))
 }
 
 func (m *model) pickerRows(table teamTable, room int) []string {
@@ -302,7 +313,7 @@ func (m *model) pickerRows(table teamTable, room int) []string {
 		}
 	}
 	main := table.selectedSession(m.pickerTeams[m.picker], room-1)
-	start, end := rowRange(len(m.pickerTeams), m.picker, room-len(main))
+	start, end := m.pickerRange(table, room)
 	rows := make([]string, 0, end-start+len(main))
 	for i := start; i < end; i++ {
 		team := m.pickerTeams[i]
@@ -474,31 +485,70 @@ func (m *model) overview(width, room int) []string {
 	return rows
 }
 
-func (m *model) overviewLines(width, room int) []docLine {
+func overviewSplit(width, room int) int {
 	if width < 104 || room < 7 {
-		if m.panel == workersPanel {
-			return plainDocLines(m.workerRows(width, room))
-		}
-		return plainDocLines(m.taskRows(width, room))
+		return 0
 	}
-	leftWidth := (width - 3) * 59 / 100
+	return (width - 3) * 59 / 100
+}
+
+// Preserve the actual IDs alongside the cells, including on filtered,
+// scrolled and partially populated rows of a split table.
+type overviewLine struct {
+	docLine
+	task, worker string
+	all          bool
+}
+
+func (m *model) pickAt(x, y, room int) (tea.Cmd, bool) {
+	rows := m.overviewLines(m.width, room)
+	if y >= len(rows) {
+		return nil, true
+	}
+	r := rows[y]
+	if r.planPath != "" {
+		return m.openPlan(r.planPath), true
+	}
+	left := overviewSplit(m.width, room)
+	if (r.task != "" || r.all) && (left == 0 || x < left) {
+		return m.selectConversation(r.task), true
+	}
+	if r.worker != "" && (left == 0 || x >= left+3) {
+		return m.focusWorker(m.findWorker(r.worker), ""), true
+	}
+	return nil, true
+}
+
+func (m *model) overviewLines(width, room int) []overviewLine {
+	leftWidth := overviewSplit(width, room)
+	if leftWidth == 0 {
+		if m.panel == workersPanel {
+			return m.workerRows(width, room)
+		}
+		return m.taskRows(width, room)
+	}
+
 	rightWidth := width - 3 - leftWidth
 	preview := m.overviewPreviewLines(width, room)
 	rowRoom := room - len(preview)
 	tasks := m.taskRows(leftWidth, rowRoom)
 	workers := m.workerRows(rightWidth, rowRoom)
-	rows := make([]docLine, 0, room)
+	rows := make([]overviewLine, 0, room)
 	for i := 0; i < max(len(tasks), len(workers)); i++ {
-		left, right := "", ""
+		var left, right overviewLine
 		if i < len(tasks) {
 			left = tasks[i]
 		}
 		if i < len(workers) {
 			right = workers[i]
 		}
-		rows = append(rows, docLine{text: pad(left, leftWidth) + muted.Render(" │ ") + right})
+		line := docLine{text: pad(left.text, leftWidth) + muted.Render(" │ ") + right.text}
+		rows = append(rows, overviewLine{docLine: line, task: left.task, worker: right.worker, all: left.all})
 	}
-	return append(rows, preview...)
+	for _, l := range preview {
+		rows = append(rows, overviewLine{docLine: l})
+	}
+	return rows
 }
 
 func (m *model) overviewPreview(width, room int) []string {
@@ -527,35 +577,6 @@ func (m *model) overviewPreviewLines(width, room int) []docLine {
 	return append(preview, lines[:min(3, len(lines))]...)
 }
 
-func (m *model) planAt(_, y int) string {
-	width, height := max(1, m.width), max(1, m.height)
-	header, footer, _ := m.frame(width, height)
-	room := max(0, height-len(header)-len(footer))
-	if room <= 0 || y < len(header) || y >= len(header)+room {
-		return ""
-	}
-	switch m.panel {
-	case tasksPanel, workersPanel:
-		lines := m.overviewLines(width, room)
-		idx := y - len(header)
-		if idx >= 0 && idx < len(lines) {
-			return lines[idx].planPath
-		}
-	case detailsPanel:
-		if y < len(header)+1 {
-			return ""
-		}
-		doc := m.documentLines()
-		docRoom := max(0, room-1)
-		start := max(0, min(m.scroll, len(doc)-docRoom))
-		idx := start + (y - len(header) - 1)
-		if idx >= 0 && idx < len(doc) {
-			return doc[idx].planPath
-		}
-	}
-	return ""
-}
-
 func rowRange(length, selected, room int) (int, int) {
 	room = max(0, room)
 	start := min(max(0, length-room), max(0, selected-room/2))
@@ -566,31 +587,34 @@ func tableHeadingCount(room int) int {
 	return min(2, max(0, room-1))
 }
 
-func tableHeadings(room int, title, columnNames string) []string {
-	switch tableHeadingCount(room) {
-	case 2:
-		return []string{title, primary.Render(columnNames)}
-	case 1:
-		return []string{primary.Render(columnNames)}
-	default:
-		return nil
+func tableHeadings(room int, title, columnNames string) []overviewLine {
+	var rows []overviewLine
+	if tableHeadingCount(room) == 2 {
+		rows = append(rows, overviewLine{docLine: docLine{text: title}})
 	}
+	if tableHeadingCount(room) > 0 {
+		rows = append(rows, overviewLine{docLine: docLine{text: primary.Render(columnNames)}})
+	}
+	return rows
 }
 
-func (m *model) taskRows(width, room int) []string {
+func (m *model) taskRows(width, room int) []overviewLine {
 	tasks := m.visibleTasks()
-	all := " · All"
+	all := " · All conversations"
 	if m.attention {
-		all = " · Attention"
+		all = " · Attention · All conversations"
 	}
 	heading := viewHeading("TASKS", m.list == tasksPanel, len(tasks), all)
 	rows := tableHeadings(room, heading, taskColumns(width, "  TASK", "STATUS", "WORKER", "ELAPSED"))
+	if len(rows) == 2 {
+		rows[0].all = true
+	}
 	if len(tasks) == 0 && len(rows) < room {
-		return append(rows, muted.Render("No matching tasks"))
+		return append(rows, overviewLine{docLine: docLine{text: muted.Render("No matching tasks")}})
 	}
 	start, end := rowRange(len(tasks), indexOfTask(tasks, m.task), room-len(rows))
 	for _, task := range tasks[start:end] {
-		rows = append(rows, m.taskRow(task, width))
+		rows = append(rows, overviewLine{docLine: docLine{text: m.taskRow(task, width)}, task: task.ID})
 	}
 	return rows
 }
@@ -624,7 +648,7 @@ func taskColumns(width int, task, state, worker, elapsed string) string {
 	return columns(task, meta, width, ansi.StringWidth(meta))
 }
 
-func (m *model) workerRows(width, room int) []string {
+func (m *model) workerRows(width, room int) []overviewLine {
 	workers := m.visibleWorkers()
 	var working int
 	for _, worker := range m.snapshot.Workers {
@@ -640,11 +664,11 @@ func (m *model) workerRows(width, room int) []string {
 	}
 	rows := tableHeadings(room, heading, workerColumns(width, nameHeading, "MODEL", "ACTIVITY"))
 	if len(workers) == 0 && len(rows) < room {
-		return append(rows, muted.Render("No matching workers"))
+		return append(rows, overviewLine{docLine: docLine{text: muted.Render("No matching workers")}})
 	}
 	start, end := rowRange(len(workers), indexOfWorker(workers, m.worker), room-len(rows))
 	for _, worker := range workers[start:end] {
-		rows = append(rows, m.workerRow(worker, width))
+		rows = append(rows, overviewLine{docLine: docLine{text: m.workerRow(worker, width)}, worker: worker.ID})
 	}
 	return rows
 }

@@ -111,7 +111,7 @@ func TestReviewLoopUntilPass(t *testing.T) {
 	if info["state"] != "done" || len(info["review_history"].([]any)) != 6 || gitDAGCommand(t, f.root, "show", "HEAD:impl") != "6" {
 		t.Fatal(info)
 	}
-	snap, err := r.b.dashboardSnapshot(t.Context(), f.job["team"].(string))
+	snap, err := r.b.dashboardSnapshot(t.Context(), f.job["team"].(string), "")
 	if err != nil || !strings.Contains(asJSON(snap.Tasks[0]), "review_history") {
 		t.Fatal(snap, err)
 	}

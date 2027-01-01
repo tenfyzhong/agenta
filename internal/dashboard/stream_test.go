@@ -80,7 +80,7 @@ func streamFixtureSnapshot() board.Snapshot {
 	}
 }
 
-func TestTeamOpensDirectlyIntoUnifiedIMStreamAndCyclesWithTab(t *testing.T) {
+func TestTeamOpensDirectlyIntoUnifiedIMStreamAndOpensPickers(t *testing.T) {
 	snap := streamFixtureSnapshot()
 	client := &chatClient{
 		snap: snap,
@@ -117,18 +117,19 @@ func TestTeamOpensDirectlyIntoUnifiedIMStreamAndCyclesWithTab(t *testing.T) {
 		t.Fatalf("narrow IM view missing conversation content:\n%s", narrowView)
 	}
 
-	// Tab cycles chatPanel -> tasksPanel -> workersPanel -> chatPanel.
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
-	if m.panel != tasksPanel {
-		t.Fatalf("first Tab should open tasksPanel, got %d", m.panel)
-	}
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
-	if m.panel != workersPanel {
-		t.Fatalf("second Tab should open workersPanel, got %d", m.panel)
-	}
 	m.send(tea.KeyMsg{Type: tea.KeyTab})
 	if m.panel != chatPanel {
-		t.Fatalf("third Tab should return to chatPanel, got %d", m.panel)
+		t.Fatal("Tab should not leave chat")
+	}
+	for key, want := range map[rune]panel{'t': tasksPanel, 'w': workersPanel} {
+		m.key(key)
+		if m.panel != want {
+			t.Fatalf("%c panel=%v", key, m.panel)
+		}
+		m.key('q')
+		if m.panel != chatPanel {
+			t.Fatal("did not return to chat")
+		}
 	}
 }
 
@@ -474,7 +475,7 @@ func TestStreamEnterPreservesHighlightedStatusWhenClearingNoticeInLiveFollow(t *
 	client := &chatClient{snap: snap}
 	m := newModel(t.Context(), client, "g1", false)
 	t.Cleanup(m.cancel)
-	m.send(tea.WindowSizeMsg{Width: 100, Height: 27})
+	m.send(tea.WindowSizeMsg{Width: 100, Height: 24})
 	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
 
 	// Press R with no failed previews -> shows 1-line notice reducing body to 18 lines,
@@ -512,11 +513,11 @@ func TestStreamWrapSearchToTrailingStatusAcrossCacheBoundaryKeepsStatusSelected(
 			}
 			// Trailing running status card m55 with no DocRef, also from arch.
 			chat = append(chat, board.ChatMessage{
-				ID: "m55", Kind: "status", Sender: "w1", SenderName: "arch",
+				ID: "m55", TaskID: "t55", Kind: "status", Sender: "w1", SenderName: "arch",
 				State: "running", Title: "Active m55", Summary: "Working on m55",
 			})
 			snap := board.Snapshot{
-				Team:      board.Summary{ID: "g1", TeamTitle: "Mixed Wrap", Version: 1, Total: 53, Done: 52, Running: 1},
+				Team: board.Summary{ID: "g1", TeamTitle: "Mixed Wrap", Version: 1, Total: 53, Done: 52, Running: 1}, Tasks: []board.Task{{ID: "t55", Title: "Active m55"}},
 				Documents: docList,
 				Chat:      chat,
 			}
@@ -613,7 +614,7 @@ func TestStreamHeadingAndFooterExposeOmittedStatusOverflowCount(t *testing.T) {
 	}
 }
 
-func TestStreamTabRoundTripRestoresSelectedMessageAndTruncatedInlinePreview(t *testing.T) {
+func TestStreamPickerRoundTripRestoresSelectedMessageAndTruncatedInlinePreview(t *testing.T) {
 	snap := streamFixtureSnapshot()
 	snap.Chat[2].Truncated = true
 	client := &chatClient{
@@ -639,12 +640,11 @@ func TestStreamTabRoundTripRestoresSelectedMessageAndTruncatedInlinePreview(t *t
 		t.Fatalf("expected m3 selected, got %q", m.streamSelected)
 	}
 
-	// Tab -> Tasks -> Workers -> Chat must keep m3 selected and visible in viewport.
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
-	drainCmd(m, m.send(tea.KeyMsg{Type: tea.KeyTab}))
+	m.key('t')
+	m.key('w')
+	drainCmd(m, m.key('q'))
 	if m.panel != chatPanel || m.streamSelected != "m3" {
-		t.Fatalf("Tab round-trip lost selection: panel=%d selected=%q", m.panel, m.streamSelected)
+		t.Fatalf("Picker round-trip lost selection: panel=%d selected=%q", m.panel, m.streamSelected)
 	}
 
 	// Enter on truncated inline message m3 fetches full untruncated body via chat_message Preview!

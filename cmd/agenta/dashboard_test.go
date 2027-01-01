@@ -176,7 +176,7 @@ func TestDashboardCLI(t *testing.T) {
 	if err != nil || applied.Event == "" {
 		t.Fatalf("dashboard action: %+v, %v", applied, err)
 	}
-	paused, err := c.Watch(ctx, snap.Team.ID, -1)
+	paused, err := c.Watch(ctx, snap.Team.ID, "", -1)
 	if err != nil || paused.Tasks[0].State != "paused" {
 		t.Fatalf("paused snapshot: %+v, %v", paused, err)
 	}
@@ -185,7 +185,7 @@ func TestDashboardCLI(t *testing.T) {
 	if _, err := c.Act(ctx, resume); err != nil {
 		t.Fatal(err)
 	}
-	snap, err = c.Watch(ctx, snap.Team.ID, -1)
+	snap, err = c.Watch(ctx, snap.Team.ID, "", -1)
 	if err != nil || snap.Tasks[0].State != "waiting" {
 		t.Fatalf("resumed snapshot: %+v, %v", snap, err)
 	}
@@ -208,7 +208,7 @@ func TestDashboardCLI(t *testing.T) {
 	done := make(chan board.Snapshot, 1)
 	wait, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
-	go func() { s, _ := c.Watch(wait, snap.Team.ID, snap.Team.Version); done <- s }()
+	go func() { s, _ := c.Watch(wait, snap.Team.ID, "", snap.Team.Version); done <- s }()
 	add("one")
 	if got := <-done; len(got.Tasks) != 2 || got.Team.Version <= snap.Team.Version {
 		t.Errorf("watch failed: %+v", got)
@@ -470,11 +470,15 @@ func TestDashboardMessage64KiBUTF8AndChatPaginationOverSocket(t *testing.T) {
 	}
 	teamID := res.(map[string]any)["team"].(string)
 	c := dashboardClient{socket: local.socket, home: home}
-	initialSnap, err := c.Watch(ctx, teamID, -1)
+	initialSnap, err := c.Watch(ctx, teamID, "", -1)
 	if err != nil || len(initialSnap.Workers) == 0 {
 		t.Fatalf("initial snap=%+v err=%v", initialSnap, err)
 	}
 	workerID := initialSnap.Workers[0].ID
+	tagged, _ := json.Marshal(map[string]any{"to": workerID, "kind": "note", "text": "Scoped", "task": initialSnap.Tasks[0].ID})
+	if _, err = b.Handle(ctx, bus.Request{Method: "send", Directory: dir, Root: "sock-utf8", Params: tagged}); err != nil {
+		t.Fatal(err)
+	}
 	sendParams, err := json.Marshal(map[string]any{"to": workerID, "kind": "note", "text": fullText})
 	if err != nil {
 		t.Fatal(err)
@@ -485,7 +489,7 @@ func TestDashboardMessage64KiBUTF8AndChatPaginationOverSocket(t *testing.T) {
 	}
 	msgID := sent.(map[string]any)["id"].(string)
 
-	snap, err := c.Watch(ctx, teamID, -1)
+	snap, err := c.Watch(ctx, teamID, "", -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,11 +509,36 @@ func TestDashboardMessage64KiBUTF8AndChatPaginationOverSocket(t *testing.T) {
 	if body != fullText {
 		t.Fatalf("Preview body len=%d, want 65536 exact match", len(body))
 	}
-	page, err := c.ChatPage(ctx, teamID, "", "", 1)
+	page, err := c.ChatPage(ctx, teamID, "", "", "", 1)
 	if err != nil {
 		t.Fatalf("ChatPage over socket failed: %v", err)
 	}
 	if len(page.Messages) != 1 || page.Messages[0].ID != msgID {
 		t.Fatalf("unexpected ChatPage: %+v", page)
+	}
+	taskID := snap.Tasks[0].ID
+	for _, method := range []string{dashboardSnapshot, dashboardWatch, dashboardChat} {
+		params, _ := json.Marshal(map[string]any{"team": teamID, "task_id": taskID, "limit": 1, "version": 0})
+		raw, err := transport.CallSnapshot(ctx, local.socket, transport.Request{Method: method, Params: params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			TaskID   string `json:"task_id"`
+			Chat     []board.ChatMessage
+			Messages []board.ChatMessage
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		msgs := append(got.Chat, got.Messages...)
+		if got.TaskID != taskID || len(msgs) == 0 {
+			t.Fatalf("%s missing scope %s, got %q", method, taskID, got.TaskID)
+		}
+		for _, msg := range msgs {
+			if msg.TaskID != taskID {
+				t.Fatalf("%s leaked %s", method, msg.ID)
+			}
+		}
 	}
 }

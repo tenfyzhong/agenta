@@ -350,10 +350,10 @@ func (m *model) loadOlderChatPage() tea.Cmd {
 	m.streamOlderVersion++
 	reqCtx, cancel := context.WithTimeout(m.request, 6*time.Second)
 	m.streamPageCancel = cancel
-	client, team, generation, reqID, snapVersion, cursor := m.client, m.team, m.generation, m.streamPageReqID, m.snapshot.Team.Version, m.streamOlderCursor
+	client, team, task, generation, reqID, snapVersion, cursor := m.client, m.team, m.snapshot.TaskID, m.generation, m.streamPageReqID, m.snapshot.Team.Version, m.streamOlderCursor
 	return func() tea.Msg {
 		defer cancel()
-		page, err := client.ChatPage(reqCtx, team, cursor, "", streamPageSize)
+		page, err := client.ChatPage(reqCtx, team, task, cursor, "", streamPageSize)
 		return chatPageMsg{team: team, generation: generation, reqID: reqID, snapVersion: snapVersion, newer: false, page: page, err: err}
 	}
 }
@@ -374,10 +374,10 @@ func (m *model) loadNewerChatPage() tea.Cmd {
 	m.streamOlderVersion++
 	reqCtx, cancel := context.WithTimeout(m.request, 6*time.Second)
 	m.streamPageCancel = cancel
-	client, team, generation, reqID, snapVersion, cursor := m.client, m.team, m.generation, m.streamPageReqID, m.snapshot.Team.Version, m.streamNewerCursor
+	client, team, task, generation, reqID, snapVersion, cursor := m.client, m.team, m.snapshot.TaskID, m.generation, m.streamPageReqID, m.snapshot.Team.Version, m.streamNewerCursor
 	return func() tea.Msg {
 		defer cancel()
-		page, err := client.ChatPage(reqCtx, team, "", cursor, streamPageSize)
+		page, err := client.ChatPage(reqCtx, team, task, "", cursor, streamPageSize)
 		return chatPageMsg{team: team, generation: generation, reqID: reqID, snapVersion: snapVersion, newer: true, page: page, err: err}
 	}
 }
@@ -939,8 +939,8 @@ func (m *model) onStreamScrolled(prevFocus string, dir int) tea.Cmd {
 	var cmds []tea.Cmd
 	last := max(0, len(m.streamLines(m.streamViewportWidth()))-m.pageSize())
 	// When both edges coincide (e.g. a filtered single-screen detached window
-	// where scroll == last == 0), follow the user's motion direction so Down/J
-	// loads newer history while Up/K loads older history.
+	// where scroll == last == 0), follow the user's motion direction so j/J
+	// loads newer history while k/K loads older history.
 	if dir <= 0 && !m.streamFollow && m.scroll == 0 && m.streamHasMore {
 		if cmd := m.loadOlderChatPage(); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -1282,7 +1282,7 @@ func (m *model) streamLines(width int) []docLine {
 			}
 		}
 		if omitted := m.snapshot.ChatStatusTotal - activeShown; omitted > 0 {
-			rows = append(rows, docLine{text: ""}, docLine{text: muted.Render(fmt.Sprintf("… %d more active/queued items (press Tab for Tasks)", omitted))})
+			rows = append(rows, docLine{text: ""}, docLine{text: muted.Render(fmt.Sprintf("… %d more active/queued items (press t for Tasks)", omitted))})
 		}
 	}
 
@@ -1339,7 +1339,15 @@ func (m *model) streamView(width, room int) []string {
 			}
 		}
 	}
-	heading := accent.Render("CHAT") + muted.Render(fmt.Sprintf("  ·  %s  ·  %s  ·  %s", countLabel, modeLabel, followLabel))
+	title := "CHAT"
+	if id := m.snapshot.TaskID; id != "" {
+		title = CleanText(m.taskLabel(id))
+	}
+	prefix := ""
+	if !split {
+		prefix = tasksLink + " " + workersLink + "  "
+	}
+	heading := accent.Render(prefix+title) + muted.Render(fmt.Sprintf("  ·  %s  ·  %s  ·  %s", countLabel, modeLabel, followLabel))
 
 	lines := m.streamLines(streamWidth)
 	bodyRoom := max(0, room-1)
@@ -1352,65 +1360,17 @@ func (m *model) streamView(width, room int) []string {
 	if !split {
 		return right
 	}
-	left := m.streamSidebar(streamSidebarWidth, room)
+	left := m.sidebar(room).rows
 	rows := make([]string, 0, room)
 	for i := 0; i < room; i++ {
 		l, r := "", ""
 		if i < len(left) {
-			l = left[i]
+			l = left[i].text
 		}
 		if i < len(right) {
 			r = right[i]
 		}
 		rows = append(rows, pad(l, streamSidebarWidth)+muted.Render(" │ ")+r)
-	}
-	return rows
-}
-
-func (m *model) streamSidebar(width, room int) []string {
-	var rows []string
-	rows = append(rows, accent.Render(fmt.Sprintf("WORKERS (%d)", len(m.snapshot.Workers))))
-	if len(m.snapshot.Workers) == 0 {
-		rows = append(rows, muted.Render("  No workers yet"))
-	} else {
-		for _, w := range m.snapshot.Workers {
-			if len(rows) >= room {
-				break
-			}
-			var dot string
-			switch {
-			case w.Busy || w.Starting:
-				dot = accent.Render("●")
-			case w.Online:
-				dot = good.Render("●")
-			default:
-				dot = muted.Render("○")
-			}
-			label := CleanText(cmp.Or(w.Role, w.Name, w.Provider, shortID(w.ID)))
-			activity := w.Activity()
-			rows = append(rows, fitText(dot+" "+label+" "+muted.Render(activity), width))
-		}
-	}
-	if len(rows)+2 < room {
-		rows = append(rows, muted.Render(strings.Repeat("─", width)))
-		rows = append(rows, accent.Render(fmt.Sprintf("TASKS (%d/%d)", m.snapshot.Team.Done, m.snapshot.Team.Total)))
-		for _, t := range m.snapshot.Tasks {
-			if len(rows) >= room {
-				break
-			}
-			var dot string
-			switch {
-			case t.State == "done":
-				dot = good.Render("✓")
-			case t.State == "running":
-				dot = accent.Render("●")
-			case t.Hold || board.NeedsAttention(t.State):
-				dot = notice.Render("▲")
-			default:
-				dot = muted.Render("○")
-			}
-			rows = append(rows, fitText(dot+" "+CleanText(t.Title), width))
-		}
 	}
 	return rows
 }

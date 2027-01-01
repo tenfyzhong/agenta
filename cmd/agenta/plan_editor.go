@@ -41,7 +41,7 @@ func (c dashboardClient) Preview(doc board.Document) (string, error) {
 		return "", errors.New("expected absolute document path")
 	}
 	rel, err := filepath.Rel(c.home, doc.Path)
-	if err != nil || !filepath.IsLocal(rel) || filepath.Ext(rel) != ".md" || !slices.Contains([]string{"plans", "assignments", "results", "discussions"}, strings.Split(rel, string(filepath.Separator))[0]) {
+	if err != nil || !filepath.IsLocal(rel) || filepath.Ext(rel) != ".md" || !slices.Contains([]string{"plans", "assignments", "results", "discussions", "artifacts", "checkpoints"}, strings.Split(rel, string(filepath.Separator))[0]) {
 		return "", errors.New("invalid document path")
 	}
 	root, err := os.OpenRoot(c.home)

@@ -136,7 +136,7 @@ func chatStatusPriority(state string) int {
 	}
 }
 
-func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after string, limit int, includeStatus bool) (chatPageResult, error) {
+func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, taskID, before, after string, limit int, includeStatus bool) (chatPageResult, error) {
 	if before != "" && after != "" {
 		return chatPageResult{}, errors.New("specify either before or after cursor, not both")
 	}
@@ -563,6 +563,10 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 		}
 	}
 
+	// Scope the canonical timeline before counting, paging or fetching bodies.
+	// Keep the full timeline for causal ordering and reply state above.
+	outside := func(msg board.ChatMessage) bool { return taskID != "" && msg.TaskID != taskID }
+	entries = slices.DeleteFunc(entries, func(e chatSortEntry) bool { return outside(e.msg) })
 	slices.SortFunc(entries, func(a, b chatSortEntry) int {
 		return compareChatSortKey(a.key, b.key)
 	})
@@ -709,6 +713,7 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 				})
 			}
 		}
+		statuses = slices.DeleteFunc(statuses, outside)
 		totalStatuses = len(statuses)
 		if len(statuses) > maxChatStatusRows {
 			// Select highest-priority and newest cards first so live working and

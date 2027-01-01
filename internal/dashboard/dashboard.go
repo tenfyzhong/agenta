@@ -14,8 +14,8 @@ import (
 
 type Client interface {
 	WatchList(ctx context.Context, version int64) ([]board.Summary, int64, error)
-	Watch(ctx context.Context, team string, version int64) (board.Snapshot, error)
-	ChatPage(ctx context.Context, team, before, after string, limit int) (board.ChatPage, error)
+	Watch(ctx context.Context, team, task string, version int64) (board.Snapshot, error)
+	ChatPage(ctx context.Context, team, task, before, after string, limit int) (board.ChatPage, error)
 	Focus(ctx context.Context, session, block string) error
 	Terminals(ctx context.Context, session string, blocks []string) (map[string]string, error)
 	Preview(board.Document) (string, error)
@@ -44,6 +44,7 @@ const (
 	discussionsPanel
 	discussionChatPanel
 	previewPanel
+	teamPanel
 )
 
 type model struct {
@@ -128,25 +129,28 @@ type model struct {
 	pickerQuery  []rune
 	showHistory  bool
 
-	width, height  int
-	panel, list    panel
-	task, worker   string
-	picker         int
-	scroll         int
-	count          int
-	pendingG       *graphDelay
-	attention      bool
-	editing        bool
-	query          []rune
-	notice         string
-	action         *actionDialog
-	focusPending   bool
-	openingPlan    bool
-	terminalStates map[string]string
-	workerNames    map[string]string
-	taskLabelsByID map[string]string
-	nextTerminals  time.Time
-	readingTerms   bool
+	width, height                int
+	panel, list                  panel
+	task, worker                 string
+	picker                       int
+	sidebarTasks, sidebarWorkers int
+	detailRef                    string
+	detailScroll                 int
+	scroll                       int
+	count                        int
+	pendingG                     *graphDelay
+	attention                    bool
+	editing                      bool
+	query                        []rune
+	notice                       string
+	action                       *actionDialog
+	focusPending                 bool
+	openingPlan                  bool
+	terminalStates               map[string]string
+	workerNames                  map[string]string
+	taskLabelsByID               map[string]string
+	nextTerminals                time.Time
+	readingTerms                 bool
 }
 
 type snapshotMsg struct {
@@ -207,19 +211,40 @@ func newModel(ctx context.Context, client Client, team string, showHistory bool)
 }
 
 func (m *model) setTeam(team string) {
-	if m.stopWatch != nil {
-		m.stopWatch()
-	}
-	m.request, m.stopWatch = context.WithCancel(m.ctx)
-	m.generation++
-	m.team, m.version = team, -1
+	m.streamCompact = false
+	m.sidebarWorkers = 0
+	m.team = team
 	m.retries, m.loaded, m.problem, m.lastGood = 0, false, nil, time.Time{}
 	m.snapshot = board.Snapshot{}
 	m.action = nil
 	m.workerNames = nil
 	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, chatPanel
-	m.streamQuery, m.streamSelected, m.streamCompact, m.streamFollow = nil, "", false, true
+	m.chatDiscID, m.chatSelected, m.chatCompact, m.chatFollow = "", "", false, false
+	m.chatCollapsed, m.chatCollapseVer = nil, 0
+	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
+	m.chatBodies, m.chatTruncated, m.chatBodyOrder, m.chatBodyBytes = nil, nil, nil, 0
+	m.chatErrors = nil
+	m.chatBodyVersion, m.chatCacheKey, m.chatCachedLines = 0, chatLayoutKey{}, nil
+	m.worker, m.notice = "", ""
+	m.terminalStates = nil
+	m.resetConversation("")
+}
+
+func (m *model) resetConversation(task string) {
+	if m.stopWatch != nil {
+		m.stopWatch()
+	}
+	m.request, m.stopWatch = context.WithCancel(m.ctx)
+	m.generation++
+	m.version = -1
+	m.sidebarTasks = -1
+	m.task, m.snapshot.TaskID = task, task
+	m.snapshot.Chat, m.snapshot.ChatCursor = nil, ""
+	m.snapshot.ChatTotal, m.snapshot.ChatStatusTotal, m.snapshot.ChatTruncated = 0, 0, false
+	m.chatPending, m.chatDeferred, m.chatWorkSet = nil, nil, nil
+	m.pendingG, m.count = nil, 0
+	m.streamQuery, m.streamSelected, m.streamFollow = nil, "", true
 	m.streamCollapsed, m.streamCollapseVer = nil, 0
 	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamSavedSelectedVisible, m.streamHasSaved = 0, false, chatAnchor{}, "", false, false
 	m.cancelStreamPageLoad()
@@ -228,16 +253,10 @@ func (m *model) setTeam(team string) {
 	m.streamBufferVersion = -1
 	m.streamPageBusy, m.streamPagePending = false, 0
 	m.streamCacheKey, m.streamCachedLines = streamLayoutKey{}, nil
-	m.chatDiscID, m.chatSelected, m.chatCompact, m.chatFollow = "", "", false, false
-	m.chatCollapsed, m.chatCollapseVer = nil, 0
-	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
-	m.chatBodies, m.chatTruncated, m.chatBodyOrder, m.chatBodyBytes = nil, nil, nil, 0
-	m.chatWorkSet, m.chatDeferred, m.chatErrors, m.chatPending = nil, nil, nil, nil
-	m.chatBodyVersion, m.chatCacheKey, m.chatCachedLines = 0, chatLayoutKey{}, nil
 	m.panel, m.list, m.scroll = chatPanel, chatPanel, 0
-	m.task, m.worker, m.notice = "", "", ""
+
 	m.editing, m.attention, m.query = false, false, nil
-	m.readingTerms, m.terminalStates, m.nextTerminals = false, nil, time.Time{}
+	m.readingTerms, m.nextTerminals = false, time.Time{}
 	m.focusPending = false
 	m.openingPlan = false
 }
@@ -251,7 +270,7 @@ func tick() tea.Cmd {
 }
 
 func (m *model) refresh() tea.Cmd {
-	ctx, team, generation, version, client := m.request, m.team, m.generation, m.version, m.client
+	ctx, team, task, generation, version, client := m.request, m.team, m.snapshot.TaskID, m.generation, m.version, m.client
 	if team == "" {
 		return func() tea.Msg {
 			teams, next, err := client.WatchList(ctx, version)
@@ -259,7 +278,7 @@ func (m *model) refresh() tea.Cmd {
 		}
 	}
 	return func() tea.Msg {
-		snapshot, err := client.Watch(ctx, team, version)
+		snapshot, err := client.Watch(ctx, team, task, version)
 		return snapshotMsg{team: team, generation: generation, snapshot: snapshot, err: err}
 	}
 }
@@ -374,6 +393,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if preserveStreamAnchor {
 			anchor = m.currentStreamAnchor()
 		}
+		if msg.snapshot.TaskID != m.snapshot.TaskID {
+			m.notice = "Task conversations require an updated Agenta daemon"
+			return m, m.selectConversation("")
+		}
+		if msg.snapshot.TaskID != "" && indexOfTask(msg.snapshot.Tasks, msg.snapshot.TaskID) < 0 {
+			m.notice = "Task no longer available"
+			return m, m.selectConversation("")
+		}
 		prevSnap := m.snapshot
 		m.snapshot, m.version = msg.snapshot, msg.snapshot.Team.Version
 		effAnchor, effFollow := anchor, m.streamFollow
@@ -441,6 +468,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.notice = msg.note
 			} else {
 				m.notice = "Opened " + msg.label
+				if m.panel == workersPanel {
+					return m, m.returnToStreamChat()
+				}
 			}
 		}
 	case previewMsg:
@@ -483,6 +513,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		preserve := m.inTeamChat() && !m.streamFollow
 		if preserve {
 			anchor = m.currentStreamAnchor()
+		}
+		if msg.page.TaskID != m.snapshot.TaskID {
+			m.notice = "Task history requires an updated Agenta daemon"
+			break
 		}
 		if msg.newer {
 			m.appendNewerChatPage(msg.page, msg.snapVersion)
@@ -680,6 +714,14 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 	case "c":
 		if m.panel != discussionsPanel {
 			m.discIndex, m.discQuery = 0, nil
+			if id := m.findTask(m.snapshot.TaskID).Discussion; id != "" {
+				for i, d := range m.snapshot.Discussions {
+					if d.ID == id {
+						m.discIndex = i
+						break
+					}
+				}
+			}
 			m.switchView(discussionsPanel)
 		}
 	case "f":
@@ -729,6 +771,11 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		}
 	case "a", "q", "h":
 		if k != "a" && m.panel == previewPanel {
+			if m.previewFrom == detailsPanel {
+				m.switchView(detailsPanel)
+				m.scroll = min(m.detailScroll, max(0, len(m.documentLines())-m.pageSize()))
+				return nil
+			}
 			if m.previewFrom == chatPanel {
 				return m.returnToStreamChat()
 			}
@@ -756,35 +803,28 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 			}
 			break
 		}
+		if k != "a" && m.panel != chatPanel {
+			return m.returnToStreamChat()
+		}
 		m.setTeam("")
 		return m.refresh()
-	case "tab", "shift+tab":
-		next := tasksPanel
-		if k == "shift+tab" {
-			switch m.list {
-			case chatPanel:
-				next = workersPanel
-			case tasksPanel:
-				next = chatPanel
-			default:
-				next = tasksPanel
-			}
-		} else {
-			switch m.list {
-			case chatPanel:
-				next = tasksPanel
-			case tasksPanel:
-				next = workersPanel
-			default:
-				next = chatPanel
-			}
-		}
-		m.switchView(next)
-		if next == chatPanel {
-			m.restoreStreamViewport()
-			return m.loadChatDocs()
-		}
+	case "t", "w":
+		m.openPicker(k == "w")
+	case "i":
+		m.switchView(teamPanel)
 	case "l", "o", "d":
+		if m.inTeamChat() {
+			id := m.snapshot.TaskID
+			if id == "" {
+				id = m.selectedStreamMessage().TaskID
+			}
+			if m.findTask(id).ID == "" {
+				m.notice = "Select a task to view details"
+				return nil
+			}
+			m.task = id
+		}
+		m.detailRef = ""
 		m.switchView(detailsPanel)
 	case "e":
 		m.switchView(eventsPanel)
@@ -812,7 +852,18 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 				return m.preview(docs[min(m.fileIndex, len(docs)-1)])
 			}
 		}
-		if m.panel == tasksPanel || m.panel == workersPanel || m.panel == detailsPanel {
+		if m.panel == tasksPanel {
+			if task := m.selectedTask(); task.ID != "" {
+				return m.selectConversation(task.ID)
+			}
+			return nil
+		}
+		if m.panel == detailsPanel && !m.detailsShowsWorker() {
+			if d, ok := m.detailFile(); ok {
+				return m.previewDetail(d)
+			}
+		}
+		if m.panel == workersPanel || m.panel == detailsPanel {
 			return m.focus()
 		}
 	}
@@ -820,39 +871,32 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 }
 
 func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
+	if m.editing || !m.loaded {
+		return nil
+	}
+	if cmd, handled := m.navigationMouse(msg); handled {
+		return cmd
+	}
 	switch msg.Button {
-	case tea.MouseButtonWheelUp:
-		if !m.editing {
-			prevFocus := ""
-			if m.panel == discussionChatPanel {
-				prevFocus = m.chatVisibleFocusKey()
-			} else if m.inTeamChat() {
-				prevFocus = m.streamVisibleFocusKey()
-			}
-			m.moveBy(-3)
-			if m.inTeamChat() {
-				m.syncStreamSelectionToViewport()
-				return m.onStreamScrolled(prevFocus, -1)
-			}
-			return m.onChatScrolled(prevFocus)
+	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
+		dir := 1
+		if msg.Button == tea.MouseButtonWheelUp {
+			dir = -1
 		}
-	case tea.MouseButtonWheelDown:
-		if !m.editing {
-			prevFocus := ""
-			if m.panel == discussionChatPanel {
-				prevFocus = m.chatVisibleFocusKey()
-			} else if m.inTeamChat() {
-				prevFocus = m.streamVisibleFocusKey()
-			}
-			m.moveBy(3)
-			if m.inTeamChat() {
-				m.syncStreamSelectionToViewport()
-				return m.onStreamScrolled(prevFocus, 1)
-			}
-			return m.onChatScrolled(prevFocus)
+		prevFocus := ""
+		if m.panel == discussionChatPanel {
+			prevFocus = m.chatVisibleFocusKey()
+		} else if m.inTeamChat() {
+			prevFocus = m.streamVisibleFocusKey()
 		}
+		m.moveBy(3 * dir)
+		if m.inTeamChat() {
+			m.syncStreamSelectionToViewport()
+			return m.onStreamScrolled(prevFocus, dir)
+		}
+		return m.onChatScrolled(prevFocus)
 	case tea.MouseButtonLeft:
-		if msg.Action == tea.MouseActionPress && m.team != "" && m.loaded && !m.editing {
+		if msg.Action == tea.MouseActionPress && m.team != "" {
 			if m.inTeamChat() {
 				return m.handleStreamClick(msg.X, msg.Y)
 			}
@@ -872,10 +916,7 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 				}
 				return nil
 			}
-			if path := m.planAt(msg.X, msg.Y); path != "" {
-				m.notice = ""
-				return m.openPlan(path)
-			}
+
 		}
 	}
 	return nil
@@ -891,6 +932,10 @@ func (m *model) switchView(p panel) {
 	}
 	m.panel = p
 	m.scroll = 0
+	if p == chatPanel {
+		m.query, m.attention = nil, false
+		m.task = m.snapshot.TaskID
+	}
 	if p == chatPanel || p == tasksPanel || p == workersPanel {
 		m.list = p
 	}
@@ -950,6 +995,23 @@ func (m *model) handlePicker(k string) tea.Cmd {
 }
 
 func (m *model) focus() tea.Cmd {
+	if m.detailsShowsWorker() {
+		return m.focusWorker(m.selectedWorker(), "")
+	}
+	task := m.selectedTask()
+	worker := m.findWorker(task.Worker)
+	if worker.ID == "" {
+		m.notice = "No worker is assigned to this task"
+		return nil
+	}
+	note := ""
+	if worker.Active != "" && worker.Active != task.ID {
+		note = "Opened worker · now assigned to " + m.taskLabel(worker.Active)
+	}
+	return m.focusWorker(worker, note)
+}
+
+func (m *model) focusWorker(worker board.Worker, note string) tea.Cmd {
 	if m.focusPending {
 		return nil
 	}
@@ -957,19 +1019,7 @@ func (m *model) focus() tea.Cmd {
 		m.notice = "Terminal routing will resume when the service reconnects"
 		return nil
 	}
-	worker, note := m.selectedWorker(), ""
-	if !m.detailsShowsWorker() {
-		task := m.selectedTask()
-		worker = m.findWorker(task.Worker)
-		if worker.ID == "" {
-			m.notice = "No worker is assigned to this task"
-			return nil
-		}
-		if worker.Active != "" && worker.Active != task.ID {
-			note = "Opened worker · now assigned to " + m.taskLabel(worker.Active)
-		}
-	}
-	if worker.Block == "" || m.snapshot.Team.Session == "" {
+	if !worker.Online || worker.Block == "" || m.snapshot.Team.Session == "" {
 		m.notice = "This worker has no Rex terminal to open"
 		return nil
 	}
@@ -987,7 +1037,9 @@ func (m *model) focus() tea.Cmd {
 func (m *model) syncSelection() {
 	tasks := m.visibleTasks()
 	workers := m.visibleWorkers()
-	if len(tasks) > 0 && indexOfTask(tasks, m.task) < 0 {
+	if m.list == chatPanel && m.snapshot.TaskID != "" {
+		m.task = m.snapshot.TaskID
+	} else if len(tasks) > 0 && indexOfTask(tasks, m.task) < 0 {
 		m.task = tasks[0].ID
 	}
 	if len(workers) > 0 && indexOfWorker(workers, m.worker) < 0 {

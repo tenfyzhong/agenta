@@ -119,7 +119,7 @@ func (m *model) actionChoices() []actionChoice {
 		switch m.list {
 		case workersPanel:
 			addWorker(m.selectedWorker())
-		case tasksPanel:
+		case tasksPanel, chatPanel:
 			task := m.selectedTask()
 			addTask(task)
 			addWorker(m.findWorker(task.Worker))

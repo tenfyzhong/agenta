@@ -126,7 +126,7 @@ func TestRootWakeCoalescesEventsAndAdvancesWatermark(t *testing.T) {
 	}
 
 	// Dashboard records root.wake_sent.
-	snap, err := root.b.WatchDashboard(context.Background(), teamID, 0, 0)
+	snap, err := root.b.WatchDashboard(context.Background(), teamID, "", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func TestRootWakeRetriesAfterFailureAndBackoff(t *testing.T) {
 	}
 
 	// Verify failure event was recorded.
-	snap, err := root.b.WatchDashboard(context.Background(), teamID, 0, 0)
+	snap, err := root.b.WatchDashboard(context.Background(), teamID, "", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

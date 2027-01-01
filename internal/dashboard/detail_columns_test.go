@@ -37,7 +37,7 @@ func TestTeamOverviewColumnsAlignAtEveryWidth(t *testing.T) {
 				assertColumn(t, taskHeader, pair[0], taskRow, pair[1])
 			}
 
-			m.send(tea.KeyMsg{Type: tea.KeyTab})
+			m.key('w')
 			workerView := ansi.Strip(m.View())
 			workerHeader := detailRowContaining(t, workerView, "ACTIVITY")
 			workerRow := detailRowContaining(t, workerView, "› codex")

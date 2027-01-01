@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -130,6 +132,46 @@ func TestOpenPlanReadOnlyUsesDefaultEditorAndProtectsCanonicalFile(t *testing.T)
 			}
 			if orig, err := os.ReadFile(planPath); err != nil || string(orig) != body {
 				t.Fatalf("canonical plan changed: %q, %v", string(orig), err)
+			}
+		})
+	}
+}
+
+func TestDashboardTaskOutputPreview(t *testing.T) {
+	c := dashboardClient{home: t.TempDir()}
+	t.Setenv("VISUAL", "/usr/bin/true")
+	for _, rel := range []string{"artifacts/g/t/schema/f.md", "checkpoints/g/t/f/checkpoint.md"} {
+		t.Run(rel, func(t *testing.T) {
+			path := filepath.Join(c.home, rel)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			body := []byte("Task output")
+			if err := os.WriteFile(path, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			doc := board.Document{Path: path, Digest: fmt.Sprintf("%x", sha256.Sum256(body))}
+			if got, err := c.Preview(doc); err != nil || got != string(body) {
+				t.Fatalf("preview %q: %v", got, err)
+			}
+			cmd, cleanup, err := c.OpenPlan(path, doc.Digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			info, err := os.Stat(cmd.Args[len(cmd.Args)-1])
+			if err != nil || info.Mode().Perm() != 0400 {
+				t.Fatalf("not read only: %v %v", info, err)
+			}
+			doc.Digest = "wrong"
+			if _, err := c.Preview(doc); err == nil {
+				t.Fatal("accepted changed file")
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Preview(doc); err == nil {
+				t.Fatal("accepted deleted file")
 			}
 		})
 	}
@@ -347,7 +389,7 @@ func TestDashboardClientPreviewAndOpenDiscussionDocuments(t *testing.T) {
 		"rounds":     1,
 	})
 
-	snap, err := broker.WatchDashboard(context.Background(), teamID, 0, 0)
+	snap, err := broker.WatchDashboard(context.Background(), teamID, "", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

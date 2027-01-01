@@ -88,7 +88,32 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	if err := rexIntegrationAPI(ctx, rexBin, env, "session.focus_block", focus, &struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, status.Team.MainSession, "assigned")
+	sendKey := func(key string) {
+		t.Helper()
+		if _, err := dashboardRexCommand(ctx, rexBin, env, "send-key", "--session", session, "--block", boardBlock, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitRexDashboard(t, ctx, "conversation", func(ctx context.Context) (bool, error) {
+		screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", boardBlock, "--trim")
+		return strings.Contains(screen, "CHAT") && strings.Contains(screen, "Agenta / Fixture Design"), err
+	})
+	sendKey("i")
+	waitRexDashboard(t, ctx, "team details", func(ctx context.Context) (bool, error) {
+		screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", boardBlock, "--trim")
+		if err != nil {
+			return false, err
+		}
+		for _, field := range []string{"Team title  Fixture Design", "Main session title  Fixture Parent", "Main agent", "Main session ID", status.Team.MainSession, "Team ID", "Created"} {
+			if !strings.Contains(screen, field) {
+				return false, fmt.Errorf("missing %q in %s", field, screen)
+			}
+		}
+		return true, nil
+	})
+	sendKey("q")
+	sendKey("t")
+	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, "assigned")
 	// Tab managers can replace the original window label with the terminal's OSC title.
 	var terminal struct{ Title string }
 	target := map[string]any{"session_id": session, "block_id": boardBlock, "args": map[string]any{}}
@@ -101,7 +126,7 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	if err := os.WriteFile(gate, []byte(rexFixtureRunWorker), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, status.Team.MainSession, "running")
+	waitRexDashboardTaskRow(t, ctx, rexBin, env, session, boardBlock, "running")
 	status = dashboardFixtureStatus(t, ctx, agentaBin, workspace, env, team)
 	var workerBlock string
 	for _, worker := range status.Workers {
@@ -115,12 +140,14 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	if scenario.agy && !scenario.standalone {
 		call("send", fmt.Sprintf(`{"to":%q,"task":%q,"text":"Please report your findings"}`, member, status.Tasks[0].ID))
 	}
-	sendKey := func(key string) {
-		t.Helper()
-		if _, err := dashboardRexCommand(ctx, rexBin, env, "send-key", "--session", session, "--block", boardBlock, key); err != nil {
-			t.Fatal(err)
-		}
-	}
+	sendKey("enter")
+	sendKey("d")
+	waitRexDashboard(t, ctx, "selected task files", func(ctx context.Context) (bool, error) {
+		screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", boardBlock, "--trim")
+		return strings.Contains(screen, "DETAILS") && strings.Contains(screen, "Review Fixture Plan") && strings.Contains(screen, "FILES"), err
+	})
+	sendKey("q")
+	sendKey("w")
 	sendKey("enter")
 	waitRexDashboard(t, ctx, "dashboard jump to worker", func(ctx context.Context) (bool, error) {
 		var view dashboardRexView
@@ -133,6 +160,18 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 			}
 		}
 		return false, nil
+	})
+	// Rex may report the new focused block before the Dashboard receives
+	// its focus acknowledgement and dismisses the worker picker.
+	waitRexDashboard(t, ctx, "return to conversation after focus", func(ctx context.Context) (bool, error) {
+		screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", boardBlock, "--trim")
+		if err != nil {
+			return false, err
+		}
+		if !strings.Contains(screen, "Opened ") || !strings.Contains(screen, "j/k Scroll") {
+			return false, fmt.Errorf("still waiting for focus acknowledgement: %s", screen)
+		}
+		return true, nil
 	})
 	// Exercise both navigation keys across the live Rex scenarios.
 	backKey := "q"
@@ -181,17 +220,12 @@ func checkLiveRexDashboard(t *testing.T, ctx context.Context, rexBin, agentaBin,
 	}
 }
 
-func waitRexDashboardTaskRow(t *testing.T, ctx context.Context, rexBin string, env []string, session, block, mainSession, state string) {
+func waitRexDashboardTaskRow(t *testing.T, ctx context.Context, rexBin string, env []string, session, block, state string) {
 	t.Helper()
 	waitRexDashboard(t, ctx, "rendered "+state+" task", func(ctx context.Context) (bool, error) {
 		screen, err := dashboardRexCommand(ctx, rexBin, env, "capture", "--session", session, "--block", block, "--trim")
 		if err != nil {
 			return false, err
-		}
-		for _, field := range []string{"Agenta / Fixture Design", "Team title  Fixture Design", "Main session title  Fixture Parent", "Main agent", "Main session ID", mainSession, "Team ID", "Created"} {
-			if !strings.Contains(screen, field) {
-				return false, fmt.Errorf("waiting for %q in team details, last screen:\n%s", field, screen)
-			}
 		}
 		for _, line := range strings.Split(screen, "\n") {
 			if strings.Contains(line, "Review Fixture Plan") && strings.Contains(strings.ToLower(line), state) {

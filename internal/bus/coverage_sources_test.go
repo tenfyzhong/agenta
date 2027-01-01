@@ -3,6 +3,7 @@ package bus
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -82,6 +83,15 @@ func TestCoverageSourceScopes(t *testing.T) {
 	}
 	if got := w.call("read", obj{"ref": a["task"]})["references"]; asJSON(got) != asJSON(want) {
 		t.Fatalf("recovered index %v, want %v", got, want)
+	}
+	task := dashboardSnapshot(t, r.b, h.launches[0].Team).Tasks[0]
+	for _, item := range a["required"].([]any) {
+		if !slices.Contains(task.DocumentRefs, item.(obj)["ref"].(string)) {
+			t.Fatalf("missing required ref %v in dashboard task %v", item, task)
+		}
+	}
+	if len(task.DocumentRefs) != len(a["required"].([]any)) {
+		t.Fatalf("unrelated docs: %v", task.DocumentRefs)
 	}
 	apiSources := obj{"request": files["sources/request.md"], "pagination": files["sources/scoped/pagination.md"], "contract": files["sources/reference/contract.md"]}
 	docs := a["required"].([]any)

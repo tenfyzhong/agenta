@@ -37,7 +37,7 @@ func TestVimListMotions(t *testing.T) {
 				m.send(listMsg{generation: m.generation, teams: m.teams})
 				selected = m.selectedTeam
 			case "workers":
-				m.send(tea.KeyMsg{Type: tea.KeyTab})
+				m.key('w')
 				selected = func() string { return m.worker }
 			}
 			check := func(keys string, want int) {
@@ -116,6 +116,7 @@ func TestVimOpenAndBack(t *testing.T) {
 		t.Fatalf("l opened %q", m.team)
 	}
 	m.send(snapshotMsg{generation: m.generation, team: m.team, snapshot: fixtureSnapshot()})
+	m.key('t')
 	for _, key := range "lo" {
 		m.key(key)
 		if m.panel != detailsPanel || m.focusPending {
@@ -125,8 +126,9 @@ func TestVimOpenAndBack(t *testing.T) {
 		if m.team == "" || m.panel != m.list {
 			t.Fatal("h did not return to the original team view")
 		}
-		m.send(tea.KeyMsg{Type: tea.KeyTab})
+		m.key('w')
 	}
+	m.key('h')
 	m.key('h')
 	if m.team != "" || m.selectedTeam() != "g2" || m.showHistory {
 		t.Fatal("h did not restore the team picker")
