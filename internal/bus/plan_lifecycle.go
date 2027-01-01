@@ -40,7 +40,7 @@ func (tx *transaction) checkTaskPlan(j *task) error {
 			return callError("plan_required", "The saved write task has no plan.",
 				"Use plan.apply with an approved plan_ref and retry the blocked task.")
 		}
-		if j.Discussion != "" {
+		if j.Discussion != "" || j.BranchReview != "" || j.HandoffRef != "" {
 			return tx.verifyFiles(tx.required(j))
 		}
 		return nil
@@ -222,6 +222,9 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	if j.ReviewOf != "" {
 		return nil, errors.New("review uses the implementation plan revision")
 	}
+	if j.BranchReview != "" {
+		return nil, errors.New("branch review plan and criteria are fixed for the series")
+	}
 	if j.Discussion != "" {
 		return nil, errors.New("use discuss.continue with plan_ref to update a discussion's plan")
 	}
@@ -241,8 +244,14 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	var activeRedeliver bool
 	switch j.State {
 	case "review":
-		rev := tx.task(j.ReviewTask)
-		if j.Loop == nil || j.Hold || rev == nil || rev.State != "blocked" {
+		blocked := false
+		for _, reviewID := range j.reviewTaskIDs() {
+			if rev := tx.task(reviewID); rev != nil && rev.State == "blocked" {
+				blocked = true
+				break
+			}
+		}
+		if j.Loop == nil || j.Hold || !blocked {
 			return nil, errors.New("apply a revised plan only after the independent reviewer blocks")
 		}
 		if err := tx.requeueCandidate(j); err != nil {
@@ -250,7 +259,7 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 		}
 	case "waiting", "paused", "blocked", "failed":
 		// Preserve the parent's scheduling decision and all dependencies.
-	case "running", "assigned", "awaiting_result", "awaiting_plan":
+	case "running", "assigned", "awaiting_result", "awaiting_plan", awaitingPeerReply:
 		activeRedeliver = true
 	default:
 		return nil, errors.New("apply a plan to queued, active, blocked or failed work")
@@ -261,6 +270,9 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 	if j.ReviewerQueue != "" && len(v.Sources) == 0 {
 		return nil, errors.New("cannot drop sources from an active mapped write")
 	}
+	if err := tx.invalidateArtifacts(j); err != nil {
+		return nil, err
+	}
 	j.PlanRef = ref
 	j.Assessment = ""
 	if j.FileTask {
@@ -269,6 +281,9 @@ func (tx *transaction) applyPlan(taskID, ref string) (object, error) {
 		}
 	}
 	if activeRedeliver {
+		if err := tx.withdrawQuestionWait(j); err != nil {
+			return nil, err
+		}
 		// Emit the replacement assignment only after j.Assignment is finalized
 		// so the new message ID binds once to the new revision while older
 		// messages retain their original AssignmentRefs unchanged.

@@ -15,31 +15,35 @@ import (
 )
 
 type document struct {
-	Evidence     map[string]string `json:"evidence,omitempty"`
-	Execution    string            `json:"execution,omitempty"`
-	Ref          string            `json:"ref"`
-	Path         string            `json:"path"`
-	Digest       string            `json:"digest"`
-	Kind         string            `json:"kind"`
-	State        string            `json:"state,omitempty"`
-	Key          string            `json:"key,omitempty"`
-	Title        string            `json:"title,omitempty"`
-	SourceKeys   []string          `json:"source_keys,omitempty"`
-	CheckIDs     []string          `json:"check_ids,omitempty"`
-	Requires     []string          `json:"requires,omitempty"`
-	PlanRef      string            `json:"plan_ref,omitempty"`
-	Discussion   string            `json:"discussion,omitempty"`
-	Task         string            `json:"task,omitempty"`
-	Verification string            `json:"verification,omitempty"`
+	ArtifactVersion int               `json:"artifact_version,omitempty"`
+	Checkpoint      *taskCheckpoint   `json:"checkpoint,omitempty"`
+	Evidence        map[string]string `json:"evidence,omitempty"`
+	Execution       string            `json:"execution,omitempty"`
+	Ref             string            `json:"ref"`
+	Path            string            `json:"path"`
+	Digest          string            `json:"digest"`
+	Kind            string            `json:"kind"`
+	State           string            `json:"state,omitempty"`
+	Key             string            `json:"key,omitempty"`
+	Title           string            `json:"title,omitempty"`
+	SourceKeys      []string          `json:"source_keys,omitempty"`
+	CheckIDs        []string          `json:"check_ids,omitempty"`
+	Requires        []string          `json:"requires,omitempty"`
+	PlanRef         string            `json:"plan_ref,omitempty"`
+	Discussion      string            `json:"discussion,omitempty"`
+	Task            string            `json:"task,omitempty"`
+	Verification    string            `json:"verification,omitempty"`
 }
 
 type draft struct {
 	Author, Title, Task, Execution, Delivery string
 	InputRevision                            int
+	DiscussionSummary, DiscussionDigest      string
 }
 
 func (tx *transaction) describe(ref string) document {
 	d := tx.Documents[ref]
+	d.Checkpoint = nil
 	d.SourceKeys = nil // The delivery already separates required files and optional references.
 	d.Evidence = nil   // Report evidence is served by reference, never copied into assignment metadata.
 	if d.Path != "" {
@@ -66,6 +70,7 @@ func (tx *transaction) draftDir(ref string) string { return filepath.Join("draft
 func (tx *transaction) prepareDraft(result bool, raw json.RawMessage) (object, error) {
 	d := draft{Author: tx.me.ID}
 	ref, name := id("d"), "plan.md"
+	var source, sourceBody string
 	if result {
 		if err := decode(raw, &struct{}{}); err != nil {
 			return nil, err
@@ -77,7 +82,10 @@ func (tx *transaction) prepareDraft(result bool, raw json.RawMessage) (object, e
 		d.Task, d.Execution, d.Delivery, d.InputRevision = j.ID, j.Execution, j.Message, j.InputRevision
 		ref, name = id("r"), "result.md"
 	} else {
-		var p struct{ Title string }
+		var p struct {
+			Title          string
+			FromDiscussion string `json:"from_discussion"`
+		}
 		if err := decode(raw, &p); err != nil {
 			return nil, err
 		}
@@ -85,12 +93,25 @@ func (tx *transaction) prepareDraft(result bool, raw json.RawMessage) (object, e
 			return nil, errors.New("expected a short plan title")
 		}
 		d.Title = p.Title
+		if p.FromDiscussion != "" {
+			var err error
+			source, sourceBody, err = tx.discussionPlanSource(p.FromDiscussion, &d)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	dir := tx.draftDir(ref)
 	if !result {
 		tx.stageDraft = dir
 	}
-	tx.files = map[string]string{filepath.Join(dir, name): ""}
+	if tx.files == nil {
+		tx.files = map[string]string{}
+	}
+	tx.files[filepath.Join(dir, name)] = ""
+	if source != "" {
+		tx.files[filepath.Join(dir, source)] = sourceBody
+	}
 	if tx.Drafts == nil {
 		tx.Drafts = map[string]draft{}
 	}
@@ -101,8 +122,13 @@ func (tx *transaction) prepareDraft(result bool, raw json.RawMessage) (object, e
 		return object{"result_ref": ref, "path": path,
 			"next": "Write the report at path. Run agenta call complete with summary, verification and result_ref. A valid result_ref binds the report to this delivery."}, nil
 	}
-	return object{"draft_id": ref, "directory": filepath.Dir(path), "plan_file": path,
-		"next": "Write shared constraints and decisions in plan_file. Put the verbatim request in sources/, task excerpts in sources/scoped/ and full audits in sources/reference/. Map requirements to tasks/*.md checks. See agenta help plan. Run agenta call plan.create with draft_id, or plan.revise with draft_id and plan_ref."}, nil
+	out := object{"draft_id": ref, "directory": filepath.Dir(path), "plan_file": path,
+		"next": "Write shared constraints and decisions in plan_file. Put the verbatim request in sources/, task excerpts in sources/scoped/ and full audits in sources/reference/. Map requirements to tasks/*.md checks. See agenta help plan. Run agenta call plan.create with draft_id, or plan.revise with draft_id and plan_ref."}
+	if source != "" {
+		out["discussion_summary_ref"] = d.DiscussionSummary
+		out["discussion_source"] = filepath.Join(tx.home, dir, source)
+	}
+	return out, nil
 }
 
 func parseAssignment(d *document, body string, mapped map[string]string) error {
@@ -201,6 +227,13 @@ func (tx *transaction) importPlan(v *planVersion, ref string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if draft.DiscussionSummary != "" {
+		ref := v.Files[discussionSourcePath(draft.DiscussionSummary)]
+		if ref == "" || tx.Documents[ref].Digest != draft.DiscussionDigest {
+			return errors.New("the imported discussion source has been removed or modified")
+		}
+		v.DiscussionSummary = draft.DiscussionSummary
 	}
 	if len(sources) > 0 && !hasGlobal {
 		return errors.New("include the original request in sources/<key>.md for all workers")

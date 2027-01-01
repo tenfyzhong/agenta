@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
@@ -48,8 +47,9 @@ func waitRequest(ctx context.Context, b *bus.Broker, q transport.Request) (any, 
 		p.WaitMS = 25000
 	}
 	return b.WaitEvents(ctx, bus.WaitRequest{
-		Team:   p.Team,
-		Token:  q.Token,
+		Team:  p.Team,
+		Token: q.Token,
+		Root:  q.Root, Directory: q.Directory, MainAgent: q.MainAgent, MainSession: q.MainSession,
 		After:  p.After,
 		Until:  p.Until,
 		Stream: p.Stream,
@@ -115,9 +115,15 @@ func runWait(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	token := os.Getenv("AGENTA_TOKEN")
+	source, err := readOrigin()
+	if err != nil {
+		return err
+	}
 	teamID := strings.TrimSpace(opts.team)
-	if token == "" && teamID == "" {
+	if teamID == "" {
+		teamID = source.team
+	}
+	if source.token == "" && teamID == "" {
 		if err := local.ensureDaemon(ctx, true, local.start); err != nil {
 			return err
 		}
@@ -166,11 +172,7 @@ func runWait(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		raw, err := local.call(ctx, transport.Request{
-			Token:  token,
-			Method: waitPollMethod,
-			Params: params,
-		})
+		raw, err := local.call(ctx, source.request("", waitPollMethod, params))
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

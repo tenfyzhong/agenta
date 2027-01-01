@@ -20,7 +20,9 @@ import (
 
 type spec struct {
 	Key, Task, Title string
-	Depends          []string `json:"depends_on"`
+	Depends          []string        `json:"depends_on"`
+	ArtifactInputs   []artifactInput `json:"artifact_inputs"`
+	WritePaths       []string        `json:"write_paths"`
 	Priority         int
 }
 
@@ -53,6 +55,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	var p struct {
 		workerRequest
 		Reviewer           *workerRequest
+		Reviewers          []workerRequest
 		ReviewLoop         *reviewPolicy `json:"review_loop"`
 		Task, Queue, Title string
 		TeamTitle          string  `json:"team_title"`
@@ -156,7 +159,13 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
-	if p.Reviewer != nil || p.ReviewLoop != nil {
+	if p.Reviewer != nil && len(p.Reviewers) > 0 || len(p.Reviewers) > 5 {
+		return nil, errors.New("choose reviewer or up to five reviewers")
+	}
+	if p.Reviewer != nil {
+		p.Reviewers = []workerRequest{*p.Reviewer}
+	}
+	if len(p.Reviewers) > 0 || p.ReviewLoop != nil {
 		if p.Mode != "write" || len(tx.PlanVersions[ref].Sources) == 0 {
 			return nil, errors.New("reviewer and review_loop require a write plan with sources and checks")
 		}
@@ -180,6 +189,7 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		}
 	}
 	batch := id("b")
+	previousOverlaps := tx.writeOverlaps()
 	for _, s := range p.Tasks {
 		j := &task{Title: s.Title, ID: keys[s.Key], Key: s.Key, Description: s.Task, PlanRef: ref, Queue: p.Queue, Mode: p.Mode, Owner: tx.me.ID, State: "waiting", Priority: s.Priority, Review: p.Review}
 		j.Batch = batch
@@ -187,50 +197,49 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 		if p.ReviewLoop != nil {
 			j.Loop = &reviewLoop{Policy: *p.ReviewLoop}
 		}
-		if err := tx.bindTask(j, p.Reviewer); err != nil {
+		if err := tx.bindTask(j, p.Reviewers); err != nil {
 			return nil, err
 		}
 
 		j.TargetBranch, j.TargetBase, j.ParentTask, j.ParentRun = branch, base, parent, run
-		for _, d := range s.Depends {
-			target := keys[d]
-			if target == "" && tx.task(d) != nil {
-				target = d
+		resolve := func(key string) string {
+			if id := keys[key]; id != "" {
+				return id
 			}
-			if target == "" {
-				return nil, fmt.Errorf("unknown dependency %q", d)
-			}
-			j.Dependencies = append(j.Dependencies, target)
+			return key
 		}
+		for _, dep := range s.Depends {
+			j.Dependencies = append(j.Dependencies, resolve(dep))
+		}
+		for _, input := range s.ArtifactInputs {
+			j.ArtifactInputs = append(j.ArtifactInputs, artifactInput{Task: resolve(input.Task), Key: input.Key})
+		}
+		if err := validateTaskInputs(j.Dependencies, j.ArtifactInputs); err != nil {
+			return nil, err
+		}
+		if err := validateWritePaths(j.Mode, s.WritePaths); err != nil {
+			return nil, err
+		}
+		j.WritePaths = s.WritePaths
 		tx.Tasks = append(tx.Tasks, j)
 	}
 	if tx.capacityUsed() > 6 {
-		return nil, errors.New("queue would exceed the six-worker team limit. Writes with sources need one extra reviewer per queue")
+		return nil, errors.New("queue would exceed the six-worker team limit. Each independent reviewer needs a worker slot")
 	}
-	seen := map[string]int{}
-	var visit func(string) bool
-	visit = func(k string) bool {
-		if seen[k] != 0 {
-			return seen[k] == 2
-		}
-		seen[k] = 1
-		for _, dep := range tx.task(k).Dependencies {
-			if !visit(dep) {
-				return false
-			}
-		}
-		seen[k] = 2
-		return true
-	}
-	for _, k := range keys {
-		if !visit(k) {
-			return nil, errors.New("cyclic dependencies")
-		}
+	if err := tx.validateDependencies(); err != nil {
+		return nil, err
 	}
 	tx.dirty = true
 	reply := object{"batch": batch, "team": tx.ID, "queue": p.Queue, "status": "queued"}
 	tx.member(workers[0]).describeWorker(reply)
 	cursor := tx.latestActorSeq(tx.me.ID)
+	overlaps, err := tx.announceWriteOverlaps(previousOverlaps)
+	if err != nil {
+		return nil, err
+	}
+	if len(overlaps) > 0 {
+		reply["overlaps"] = overlaps
+	}
 	reply["cursor"] = cursor
 	if tx.me.Parent == "" {
 		mode := tx.rootWakeMode()
@@ -244,17 +253,28 @@ func (tx *transaction) delegate(ctx context.Context, raw json.RawMessage) (any, 
 	if p.Mode == "write" {
 		reply["target_branch"] = branch
 		reply["integration"] = "automatic"
+		if tx.VerifyIntegration {
+			reply["integration"] = "verification_required"
+			reply["next"] = reply["next"].(string) + " Test the combined checkout on task.integration_blocked and report with integration.verify."
+		}
 		reply["strategy"] = "rebase"
 		if len(tx.PlanVersions[ref].Sources) > 0 {
 			reply["independent_review"] = true
 			if p.ReviewLoop != nil {
 				reply["review_loop"] = p.ReviewLoop
 			}
+			var panel []object
 			for _, a := range tx.Members {
 				if a.ReviewsQueue == p.Queue {
 					info := object{"agent": a.ID}
 					a.describeWorker(info)
-					reply["reviewer"] = info
+					panel = append(panel, info)
+				}
+			}
+			if len(panel) > 0 {
+				reply["reviewer"] = panel[0]
+				if len(panel) > 1 {
+					reply["reviewers"] = panel
 				}
 			}
 			if p.ReviewLoop != nil {
@@ -285,6 +305,13 @@ func (t *team) inputs(j *task) ([]version, bool) {
 		}
 		v := dep.Result
 		v.Commit = dep.effectiveCommit()
+		versions = append(versions, v)
+	}
+	for _, input := range j.ArtifactInputs {
+		v, ok := t.artifactVersion(input)
+		if !ok {
+			return nil, false
+		}
 		versions = append(versions, v)
 	}
 	return versions, true
@@ -325,14 +352,17 @@ func (t *team) capacityUsed() int {
 	queues := map[string]bool{}
 	for _, j := range t.Tasks {
 		if j.Loop != nil && !j.finished() && j.State != "pending_integration" {
-			queues[j.Queue], queues[j.ReviewerQueue] = true, true
+			queues[j.Queue] = true
+			for _, queue := range j.reviewerQueueIDs() {
+				queues[queue] = true
+			}
 			continue
 		}
 		switch j.State {
-		case "waiting", "paused", "preparing", "assigned", "running":
+		case "waiting", "paused", "preparing", "assigned", "running", awaitingPeerReply:
 			queues[j.Queue] = true
-			if j.ReviewerQueue != "" {
-				queues[j.ReviewerQueue] = true
+			for _, queue := range j.reviewerQueueIDs() {
+				queues[queue] = true
 			}
 		}
 	}
@@ -366,6 +396,9 @@ func (t *team) nextTask() (*task, *member) {
 		if writer := j.pinnedWriter(); writer != "" {
 			pinned[writer] = j.ID
 		}
+		if worker := j.retainedReplyWorker(); worker != "" {
+			pinned[worker] = j.ID
+		}
 		if j.Mode == "write" && (j.State == "review" || j.inFrozenBatch()) {
 			reserved[j.Worker] = true
 		} else if j.State == "pending_integration" {
@@ -396,6 +429,9 @@ func (t *team) nextTask() (*task, *member) {
 				continue
 			}
 			if writer := j.pinnedWriter(); writer != "" && writer != a.ID {
+				continue
+			}
+			if worker := j.retainedReplyWorker(); worker != "" && worker != a.ID {
 				continue
 			}
 			// A pending parent commit must travel in the same rebase as any
@@ -439,12 +475,21 @@ func (b *Broker) Tick(ctx context.Context) error {
 					if err := tx.settleNativeEnds(b); err != nil {
 						return err
 					}
+					if err := tx.reconcileQuestions(time.Now().Unix()); err != nil {
+						return err
+					}
 				}
 				j, a := tx.nextTask()
 				if j == nil {
 					return nil
 				}
+				if allowed, err := tx.dispatchAllowed(); err != nil || !allowed {
+					return err
+				}
 				if err := tx.checkTaskPlan(j); err != nil {
+					return tx.failTask(j, a, "blocked", err.Error())
+				}
+				if err := tx.checkQueuedBranchReview(ctx, j); err != nil {
 					return tx.failTask(j, a, "blocked", err.Error())
 				}
 				if !a.Online {
@@ -456,14 +501,22 @@ func (b *Broker) Tick(ctx context.Context) error {
 					}
 				}
 				run = id("x")
-				if j.pinnedWriter() != "" {
+				retainedReply := j.retainedReplyWorker() != ""
+				if j.pinnedWriter() != "" || retainedReply {
 					run = j.Execution
+				}
+				inputs, _ := tx.inputs(j)
+				if retainedReply && !slices.Equal(inputs, j.Snapshot) {
+					return tx.failTask(j, a, "blocked", "Dependency changed while resuming a question. Retry with the new inputs.")
+				}
+				if j.queuedHandoff() && !slices.Equal(inputs, tx.handoffInputs(j)) {
+					return tx.holdForStaleInputs(j, j.Owner, "")
 				}
 				j.State = "preparing"
 				j.Execution = run
 				j.Worker = a.ID
 				a.Active = j.ID
-				j.Snapshot, _ = tx.inputs(j)
+				j.Snapshot = inputs
 				deps = commits(j.Snapshot)
 				teamTitle := tx.publicTitle()
 				j.Title = j.displayTitle(a)
@@ -471,6 +524,7 @@ func (b *Broker) Tick(ctx context.Context) error {
 					Team: k, Member: a.ID, Provider: a.Provider, Mode: a.Mode, Task: j.ID, Root: tx.Root, Anchor: tx.Anchor, Index: a.Index,
 					TeamTitle: teamTitle, SessionTitle: tx.SessionTitle, Title: j.Title, RexSession: tx.RexSession,
 					Model: a.Model, Effort: a.Effort, Profile: a.Profile,
+					Transfer: tx.transferGit(j),
 				}
 				if !a.Online {
 					if resume := a.eligibleResumeSession(); resume != "" {
@@ -503,33 +557,47 @@ func (b *Broker) Tick(ctx context.Context) error {
 					return nil
 				}
 				if now, ok := tx.inputs(j); !ok || !slices.Equal(now, j.Snapshot) {
+					if j.retainedReplyWorker() != "" {
+						return tx.failTask(j, a, "blocked", "Dependency changed while preparing a question continuation. Retry with the new inputs.")
+					}
 					j.State = "waiting"
 					j.Worker = ""
-					j.Snapshot = nil
-					j.Hold = false
 					a.Active = ""
 					tx.dirty = true
+					if j.queuedHandoff() {
+						return tx.holdForStaleInputs(j, j.Owner, "")
+					}
+					j.Snapshot = nil
+					j.Hold = false
 					return nil
 				}
 				if prepErr != nil {
 					return tx.failTask(j, a, "blocked", prepErr.Error())
 				}
-				if j.Hold || a.Held || a.Busy || a.Current != "" {
+				allowed, err := tx.dispatchAllowed()
+				if err != nil {
+					return err
+				}
+				if !allowed || j.Hold || a.Held || a.Busy || a.Current != "" {
 					j.State = "waiting"
 					a.Active = ""
 					tx.dirty = true
 					return nil
 				}
+				retainedReply := j.retainedReplyWorker() != ""
 				j.State = "assigned"
 				// Keep the previous idle exit until a worker that cannot auto-wake
 				// actually picks up this assignment. Automatic providers wake in place.
 				if !a.needsFreshLaunchForFollowUp() || !a.Online {
 					a.cancelExit()
 				}
-				reuse := j.pinnedWriter() != ""
+				reuse := j.pinnedWriter() != "" || retainedReply
 				base, err := tx.preparedBase(ctx, j, a, dir, head, deps)
 				if err != nil {
 					return tx.failTask(j, a, "blocked", err.Error())
+				}
+				if retainedReply && (j.Base != base || a.Dir != dir) {
+					return tx.failTask(j, a, "blocked", "Checkout changed while resuming a question. Retry against the new revision.")
 				}
 				j.Base = base
 				a.Dir = dir
@@ -658,13 +726,22 @@ func (t *team) prompt(m message) string {
 			instructions += " Follow role_instructions from receive within the assigned mode and plan."
 		}
 		j := t.task(m.Task)
+		if j != nil && j.ReplyWait != "" {
+			instructions += " If receive returns a reply_ref, read that reply in full, then continue the existing assignment."
+		}
 		if j != nil && j.Title != "" {
 			instructions = j.Title + "\n" + instructions + " Use the first line verbatim as your English session title."
 		}
 		if j != nil && j.Mode == "write" {
 			instructions += " Wait for delegated writes and accept reviewed child results before completing. Agenta rebases verified commits onto the root working branch."
 		}
-		if j != nil && (j.PlanRef != "" || j.Discussion != "") {
+		if j != nil && j.activeHandoff() {
+			instructions += " This is a replacement execution. Read the handoff checkpoint in required and verify the recorded progress against the current assigned inputs."
+			if t.transferGit(j) != nil {
+				instructions += " Your worktree includes the checkpoint. Amend the checkpoint commit with git commit --amend --reset-author -s, or create one signed-off commit if the checkpoint is the original base."
+			}
+		}
+		if j != nil && (j.PlanRef != "" || j.Discussion != "" || j.BranchReview != "" || j.activeHandoff()) {
 			if a == nil || !t.hasReadAssignment(a, j) {
 				instructions += " Before starting, read every required file (topic, plan_ref, sections, sources, prior rounds and reports) via read with view full following each cursor, or open each path locally and call plan.confirm with ref and digest after reading."
 			} else if j.PlanRef != "" {
@@ -677,6 +754,9 @@ func (t *team) prompt(m message) string {
 		if j != nil && j.Discussion != "" {
 			instructions += j.discussionPromptInstructions()
 		}
+		if j != nil && j.BranchReview != "" {
+			instructions += " Review the existing branch read-only. Inspect the complete diff between review_base and review_commit, check changes since previous_commit if present, and account for every prior review_findings key. Call complete with reviewed_commit and a verdict of pass or gaps. Include open defects as findings and evidence for closed defects as resolved_findings. Do not change the branch."
+		}
 		if j != nil && j.ReviewerQueue != "" {
 			if j.Feedback != "" {
 				instructions += " Read feedback_ref in full. Correct the reviewed commit with git commit --amend -s, preserving the original base."
@@ -686,8 +766,11 @@ func (t *team) prompt(m message) string {
 			}
 			instructions += " Before coding, compare original sources, checks, callers and edge cases. If anything is missing or conflicting, block with details for the parent. Otherwise run agenta call plan.check with delivery and assessment. Include evidence keyed by every check ID in complete."
 		} else if j != nil && j.ReviewOf != "" {
+			if t.task(j.ReviewOf).requiresReviewCommit() {
+				instructions += " Return reviewed_commit equal to review_commit."
+			}
 			if j.Round > 0 {
-				instructions += " Return reviewed_commit equal to review_commit. Verify previous feedback_ref against this candidate, inspect changes since previous_commit when available, then recheck the full diff for regressions. Use gaps only for actionable blocking defects with check IDs. Put optional suggestions under pass. Use block for ambiguous requirements. The parent can apply a newer approved plan to the blocked review’s write task."
+				instructions += " Verify previous feedback_ref against this candidate, inspect changes since previous_commit when available, then recheck the full diff for regressions. Use gaps only for actionable blocking defects with check IDs. Put optional suggestions under pass. Use block for ambiguous requirements. The parent can apply a newer approved plan to the blocked review’s write task."
 			}
 			instructions += " Independent read-only review. Check all sources including full audits for omissions across tasks. The task file is a specification only. Inspect the exact commit in receive. Include evidence keyed by every check ID and verdict pass or gaps in complete."
 		}
@@ -737,7 +820,7 @@ func (b *Broker) wake(ctx context.Context, k string) error {
 			if err := tx.retireIfIdle(b, a); err != nil {
 				return err
 			}
-			if a.Provider != "codex" || a.Session == "" {
+			if a.Provider != "codex" || a.Session == "" || a.TakenOver {
 				continue
 			}
 			m, e := tx.pending(a)
@@ -821,8 +904,8 @@ func (b *Broker) Run(ctx context.Context, report func(error)) {
 	}
 }
 
-func (tx *transaction) bindTask(j *task, reviewer *workerRequest) error {
-	if err := tx.reserveReviewer(j, reviewer); err != nil {
+func (tx *transaction) bindTask(j *task, reviewers []workerRequest) error {
+	if err := tx.reserveReviewers(j, reviewers); err != nil {
 		return err
 	}
 	if j.FileTask {

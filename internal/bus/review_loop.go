@@ -57,13 +57,22 @@ func (j *task) pinnedWriter() string {
 	if j.Loop == nil || j.State == "cancelled" || j.State == "done" || j.State == "pending_integration" {
 		return ""
 	}
-	if prev := j.correction(); prev != nil {
-		return prev.Writer
-	}
 	return j.Loop.Writer
 }
 
 func (tx *transaction) preparedBase(ctx context.Context, j *task, a *member, dir, head string, deps []string) (string, error) {
+	if saved := tx.transferGit(j); saved != nil {
+		if head != saved.Commit {
+			commit, err := tx.host.Verify(ctx, dir, j.Mode, saved.Base)
+			if err != nil || commit != head {
+				return "", errors.New("handoff checkout no longer matches the checkpoint or a signed amendment on its base")
+			}
+		}
+		if j.Loop != nil {
+			j.Loop.Writer, j.Loop.Dependencies = a.ID, deps
+		}
+		return saved.Base, nil
+	}
 	if j.Loop == nil {
 		return head, nil
 	}
@@ -114,6 +123,7 @@ func (j *task) resetCandidate(feedback string) {
 	j.Feedback = feedback
 	j.Result, j.AckedRef, j.ReadEvidence = version{}, "", nil
 	j.Assessment, j.ReviewTask = "", ""
+	j.ReviewTasks, j.PanelFeedback = nil, nil
 }
 
 func (tx *transaction) submitCandidate(ctx context.Context, j *task) error {
@@ -195,8 +205,8 @@ func (tx *transaction) resumeLoop(ctx context.Context, j *task) error {
 	if j.State != "review" {
 		return nil
 	}
-	rev := tx.task(j.ReviewTask)
-	if rev != nil && rev.State != "done" {
+	verdict, _ := tx.settledReview(j)
+	if len(j.reviewTaskIDs()) > 0 && verdict == "" {
 		return nil
 	}
 	if err := tx.verifyCandidate(ctx, j); err != nil {
@@ -206,11 +216,11 @@ func (tx *transaction) resumeLoop(ctx context.Context, j *task) error {
 		return err
 	}
 	j.Reason = ""
-	if rev == nil {
+	if len(j.reviewTaskIDs()) == 0 {
 		tx.queueReview(j)
 		return nil
 	}
-	if rev.Verdict == "pass" {
+	if verdict == "pass" {
 		return tx.releaseReviewed(j)
 	}
 	if l.exhausted() {

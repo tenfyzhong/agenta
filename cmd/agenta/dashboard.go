@@ -29,6 +29,7 @@ const (
 	dashboardWatch     = "dashboard.watch"
 	dashboardMessage   = "dashboard.message"
 	dashboardChat      = "dashboard.chat"
+	dashboardAction    = "dashboard.action"
 )
 
 var errWorkerDashboard = errors.New("managed workers cannot access the local dashboard")
@@ -49,8 +50,8 @@ type dashboardQuery struct {
 	Limit   int    `json:"limit,omitempty"`
 }
 
-// Only the private socket routes here. A viewer never needs an actor, a
-// receipt or an inbox and must not create a team just by opening a new tab.
+// Only the private owner socket routes here. Viewing never creates a team
+// or consumes its inbox.
 func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (any, error) {
 	if q.Token != "" {
 		return nil, errWorkerDashboard
@@ -93,6 +94,12 @@ func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (
 		}
 		page, err := b.ReadDashboardChatPage(ctx, p.Team, p.Before, p.After, p.Limit)
 		return transport.SnapshotResult{Value: page}, err
+	case dashboardAction:
+		var p board.Action
+		if err := json.Unmarshal(q.Params, &p); err != nil {
+			return nil, err
+		}
+		return b.DashboardAction(ctx, p)
 	default:
 		return nil, errUnknownDashboardOperation
 	}
@@ -151,6 +158,23 @@ func (c dashboardClient) ChatPage(ctx context.Context, team, before, after strin
 	var page board.ChatPage
 	err := c.read(ctx, dashboardChat, dashboardQuery{Team: team, Before: before, After: after, Limit: limit}, &page)
 	return page, err
+}
+
+func (c dashboardClient) Act(ctx context.Context, action board.Action) (board.ActionResult, error) {
+	var result board.ActionResult
+	params, err := json.Marshal(action)
+	if err != nil {
+		return result, err
+	}
+	raw, err := transport.Call(ctx, c.socket, transport.Request{Method: dashboardAction, Params: params})
+	if errors.Is(err, transport.ErrUnavailable) {
+		return result, errDashboardUnavailable
+	}
+	if err != nil {
+		return result, err
+	}
+	err = json.Unmarshal(raw, &result)
+	return result, err
 }
 
 func (dashboardClient) Focus(ctx context.Context, session, block string) error {

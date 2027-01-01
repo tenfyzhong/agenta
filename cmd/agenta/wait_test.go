@@ -54,6 +54,13 @@ func TestWaitCommandOneShotAndStream(t *testing.T) {
 
 	t.Setenv("AGENTA_HOME", home)
 	t.Setenv("AGENTA_WORKSPACE", workspace)
+	t.Setenv("AGENTA_TOKEN", "")
+	t.Setenv("AGENTA_SESSION", "stream-owner")
+	t.Setenv("AGENTA_TEAM", "")
+	o, err := readOrigin()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Delegate two tasks.
 	params, _ := json.Marshal(map[string]any{
@@ -64,7 +71,7 @@ func TestWaitCommandOneShotAndStream(t *testing.T) {
 			{"key": "b", "title": "Task B", "task": "Do B"},
 		},
 	})
-	raw, err := engine.Handle(ctx, bus.Request{Root: "thread:t1", Directory: workspace, MainAgent: "Antigravity", Method: "delegate", Params: params})
+	raw, err := engine.Handle(ctx, busRequest(ctx, o.request("", "delegate", params)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +140,7 @@ func TestWaitCommandOneShotAndStream(t *testing.T) {
 
 	// The owner may attach after a burst of events and completion.
 	sender := h.launches[0]
-	owner, err := engine.Handle(ctx, bus.Request{Root: "thread:t1", Directory: workspace, Method: "read", Params: json.RawMessage(`{"ref":"self"}`)})
+	owner, err := engine.Handle(ctx, busRequest(ctx, o.request("", "read", json.RawMessage(`{"ref":"self"}`))))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1085,7 +1085,9 @@ func TestDiscussionBlockedCapacityAndSequentialFailWatcherLiveness(t *testing.T)
 	})
 
 	// H7: WaitEvents must report AllDone == false and dashboard Summary.Active() == true while blocked!
-	waitRes, err := r.b.WaitEvents(context.Background(), WaitRequest{Team: teamID, After: cursor, Wait: 0})
+	request := r.waitFor(teamID)
+	request.After = cursor
+	waitRes, err := r.b.WaitEvents(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1133,7 +1135,7 @@ func TestDiscussionBlockedCapacityAndSequentialFailWatcherLiveness(t *testing.T)
 	if info["state"] != "converged" {
 		t.Fatalf("expected converged, got %+v", info)
 	}
-	waitDone, err := r.b.WaitEvents(context.Background(), WaitRequest{Team: teamID, After: cursor, Wait: 0})
+	waitDone, err := r.b.WaitEvents(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3299,13 +3301,19 @@ func TestDiscussionParallelRoundHidesPeerBlockReasonAndTaskThreads(t *testing.T)
 			if rawTh, _ := json.Marshal(thResp); strings.Contains(string(rawTh), "SECRET_QUESTION_PROPOSAL") {
 				t.Fatalf("peer B read(threadID) leaked peer A task question: %s", rawTh)
 			}
+			wB.bad("question.status", obj{"ref": msgID})
 			wB.bad("read", obj{"ref": msgID})
+			for _, participant := range []client{wA, r} {
+				participant.call("question.status", obj{"ref": msgID})
+			}
 
 			// 2b. When A also sends a direct message to B linked to A's hidden task,
 			// B CAN list its own message via read(aTaskID, view="threads") while
 			// A's unrelated question to root remains strictly hidden!
 			bID := wB.call("read", obj{"ref": "self"})["self"].(string)
-			wA.call("send", obj{"to": bID, "kind": "question", "task": aTaskID, "text": "DIRECT_MSG_TO_B"})
+			direct := wA.call("send", obj{"to": bID, "kind": "question", "task": aTaskID, "text": "DIRECT_MSG_TO_B"})
+			wB.call("question.status", obj{"ref": direct["id"]})
+			wB.call("read", obj{"ref": direct["id"]})
 			bThreads := wB.call("read", obj{"ref": aTaskID, "view": "threads"})
 			rawBThreads, _ := json.Marshal(bThreads)
 			if !strings.Contains(string(rawBThreads), "DIRECT_MSG_TO_B") {
@@ -3398,7 +3406,12 @@ func TestDiscussionSynthesizerLaunchAndWakePromptsOmitStance(t *testing.T) {
 	r2.tick()
 	for _, k := range []string{"a", "b"} {
 		if k == "a" {
-			wByKey[k].call("event", obj{"kind": "start", "session": "cx-synth-1", "turn": "t2", "text": "wake"})
+			if len(h2.wakes) != 1 {
+				t.Fatalf("expected a single second-round wake, got %v", h2.wakes)
+			}
+			// Only the actual wake carries the delivery ID. Free text starts a manual turn.
+			prompt := strings.TrimPrefix(h2.wakes[0], "codex:cx-synth-1:")
+			wByKey[k].call("event", obj{"kind": "start", "session": "cx-synth-1", "turn": "t2", "text": prompt})
 		}
 		ev := wByKey[k].take()
 		confirmAllRequired(wByKey[k], ev)

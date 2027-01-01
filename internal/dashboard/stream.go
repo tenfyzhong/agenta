@@ -392,7 +392,7 @@ func (m *model) visibleStreamMessages() []board.ChatMessage {
 	// Search deterministically across projected snapshot fields only (never
 	// dependent on which document bodies happen to reside in the 48-doc cache).
 	for _, msg := range all {
-		if match(query, msg.SenderName, msg.SenderProvider, msg.SenderRole, msg.RecipientName, msg.Title, msg.Summary, msg.Stance, msg.Kind, msg.State, msg.Commit) {
+		if match(query, msg.SenderName, msg.SenderProvider, msg.SenderRole, msg.RecipientName, msg.Title, msg.Summary, msg.Stance, msg.Kind, msg.State, msg.Commit, msg.DeliveryState) {
 			out = append(out, msg)
 		}
 	}
@@ -1124,7 +1124,7 @@ func (m *model) streamLines(width int) []docLine {
 			case "waiting", "paused":
 				icon = muted.Render("○")
 				statusText = muted.Render("Queued…")
-			case "awaiting_reply":
+			case "awaiting_reply", "waiting_reply":
 				icon = accent.Render("★")
 				statusText = accent.Render("Awaiting Reply")
 			case "blocked", "awaiting_result", "awaiting_plan", "awaiting_children", "integration_blocked", "stale":
@@ -1198,6 +1198,9 @@ func (m *model) streamLines(width int) []docLine {
 		}
 		if msg.Stance != "" {
 			header += "  " + stanceBadge(msg.Stance)
+		}
+		if msg.DeliveryState != "" {
+			header += muted.Render("  " + stateLabel(msg.DeliveryState))
 		}
 		if msg.Commit != "" {
 			sha := msg.Commit

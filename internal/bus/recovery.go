@@ -173,10 +173,16 @@ func (b *Broker) Probe(ctx context.Context) error {
 	}
 	for _, k := range keys {
 		var live []member
+		var session string
+		targets := make(map[string]inputWait)
 		if err = b.update(ctx, k, func(tx *transaction) error {
+			session = tx.RexSession
 			for _, a := range tx.Members {
 				if a.Online && !a.Starting && a.Block != "" {
 					live = append(live, *a)
+					if j := tx.task(a.Active); j != nil && (a.InputWait != nil || j.State == "running" || j.State == "assigned") {
+						targets[a.ID] = inputWait{Block: a.Block, Task: j.ID, Execution: j.Execution, Delivery: j.Message}
+					}
 				}
 			}
 			return nil
@@ -192,7 +198,7 @@ func (b *Broker) Probe(ctx context.Context) error {
 			}
 			if e = b.update(ctx, k, func(tx *transaction) error {
 				tx.me = tx.member(a.ID)
-				if tx.me.Block != a.Block || !tx.me.Online || tx.me.Starting {
+				if tx.me == nil || tx.me.Block != a.Block || !tx.me.Online || tx.me.Starting {
 					return nil
 				}
 				_, e := tx.worker(ctx, "offline", nil)
@@ -200,6 +206,9 @@ func (b *Broker) Probe(ctx context.Context) error {
 			}); e != nil {
 				return e
 			}
+		}
+		if err := b.probeTerminalNeeds(ctx, k, session, targets); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -243,10 +252,20 @@ func (b *Broker) waitEdge(ctx context.Context, r Request, reply string) (func(),
 	if _, ok := b.waiting[m.From]; ok {
 		return nil, errors.New("a reply wait is already active")
 	}
-	for target := m.To; target != ""; target = b.waiting[target] {
-		if target == m.From {
-			return nil, errors.New("reply wait cycle. Read the inbox before waiting again")
+	edges, err := tx.activeQuestionEdges(time.Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	if edges[m.From] != "" {
+		return nil, errors.New("this task is already suspended for a reply. End the current turn")
+	}
+	if replyWouldCycle(m.From, m.To, func(id string) string {
+		if peer := edges[id]; peer != "" {
+			return peer
 		}
+		return b.waiting[id]
+	}) {
+		return nil, errors.New("reply wait cycle. Read the inbox before waiting again")
 	}
 	b.waiting[m.From] = m.To
 	return func() { b.mu.Lock(); delete(b.waiting, m.From); b.mu.Unlock() }, nil

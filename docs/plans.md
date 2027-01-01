@@ -1,6 +1,7 @@
 # Plan review and delivery
 
-Keep the main session and workspace fixed throughout a handoff. The root
+Use the same team and workspace throughout. If the main session changes,
+use [team transfer](sessions.md#transfer-control-of-a-team). The root
 writes Markdown files, delegates by reference, and collects durable reports
 even after the terminal closes. All paths are on the local Agenta host.
 
@@ -287,12 +288,13 @@ Look for missing cases beyond the listed checks.
 agenta call complete '{"delivery":"<review-event-id>","summary":"Checked request against diff and tests","evidence":{"R1":"Ties and empty pages covered in pagination_test.go","A1":"Verified exact IDs across pages"},"verdict":"pass"}'
 ```
 
-A `pass` releases the write for integration unless `review: true` also
+Once every reviewer passes, the write proceeds to integration unless `review: true` also
 requires parent acceptance. A `gaps` verdict prevents acceptance. Include
 actionable findings in the summary or full report. The parent can call
 `retry` on the original write. Read the required feedback, repeat
 `plan.check`, correct the existing commit with `git commit --amend -s`
 and submit fresh evidence for another review. If the writer is offline,
+use a [checkpoint and handoff](transfer.md) to transfer progress or
 cancel the write and delegate on a fresh queue. Retry a blocked reviewer
 by its own task ID. Cancelling a write cancels its unfinished review.
 Reviewed reports are pinned and cannot be replaced with `publish`.
@@ -314,11 +316,25 @@ agenta call delegate '{
 }'
 ```
 
-Both options are independent. The reviewer can use `agent`, `worker` or
-`role` with optional `model` and `effort`. A write queue has one read-only
-reviewer queue. Reusing the write queue keeps the same reviewer settings.
+Both options are independent. A reviewer can use `agent`, `worker` or
+`role` with optional `model` and `effort`. Reusing the write queue keeps the
+same read-only reviewer settings.
 Request the loop on each delegation that should use it. Each write task
 has its own history. Without `review_loop`, the parent handles retries.
+
+Use `reviewers` to assign several independent reviewers to a write. For
+example, supply `"reviewers": [{"agent":"codex"},{"agent":"agy"}]` in the
+delegation. The write queue retains this ordered panel. Each member reads
+the sources, reviews the same commit, and supplies evidence keyed to every
+check ID. Even without a review loop, every panel member must echo the
+assignment's `review_commit` as `reviewed_commit` in `complete`.
+Agenta waits for every review before integrating or requesting a
+correction. All reviewers must pass the current commit. If any report gaps,
+the writer receives the panel reports before the next correction.
+
+When the implementation already exists on a local branch, use
+[branch reviews](branch-reviews.md) to track successive commits and carry
+forward findings.
 
 1. The reviewer reads the assigned sources, candidate report and any prior
    feedback. Inspect the fixes since `previous_commit` when available, then

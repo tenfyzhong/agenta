@@ -1,19 +1,21 @@
 ---
 name: agenta
-description: Delegate tasks to agy (Antigravity), Codex, Claude Code, OpenCode, Pi, OMP, or an agent team.
+description: Coordinate native Codex, Claude Code, agy (Antigravity), OpenCode, Pi and OMP sessions.
 ---
 
 # Agenta
 
-Delegate only via Agenta CLI. Keep the requested agent, workspace and conversation.
+Use Agenta CLI. Keep the requested agent, workspace and conversation.
 
-- Read-only task — `agenta help delegate`
-- Implementation — `agenta help plan`. Put verbatim request in `sources/`, excerpts in `sources/scoped/`, audits in `sources/reference/`. Map `checks` and collect review.
-- Until LGTM — delegate with `review_loop: {"mode":"until_pass"}` and `reviewer`.
-- Discuss (1v1 or multi) — `agenta help discuss`
-- Parallel or dependent tasks — `agenta help team`
+- Read tasks — `agenta help delegate`
+- Write — `agenta help plan`. Keep requests in `sources/`, excerpts in `sources/scoped/`, audits in `sources/reference/`. Map `checks` and collect review.
+- Until LGTM — `review_loop: {"mode":"until_pass"}` with `reviewer` or `reviewers`.
+- Existing branch — `agenta help review.start`, then `review.submit` and `review.status`.
+- Discuss — `agenta help discuss`
+- Dependencies — `agenta help team`
+- Sessions, handoffs, questions and limits — `agenta help collaborate`
 - Resume — `agenta help receive`
 - Results — `agenta help collect`
-- Managed worker — `agenta call receive` or its restricted CLI bridge
+- Worker — `agenta call receive` or its CLI bridge
 
-Load only the relevant topic. Follow `wake_mode` and `next` without polling. Verify results.
+Follow `wake_mode` and `next` without polling. Verify results.

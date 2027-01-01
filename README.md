@@ -116,6 +116,22 @@ working branch and fast-forwards that branch. If the rebase conflicts,
 the root agent resolves it in a separate worktree before Agenta
 continues. See [automatic integration](docs/usage.md#automatic-integration).
 
+## Coordinate agents
+
+Run `agenta help collaborate` for a workflow overview. Each command has
+its own help, including `agenta help review.start` and `agenta help task.handoff`.
+
+| When you want to | Start here |
+| --- | --- |
+| Have agy recheck successive commits from your own branch | [Branch reviews](docs/branch-reviews.md) |
+| Require several reviewers to pass the same write | [Reviewer panels and corrections](docs/plans.md#automatic-corrections) |
+| Ask a teammate, get notified about blocked input or return a terminal to automation | [Questions and handback](docs/questions.md) |
+| Connect running sessions across repositories or change the main agent | [Session discovery and control](docs/sessions.md) |
+| Move unfinished work to another provider or bring a decision into a plan | [Checkpoints and decisions](docs/transfer.md) |
+| Adjust dependencies, share a versioned contract or flag overlapping writes | [Task orchestration](docs/orchestration.md) |
+| Answer a question, guide a worker or retry a task in Rex | [Dashboard actions](docs/dashboard.md#act-from-the-dashboard) |
+| Limit team activity or test combined commits before advancing your branch | [Budgets and verification](docs/limits.md) |
+
 ## Reuse a worker configuration
 
 Add a named worker and a role to `~/.config/agenta/config.toml`. Leave

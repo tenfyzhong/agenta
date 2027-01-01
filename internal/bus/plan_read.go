@@ -64,7 +64,7 @@ func (tx *transaction) requirePlanRead(j *task) error {
 // created before task-level selection. Independent reviewers see every source.
 func (t *team) needsSource(j *task, ref string) bool {
 	key := t.Documents[ref].Key
-	return j.ReviewOf != "" || t.PlanVersions[j.PlanRef].Files[markdown.GlobalSources+"/"+key+".md"] == ref ||
+	return j.ReviewOf != "" || j.BranchReview != "" || t.PlanVersions[j.PlanRef].Files[markdown.GlobalSources+"/"+key+".md"] == ref ||
 		slices.Contains(t.Documents[j.Assignment].SourceKeys, key)
 }
 
@@ -88,10 +88,20 @@ func (t *team) required(j *task) []string {
 	if j.Discussion != "" {
 		return t.discussionRequiredRefs(j)
 	}
-	if j.PlanRef == "" {
-		return nil
+	var refs []string
+	if j.activeHandoff() {
+		refs = append(refs, j.HandoffRef)
+		if saved := t.Documents[j.HandoffRef].Checkpoint; saved != nil && saved.Result != "" {
+			refs = append(refs, saved.Result)
+		}
 	}
-	refs := []string{j.PlanRef}
+	if j.PlanRef == "" {
+		if j.BranchReview != "" && j.Feedback != "" {
+			refs = append(refs, j.Feedback)
+		}
+		return refs
+	}
+	refs = append(refs, j.PlanRef)
 	if j.FileTask {
 		refs = append(refs, j.Assignment)
 		for _, key := range t.Documents[j.Assignment].Requires {
@@ -109,6 +119,7 @@ func (t *team) required(j *task) []string {
 	if j.Feedback != "" {
 		refs = append(refs, j.Feedback)
 	}
+	refs = append(refs, j.PanelFeedback...)
 	return refs
 }
 

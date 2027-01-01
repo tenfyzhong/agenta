@@ -189,32 +189,41 @@ func lockRepository(ctx context.Context, common string) (*os.File, error) {
 }
 
 func existingWorktree(ctx context.Context, dir, common, branch, owner string) error {
-	info, err := os.Lstat(dir)
+	base, err := worktreeOriginalBase(ctx, dir, common, branch, owner)
 	if err != nil {
 		return err
 	}
+	_, err = Check(ctx, dir, "write", []string{base})
+	return err
+}
+
+func worktreeOriginalBase(ctx context.Context, dir, common, branch, owner string) (string, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
 	if !info.IsDir() {
-		return fmt.Errorf("existing worktree path %q is not a real directory", dir)
+		return "", fmt.Errorf("existing worktree path %q is not a real directory", dir)
 	}
 	tree, err := repositoryAt(ctx, dir)
 	if err != nil {
-		return fmt.Errorf("inspect existing worktree: %w", err)
+		return "", fmt.Errorf("inspect existing worktree: %w", err)
 	}
 	if tree.root != dir || tree.common != common || tree.admin == common {
-		return fmt.Errorf("existing path %q is not an Agenta worktree for this repository", dir)
+		return "", fmt.Errorf("existing path %q is not an Agenta worktree for this repository", dir)
 	}
 	ref, err := git(ctx, dir, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil || ref != "refs/heads/"+branch {
-		return fmt.Errorf("existing worktree %q is not on %s", dir, branch)
+		return "", fmt.Errorf("existing worktree %q is not on %s", dir, branch)
 	}
 	marker := filepath.Join(tree.admin, ownerFile)
 	info, err = os.Lstat(marker)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 256 {
-		return fmt.Errorf("existing worktree %q has no Agenta ownership record", dir)
+		return "", fmt.Errorf("existing worktree %q has no Agenta ownership record", dir)
 	}
 	owned, err := os.ReadFile(marker)
 	if err != nil {
-		return err
+		return "", err
 	}
 	recordedBranch, recordedBase, ok := strings.Cut(strings.TrimSuffix(string(owned), "\n"), "\n")
 	if ok && owner != "" {
@@ -223,22 +232,21 @@ func existingWorktree(ctx context.Context, dir, common, branch, owner string) er
 		ok = ok && recordedOwner == owner
 	}
 	if !ok || recordedBranch != branch || !commitID(recordedBase) {
-		return fmt.Errorf("existing worktree %q has a different Agenta ownership record", dir)
+		return "", fmt.Errorf("existing worktree %q has a different Agenta ownership record", dir)
 	}
-	_, err = Check(ctx, dir, "write", []string{recordedBase})
-	return err
+	return recordedBase, nil
 }
 
 // Prepare returns the shared read directory or creates a dedicated write worktree
 // rooted at the source checkout's current commit. It never moves an existing ref.
 func Prepare(ctx context.Context, root, team, member, mode string) (string, error) {
-	return prepare(ctx, root, team, member, mode, "")
+	return prepare(ctx, root, team, member, mode, "", nil)
 }
 
 // PrepareNamed uses a task title for a new write worktree. Existing worktrees
 // retain their paths when the worker takes a new task.
 func PrepareNamed(ctx context.Context, root, team, member, mode, title string) (string, error) {
-	return prepare(ctx, root, team, member, mode, titleSlug(title))
+	return prepare(ctx, root, team, member, mode, titleSlug(title), nil)
 }
 
 const maxWorktreeSlug = 36
@@ -389,7 +397,7 @@ func writeReservation(path, name string) error {
 	return os.Rename(temp.Name(), path)
 }
 
-func prepare(ctx context.Context, root, team, member, mode, name string) (string, error) {
+func prepare(ctx context.Context, root, team, member, mode, name string, transferred *Transfer) (string, error) {
 	if !validMode(mode) {
 		return "", fmt.Errorf("invalid workspace mode %q", mode)
 	}
@@ -419,6 +427,11 @@ func prepare(ctx context.Context, root, team, member, mode, name string) (string
 		return "", err
 	}
 	target, branch := location.path, location.branch
+	if transferred != nil {
+		if err := transferred.verify(ctx, source.root); err != nil {
+			return "", err
+		}
+	}
 	if _, err := os.Lstat(target); err == nil {
 		if err := existingWorktree(ctx, target, source.common, branch, location.owner); err != nil {
 			return "", err
@@ -432,7 +445,11 @@ func prepare(ctx context.Context, root, team, member, mode, name string) (string
 	if err != nil {
 		return "", err
 	}
-	if _, err := git(ctx, dir, "worktree", "add", "--lock", "--reason", "Agenta session", "-b", branch, "--", target, base); err != nil {
+	start := base
+	if transferred != nil {
+		base, start = transferred.Base, transferred.Commit
+	}
+	if _, err := git(ctx, dir, "worktree", "add", "--lock", "--reason", "Agenta session", "-b", branch, "--", target, start); err != nil {
 		return "", err
 	}
 	worker, err := repositoryAt(ctx, target)

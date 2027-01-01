@@ -6,6 +6,13 @@ one sub-agent, or a 2-to-6 multi-agent debate across any mix of providers, roles
 models, and reasoning efforts—can critique a proposal, respond across rounds, and
 converge before you draft or approve an implementation plan.
 
+Use `decision`, `proposal_ref` and `unresolved` on `discuss.conclude` to
+record the chosen proposal and any open questions. Import the saved record
+with [plan.prepare and from_discussion](transfer.md#reference-a-discussion-decision-during-planning).
+To adopt the current arbiter recommendation, pass the completed synthesis's
+`result_ref` as `proposal_ref`. Continuing the discussion archives that
+synthesis, so its result is no longer eligible for direct selection.
+
 ## How discussions work
 
 Every participant runs strictly in **`read` mode** on the shared workspace.

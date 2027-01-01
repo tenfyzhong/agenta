@@ -173,6 +173,12 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	if (a.Active == "" || !a.needsFreshLaunchForFollowUp()) && tx.memberInOpenDiscussion(a.ID) {
 		return nil
 	}
+	if j.BranchReview != "" && !a.needsFreshLaunchForFollowUp() {
+		review := tx.branchReview(j.BranchReview)
+		if review != nil && !review.Closed && branchReviewState(tx.team, review.current()) != "pass" {
+			return nil
+		}
+	}
 	// Only recycle unfinished work for a handoff, never for idle cleanup.
 	if j.State != "done" && j.State != "cancelled" {
 		pendingWrite := j.State == "pending_integration" && !j.inFrozenBatch()
@@ -232,6 +238,15 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	var questions []string
 	if successor != nil {
 		unread--
+		// A task continuation carries its exact reply in the new assignment.
+		// Keep the original reply in the inbox for ordinary reads.
+		reply, err := tx.unreadContinuationReply(successor)
+		if err != nil {
+			return err
+		}
+		if reply {
+			unread--
+		}
 	}
 	if unread > 0 {
 		var err error
@@ -259,8 +274,13 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 		if err := tx.setState(successor.Message, "cancelled"); err != nil {
 			return err
 		}
-		successor.State, successor.Worker, successor.Message = "waiting", "", ""
-		successor.Snapshot = nil
+		successor.State, successor.Message = "waiting", ""
+		if successor.retainedReplyWorker() == "" {
+			successor.Worker = ""
+			if !successor.activeHandoff() {
+				successor.Snapshot = nil
+			}
+		}
 		a.Active = ""
 	}
 	// Persist the exact pane with the offline transition. A later assignment

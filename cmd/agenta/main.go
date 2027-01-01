@@ -49,7 +49,7 @@ const usage = `Usage: agenta <command>
                                Inspect an operation or a single field offline.
   agenta version               Show the installed version.
 
-Topics: delegate, plan, discuss, team, receive, collect, worker, integrate.
+Topics: delegate, plan, discuss, team, receive, collect, worker, integrate, collaborate.
 Run agenta help plan to prepare an approved plan for write tasks.
 `
 
@@ -240,8 +240,8 @@ func readCallParams(args []string, stdin io.Reader, terminal bool) (json.RawMess
 }
 
 type requestOrigin struct {
-	token, fallback, directory, anchor   string
-	mainAgent, mainSession, sessionTitle string
+	token, fallback, directory, anchor, team string
+	mainAgent, mainSession, sessionTitle     string
 }
 
 func namedSession() string {
@@ -269,7 +269,7 @@ func readOrigin() (requestOrigin, error) {
 	}
 	anchor := os.Getenv("REX_BLOCK")
 	fallback := namedSession()
-	o := requestOrigin{directory: directory, anchor: anchor, fallback: fallback}
+	o := requestOrigin{directory: directory, anchor: anchor, fallback: fallback, team: strings.TrimSpace(os.Getenv("AGENTA_TEAM"))}
 	if fallback == "" {
 		o.fallback = "workspace"
 		if anchor != "" {
@@ -351,7 +351,7 @@ func (o requestOrigin) request(requestID, method string, params json.RawMessage)
 		requestID = rand.Text()
 	}
 	return transport.Request{
-		Token: o.token, Root: o.fallback, Directory: o.directory, Anchor: o.anchor,
+		Token: o.token, Root: o.fallback, Directory: o.directory, Anchor: o.anchor, Team: o.team,
 		MainAgent: o.mainAgent, MainSession: o.mainSession, SessionTitle: o.sessionTitle,
 		Method: method, RequestID: requestID, Params: params,
 	}
@@ -475,7 +475,7 @@ func daemonEnvironment(env []string, home string) []string {
 	for _, variable := range env {
 		key, _, _ := strings.Cut(variable, "=")
 		switch key {
-		case "AGENTA_HOME", "AGENTA_TOKEN", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE", "CODEX_THREAD_ID", "PI_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_CALL_ID", "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+		case "AGENTA_HOME", "AGENTA_TOKEN", "AGENTA_TEAM", "AGENTA_SESSION", "AGENTA_REQUEST_ID", "AGENTA_WORKSPACE", "CODEX_THREAD_ID", "PI_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_CALL_ID", "OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
 			"ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
 			"AGENTA_MAIN_AGENT", "AGENTA_MAIN_SESSION", "AGENTA_SESSION_TITLE",
 			"REX_BLOCK", "REX_CLIENT", "REX_SERVER":

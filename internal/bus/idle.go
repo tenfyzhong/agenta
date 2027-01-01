@@ -60,14 +60,22 @@ func (b *Broker) hasWork(ctx context.Context, key string) (bool, error) {
 			return true, nil
 		}
 	}
+	stop, err := tx.dispatchStop()
+	if err != nil {
+		return false, err
+	}
 	for _, d := range tx.Discussions {
-		if d.State == discussionStateRunning || d.State == discussionStateSynthesizing {
+		if stop == "" && (d.State == discussionStateRunning || d.State == discussionStateSynthesizing) {
 			return true, nil
 		}
 	}
 	for _, j := range tx.Tasks {
 		switch j.State {
-		case "waiting", "preparing", "assigned", "running", "awaiting_children", "pending_integration", "integrating":
+		case "waiting":
+			if stop == "" {
+				return true, nil
+			}
+		case "preparing", "assigned", "running", awaitingPeerReply, "awaiting_children", "pending_integration", "integrating":
 			return true, nil
 		}
 	}

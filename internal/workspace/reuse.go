@@ -191,6 +191,15 @@ func protectRebasePath(dir, path string, removed map[string]bool) error {
 
 // verifyReusableWorker confines branch movement to Agenta's owned worktrees.
 func verifyReusableWorker(ctx context.Context, worker checkout) (branch, base string, err error) {
+	branch, base, err = ownedWorker(ctx, worker)
+	if err != nil {
+		return "", "", err
+	}
+	_, err = Check(ctx, worker.root, "write", []string{base})
+	return branch, base, err
+}
+
+func ownedWorker(ctx context.Context, worker checkout) (branch, base string, err error) {
 	const notOwned = "worktree has no matching Agenta ownership record"
 	parent := filepath.Join(worker.common, "wtm", "agenta")
 	path, err := filepath.Rel(parent, worker.root)
@@ -234,8 +243,9 @@ func verifyReusableWorker(ctx context.Context, worker checkout) (branch, base st
 	default:
 		return "", "", errors.New(notOwned)
 	}
-	if err := existingWorktree(ctx, worker.root, worker.common, branch, owner); err != nil {
+	base, err = worktreeOriginalBase(ctx, worker.root, worker.common, branch, owner)
+	if err != nil {
 		return "", "", err
 	}
-	return "refs/heads/" + branch, fields[1], nil
+	return "refs/heads/" + branch, base, nil
 }

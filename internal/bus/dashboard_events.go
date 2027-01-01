@@ -8,13 +8,14 @@ import (
 type dashboardPrevious struct {
 	Tasks []struct {
 		ID, State, Worker, Execution, AckedRef, PlanRef, Reason string
+		SchedulingRevision                                      int
 		Loop                                                    *reviewLoop
 		Hold                                                    bool
 		Result                                                  struct{ Ref string }
 	}
 	Members []struct {
-		ID, Title, Active, Block, Turn, Current string
-		Starting, Online, Busy, Held            bool
+		ID, Title, Active, Block, Turn, Current, Session, Parent string
+		Starting, Online, Busy, Held, TakenOver                  bool
 	}
 	Discussions []struct {
 		ID, State string
@@ -59,8 +60,14 @@ func (tx *transaction) recordDashboardChanges() error {
 			previousHold = previous.Hold
 		}
 		reviewChanged := known && j.Loop != nil && j.Loop.changedFrom(before.Tasks[i].Loop)
-		if !known || reviewChanged || previousState != j.State || previousResult != j.Result.Ref || previousHold != j.Hold || previousExecution != j.Execution || previousWorker != j.Worker || before.Tasks[i].AckedRef != j.AckedRef || before.Tasks[i].PlanRef != j.PlanRef || before.Tasks[i].Reason != j.Reason {
+		schedulingChanged := known && before.Tasks[i].SchedulingRevision != j.SchedulingRevision
+		if !known || reviewChanged || schedulingChanged || previousState != j.State || previousResult != j.Result.Ref || previousHold != j.Hold || previousExecution != j.Execution || previousWorker != j.Worker || before.Tasks[i].AckedRef != j.AckedRef || before.Tasks[i].PlanRef != j.PlanRef || before.Tasks[i].Reason != j.Reason {
 			j.Changed = tx.DashboardVersion
+		}
+		if schedulingChanged {
+			if err := tx.dashboardEvent(now, j.ID, j.Worker, "task.updated", "Queued task scheduling changed"); err != nil {
+				return err
+			}
 		}
 		if previousExecution != j.Execution || previousWorker != "" && j.Worker == "" {
 			j.DashboardAssigned, j.DashboardStarted, j.DashboardFinished = 0, 0, 0
@@ -134,15 +141,18 @@ func (tx *transaction) recordDashboardChanges() error {
 			previous := before.Members[i]
 			if previous.Active == a.Active && previous.Title == a.Title && previous.Block == a.Block &&
 				previous.Current == a.Current && previous.Turn == a.Turn && previous.Starting == a.Starting &&
-				previous.Online == a.Online && previous.Busy == a.Busy && previous.Held == a.Held {
+				previous.Online == a.Online && previous.Busy == a.Busy && previous.Held == a.Held &&
+				previous.Session == a.Session && previous.Parent == a.Parent && previous.TakenOver == a.TakenOver {
 				continue
 			}
 			a.DashboardUpdated = now
+			a.DashboardRevision = tx.DashboardVersion
 			if previous.Starting == a.Starting && previous.Online == a.Online && previous.Busy == a.Busy && previous.Held == a.Held {
 				continue
 			}
 		} else {
 			a.DashboardUpdated = now
+			a.DashboardRevision = tx.DashboardVersion
 			if !a.Starting && !a.Online {
 				continue
 			}
@@ -185,6 +195,8 @@ func (tx *transaction) dashboardMessageEvent(m message) error {
 		return nil
 	}
 	switch m.Kind {
+	case "task.overlap", "artifact.published", "task.reply_required", "worker.needs_input":
+		return tx.dashboardEvent(time.Now().Unix(), m.Task, m.From, m.Kind, m.Text)
 	case "message.question", "message.reply", "decision.request", "decision.response":
 		worker := m.From
 		if a := tx.member(worker); a != nil && a.Parent == "" {

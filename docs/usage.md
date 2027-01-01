@@ -94,6 +94,9 @@ directory name. A new team session in Rex uses that label. Later
 assignments do not change it. Use `agenta call read '{"ref":"team"}'` to
 see both `team_title` and `session_title`.
 
+Use [session collaboration](sessions.md) to exchange messages between
+existing agents in separate workspaces or transfer control of a team.
+
 ## Watch progress
 
 Open **Agenta Dashboard** in the team's Rex session. From any shell,
@@ -166,15 +169,25 @@ worktrees. Keep private information out of titles.
 | Method | Common params | Behavior |
 | --- | --- | --- |
 | `roles.list`, `workers.list` | Optional `after` | Discover [templates and CLI options](workers.md) for this workspace. |
+| `session.register`, `session.list`, `session.connect`, `session.accept`, `session.send`, `session.disconnect` | `to`, `link`, `text` | [Connect native sessions](sessions.md) across worktrees and repositories. |
+| `team.transfer`, `team.claim` | `to`, `transfer` | Invite and confirm a new primary session. |
+| `task.checkpoint`, `task.handoff` | `task`, `execution`, `checkpoint_ref` | [Transfer progress](transfer.md) to another worker. |
+| `task.update`, `artifact.publish` | `task`, `delivery`, `key` | [Adjust queued work and share intermediate results](orchestration.md). |
+| `question.status`, `question.resolve`, `handback` | `ref`, `text`, `agent` | [Resume a paused question or return a terminal](questions.md). |
+| `budget.set`, `budget.status`, `usage.report` | `max_assignments`, `seconds`, `max_cost_micros`, `delivery` | [Limit dispatch and inspect observed usage](limits.md). |
+| `integration.policy`, `integration.verify` | `require_verification`, `batch`, `head`, `verdict`, `evidence` | [Verify the combined checkout](limits.md) before publishing. |
 | `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` for writes, optional `task_key` | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
 | `discuss.start`, `discuss.continue`, `discuss.conclude`, `discuss.cancel`, `discuss.list` | `title`, `topic` or `plan_ref`, `participants`, `mode` (`debate`/`parallel`/`sequential`), `max_rounds`, optional `synthesizer`, `guidance` | Run a [multi-agent proposal discussion](discussions.md) across any mix of providers. |
+| `review.start`, `review.submit`, `review.status`, `review.close` | `reviewers`, `base`, `head`, `criteria`, `review` | Run a [read-only review of an existing branch](branch-reviews.md) across successive commits. |
 | `plan.prepare`, `plan.create`, `plan.approve`, `plan.revise` | `draft_id` for local Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `plan.check` | `delivery`, `assessment` | Record coverage after reading a write plan with sources. Report gaps with `block`. |
 | `plan.confirm` | `ref`, `digest` | Confirm a full local read of one required file. |
 | `result.prepare`, `complete` | `delivery`, `summary`, optional `verification`, `stance` (for discussions) and `result_ref` on completion | Publish a worker report or discussion turn. |
 | `block`, `fail` | `delivery`, `text` | Report an obstacle or failure for this assignment. |
 | `collect`, `ack` | `batch` and a result `ref` for acknowledgment | Inspect batch progress, then mark processed results. |
-| `send` | `to`, `text`, optional `task` | Enqueue a question. Use `kind: "note"` for a one-way message. |
+| `send` | `to`, `text`, optional `task` or `pause` | Enqueue a question. Use `pause` to wait for its answer in your active task or `kind: "note"` for a one-way message. |
+| `question.status`, `question.resolve` | Question `ref`, `text` for resolution | Check delivery and wait status or supply a parent decision. |
+| `handback` | Optional `agent` | Return a confirmed idle managed terminal to Agenta after manual takeover. |
 | `receive` | `wait_ms`, `reply_to`, `task` | Read and acknowledge matching deliveries. Maximum wait is 30 seconds. |
 | `read` | `ref`, optional `view` and `after` | Inspect a team, member, task, plan, discussion (`dc...`), thread, message or result. |
 
@@ -197,6 +210,12 @@ still read their own messages. Omit `task` for a discussion restricted to the
 participants. Use `kind: "decision"` to escalate to your parent. Results and
 blockers go to the delegating member. A reply to a question cannot complete an
 unrelated task.
+
+A worker that needs a reply before continuing can suspend its current
+assignment. The answer resumes the same task and execution after the old
+turn ends. The parent can answer if the request expires. See
+[questions during an assignment](questions.md) for examples, terminal
+notifications and returning a manually controlled session to Agenta.
 
 The default receive page has up to ten events. Use the same filters when
 continuing with `after`, or omit the cursor to get all remaining unread events.
@@ -246,7 +265,7 @@ reference, then run `agenta call delegate < tasks.json` from the workspace.
 The response maps submission keys to persistent task IDs. Use those IDs for
 later calls. `review: true` requires parent acceptance via `accept` before
 integration. For writes with sources, use `reviewer` to select a separate
-agent and `review_loop: {"mode":"until_pass"}` for
+agent or `reviewers` for a panel. Use `review_loop: {"mode":"until_pass"}` for
 [automatic corrections](plans.md#automatic-corrections).
 A worker may delegate within its permission level. The root is depth zero.
 Agenta allows two delegation levels and six simultaneous workers per
@@ -301,7 +320,9 @@ boundary, version history and recovery.
 ### Automatic integration
 
 Write tasks require an approved plan. When a worker reports completion,
-Agenta verifies its commit. With [source-backed checks](plans.md#check-coverage-and-review-changes), a separate read-only worker must pass the write before it can advance. Otherwise the task becomes `pending_integration`, or
+Agenta verifies its commit. With [source-backed checks](plans.md#check-coverage-and-review-changes),
+every assigned independent reviewer must pass the same write before it can
+advance. An accepted task becomes `pending_integration`, or stays in
 `review` if the parent requested `review: true`. The `task.review` event carries
 the preliminary result. After reviewing it, use `accept` with the task ID to
 release it for integration. A worker must wait until its child write tasks
@@ -317,7 +338,9 @@ The target branch is captured at delegation and must remain checked out,
 clean and on the expected ancestry. Use a working branch other than
 `main` or `master`. A detached HEAD is ineligible. After the entire batch
 rebases, Agenta fast-forwards the target branch locally, with no merge
-commit.
+commit. With [combined verification](limits.md) enabled for the team,
+the root first receives `task.integration_blocked` and must test the
+detached candidate and report the result using `integration.verify`.
 
 After integration the root receives `task.result`. The original worker SHA
 remains in `result.commit`. The task and result event report the rebased
@@ -386,9 +409,9 @@ task ID.
   for inspection.
 - Codex (`codex queue`), Pi, OMP, and OpenCode keep their live session open
   for follow-up assignments and active discussion rounds. OpenCode's worker
-  TUI plugin auto-polls `agenta call next` while idle and stops auto-polling
-  if a user manually takes over the pane (while `/agenta-inbox` remains
-  available manually). If a follow-up submission fails, Agenta marks the
+  TUI plugin polls for follow-ups while idle. Manual takeover suspends
+  automatic deliveries until `handback`. The `/agenta-inbox` command
+  still checks for deliveries on demand. If a follow-up submission fails, Agenta marks the
   delivery uncertain so the owner can inspect and explicitly `retry`.
 - Antigravity CLI and Claude Code require manual follow-up delivery inside an
   active pane. If a new assignment on the same queue remains unclaimed after
@@ -424,7 +447,8 @@ task ID.
   settings. Include any context it needs from earlier results.
 - Use the original terminal for manual input. Pass an owned `agent` ID to
   `hold` or `release` to suspend or resume automatic deliveries and automatic
-  exit. Workers can call these methods for themselves.
+  exit. Use `handback` after a manual takeover to return a confirmed idle
+  session to Agenta. Workers can call these methods for themselves.
   `cancel` invalidates an execution. If you cancel during launch before
   the worker takes the assignment, Agenta retires the idle pane as soon
   as Rex reports its ID. A running worker receives a cancellation notice.

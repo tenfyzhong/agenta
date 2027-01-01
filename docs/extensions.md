@@ -12,15 +12,16 @@ visible during execution.
 | --- | --- | --- |
 | Pi 1.9 | Load the bundled extension with `-e` | Submit through the native API when idle and the editor is empty |
 | OMP 19.8 | Load the bundled extension with `--trusted-extension` | Submit through the native API when idle and the editor is empty |
-| OpenCode 2 | Load a TUI plugin with inline CLI configuration and run a standalone server | Auto-poll when idle inside the live session (stops after manual takeover; `/agenta-inbox` remains available manually) |
+| OpenCode 2 | Load a TUI plugin with inline CLI configuration and run a standalone server | Auto-poll for follow-ups when the live session is idle |
 
 OpenCode workers run in standalone mode. After shell startup, Agenta
 merges its plugin and mode permissions into the exported
 `OPENCODE_CLI_CONFIG_CONTENT` and `OPENCODE_CONFIG_CONTENT` settings for
 that worker. The bundled TUI plugin automatically polls `agenta call next`
-when the worker session is idle so follow-up assignments and discussion rounds
-run in the same live session; sending a manual user prompt pauses auto-polling
-(while `/agenta-inbox` remains available on demand).
+when the worker session is idle. Follow-up assignments and discussion rounds
+run in the same live session. Manual input suspends automatic deliveries in
+Pi, OMP and OpenCode. Use `handback` to restore them or `/agenta-inbox`
+to receive a delivery manually.
 [OpenCode CLI plugins](https://opencode.ai/docs/build/plugins/cli/)
 
 Extension files use owner-only permissions under `extensions/` in the

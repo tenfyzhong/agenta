@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tenfyzhong/agenta"
+	"go.yaml.in/yaml/v3"
 )
 
 func TestInstalledHostNativePlugin(t *testing.T) {
@@ -89,11 +92,26 @@ func TestInstalledHostNativePlugin(t *testing.T) {
 
 func verifyNativeSkill(t *testing.T, ctx context.Context, host, home string) {
 	t.Helper()
+	// Limit YAML decoding to the front matter of the SKILL.md the installer ships.
+	header, _, ok := bytes.Cut(agenta.Skill, []byte("\n---\n"))
+	if !ok {
+		t.Fatal("missing bundled skill front matter delimiter")
+	}
+	var skill struct{ Name, Description string }
+	if err := yaml.Unmarshal(header, &skill); err != nil {
+		t.Fatalf("read bundled skill metadata: %v", err)
+	}
+	if skill.Name != pluginName || strings.TrimSpace(skill.Description) == "" {
+		t.Fatalf("invalid bundled skill metadata: %+v", skill)
+	}
 	t.Setenv("PI_OFFLINE", "1")
 	if host == "omp" {
 		raw, err := runPluginCommand(ctx, home, host, "render-system", "--no-project", "--no-rules")
-		if err != nil || !strings.Contains(string(raw), "Delegate tasks to agy (Antigravity)") {
-			t.Fatalf("OMP did not discover the installed Skill: %v", err)
+		if err != nil {
+			t.Fatalf("render OMP system prompt: %v", err)
+		}
+		if !strings.Contains(string(raw), skill.Description) {
+			t.Fatalf("OMP did not render the installed skill description %q", skill.Description)
 		}
 		return
 	}
@@ -131,7 +149,7 @@ func verifyNativeSkill(t *testing.T, ctx context.Context, host, home string) {
 			continue
 		}
 		for _, c := range frame.Data.Commands {
-			if strings.Contains(c.Name, "agenta") && strings.Contains(c.Description, "Antigravity") {
+			if strings.Contains(c.Name, skill.Name) && strings.Contains(c.Description, skill.Description) {
 				return
 			}
 		}

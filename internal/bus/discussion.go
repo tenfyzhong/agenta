@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/tenfyzhong/agenta/internal/board"
 	"github.com/tenfyzhong/agenta/internal/delivery"
 	"github.com/tenfyzhong/agenta/internal/markdown"
 )
@@ -51,6 +52,7 @@ type discussion struct {
 	TopicAfterSeq    int64                   `json:"topic_after_seq,omitempty"`
 	TopicSubSeq      int64                   `json:"topic_sub_seq,omitempty"`
 	SummaryRef       string                  `json:"summary_ref,omitempty"`
+	Decision         *discussionDecision     `json:"decision,omitempty"`
 	SummaryHistory   []string                `json:"summary_history,omitempty"`
 	CurrentRound     int                     `json:"current_round"`
 	MaxRounds        int                     `json:"max_rounds"`
@@ -700,6 +702,9 @@ func (tx *transaction) discussionSummaryItem(d *discussion) object {
 	if d.SummaryRef != "" {
 		out["summary_ref"] = d.SummaryRef
 	}
+	if d.Decision != nil {
+		out["decision"] = d.Decision
+	}
 	if reason := tx.visibleDiscussionReason(d, tx.callerDiscussionTask(d)); reason != "" {
 		out["reason"] = reason
 	}
@@ -983,7 +988,7 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 	if d == nil || d.Owner != tx.me.ID {
 		return nil, errors.New("unknown discussion")
 	}
-	if d.State != discussionStateMaxRounds && d.State != discussionStateConverged && d.State != discussionStateSynthesized && d.State != discussionStateAwaitingReply {
+	if !board.DiscussionStateAllowsContinue(d.State) {
 		return nil, errors.New("continue requires a discussion in awaiting_reply, max_rounds, synthesized, or converged state")
 	}
 	if strings.TrimSpace(p.Guidance) == "" || !utf8.ValidString(p.Guidance) || strings.ContainsRune(p.Guidance, 0) || len(p.Guidance) > maxDiscussionTopicBytes {
@@ -1064,7 +1069,12 @@ func (tx *transaction) continueDiscussion(raw json.RawMessage) (any, error) {
 }
 
 func (tx *transaction) concludeDiscussion(raw json.RawMessage) (any, error) {
-	var p struct{ Discussion string }
+	var p struct {
+		Discussion string
+		Decision   string
+		Proposal   string `json:"proposal_ref"`
+		Unresolved []string
+	}
 	if err := decode(raw, &p); err != nil {
 		return nil, err
 	}
@@ -1074,6 +1084,9 @@ func (tx *transaction) concludeDiscussion(raw json.RawMessage) (any, error) {
 	}
 	if d.State == discussionStateConcluded || d.State == discussionStateCancelled {
 		return nil, errors.New("discussion is already closed")
+	}
+	if err := tx.selectDiscussionDecision(d, p.Decision, p.Proposal, p.Unresolved); err != nil {
+		return nil, err
 	}
 	if err := tx.cancelDiscussionTurns(d); err != nil {
 		return nil, err
@@ -2019,6 +2032,18 @@ func (tx *transaction) stageDiscussionSummary(d *discussion, filename string) (s
 		fmt.Fprintf(&b, "- Reason: %s\n", d.Reason)
 	}
 	fmt.Fprintf(&b, "- Topic ref: `%s`\n", d.TopicRef)
+	if decision := d.Decision; decision != nil {
+		b.WriteString("\n## Selected Decision\n\n")
+		if decision.Proposal != "" {
+			fmt.Fprintf(&b, "Proposal ref: `%s`\n\n", decision.Proposal)
+		}
+		if decision.Text != "" {
+			fmt.Fprintf(&b, "%s\n\n", decision.Text)
+		}
+		for _, item := range decision.Unresolved {
+			fmt.Fprintf(&b, "- Unresolved: %s\n", item)
+		}
+	}
 
 	b.WriteString("\n## Stance Matrix\n\n")
 	b.WriteString("| Participant |")

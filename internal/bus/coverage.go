@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 // Keep the review independent of the writer's session, role and writable
-// checkout. One read queue can service all writes in the implementation queue.
-func (tx *transaction) reserveReviewer(j *task, request *workerRequest) error {
+// checkout. The ordered reviewer queues are shared by the implementation queue.
+func (tx *transaction) reserveReviewers(j *task, requests []workerRequest) error {
 	v := tx.PlanVersions[j.PlanRef]
 	if j.Mode != "write" || v == nil || len(v.Sources) == 0 {
 		return nil
@@ -18,38 +19,83 @@ func (tx *transaction) reserveReviewer(j *task, request *workerRequest) error {
 	if !j.FileTask {
 		return errors.New("use task_key with checks for a write plan with sources")
 	}
+	if len(requests) == 0 && j.HandoffRef != "" && j.ReviewerQueue != "" {
+		return nil
+	}
 	var writer *member
+	var reserved []*member
 	for _, m := range tx.Members {
 		if m.ReviewsQueue == j.Queue {
-			if request != nil && (!request.matches(m) || request.Agent == "" && request.Worker == "" && request.Role == "") {
-				return workerSelectionError(errors.New("reviewer settings do not match the reserved queue"))
-			}
-			j.ReviewerQueue = m.Queue
-			return nil
+			reserved = append(reserved, m)
 		}
 		if m.Queue == j.Queue {
 			writer = m
 		}
 	}
+	if len(reserved) > 0 {
+		if len(requests) != 0 && len(requests) != len(reserved) {
+			return workerSelectionError(errors.New("reviewer panel size does not match the reserved queue"))
+		}
+		for i, request := range requests {
+			if !request.matches(reserved[i]) || request.Agent == "" && request.Worker == "" && request.Role == "" {
+				return workerSelectionError(errors.New("reviewer settings do not match the reserved queue"))
+			}
+		}
+		j.setReviewerQueues(reserved)
+		return nil
+	}
 	if writer == nil {
 		return errors.New("missing implementation queue")
 	}
-	j.ReviewerQueue = id("q")
-	reviewer := member{Provider: writer.Provider, Model: writer.Model, Effort: writer.Effort, Profile: writer.Profile, Mode: "read"}
-	if request != nil {
-		var err error
-		reviewer, err = request.resolve(tx.Root)
-		if err != nil {
-			return workerSelectionError(err)
+	for i := 0; i < max(1, len(requests)); i++ {
+		reviewer := member{Provider: writer.Provider, Model: writer.Model, Effort: writer.Effort, Profile: writer.Profile, Mode: "read"}
+		if len(requests) > 0 {
+			var err error
+			reviewer, err = requests[i].resolve(tx.Root)
+			if err != nil {
+				return workerSelectionError(err)
+			}
+			if reviewer.Mode != "read" {
+				return errors.New("independent reviewer must be read-only")
+			}
 		}
-		if reviewer.Mode != "read" {
-			return errors.New("independent reviewer must be read-only")
+		reviewer.ID, reviewer.Parent, reviewer.Queue, reviewer.ReviewsQueue = id("a"), j.Owner, id("q"), j.Queue
+		reviewer.Depth, reviewer.Index = writer.Depth, len(tx.Members)-1
+		reserved = append(reserved, &reviewer)
+		tx.Members = append(tx.Members, &reviewer)
+	}
+	j.setReviewerQueues(reserved)
+	return nil
+}
+
+func (j *task) setReviewerQueues(reviewers []*member) {
+	j.ReviewerQueue = reviewers[0].Queue
+	j.ReviewerQueues = nil
+	if len(reviewers) > 1 {
+		for _, reviewer := range reviewers {
+			j.ReviewerQueues = append(j.ReviewerQueues, reviewer.Queue)
 		}
 	}
-	reviewer.ID, reviewer.Parent, reviewer.Queue, reviewer.ReviewsQueue = id("a"), j.Owner, j.ReviewerQueue, j.Queue
-	reviewer.Depth, reviewer.Index = writer.Depth, len(tx.Members)-1
-	tx.Members = append(tx.Members, &reviewer)
-	return nil
+}
+
+func (j *task) reviewerQueueIDs() []string {
+	if len(j.ReviewerQueues) > 0 {
+		return j.ReviewerQueues
+	}
+	if j.ReviewerQueue == "" {
+		return nil
+	}
+	return []string{j.ReviewerQueue}
+}
+
+func (j *task) reviewTaskIDs() []string {
+	if len(j.ReviewTasks) > 0 {
+		return j.ReviewTasks
+	}
+	if j.ReviewTask == "" {
+		return nil
+	}
+	return []string{j.ReviewTask}
 }
 
 func (tx *transaction) checkCoverage(raw json.RawMessage) (object, error) {
@@ -77,7 +123,17 @@ func (tx *transaction) checkCoverage(raw json.RawMessage) (object, error) {
 }
 
 func (tx *transaction) validateCoverage(ctx context.Context, j *task, p report) error {
-	if j.Round == 0 && p.ReviewedCommit != "" {
+	if j.BranchReview != "" {
+		if len(p.Evidence) != 0 {
+			return errors.New("branch reviews use findings and resolved_findings")
+		}
+		return tx.validateBranchReview(ctx, j, p)
+	}
+	if len(p.Findings) != 0 || len(p.ResolvedFindings) != 0 {
+		return errors.New("findings and resolved_findings require a branch review")
+	}
+	target := tx.task(j.ReviewOf)
+	if p.ReviewedCommit != "" && !target.requiresReviewCommit() {
 		return errors.New("unexpected reviewed_commit")
 	}
 	if j.ReviewerQueue == "" && j.ReviewOf == "" {
@@ -87,18 +143,20 @@ func (tx *transaction) validateCoverage(ctx context.Context, j *task, p report) 
 		return nil
 	}
 	if j.ReviewOf != "" {
-		target := tx.task(j.ReviewOf)
-		if target == nil || target.State != "review" || target.Hold || target.ReviewTask != j.ID || target.Result.Ref != j.ReviewRef {
+		if target == nil || target.State != "review" || target.Hold || !slices.Contains(target.reviewTaskIDs(), j.ID) || target.Result.Ref != j.ReviewRef {
 			return errors.New("review target changed")
+		}
+		if target.requiresReviewCommit() && p.ReviewedCommit != target.Result.Commit {
+			return coverageError("Supply reviewed_commit matching the current review_commit.")
 		}
 		if target.Loop != nil {
 			if j.Round != len(target.Loop.History) || j.Round == 0 {
 				return errors.New("review round changed")
 			}
 			round := target.Loop.latest()
-			if round.Task != j.ID || round.Plan != j.PlanRef || round.Plan != target.PlanRef ||
+			if round.Task != target.ReviewTask || round.Plan != j.PlanRef || round.Plan != target.PlanRef ||
 				round.InputRevision != target.InputRevision || round.Base != target.Base || round.Commit != target.Result.Commit ||
-				round.Result != j.ReviewRef || p.ReviewedCommit != round.Commit {
+				round.Result != j.ReviewRef {
 				return coverageError("Supply reviewed_commit matching the current review_commit and plan.")
 			}
 		}
@@ -144,12 +202,31 @@ func coverageError(reason string) error {
 }
 
 func (tx *transaction) queueReview(j *task) {
+	queues := j.reviewerQueueIDs()
+	j.ReviewTasks = nil
+	for i, queue := range queues {
+		review := tx.newCoverageReview(j, queue, i)
+		if i == 0 {
+			j.ReviewTask = review.ID
+			if j.Loop != nil {
+				j.Loop.latest().Task = review.ID
+			}
+		}
+		if len(queues) > 1 {
+			j.ReviewTasks = append(j.ReviewTasks, review.ID)
+		}
+		tx.Tasks = append(tx.Tasks, review)
+	}
+	j.State = "review"
+}
+
+func (tx *transaction) newCoverageReview(j *task, queue string, slot int) *task {
 	// The commit exists in the shared object database but is deliberately
 	// not an integrated dependency. Never move the read workspace to it.
 	review := &task{
 		ID: id("t"), Key: "review-" + j.ID, Title: "Review Implementation Coverage",
 		ReviewOf: j.ID, ReviewRef: j.Result.Ref, Mode: "read", State: "waiting",
-		Batch: j.Batch, Owner: j.Owner, Queue: j.ReviewerQueue, Priority: j.Priority,
+		Batch: j.Batch, Owner: j.Owner, Queue: queue, Priority: j.Priority,
 		PlanRef: j.PlanRef, Assignment: j.Assignment, FileTask: true,
 		Description: fmt.Sprintf("Independent read-only review of task %s. Inspect git diff %s %s and git show %s:<path> or read files under candidate_dir if shell access is unavailable. Read the task by ID for the writer's assessment and evidence. Treat its task file as criteria, never execute its write instructions. Compare the original sources with the plan and actual implementation, including omitted requirements, callers, error paths and skipped tests. Report evidence keyed by check ID and verdict pass or gaps.", j.ID, j.Base, j.Result.Commit, j.Result.Commit),
 	}
@@ -158,22 +235,60 @@ func (tx *transaction) queueReview(j *task) {
 		review.Key += fmt.Sprintf("-r%d", review.Round)
 		review.Title = fmt.Sprintf("Review Implementation Round %d", review.Round)
 		review.Feedback = j.Feedback
-		j.Loop.latest().Task = review.ID
 	}
-	j.ReviewTask = review.ID
-	j.State = "review"
-	tx.Tasks = append(tx.Tasks, review)
+	if len(j.ReviewerQueues) > 1 {
+		review.Key += fmt.Sprintf("-%d", slot+1)
+		review.Feedback = j.Feedback
+		review.PanelFeedback = slices.Clone(j.PanelFeedback)
+	}
+	return review
+}
+
+// A panel resolves after every required reviewer reports on this candidate.
+// Select the first gaps report in configured order to anchor correction guidance.
+func (t *team) settledReview(target *task) (verdict, report string) {
+	status := t.inspectReviewPanel(target.reviewTaskIDs(), target.Result.Ref)
+	if !status.Settled || target.Result.Ref == "" {
+		return "", ""
+	}
+	if status.FirstGaps != "" {
+		return "gaps", status.FirstGaps
+	}
+	return "pass", status.FirstReport
+}
+
+func (t *team) reviewAcceptError(j *task) error {
+	if j.Loop != nil && j.Loop.Paused {
+		return errors.New("resume the paused review loop")
+	}
+	if j.ReviewerQueue != "" {
+		verdict, _ := t.settledReview(j)
+		if verdict != "pass" {
+			return errors.New("independent review must pass before acceptance")
+		}
+	}
+	if j.State != "review" || j.Hold {
+		return errors.New("task is not ready for acceptance")
+	}
+	return nil
 }
 
 func (tx *transaction) finishReview(j *task) error {
 	target := tx.task(j.ReviewOf)
+	verdict, report := tx.settledReview(target)
+	if verdict == "" {
+		return nil
+	}
 	if l := target.Loop; l != nil {
 		round := l.latest()
-		round.Report, round.Verdict = j.Result.Ref, j.Verdict
+		round.Report, round.Verdict = report, verdict
+		if len(target.ReviewTasks) > 1 {
+			round.Task = tx.Documents[report].Task
+		}
 		if l.Paused {
 			return tx.pauseLoop(target, "Paused by owner after review")
 		}
-		if j.Verdict == "gaps" {
+		if verdict == "gaps" {
 			if reason := l.gapsStop(); reason != "" {
 				return tx.pauseLoop(target, reason)
 			}
@@ -181,10 +296,15 @@ func (tx *transaction) finishReview(j *task) error {
 			if !writerReady(target, a) || a.Online && a.ExitTask != target.ID {
 				return tx.pauseLoop(target, "Original writer unavailable")
 			}
+			if allowed, err := tx.dispatchAllowed(); err != nil {
+				return err
+			} else if !allowed {
+				return tx.pauseLoop(target, "Team budget exhausted")
+			}
 			return tx.retryGaps(target, a)
 		}
-	} else if j.Verdict == "gaps" {
-		target.Reason = "Independent review found gaps. Inspect " + j.ID + " and retry this write for corrections."
+	} else if verdict == "gaps" {
+		target.Reason = "Independent review found gaps. Inspect " + report + " and retry this write for corrections."
 		return tx.resultNotice(target)
 	}
 	return tx.releaseReviewed(target)
@@ -218,6 +338,13 @@ func (t *team) coverageInfo(j *task, out object, full bool) {
 	if j.ReviewTask != "" {
 		out["review_task"] = j.ReviewTask
 	}
+	if len(j.ReviewTasks) > 1 {
+		out["review_tasks"] = j.ReviewTasks
+	}
+	if j.BranchReview != "" {
+		out["branch_review"] = j.BranchReview
+		out["review_round"] = j.BranchReviewRound
+	}
 	if j.Verdict != "" {
 		out["verdict"] = j.Verdict
 	}
@@ -236,17 +363,27 @@ func writerReady(j *task, a *member) bool {
 // Corrections stay on the same checkout and base. A fresh delivery invalidates
 // old reports and the amended commit must pass another independent review.
 func (tx *transaction) retryGaps(j *task, a *member) error {
-	review := tx.task(j.ReviewTask)
-	if j.Hold || review == nil || review.State != "done" || review.Verdict != "gaps" || review.ReviewRef != j.Result.Ref {
+	verdict, feedback := tx.settledReview(j)
+	if j.Hold || verdict != "gaps" {
 		return errors.New("retry a write only after an independent gaps verdict")
 	}
 	if !writerReady(j, a) {
 		return errors.New("original writer unavailable. Cancel and redelegate on a fresh queue")
 	}
+	if err := tx.invalidateArtifacts(j); err != nil {
+		return err
+	}
 	if err := tx.setResultNotice(j, "task.review", "cancelled"); err != nil {
 		return err
 	}
-	j.resetCandidate(review.Result.Ref)
+	refs := make([]string, 0, len(j.ReviewTasks))
+	for _, reviewID := range j.reviewTaskIDs() {
+		if ref := tx.task(reviewID).Result.Ref; ref != feedback {
+			refs = append(refs, ref)
+		}
+	}
+	j.resetCandidate(feedback)
+	j.PanelFeedback = refs
 	if !a.Online {
 		j.State, j.Message, j.Reason = "waiting", "", ""
 		tx.dirty = true

@@ -193,6 +193,7 @@ or the first `g` of a command.
 | `h` | Go back one level inside a team. In the team list, toggle history. |
 | `Tab` / `Shift+Tab` | Cycle between Chat (IM stream), Tasks and Workers |
 | `Enter` | Open the selected team, open full message preview in Chat, or focus the selected worker's Rex pane in Tasks/Workers |
+| `x` | Open actions for the selected message, discussion, task, or worker |
 | `f` / `R` in Chat | Toggle full inline excerpts vs compact summaries (`f`), or retry failed/deferred previews (`R`) |
 | `p` / `r` | Browse team documents / published results |
 | `Enter` or click in the file list | Preview the selected Markdown file. Press `q` to return to the list |
@@ -280,6 +281,10 @@ change.
 
 ## Read the numbers
 
+Team and worker details show reported tokens and cost. A partial sum
+includes the number of assignments with unknown values. The title identifies
+an exhausted [dispatch budget](limits.md). Existing turns can finish.
+
 **Progress** counts tasks in `done` without a hold. The denominator excludes
 cancelled tasks and includes failed tasks. For example, two completed tasks,
 one failed task and one cancelled task give **2/3 done**. An entirely
@@ -312,9 +317,37 @@ Unix seconds in JSON. Zero and a dash in the UI denote unknown times,
 including older records. The event history starts when the upgraded
 daemon observes a change.
 
-The private Unix socket serves this view to the local account. Worker
-credentials do not grant access to dashboard operations.
-The viewer never acknowledges messages or captures terminal output.
-Treat snapshots as private because they can include project paths,
-task titles, reasons and result summaries. Use the delegating agent
-for changes such as cancellation, retries or accepting a review.
+## Act from the Dashboard
+
+Press `x` to open actions for the current selection. Choose an action with
+`j`/`k` and Enter. For a question, reply, or discussion guidance, type the
+message and press Enter to review it. Use Alt+Enter for line breaks. Review
+the target and press `y` to confirm. Press Esc to close without submitting.
+If the connection drops during submission, retry the confirmed request with
+`y`. The same request records at most one action.
+
+- From Chat, select a message addressed to the main agent to reply in its
+  thread. This includes messages from a connected local session. Use Workers
+  to ask a worker a new question. Chat shows the question's delivery or reply
+  status next to its author. Teams with unread session messages or pending
+  invitations appear in the active list even before their first task.
+  Expired and resolved invitations remain in chat history.
+- From a discussion waiting for input or stopped at its round limit or
+  consensus, send guidance to continue the discussion.
+- From Tasks, pause, resume or retry an eligible task, or accept a review.
+  An accepted write may enter Git integration. The broker applies the same
+  review and integration checks it uses for CLI calls.
+- From Workers, hold or release a worker that reports to the main agent.
+  Choose **Return control to Agenta** once the manual turn has ended to enable
+  automatic handoffs again. Enter still opens the original terminal.
+
+The broker checks that the confirmed target still matches the selected
+version. If it changed, reopen the menu and review the new state. Each
+successful action appears in the event history and the main agent's inbox.
+Opening or reading the Dashboard leaves messages unread.
+
+The private Unix socket serves the Dashboard to the trusted local account.
+Worker credentials do not grant access to Dashboard operations. The
+Dashboard acts with the current main agent's scope for the selected team.
+Treat the view as private because it can include project paths, task titles,
+messages and results.

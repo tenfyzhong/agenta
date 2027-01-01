@@ -13,6 +13,12 @@ import (
 )
 
 type message struct {
+	Gate             *verificationGate   `json:"verification_gate,omitempty"`
+	BranchReview     string              `json:"branch_review,omitempty"`
+	ReviewerKey      string              `json:"reviewer_key,omitempty"`
+	ReviewFindings   map[string]string   `json:"review_findings,omitempty"`
+	ReplyRef         string              `json:"reply_ref,omitempty"`
+	ReplyText        string              `json:"reply_preview,omitempty"`
 	ReviewRound      int                 `json:"review_round,omitempty"`
 	ReviewBase       string              `json:"review_base,omitempty"`
 	ReviewCommit     string              `json:"review_commit,omitempty"`
@@ -44,6 +50,12 @@ type message struct {
 	To               string    `json:"to"`
 	Thread           string    `json:"thread"`
 	Reply            string    `json:"reply_to,omitempty"`
+	Link             string    `json:"link,omitempty"`
+	LinkState        string    `json:"link_state,omitempty"`
+	Transfer         string    `json:"transfer,omitempty"`
+	TransferTeam     string    `json:"transfer_team,omitempty"`
+	TransferState    string    `json:"transfer_state,omitempty"`
+	PeerSession      object    `json:"peer_session,omitempty"`
 	Task             string    `json:"task,omitempty"`
 	Execution        string    `json:"execution,omitempty"`
 	Kind             string    `json:"type"`
@@ -52,6 +64,7 @@ type message struct {
 	Created          int64     `json:"created"`
 	State            string    `json:"state"`
 	Context          []version `json:"context,omitempty"`
+	InputRevision    *int      `json:"input_revision,omitempty"`
 	Ref              string    `json:"ref,omitempty"`
 	PlanRef          string    `json:"plan_ref,omitempty"`
 	PlanVersion      int       `json:"plan_version,omitempty"`
@@ -181,9 +194,10 @@ func (m message) replyKind() string {
 type outgoing struct {
 	To, Text, Task, Kind string
 	Reply                string `json:"reply_to"`
+	Pause                *questionPause
 }
 
-func (tx *transaction) send(raw json.RawMessage) (any, error) {
+func (tx *transaction) send(raw json.RawMessage, activeWaits ...map[string]string) (any, error) {
 	var p outgoing
 	if err := decode(raw, &p); err != nil {
 		return nil, err
@@ -207,13 +221,16 @@ func (tx *transaction) send(raw json.RawMessage) (any, error) {
 		m.Thread = src.Thread
 		m.To = src.From
 		m.Task = src.Task
+		m.Execution = src.Execution
 		m.Reply = src.ID
 		m.Depth = src.Depth + 1
 		if tx.me.Current == p.Reply {
 			tx.me.releaseDelivery()
 		}
-		if err := tx.setState(src.ID, "acknowledged"); err != nil {
-			return nil, err
+		if src.State != "cancelled" {
+			if err := tx.setState(src.ID, "acknowledged"); err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		switch p.Kind {
@@ -228,14 +245,49 @@ func (tx *transaction) send(raw json.RawMessage) (any, error) {
 			return nil, errors.New("kind must be question, note or decision")
 		}
 	}
-	if m.To == m.From || tx.member(m.To) == nil {
+	peer := tx.member(m.To)
+	if m.To == m.From || peer == nil {
 		return nil, errors.New("choose another member of your team")
 	}
 	if m.Task != "" && tx.task(m.Task) == nil {
 		return nil, errors.New("unknown task")
 	}
-	msg, e := tx.emit(m)
-	return object{"id": msg.ID, "thread": msg.Thread, "status": "queued"}, e
+	var paused *task
+	var deadline int64
+	if p.Pause != nil {
+		var ephemeral map[string]string
+		if len(activeWaits) != 0 {
+			ephemeral = activeWaits[0]
+		}
+		var err error
+		paused, deadline, err = tx.pauseForQuestion(&m, p.Pause, ephemeral)
+		if errors.Is(err, errReplyWaitCycle) {
+			return tx.escalateQuestionCycle(paused)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	msg, err := tx.emit(m)
+	if err != nil {
+		return nil, err
+	}
+	if paused != nil {
+		if err := tx.startQuestionWait(paused, msg, deadline); err != nil {
+			return nil, err
+		}
+	}
+	if m.Reply != "" {
+		if err := tx.answerQuestion(msg, false); err != nil {
+			return nil, err
+		}
+	}
+	out := object{"id": msg.ID, "thread": msg.Thread, "status": "queued", "delivery_mode": tx.questionDeliveryMode(peer)}
+	if paused != nil {
+		out["task"], out["deadline"] = paused.ID, deadline
+		out["next"] = "End the current turn without reporting completion. Agenta will continue this task when its reply is ready."
+	}
+	return out, nil
 }
 
 type receiveParams struct {
@@ -255,7 +307,11 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 	if p.Limit < 1 || p.Limit > 50 || p.After < 0 {
 		return nil, false, errors.New("invalid limit or cursor")
 	}
-	q := selectMsg + "AND d.actor=? AND d.state IN (" + unreadStates + ") AND m.seq>?"
+	filter, err := tx.budgetOfferFilter(tx.me)
+	if err != nil {
+		return nil, false, err
+	}
+	q := selectMsg + "AND d.actor=? AND d.state IN (" + unreadStates + ") AND m.seq>?" + availableInvitations + filter
 	args := []any{tx.ID, tx.me.ID, p.After}
 	for _, f := range []struct{ k, v string }{{"reply", p.Reply}, {"task", p.Task}, {"sender", p.From}, {"kind", p.Type}} {
 		if f.v != "" {
@@ -345,8 +401,13 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			if j.Discussion != "" {
 				tx.syncDiscussionState(tx.discussion(j.Discussion))
 			}
+			if err := tx.attachQuestionAnswer(j, m); err != nil {
+				return nil, false, err
+			}
 			tx.dirty = true
 			m.Context = slices.Clone(j.Snapshot)
+			inputRevision := j.InputRevision
+			m.InputRevision = &inputRevision
 			for i, v := range m.Context {
 				m.Context[i].ResultPath = tx.describe(v.Ref).Path
 			}
@@ -359,6 +420,7 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			m.ReviewOf = j.ReviewOf
 			m.Feedback = j.Feedback
 			m.ReviewRound = j.reviewRound()
+			tx.branchReviewAssignment(j, m)
 			if target := tx.task(j.ReviewOf); target != nil {
 				m.CandidateDir = tx.member(target.Worker).Dir
 				if j.Round > 0 {
@@ -367,6 +429,8 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 					if j.Round > 1 {
 						m.PreviousCommit = target.Loop.History[j.Round-2].Commit
 					}
+				} else if target.requiresReviewCommit() {
+					m.ReviewBase, m.ReviewCommit = target.Base, target.Result.Commit
 				}
 			}
 			m.Mode = j.Mode
@@ -403,21 +467,25 @@ func (tx *transaction) receive(p receiveParams, nativeSession string) (any, bool
 			if j := tx.task(m.Task); j != nil && j.Execution == m.Execution {
 				m.TaskState, m.IntegrationHead = j.State, j.IntegrationHead
 				m.ReviewOf, m.Verdict = j.ReviewOf, j.Verdict
+				tx.branchReviewAssignment(j, m)
 				m.IntegrationBatch, m.Conflict = j.IntegrationBatch, j.Conflict
+				m.Gate = j.Gate
 				if m.Text == j.Result.Ref {
 					m.AppliedCommit = j.AppliedCommit
 				}
 			}
 		}
-		if m.Kind == "task.result" || m.Kind == "task.review" || m.Kind == "context.updated" {
-			m.Ref = m.Text
-			m.ResultPath = tx.describe(m.Ref).Path
-			m.Text = ""
-			var body string
-			if e := tx.db.QueryRow("SELECT body FROM results WHERE team=? AND ref=?", tx.ID, m.Ref).Scan(&body); e != nil {
+		if referencesResult(m.Kind) {
+			body, e := tx.resultNoticeBody(m.Text)
+			if e != nil {
 				return nil, false, e
 			}
+			m.Ref = m.Text
+			m.ResultPath = tx.describe(m.Ref).Path
 			m.Text = short(body, 480)
+		}
+		if err := tx.describeSessionMail(m); err != nil {
+			return nil, false, err
 		}
 		if len([]rune(m.Text)) > 1000 {
 			m.Ref = m.ID
@@ -457,7 +525,8 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 	if p.Ref == "team" || p.Ref == "self" {
 		out := object{
 			"team": tx.ID, "team_title": tx.publicTitle(), "session_title": tx.SessionTitle, "rex_session": tx.RexSession,
-			"self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current,
+			"self": tx.me.ID, "active": tx.me.Active, "current": tx.me.Current, "taken_over": tx.me.TakenOver,
+			"directory": tx.Root, "main_agent": tx.MainAgent, "main_session": tx.MainSession,
 		}
 		if p.Ref == "team" {
 			var members, tasks []object
@@ -505,6 +574,26 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			delivery = m.State
 		}
 		out := object{"batch": t.Batch, "assignment": tx.describe(t.Assignment), "id": t.ID, "key": t.Key, "title": t.Title, "message": t.Message, "delivery": delivery, "task": short(t.Description, 480), "owner": t.Owner, "worker": t.Worker, "queue": t.Queue, "state": t.State, "hold": t.Hold, "reason": t.Reason, "execution": t.Execution, "dependencies": t.Dependencies, "context": t.Snapshot, "result": t.Result, "base": t.Base}
+		out["scheduling_revision"], out["input_revision"], out["priority"] = t.SchedulingRevision, t.InputRevision, t.Priority
+		if len(t.ArtifactInputs) > 0 {
+			out["artifact_inputs"] = t.ArtifactInputs
+		}
+		if len(t.Artifacts) > 0 {
+			out["artifacts"] = t.Artifacts
+		}
+		if len(t.WritePaths) > 0 {
+			out["write_paths"] = t.WritePaths
+		}
+		if t.State == awaitingPeerReply {
+			out["awaiting_reply"] = t.ReplyWait
+		}
+		if t.CheckpointRef != "" {
+			out["checkpoint_ref"] = t.CheckpointRef
+		}
+		if t.HandoffRef != "" {
+			out["handoff_ref"] = t.HandoffRef
+			out["handoff_active"] = t.activeHandoff()
+		}
 		t.addIntegrationInfo(out)
 		tx.coverageInfo(t, out, true)
 		if t.Discussion != "" {
@@ -547,7 +636,7 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if d.PlanRef != "" || d.Discussion != "" {
+		if d.PlanRef != "" || d.Discussion != "" || d.Kind == "task_checkpoint" {
 			tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
 		}
 		return out, nil
@@ -580,10 +669,8 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 				return nil, e
 			}
 			last = m.Seq
-			if m.From != tx.me.ID && m.To != tx.me.ID && m.Task != "" {
-				if t := tx.task(m.Task); t != nil && !tx.canReadDiscussionTask(t) {
-					continue
-				}
+			if !tx.canReadMessage(m) {
+				continue
 			}
 			m.Text = short(m.Text, 240)
 			records = append(records, m)
@@ -609,28 +696,44 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 			out["applied_commit"] = j.AppliedCommit
 		}
 		out["document"] = tx.describe(p.Ref)
+		if j := tx.task(task); j != nil && j.Result.Ref == p.Ref && j.BranchReview != "" {
+			out["findings"], out["resolved_findings"] = j.BranchFindings, j.BranchResolved
+		}
 		if evidence := tx.Documents[p.Ref].Evidence; len(evidence) > 0 {
 			out["evidence"] = evidence
 		}
 		cursor, err := tx.readPage(p.Ref, p.View, p.After, out)
-		if j := tx.task(tx.me.Active); err == nil && j != nil && (p.Ref == j.ReviewRef || p.Ref == j.Feedback || j.Discussion != "" && slices.Contains(tx.required(j), p.Ref)) {
+		if j := tx.task(tx.me.Active); err == nil && j != nil && slices.Contains(tx.required(j), p.Ref) {
 			tx.recordPlanRead(p.Ref, p.View, p.After, cursor)
 		}
 		return out, err
 	}
 	m, err := tx.message(p.Ref)
-	thirdPartyTaskMsg := m.Task != "" && strings.HasPrefix(m.Kind, "message.")
-	if thirdPartyTaskMsg {
-		if t := tx.task(m.Task); t != nil && !tx.canReadDiscussionTask(t) {
-			thirdPartyTaskMsg = false
-		}
-	}
-	allowed := m.From == tx.me.ID || m.To == tx.me.ID || thirdPartyTaskMsg
-	if err != nil || !allowed {
+	if err != nil || !tx.canReadMessage(m) {
 		return nil, errors.New("unknown reference")
+	}
+	if err := tx.describeSessionMail(&m); err != nil {
+		return nil, err
 	}
 	m.Text, m.Cursor = page(m.Text, p.View, p.After)
 	return m, nil
+}
+
+func (tx *transaction) canReadMessage(m message) bool {
+	if m.From == tx.me.ID || m.To == tx.me.ID {
+		return true
+	}
+	if m.Task == "" {
+		return false
+	}
+	j := tx.task(m.Task)
+	if !tx.canReadDiscussionTask(j) {
+		return false
+	}
+	if strings.HasPrefix(m.Kind, "message.") {
+		return true
+	}
+	return j != nil && j.Owner == tx.me.ID && (m.Kind == "decision.request" || m.Kind == "decision.response")
 }
 
 func page(text, view string, after int64) (string, int64) {
@@ -661,6 +764,9 @@ func (t *task) addIntegrationInfo(out object) {
 	if t.IntegrationBatch != "" {
 		out["integration_batch"] = t.IntegrationBatch
 	}
+	if t.Gate != nil {
+		out["verification_gate"] = t.Gate
+	}
 	if t.Conflict != nil {
 		out["conflict"] = t.Conflict
 	}
@@ -679,5 +785,9 @@ func (tx *transaction) pending(a *member) (message, error) {
 	if a.Busy || a.Held || a.Current != "" || !a.Online {
 		return message{}, sql.ErrNoRows
 	}
-	return scan(tx.db.QueryRow(selectMsg+` AND d.actor=? AND d.state='queued' AND m.kind IN ('message.question','message.send','message.reply','task.assign','decision.request','decision.response','task.result','task.review','task.blocked','task.failed') ORDER BY m.seq LIMIT 1`, tx.ID, a.ID))
+	filter, err := tx.budgetOfferFilter(a)
+	if err != nil {
+		return message{}, err
+	}
+	return scan(tx.db.QueryRow(selectMsg+filter+` AND d.actor=? AND d.state='queued' AND m.kind IN ('message.question','message.send','message.reply','task.assign','decision.request','decision.response','task.result','task.review','task.blocked','task.failed','task.reply_required','worker.needs_input') ORDER BY m.seq LIMIT 1`, tx.ID, a.ID))
 }

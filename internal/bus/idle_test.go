@@ -38,8 +38,8 @@ func checkIdleAfterWorkAndWake(t *testing.T) {
 	check(false)
 	root.call("receive", nil)
 	check(true)
-	release := root.b.WatchTeam(receipt["team"].(string))
+	release := root.b.watchRoot(rootWatch{teamID: receipt["team"].(string)})
 	check(false)
-	release()
+	release(false)
 	check(true)
 }

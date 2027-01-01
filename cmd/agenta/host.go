@@ -37,6 +37,14 @@ type host struct {
 }
 
 func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (string, string, error) {
+	if l.Transfer != nil {
+		dir, err := workspace.PrepareTransfer(ctx, l.Root, l.Team, l.Member, l.Title, *l.Transfer)
+		if err != nil {
+			return "", "", err
+		}
+		head, err := workspace.Check(ctx, dir, "write", commits)
+		return dir, head, err
+	}
 	dir, err := workspace.PrepareNamed(ctx, l.Root, l.Team, l.Member, l.Mode, l.Title)
 	if err != nil {
 		return "", "", err
@@ -71,11 +79,18 @@ func (h host) Prepare(ctx context.Context, l bus.Launch, commits []string) (stri
 	base, err := workspace.Check(ctx, dir, l.Mode, commits)
 	return dir, base, err
 }
+
+func (host) CaptureTransfer(ctx context.Context, root, dir, base, ref string) (*workspace.Transfer, error) {
+	return workspace.CaptureTransfer(ctx, root, dir, base, ref)
+}
 func (host) Target(ctx context.Context, dir string) (string, string, error) {
 	return workspace.WriteTarget(ctx, dir)
 }
 func (host) Integrate(ctx context.Context, dir, branch, base string, commits []string) (workspace.Integration, error) {
 	return workspace.Rebase(ctx, dir, branch, base, commits)
+}
+func (host) IntegrateVerified(ctx context.Context, dir, branch, base string, commits []string, approved string) (workspace.Integration, error) {
+	return workspace.RebaseVerified(ctx, dir, branch, base, commits, approved)
 }
 func (host) Contains(ctx context.Context, dir, branch, base, commit string) error {
 	return workspace.Contains(ctx, dir, branch, base, commit)
@@ -103,6 +118,10 @@ func (h host) CanWakeRoot(ctx context.Context, agent, session string) bool {
 	return native.CanWakeRoot(bounded, agent, session)
 }
 func (h host) Alive(ctx context.Context, block string) (bool, error) { return rex.Alive(ctx, block) }
+
+func (host) WorkerTerminals(ctx context.Context, session string, blocks []string) (map[string]string, error) {
+	return rex.Terminals(ctx, session, blocks)
+}
 
 func (host) WorkerPaneSession(ctx context.Context, block string, pid int, previousSession string) (string, error) {
 	return rex.WorkerPaneSession(ctx, block, pid, previousSession)
@@ -480,12 +499,12 @@ func ownerMethod(method string) bool {
 func busRequest(ctx context.Context, q transport.Request) bus.Request {
 	req := bus.Request{
 		Token: q.Token, CodexThread: q.CodexThread, ClaudeSession: q.ClaudeSession,
-		Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, RequireTitle: q.Token != "",
+		Root: q.Root, Directory: q.Directory, Anchor: q.Anchor, Team: q.Team, RequireTitle: q.Token != "",
 		Method: q.Method, RequestID: q.RequestID, Params: q.Params,
 	}
 	if q.Token == "" {
 		req.MainAgent, req.MainSession, req.SessionTitle = q.MainAgent, q.MainSession, q.SessionTitle
-		if req.SessionTitle == "" && (q.Method == "delegate" || q.Method == "discuss.start") && q.MainSession != "" && (q.MainAgent != "" || strings.HasPrefix(q.Root, "thread:")) {
+		if req.SessionTitle == "" && (q.Method == "delegate" || q.Method == "discuss.start" || q.Method == "review.start" || q.Method == "session.register") && q.MainSession != "" && (q.MainAgent != "" || strings.HasPrefix(q.Root, "thread:")) {
 			req.SessionTitle = origin.Title(ctx, q.MainAgent, q.MainSession, q.Directory)
 		}
 	}

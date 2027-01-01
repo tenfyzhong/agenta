@@ -70,6 +70,7 @@ func (t *team) readyForIntegration(j *task) bool {
 }
 
 type integration struct {
+	gate                   *verificationGate
 	id, root, branch, base string
 	commits                []string
 }
@@ -83,7 +84,7 @@ func (tx *transaction) reserveIntegration() integration {
 	var reserved string
 	for _, j := range tx.Tasks {
 		switch j.State {
-		case "running", "preparing", "assigned", "awaiting_result", "awaiting_plan", "awaiting_children", "stale", "integrating":
+		case "running", "preparing", "assigned", awaitingPeerReply, "awaiting_result", "awaiting_plan", "awaiting_children", "stale", "integrating":
 			return integration{}
 		case "integration_blocked":
 			if j.Conflict != nil {
@@ -112,6 +113,15 @@ func (tx *transaction) reserveIntegration() integration {
 		}
 	}
 	for _, j := range tasks {
+		if j.Gate != nil {
+			group.gate = j.Gate
+		}
+	}
+	if reserved == "" && (group.gate != nil || tx.VerifyIntegration) {
+		group.gate = &verificationGate{}
+	}
+	for _, j := range tasks {
+		j.Gate = group.gate
 		j.State, j.IntegrationBatch = "integrating", group.id
 		tx.dirty = true
 	}
@@ -141,6 +151,9 @@ func (tx *transaction) blockIntegration(j *task, conflict *workspace.Conflict, c
 	}
 	kind := "task.integration_blocked"
 	instruction := "Correct the reported issue and call integrate with this task ID."
+	if errors.Is(cause, workspace.ErrVerificationRequired) {
+		instruction = "Test verification_gate.head in verification_gate.dir. Report the exact batch, head, verdict and evidence via integration.verify."
+	}
 	if conflict != nil {
 		kind = "task.rebase_conflict"
 		instruction = "Resolve this batch in conflict.dir. Inspect base, ours (rebased root) and theirs (worker). Preserve both intents, test and stage only conflict.files. Do not commit or run rebase. Call integrate once with this task ID, then receive until all tasks finish."
@@ -162,7 +175,7 @@ func (b *Broker) integrateReady(ctx context.Context, key string) error {
 			return err
 		}
 		bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
-		result, rebaseErr := b.host.Integrate(bounded, group.root, group.branch, group.base, group.commits)
+		result, rebaseErr := group.integrate(bounded, b.host)
 		cancel()
 		if rebaseErr == nil {
 			rebaseErr = group.validate(result)
@@ -174,12 +187,21 @@ func (b *Broker) integrateReady(ctx context.Context, key string) error {
 				}
 				tx.dirty = true
 				if rebaseErr != nil {
+					if result.Verification != nil {
+						j.Conflict = nil
+						if j.Gate == nil || j.Gate.Verification != *result.Verification {
+							j.Gate = &verificationGate{Verification: *result.Verification}
+						}
+					} else if j.Gate != nil {
+						j.Gate = &verificationGate{}
+					}
 					if err := tx.blockIntegration(j, result.Conflict, rebaseErr); err != nil {
 						return err
 					}
 					continue
 				}
 				j.State, j.Reason, j.IntegrationHead = "done", "", result.Head
+				j.finishHandoff()
 				j.Conflict, j.AppliedCommit = nil, result.Applied[j.Result.Commit]
 				if a := tx.member(j.Worker); a != nil && a.SyncFrom == j.Result.Commit {
 					a.SyncBranch, a.SyncTo = j.TargetBranch, j.AppliedCommit
@@ -223,6 +245,9 @@ func (tx *transaction) resumeBatch(batch string, changed bool) error {
 			return err
 		}
 		if changed {
+			if j.Gate != nil {
+				j.Gate = &verificationGate{}
+			}
 			j.IntegrationBatch, j.Conflict = "", nil
 		}
 		j.State, j.Reason = "pending_integration", ""

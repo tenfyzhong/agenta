@@ -123,7 +123,7 @@ type chatPageResult struct {
 // terminal failed tasks.
 func chatStatusPriority(state string) int {
 	switch state {
-	case discussionStateAwaitingReply, "blocked", "awaiting_result", "awaiting_plan", "integration_blocked", "stale":
+	case discussionStateAwaitingReply, awaitingPeerReply, "blocked", "awaiting_result", "awaiting_plan", "integration_blocked", "stale":
 		return 0
 	case "running", "assigned", "preparing", "awaiting_children":
 		return 1
@@ -202,16 +202,27 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 
 	// Phase 1: Lightweight metadata scan only. Never read large message bodies
 	// (up to 64 KiB each) for rows outside the selected page. Only task.result
-	// and task.review store a short ref ID in body.
+	// task.review, and artifact.published store a short ref ID in body.
 	msgRows, err := db.QueryContext(ctx, `SELECT m.seq, m.id, m.sender, m.recipient, m.task, m.kind,
-		       CASE WHEN m.kind IN ('task.result','task.review') THEN m.body ELSE '' END,
-		       m.created
+		       CASE WHEN m.kind IN ('task.result','task.review','artifact.published') THEN m.body ELSE '' END,
+		       m.created, m.depth, d.state, coalesce(peer.title,''), coalesce(peer.agent,''),
+		       m.reply, coalesce(qw.state,''),
+		       CASE WHEN m.kind IN ('session.message','session.reply') THEN coalesce(
+		         link.state='connected' AND own.enabled=1 AND peer.enabled=1 AND own.team=m.team AND own.actor=m.recipient
+		         AND own.key=coalesce(nullif(?,''),(SELECT key FROM identities WHERE team=m.team AND actor=m.recipient)), 0)
+		       ELSE 1 END
 		FROM messages m
 		JOIN deliveries d USING(seq)
+		LEFT JOIN session_mail sm ON sm.message=m.id
+		LEFT JOIN session_endpoints peer ON peer.id=CASE WHEN m.kind='session.sent' THEN sm.recipient ELSE sm.sender END
+		LEFT JOIN session_endpoints own ON own.id=sm.recipient
+		LEFT JOIN session_links link ON link.id=sm.link
+		LEFT JOIN question_waits qw ON qw.ref=m.id
 		WHERE m.team=?
-		  AND m.kind IN ('task.assign','task.result','task.review','message.question','message.send','message.reply','decision.request','decision.response')
+		  AND m.kind IN ('task.assign','task.result','task.review','message.question','message.send','message.reply','decision.request','decision.response','task.overlap','artifact.published',
+		    'session.invited','session.connected','session.message','session.reply','session.sent','team.transfer_requested')
 		  AND NOT (m.kind='task.assign' AND d.state='cancelled')
-		ORDER BY m.seq ASC`, t.ID)
+		ORDER BY m.seq ASC`, t.ControlKey, t.ID)
 	if err != nil {
 		return chatPageResult{}, err
 	}
@@ -219,6 +230,10 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 		seq                                            int64
 		id, sender, recipient, taskID, kind, resultRef string
 		created                                        int64
+		depth                                          int
+		deliveryState, peerTitle, peerAgent            string
+		reply, waitState                               string
+		linkAllowsReply                                bool
 	}
 	type seqTime struct {
 		seq        int64
@@ -226,14 +241,19 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 	}
 	var rawMsgs []msgMeta
 	var timeline []seqTime
+	answered := make(map[string]bool)
 	var maxCreated int64
 	for msgRows.Next() {
 		var rm msgMeta
-		if err := msgRows.Scan(&rm.seq, &rm.id, &rm.sender, &rm.recipient, &rm.taskID, &rm.kind, &rm.resultRef, &rm.created); err != nil {
+		if err := msgRows.Scan(&rm.seq, &rm.id, &rm.sender, &rm.recipient, &rm.taskID, &rm.kind, &rm.resultRef, &rm.created,
+			&rm.depth, &rm.deliveryState, &rm.peerTitle, &rm.peerAgent, &rm.reply, &rm.waitState, &rm.linkAllowsReply); err != nil {
 			_ = msgRows.Close()
 			return chatPageResult{}, err
 		}
 		rawMsgs = append(rawMsgs, rm)
+		if rm.reply != "" && rm.deliveryState != "cancelled" {
+			answered[rm.reply] = true
+		}
 		if rm.created > maxCreated {
 			maxCreated = rm.created
 		}
@@ -272,6 +292,7 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 	// (taskID, resultRef) so accepted/integrated write results appear once
 	// while keeping the original notice's Seq, Time, ID, and sort position.
 	resultIndex := make(map[string]int)
+	root := t.rootMember()
 
 	for _, rm := range rawMsgs {
 		j := tasks[rm.taskID]
@@ -280,6 +301,12 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 		}
 		sName, sProv, sRole := actorLabel(rm.sender)
 		rName, _, _ := actorLabel(rm.recipient)
+		if rm.kind == "session.sent" {
+			rName = cmp.Or(rm.peerTitle, rm.peerAgent, "Connected session")
+		} else if strings.HasPrefix(rm.kind, "session.") {
+			sName = cmp.Or(rm.peerTitle, rm.peerAgent, "Connected session")
+			sProv = rm.peerAgent
+		}
 		cm := board.ChatMessage{
 			ID:             rm.id,
 			Seq:            rm.seq,
@@ -292,10 +319,20 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 			RecipientName:  rName,
 			TaskID:         rm.taskID,
 		}
+		if rm.linkAllowsReply {
+			cm.ReplyRevision = t.replyActionRevision(root, rm.id, rm.recipient, rm.kind, rm.deliveryState, rm.depth)
+		}
 		if j != nil {
 			cm.Title = j.dashboardTitle()
 			cm.DiscussionID = j.Discussion
 			cm.Round = j.DiscussionRound
+		}
+		if rm.kind == "message.question" || rm.kind == "decision.request" {
+			wait := rm.waitState
+			if wait == "" && answered[rm.id] {
+				wait = "answered"
+			}
+			cm.DeliveryState = visibleQuestionStatus(wait, rm.deliveryState)
 		}
 		needsBody := false
 		switch rm.kind {
@@ -345,9 +382,17 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 				continue
 			}
 			resultIndex[dedupKey] = len(entries)
-		case "message.reply", "decision.response":
+		case "message.reply", "decision.response", "session.reply":
 			cm.Kind = "reply"
 			needsBody = true
+		case "artifact.published":
+			cm.Kind = "message"
+			cm.DocRef = rm.resultRef
+			cm.Title = t.Documents[rm.resultRef].Title
+			cm.Summary = "Published an intermediate artifact"
+		case "team.transfer_requested":
+			cm.Kind = "message"
+			cm.Summary = "Team control transfer requested"
 		default:
 			cm.Kind = "message"
 			needsBody = true
@@ -623,7 +668,7 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 		var statuses []board.ChatMessage
 		for _, j := range t.Tasks {
 			switch j.State {
-			case "waiting", "paused", "preparing", "assigned", "running", "blocked", "failed", "awaiting_result", "awaiting_plan", "awaiting_children", "integration_blocked", "stale":
+			case "waiting", "paused", "preparing", "assigned", "running", awaitingPeerReply, "blocked", "failed", "awaiting_result", "awaiting_plan", "awaiting_children", "integration_blocked", "stale":
 				sName, sProv, sRole := actorLabel(j.Worker)
 				if sName == "" && j.ParticipantKey != "" {
 					sName = j.ParticipantKey

@@ -310,7 +310,9 @@ func TestOneOnOneContinuousDiscussion(t *testing.T) {
 			if info1["state"] != "awaiting_reply" || int(info1["round"].(float64)) != 1 {
 				t.Fatalf("expected awaiting_reply at round 1, got %+v", info1)
 			}
-			waitRes, err := r.b.WaitEvents(context.Background(), WaitRequest{Team: teamID, After: cursor, Until: "any"})
+			request := r.waitFor(teamID)
+			request.After = cursor
+			waitRes, err := r.b.WaitEvents(context.Background(), request)
 			if err != nil {
 				t.Fatal(err)
 			}
