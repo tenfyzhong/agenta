@@ -21,6 +21,18 @@ func clickText(t *testing.T, m *model, label string) tea.Cmd {
 	return nil
 }
 
+func TestTaskPickerFooterShowsEnterAction(t *testing.T) {
+	m := fixtureModel(t)
+	for _, width := range []int{24, 40, 45, 48, 80, 104, 140} {
+		m.send(tea.WindowSizeMsg{Width: width, Height: 16})
+		rows := strings.Split(ansi.Strip(m.View()), "\n")
+		footer := rows[len(rows)-1]
+		if !strings.Contains(footer, "Enter Task Chat") || !strings.Contains(footer, "q Back") {
+			t.Errorf("%d columns: %q", width, footer)
+		}
+	}
+}
+
 func TestConversationNavigation(t *testing.T) {
 	m := newModel(t.Context(), &fixtureClient{}, "", false)
 	t.Cleanup(m.cancel)

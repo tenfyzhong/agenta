@@ -242,11 +242,16 @@ func (m *model) controls() string {
 			hints = append([]string{"R Retry"}, hints...)
 		}
 	case m.panel == m.list:
-		keys = "h/Esc/q Back   j/k Move   d Details   Enter Chat"
 		if m.panel == workersPanel {
 			keys = "h/Esc/q Back   j/k Move   d Details   Enter Focus"
+		} else {
+			keys = "Enter Task Chat   h/Esc/q Back   j/k Move   d Details"
+			if m.width < ansi.StringWidth(keys) {
+				keys = "Enter Task Chat  q Back"
+				hints = []string{"d Details", "j/k Move"}
+			}
 		}
-		hints = []string{"x Actions", "p Docs", "r Results", "c Discussions", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page"}
+		hints = append(hints, "x Actions", "p Docs", "r Results", "c Discussions", search, "? Help", "gg/G Top/End", "g Graph", "e Events", "Ctrl+F/B Page")
 	case m.panel == discussionsPanel:
 		keys = "q Back   j/k Move   Enter Chatroom   x Actions   / Search   p Docs   r Results"
 	case m.panel == discussionChatPanel:
