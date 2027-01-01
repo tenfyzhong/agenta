@@ -96,7 +96,7 @@ func TestIntermediateArtifactPinsVersionAndInvalidatesDerivedWork(t *testing.T) 
 			t.Fatalf("revision did not hold %s: %v", name, status)
 		}
 	}
-	snapshot, err := root.b.dashboardSnapshot(t.Context(), reply["team"].(string))
+	snapshot, err := root.b.dashboardSnapshot(t.Context(), reply["team"].(string), "")
 	if err != nil {
 		t.Fatal(err)
 	}

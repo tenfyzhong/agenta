@@ -67,41 +67,42 @@ to fit the longest ID across both views, moving **ID** and **Progress** to
 the right. If a session ID is too long for the column, select the team to
 see its full session ID below the list.
 
-Press Enter to open a team. Every team opens directly into its unified **Chat**
-IM stream showing all back-and-forth communication—`delegate` prompts and
-results, direct peer/root `send`/`reply` messages, `discuss.*` topics,
-guidance and turns, plus live `Working…` / `Queued…` / `Awaiting Reply`
-bubbles—in chronological order. Message bodies in **Chat**, **Discussion
-Chatroom**, and **Markdown Preview** render formatted terminal Markdown
-(headings, bold/italic/strikethrough, inline code, fenced code blocks, lists,
-task checklists, blockquotes, links, horizontal rules, and aligned box-drawing
-tables) as well as embedded ```` ```mermaid ```` diagrams (`flowchart`/`graph`,
-`sequenceDiagram`, `stateDiagram`, `classDiagram`, and `erDiagram`, with safe
-framed fallback for other diagram types). Snapshots return the latest 500
-historical messages (separate from active status bubbles); scroll to the top or
-press `O` to load older pages on demand without losing your viewport position,
-and press `/` to search across loaded history. On wide terminals, a compact left
-sidebar lists live workers and task progress alongside the IM stream. Press
-`Tab` (or `Shift+Tab`) to cycle between **Chat**, **Tasks**, and **Workers**.
+## Read conversations
 
-The header and `agenta status --team <team-id>`
-label both **Team title** and **Main session title**, even when they match.
-The team title follows the same fallback rules as the picker. The main
-session title shows the saved conversation name or `—` if unavailable.
+Click a team or press Enter. **All conversations** shows the team's assignments,
+results, questions, replies, discussion turns and live activity in chronological
+order. Click a task or press ↑ / ↓ to read its conversation. Press ↑ above the
+first task or click **All conversations** to return to the team stream.
 
-The header also shows the full **Team ID**, **Main agent**, **Main session ID**,
-creation time and progress. The main session ID belongs to the conversation
-that created the team. The workers can run in a different Rex session.
+The sidebar shows tasks above workers. Scroll either list independently with the
+mouse wheel. Click a worker to focus its current Rex pane. Press `t` or `w`
+for the full task or worker list. Select a row and press Enter, or click it.
+Below 104 columns or 14 rows, click **Tasks** or **Workers** above the chat
+to open the same lists. `Esc` or `q` closes a list without changing the chat.
 
-The header also shows **Finished** for past teams and when you open a team
-from the history view. Timestamps in the team view include the date and
-seconds. Long IDs move to a separate line when needed.
+The service selects messages by task ID before loading the latest 500 messages.
+Messages without a task stay in **All conversations**, even if the sender also
+worked on the selected task. Press `c` to see the full discussion across tasks.
+Scroll to the top or press `O` to load older messages. Use `/` to search loaded
+history and `G` to follow new messages. Switching tasks starts at the latest
+message and clears the chat search. If the daemon lacks task filtering, the
+dashboard explains that it needs an update and returns to the team stream.
 
-The task table shows the task, status, assigned worker and elapsed time.
-The worker table shows each worker and its task, model and activity.
-Column headings stay visible while you scroll. Narrow windows hide optional
-columns and show one table at a time. Press Tab to cycle between Chat, Tasks
-and Workers.
+Press `d` to inspect the selected task. In **All conversations**, the highlighted
+message determines the task. Messages without a task have no task details.
+**Files** groups the pinned plan, instructions, required sources and sections,
+results and artifacts when available. Superseded outputs are labeled. Click a
+file or use `j` / `k` and Enter to preview it. Press `p` in the preview to open
+a read-only copy in your editor. Back out with `q` to resume reading.
+
+Press `i` for team details, including the team and main session titles, IDs,
+main agent, timestamps and reported usage. The main session identifies the
+originating conversation. Workers may run in a separate Rex session.
+
+Chat, Discussion Chatroom and Markdown Preview render formatted Markdown,
+tables and Mermaid diagrams (`flowchart`, `graph`, `sequenceDiagram`,
+`stateDiagram`, `classDiagram`, `erDiagram`). Unsupported diagrams use a
+framed text fallback.
 
 See [Native conversations](#native-conversations) for ID and title lookup.
 
@@ -184,15 +185,16 @@ or the first `g` of a command.
 
 | Key | Action |
 | --- | --- |
-| `j` / `k`, down / up | Move the selection or scroll down / up (pauses live tail in Chat) |
+| `j` / `k` | Move the selection or scroll down / up (pauses live tail in Chat) |
 | `J` / `K` or `]` / `[` | Jump to the next / previous message card in Chat or Discussion Chatroom |
 | `Space` / `z` / Click | Collapse or expand the selected (or clicked) message card in Chat or Discussion Chatroom |
 | `gg` / `G`, Home / End | Jump to the first / last row (`G` snaps back to live tail in Chat) |
 | `Ctrl+F` / `Ctrl+B`, Page Down / Page Up | Move forward / backward one visible page |
 | `l` or `o` | Open a team or inspect the selected task or worker |
 | `h` | Go back one level inside a team. In the team list, toggle history. |
-| `Tab` / `Shift+Tab` | Cycle between Chat (IM stream), Tasks and Workers |
-| `Enter` | Open the selected team, open full message preview in Chat, or focus the selected worker's Rex pane in Tasks/Workers |
+| ↑ / ↓ | Switch task conversations in Chat. Move the selection or scroll in other views |
+| `t` / `w` / `i` | Open Tasks, Workers or Team details |
+| `Enter` | Open the selected team, task conversation, message, file or worker pane |
 | `x` | Open actions for the selected message, discussion, task, or worker |
 | `f` / `R` in Chat | Toggle full inline excerpts vs compact summaries (`f`), or retry failed/deferred previews (`R`) |
 | `p` / `r` | Browse team documents / published results |
@@ -207,7 +209,7 @@ or the first `g` of a command.
 | `/` then `Esc` | Clear an applied filter |
 | `a` | Choose a different team |
 | `?` | Show help |
-| `Esc` or `q` | Return from a detail, graph, event or help page to the team overview. From the overview, return to the team list. From the list, exit. |
+| `Esc` or `q` | Go back one level. From Chat return to the team list. From the team list exit. |
 | `Ctrl+D` or `Ctrl+C` | Exit immediately, including during search |
 
 Team search matches team and conversation titles, team ID, main agent and
@@ -243,8 +245,8 @@ Press `Esc` or `q` to return to the same selection.
 
 In either preview, press `p` to open a read-only copy in your default editor
 (`$VISUAL` or `$EDITOR`, falling back to your login shell's editor or a
-standard terminal viewer). Clicking a `Plan` or `Assignment` link in task
-or worker details opens the editor directly. The original file is never modified.
+standard terminal viewer). Clicking a `Plan` or `Assignment` link in the list
+preview or worker details opens the editor directly. The original file is never modified.
 
 For an automatic review loop, select the write task to see the current
 round, reviewer and previous verdicts with commit prefixes and report refs.

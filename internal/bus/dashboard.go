@@ -155,12 +155,12 @@ func (b *Broker) resolveOrigin(ctx context.Context, s *board.Summary, ref origin
 
 // WatchDashboard waits for a different revision, or returns the current
 // snapshot when the wait expires. It holds no database transaction while idle.
-func (b *Broker) WatchDashboard(ctx context.Context, teamID string, afterRevision int64, wait time.Duration) (board.Snapshot, error) {
+func (b *Broker) WatchDashboard(ctx context.Context, teamID, taskID string, afterRevision int64, wait time.Duration) (board.Snapshot, error) {
 	if teamID == "" || afterRevision < 0 || wait < 0 || wait > 30*time.Second {
 		return board.Snapshot{}, errors.New("invalid dashboard watch request")
 	}
 	if wait == 0 {
-		return b.dashboardSnapshot(ctx, teamID)
+		return b.dashboardSnapshot(ctx, teamID, taskID)
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -177,7 +177,7 @@ func (b *Broker) WatchDashboard(ctx context.Context, teamID string, afterRevisio
 			return board.Snapshot{}, err
 		}
 		if version != afterRevision {
-			return b.dashboardSnapshot(ctx, teamID)
+			return b.dashboardSnapshot(ctx, teamID, taskID)
 		}
 		select {
 		case <-ctx.Done():
@@ -185,12 +185,12 @@ func (b *Broker) WatchDashboard(ctx context.Context, teamID string, afterRevisio
 		case <-changed:
 			continue
 		case <-timer.C:
-			return b.dashboardSnapshot(ctx, teamID)
+			return b.dashboardSnapshot(ctx, teamID, taskID)
 		}
 	}
 }
 
-func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Snapshot, error) {
+func (b *Broker) dashboardSnapshot(ctx context.Context, teamID, taskID string) (board.Snapshot, error) {
 	db, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return board.Snapshot{}, err
@@ -240,10 +240,11 @@ func (b *Broker) dashboardSnapshot(ctx context.Context, teamID string) (board.Sn
 	if err := rows.Err(); err != nil {
 		return board.Snapshot{}, err
 	}
-	page, err := projectTeamChatPage(ctx, db, &t, "", "", dashboardChatLimit, true)
+	page, err := projectTeamChatPage(ctx, db, &t, taskID, "", "", dashboardChatLimit, true)
 	if err != nil {
 		return board.Snapshot{}, err
 	}
+	snapshot.TaskID = taskID
 	snapshot.Chat = page.messages
 	snapshot.ChatTotal = page.total
 	snapshot.ChatStatusTotal = page.statusTotal
@@ -282,7 +283,7 @@ func (b *Broker) ReadDashboardMessage(ctx context.Context, teamID, messageID str
 // team chat messages strictly older than before or strictly newer than after
 // (or the latest page when both are empty), using the exact same projection
 // and ordering as WatchDashboard.
-func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before, after string, limit int) (board.ChatPage, error) {
+func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, taskID, before, after string, limit int) (board.ChatPage, error) {
 	if teamID == "" {
 		return board.ChatPage{}, errors.New("specify team")
 	}
@@ -302,7 +303,7 @@ func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before, afte
 	if err := json.Unmarshal(raw, &t); err != nil {
 		return board.ChatPage{}, err
 	}
-	page, err := projectTeamChatPage(ctx, db, &t, before, after, limit, false)
+	page, err := projectTeamChatPage(ctx, db, &t, taskID, before, after, limit, false)
 	if err != nil {
 		return board.ChatPage{}, err
 	}
@@ -310,7 +311,7 @@ func (b *Broker) ReadDashboardChatPage(ctx context.Context, teamID, before, afte
 		return board.ChatPage{}, err
 	}
 	return board.ChatPage{
-		Messages:   page.messages,
+		TaskID: taskID, Messages: page.messages,
 		Total:      page.total,
 		Version:    t.DashboardVersion,
 		HasMore:    page.hasMore,
@@ -464,6 +465,12 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 			Discussion: j.Discussion, DiscussionRound: j.DiscussionRound, Participant: j.ParticipantKey, Stance: j.Stance,
 			Hold: j.Hold, Dependencies: j.Dependencies,
 			Created: j.DashboardCreated, Assigned: j.DashboardAssigned, Started: j.DashboardStarted, Finished: j.DashboardFinished,
+		}
+		if j.PlanRef == "" || t.PlanVersions[j.PlanRef] != nil {
+			item.DocumentRefs = t.required(j)
+		}
+		if j.Assignment != "" && !slices.Contains(item.DocumentRefs, j.Assignment) {
+			item.DocumentRefs = append(item.DocumentRefs, j.Assignment)
 		}
 		if j.State == awaitingPeerReply {
 			item.AwaitingReply = j.ReplyWait

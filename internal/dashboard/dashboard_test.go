@@ -101,7 +101,7 @@ func TestPickerFollowsTeamActivityWithoutInput(t *testing.T) {
 	}
 }
 
-func (f *fixtureClient) Watch(ctx context.Context, team string, version int64) (board.Snapshot, error) {
+func (f *fixtureClient) Watch(ctx context.Context, team, task string, version int64) (board.Snapshot, error) {
 	if f.watched != nil {
 		f.watched <- struct {
 			team    string
@@ -128,7 +128,7 @@ func (f *fixtureClient) OpenPlan(path, digest string) (*exec.Cmd, func(), error)
 	return nil, nil, nil
 }
 
-func (*fixtureClient) ChatPage(context.Context, string, string, string, int) (board.ChatPage, error) {
+func (*fixtureClient) ChatPage(context.Context, string, string, string, string, int) (board.ChatPage, error) {
 	return board.ChatPage{}, nil
 }
 
@@ -199,7 +199,7 @@ func TestFilterDetailsDependenciesAndTimeline(t *testing.T) {
 
 func TestFocusAndWorkerView(t *testing.T) {
 	m := fixtureModel(t)
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('w')
 	cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter})
 	if cmd == nil {
 		t.Fatal("worker failed to trigger terminal focus")
@@ -208,9 +208,10 @@ func TestFocusAndWorkerView(t *testing.T) {
 	if got := m.client.(*fixtureClient).focused; got != [2]string{"session:1", "block:1"} {
 		t.Fatalf("focus = %v", got)
 	}
-	m.send(tea.KeyMsg{Type: tea.KeyShiftTab})
+	m.key('t')
 	m.key('j')
 	m.key('j')
+	m.key('d')
 	if cmd := m.send(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil || !strings.Contains(m.notice, "No worker") {
 		t.Fatalf("focus for unassigned task returned a command or lacks an explanation: %q", m.notice)
 	}
@@ -441,7 +442,7 @@ func TestWorkerListDistinguishesDuplicateNames(t *testing.T) {
 	snapshot := fixtureSnapshot()
 	snapshot.Workers = append(snapshot.Workers, board.Worker{ID: "w2", Provider: "codex", Online: true})
 	m.send(snapshotMsg{team: m.team, generation: m.generation, snapshot: snapshot})
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('w')
 	got := ansi.Strip(m.View())
 	for _, want := range []string{"codex (w1)", "codex (w2)"} {
 		if !strings.Contains(got, want) {
@@ -474,7 +475,7 @@ func TestOverviewShowsTaskNumbersAndBlockedTerminal(t *testing.T) {
 	if !strings.Contains(ansi.Strip(m.View()), "T2  Implement query") {
 		t.Error("filter changed task numbers")
 	}
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('w')
 	m.key('d')
 	if !strings.Contains(ansi.Strip(m.View()), "Activity  Waiting") {
 		t.Error("terminal status changed the worker lifecycle")
@@ -487,6 +488,7 @@ func TestOverviewShowsTaskNumbersAndBlockedTerminal(t *testing.T) {
 
 func TestTeamHeaderIdentifiesMainSessionWithoutWorkspace(t *testing.T) {
 	m := fixtureModel(t)
+	m.key('i')
 	m.send(tea.WindowSizeMsg{Width: 120, Height: 20})
 	m.snapshot.Team.Title = "Review the release"
 	m.snapshot.Team.MainAgent = "Codex"
@@ -533,6 +535,7 @@ func TestTeamTitlesDistinguishWorkInOneConversation(t *testing.T) {
 	m.send(tea.WindowSizeMsg{Width: 80, Height: 17})
 	m.send(tea.KeyMsg{Type: tea.KeyEnter})
 	m.send(snapshotMsg{team: m.team, generation: m.generation, snapshot: board.Snapshot{Team: teams[0]}})
+	m.key('i')
 	view := ansi.Strip(m.View())
 	for _, want := range []string{"Agenta / SQL tuning", "Team title  SQL tuning", "Main session title  Performance review", "Main session ID  same"} {
 		if !strings.Contains(view, want) {
@@ -543,6 +546,7 @@ func TestTeamTitlesDistinguishWorkInOneConversation(t *testing.T) {
 
 func TestTeamDetailsAlwaysLabelBothTitles(t *testing.T) {
 	m := fixtureModel(t)
+	m.key('i')
 	for _, tc := range []struct {
 		team, session, wantTeam, wantSession string
 	}{
@@ -578,6 +582,7 @@ func TestTeamTitleSurvivesNarrowWindowsWithoutConversationTitle(t *testing.T) {
 	}
 	m.send(tea.KeyMsg{Type: tea.KeyEnter})
 	m.send(snapshotMsg{team: m.team, generation: m.generation, snapshot: board.Snapshot{Team: team}})
+	m.key('i')
 	m.send(tea.WindowSizeMsg{Width: 42, Height: 18})
 	if got := ansi.Strip(m.View()); !strings.Contains(got, team.TeamTitle) {
 		t.Fatalf("full team title missing from narrow view: %s", got)
@@ -599,6 +604,7 @@ func TestTeamDetailsShowPickerFieldsAndFullMainSession(t *testing.T) {
 	m.send(listMsg{generation: m.generation, teams: []board.Summary{snap.Team}})
 	m.send(tea.KeyMsg{Type: tea.KeyEnter})
 	m.send(snapshotMsg{generation: m.generation, team: snap.Team.ID, snapshot: snap})
+	m.key('i')
 	for _, width := range []int{156, 80, 56, 42} {
 		m.send(tea.WindowSizeMsg{Width: width, Height: 20})
 		view := ansi.Strip(m.View())
@@ -619,6 +625,7 @@ func TestTeamDetailsShowPickerFieldsAndFullMainSession(t *testing.T) {
 
 func TestTeamDetailsRefreshAndMissingMetadata(t *testing.T) {
 	m := fixtureModel(t)
+	m.key('i')
 	snap := fixtureSnapshot()
 	view := ansi.Strip(m.View())
 	for _, want := range []string{"Team ID  g1", "Main agent  —", "Main session ID  —", "Created  —"} {
@@ -659,8 +666,8 @@ func TestTerminalPollingSkipsHistoricalWorkers(t *testing.T) {
 func TestOpenAssignmentWithoutImplementationPlan(t *testing.T) {
 	m := fixtureModel(t)
 	m.send(tea.WindowSizeMsg{Width: 120, Height: 26})
-	task := board.Document{Kind: "assignment", Task: "t1", Path: "/assignments/g1/t1/task.md", Digest: "first"}
-	active := board.Document{Kind: "assignment", Task: "t2", Path: "/assignments/g1/t2/task.md", Digest: "second"}
+	task := board.Document{Kind: "assignment", Ref: "f1", Task: "t1", Path: "/assignments/g1/t1/task.md", Digest: "first"}
+	active := board.Document{Kind: "assignment", Ref: "f2", Task: "t2", Path: "/assignments/g1/t2/task.md", Digest: "second"}
 	m.snapshot.Documents = []board.Document{
 		{Kind: "result", Task: "t1", Path: "/results/g1/t1/result.md"},
 		active, task,
@@ -672,6 +679,13 @@ func TestOpenAssignmentWithoutImplementationPlan(t *testing.T) {
 			t.Fatalf("no editor command for %s: %s", want.Task, m.notice)
 		}
 		m.send(cmd())
+		if m.panel == previewPanel {
+			if m.previewDoc.Ref != want.Ref {
+				t.Fatal("wrong assignment")
+			}
+			m.send(m.key('p')())
+			m.key('q')
+		}
 		if client.openedPlan != want.Path || client.openedDigest != want.Digest {
 			t.Fatalf("opened %q (%s), want %q (%s)", client.openedPlan, client.openedDigest, want.Path, want.Digest)
 		}
@@ -691,9 +705,9 @@ func TestOpenAssignmentWithoutImplementationPlan(t *testing.T) {
 			t.Fatalf("missing assignment link in details:\n%s", view)
 		}
 		m.key('h')
-		m.send(tea.KeyMsg{Type: tea.KeyTab})
+		m.key('w')
 	}
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('t')
 	m.key('j')
 	m.key('j')
 	m.key('d')
@@ -706,7 +720,8 @@ func TestDetailsClickOpensPlanReadOnly(t *testing.T) {
 	const planPath = "/tmp/agenta/plans/g1/pplan1/v1/plan.md"
 	m := fixtureModel(t)
 	snap := fixtureSnapshot()
-	snap.Documents = []board.Document{{Kind: "assignment", Task: "t1", Path: "/assignments/g1/t1/task.md"}}
+	snap.Documents = []board.Document{{Kind: "assignment", Ref: "f1", Task: "t1", Path: "/assignments/g1/t1/task.md"}}
+	snap.Documents = append(snap.Documents, board.Document{Ref: "pplan1", Kind: "plan", Version: 1, Path: planPath})
 	snap.Tasks[0].PlanRef = "pplan1"
 	snap.Tasks[0].PlanVersion = 1
 	snap.Tasks[0].PlanPath = planPath
@@ -762,6 +777,11 @@ func TestDetailsClickOpensPlanReadOnly(t *testing.T) {
 		t.Fatal("clicking plan row in details view did not trigger OpenPlan")
 	}
 	m.send(cmd())
+	if m.panel != previewPanel || m.previewDoc.Ref != "pplan1" {
+		t.Fatal(m.View())
+	}
+	m.send(m.key('p')())
+	m.key('q')
 	if fc.openedPlan != planPath {
 		t.Fatalf("details click openedPlan = %q, want %q", fc.openedPlan, planPath)
 	}
@@ -773,7 +793,7 @@ func TestDetailsClickOpensPlanReadOnly(t *testing.T) {
 	}
 
 	m.key('h')
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('w')
 	m.key('d')
 	if got := ansi.Strip(m.View()); !strings.Contains(got, "plan.md") {
 		t.Fatalf("worker details missing active task plan:\n%s", got)
@@ -784,7 +804,7 @@ func TestDetailsClickOpensPlanReadOnly(t *testing.T) {
 
 	// Narrow wrapped and scrolled details keep click hit-testing aligned.
 	m.key('h')
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('t')
 	m.key('d')
 	m.send(tea.WindowSizeMsg{Width: 36, Height: 14})
 	m.key('j')
@@ -803,6 +823,11 @@ func TestDetailsClickOpensPlanReadOnly(t *testing.T) {
 		t.Fatal("clicking wrapped scrolled plan line did not trigger OpenPlan")
 	}
 	m.send(cmd())
+	if m.panel != previewPanel || m.previewDoc.Ref != "pplan1" {
+		t.Fatal(m.View())
+	}
+	m.send(m.key('p')())
+	m.key('q')
 	if fc.openedPlan != planPath {
 		t.Fatalf("wrapped click openedPlan = %q, want %q", fc.openedPlan, planPath)
 	}

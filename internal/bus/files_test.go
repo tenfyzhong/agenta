@@ -129,7 +129,7 @@ func TestPlanVisibleBeforeDispatch(t *testing.T) {
 	if err != nil || len(list) != 1 {
 		t.Fatalf("plan team missing: %v %v", list, err)
 	}
-	snap, err := r.b.dashboardSnapshot(t.Context(), list[0].ID)
+	snap, err := r.b.dashboardSnapshot(t.Context(), list[0].ID, "")
 	if err != nil || !strings.Contains(asJSON(snap), ref.(string)) || strings.Contains(asJSON(snap), "private plan body") {
 		t.Fatalf("bad snapshot: %v %v", snap, err)
 	}

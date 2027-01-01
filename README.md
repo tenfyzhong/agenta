@@ -76,8 +76,9 @@ help topics as needed. You can explore the same help from your shell with
 
 Look for `Agenta <team title>` in Rex. The first tab, **Agenta Dashboard**,
 shows team progress. The following tabs and panes show workers labeled by
-their tasks. Select a task in the dashboard and press Enter to visit its worker,
-or press `g` to see what it is waiting for. Run `agenta dashboard` to find an
+their tasks. Click a task or use ↑ / ↓ to read its conversation. Press `d` for
+task details and files, or `g` for dependencies. Click a worker or press `w`
+and Enter to visit its Rex pane. Run `agenta dashboard` to find an
 active team. In the team picker, press `h` to show or hide past teams,
 `/` to search and `l`, `o` or Enter to open the selected team. Use `j` and
 `k` to move, `gg` to jump to the top and `G` to jump to the bottom.

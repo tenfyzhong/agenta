@@ -49,6 +49,7 @@ type Usage struct {
 }
 
 type Snapshot struct {
+	TaskID          string        `json:"task_id,omitempty"`
 	Usage           Usage         `json:"usage"`
 	BudgetStop      string        `json:"budget_stop,omitempty"`
 	Documents       []Document    `json:"documents,omitempty"`
@@ -67,6 +68,7 @@ type Snapshot struct {
 // ChatPage returns one chronological slice of historical team chat messages
 // ordered oldest-to-newest before or after an optional cursor.
 type ChatPage struct {
+	TaskID     string        `json:"task_id,omitempty"`
 	Messages   []ChatMessage `json:"messages"`
 	Total      int           `json:"total"`
 	Version    int64         `json:"version,omitempty"`
@@ -207,6 +209,7 @@ type ReviewRound struct {
 }
 
 type Task struct {
+	DocumentRefs    []string        `json:"document_refs,omitempty"`
 	CanAccept       bool            `json:"can_accept,omitempty"`
 	AwaitingReply   string          `json:"awaiting_reply,omitempty"`
 	ActionRevision  string          `json:"action_revision,omitempty"`

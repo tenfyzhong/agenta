@@ -22,7 +22,7 @@ func TestUsageDetailsPreserveUnknowns(t *testing.T) {
 		for _, l := range m.workerDetailLines(board.Worker{ID: "w1", Usage: u}) {
 			worker = append(worker, l.text)
 		}
-		for _, rows := range [][]string{header, worker} {
+		for _, rows := range [][]string{m.teamDetails(160), worker} {
 			s := strings.Join(rows, " ")
 			for _, want := range []string{"15 (+1 unknown)", "cache read unknown", "cost " + tc.want} {
 				if !strings.Contains(s, want) {

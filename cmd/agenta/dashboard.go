@@ -42,6 +42,7 @@ type dashboardListing struct {
 }
 
 type dashboardQuery struct {
+	TaskID  string `json:"task_id,omitempty"`
 	Team    string `json:"team"`
 	Version int64  `json:"version"`
 	Ref     string `json:"ref,omitempty"`
@@ -76,7 +77,7 @@ func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (
 		if q.Method == dashboardWatch {
 			wait = 25 * time.Second
 		}
-		snapshot, err := b.WatchDashboard(ctx, p.Team, p.Version, wait)
+		snapshot, err := b.WatchDashboard(ctx, p.Team, p.TaskID, p.Version, wait)
 		return transport.SnapshotResult{Value: snapshot}, err
 	case dashboardMessage:
 		var p dashboardQuery
@@ -92,7 +93,7 @@ func dashboardRequest(ctx context.Context, b *bus.Broker, q transport.Request) (
 		if err := json.Unmarshal(q.Params, &p); err != nil {
 			return nil, err
 		}
-		page, err := b.ReadDashboardChatPage(ctx, p.Team, p.Before, p.After, p.Limit)
+		page, err := b.ReadDashboardChatPage(ctx, p.Team, p.TaskID, p.Before, p.After, p.Limit)
 		return transport.SnapshotResult{Value: page}, err
 	case dashboardAction:
 		var p board.Action
@@ -143,20 +144,20 @@ func (c dashboardClient) WatchList(ctx context.Context, version int64) ([]board.
 	return list.Teams, list.Version, err
 }
 
-func (c dashboardClient) Watch(ctx context.Context, team string, version int64) (board.Snapshot, error) {
+func (c dashboardClient) Watch(ctx context.Context, team, task string, version int64) (board.Snapshot, error) {
 	var snap board.Snapshot
 	method := dashboardWatch
 	if version < 0 {
 		method = dashboardSnapshot
 		version = 0
 	}
-	err := c.read(ctx, method, dashboardQuery{Team: team, Version: version}, &snap)
+	err := c.read(ctx, method, dashboardQuery{Team: team, TaskID: task, Version: version}, &snap)
 	return snap, err
 }
 
-func (c dashboardClient) ChatPage(ctx context.Context, team, before, after string, limit int) (board.ChatPage, error) {
+func (c dashboardClient) ChatPage(ctx context.Context, team, task, before, after string, limit int) (board.ChatPage, error) {
 	var page board.ChatPage
-	err := c.read(ctx, dashboardChat, dashboardQuery{Team: team, Before: before, After: after, Limit: limit}, &page)
+	err := c.read(ctx, dashboardChat, dashboardQuery{Team: team, TaskID: task, Before: before, After: after, Limit: limit}, &page)
 	return page, err
 }
 
@@ -318,7 +319,7 @@ func runDashboard(ctx context.Context, args []string, out io.Writer) error {
 	if opts.team == "" {
 		return errors.New("no unique team here. Use agenta status --all, then --team ID")
 	}
-	snap, err := c.Watch(ctx, opts.team, -1)
+	snap, err := c.Watch(ctx, opts.team, "", -1)
 	if err != nil {
 		return err
 	}

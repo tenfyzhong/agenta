@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -221,7 +222,7 @@ func TestDashboardWatchWakesWithoutNewMessageAndIgnoresOtherTeams(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	go func() {
-		snapshot, err := root.b.WatchDashboard(ctx, launch.Team, before.Team.Version, time.Second)
+		snapshot, err := root.b.WatchDashboard(ctx, launch.Team, "", before.Team.Version, time.Second)
 		done <- observation{snapshot, err}
 	}()
 	other := root
@@ -243,10 +244,10 @@ func TestDashboardWatchWakesWithoutNewMessageAndIgnoresOtherTeams(t *testing.T) 
 		t.Fatal("watch did not return promptly")
 	}
 	cancel()
-	if _, err := root.b.WatchDashboard(ctx, launch.Team, 0, time.Second); err == nil {
+	if _, err := root.b.WatchDashboard(ctx, launch.Team, "", 0, time.Second); err == nil {
 		t.Fatal("watch accepted a canceled context")
 	}
-	if _, err := root.b.WatchDashboard(context.Background(), "missing", 0, 0); err == nil {
+	if _, err := root.b.WatchDashboard(context.Background(), "missing", "", 0, 0); err == nil {
 		t.Fatal("watch accepted a nonexistent team")
 	}
 	summary, err := root.b.ListDashboard(context.Background())
@@ -384,7 +385,7 @@ func TestDashboardLegacyTaskTimesRemainUnknown(t *testing.T) {
 
 func dashboardSnapshot(t *testing.T, b *Broker, teamID string) board.Snapshot {
 	t.Helper()
-	snapshot, err := b.WatchDashboard(context.Background(), teamID, 0, 0)
+	snapshot, err := b.WatchDashboard(context.Background(), teamID, "", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,6 +532,52 @@ func TestDashboardSnapshotProjectsUnifiedChatStream(t *testing.T) {
 		var kinds []string
 		for _, msg := range snap.Chat {
 			kinds = append(kinds, msg.Kind)
+		}
+		for _, task := range snap.Tasks {
+			scoped, err := root.b.WatchDashboard(t.Context(), teamID, task.ID, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var expected, history []string
+			for _, msg := range snap.Chat {
+				if msg.TaskID == task.ID {
+					expected = append(expected, msg.ID)
+					if msg.Kind != "status" {
+						history = append(history, msg.ID)
+					}
+				}
+			}
+			var got []string
+			for _, msg := range scoped.Chat {
+				got = append(got, msg.ID)
+			}
+			if !slices.Equal(expected, got) || scoped.ChatTotal != len(history) || scoped.ChatStatusTotal != len(expected)-len(history) {
+				t.Fatalf("scope %s: %v vs %v", task.ID, got, expected)
+			}
+			for size := 1; size <= len(history)+1; size++ {
+				ids := []string{}
+				cursor := ""
+				for {
+					page, err := root.b.ReadDashboardChatPage(t.Context(), teamID, task.ID, cursor, "", size)
+					if err != nil || page.Total != len(history) || page.TaskID != task.ID {
+						t.Fatalf("page %+v %v", page, err)
+					}
+					for _, msg := range slices.Backward(page.Messages) {
+						ids = append(ids, msg.ID)
+					}
+					if !page.HasMore {
+						break
+					}
+					if page.Cursor == "" || len(ids) >= len(history) {
+						t.Fatal("invalid cursor")
+					}
+					cursor = page.Cursor
+				}
+				slices.Reverse(ids)
+				if !slices.Equal(history, ids) {
+					t.Fatalf("page size %d: %v vs %v", size, history, ids)
+				}
+			}
 		}
 		wantKinds := []string{"assign", "result", "message", "reply", "assign", "status"}
 		if strings.Join(kinds, ",") != strings.Join(wantKinds, ",") {
@@ -898,11 +945,16 @@ func TestDashboardSnapshotProjectsUnifiedChatStream(t *testing.T) {
 			t.Fatalf("expected ChatTotal >= 531, got %d", snap.ChatTotal)
 		}
 
+		// The task assignment lies outside the latest team page.
+		scoped, err := root.b.WatchDashboard(t.Context(), teamID, host.launches[0].Task, 0, 0)
+		if err != nil || scoped.ChatTotal != 1 || scoped.ChatTruncated || len(scoped.Chat) == 0 || scoped.Chat[0].Kind != "assign" {
+			t.Fatalf("old task: %+v %v", scoped.Chat, err)
+		}
 		// Walk every page backwards via ReadDashboardChatPage(before) and verify zero gaps and zero duplicates.
 		var all []board.ChatMessage
 		cursor := ""
 		for pageNum := 0; pageNum < 20; pageNum++ {
-			page, err := root.b.ReadDashboardChatPage(context.Background(), teamID, cursor, "", 120)
+			page, err := root.b.ReadDashboardChatPage(context.Background(), teamID, "", cursor, "", 120)
 			if err != nil {
 				t.Fatalf("page %d: %v", pageNum, err)
 			}
@@ -926,7 +978,7 @@ func TestDashboardSnapshotProjectsUnifiedChatStream(t *testing.T) {
 		forward = append(forward, all[0])
 		afterCur := all[0].Cursor
 		for pageNum := 0; pageNum < 20; pageNum++ {
-			page, err := root.b.ReadDashboardChatPage(context.Background(), teamID, "", afterCur, 120)
+			page, err := root.b.ReadDashboardChatPage(context.Background(), teamID, "", "", afterCur, 120)
 			if err != nil {
 				t.Fatalf("forward page %d: %v", pageNum, err)
 			}

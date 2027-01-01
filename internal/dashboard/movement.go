@@ -21,6 +21,20 @@ func (m *model) handleMotion(key string) (tea.Cmd, bool) {
 		return nil, true
 	}
 	step := max(1, count)
+	if m.inTeamChat() && (key == "up" || key == "down") {
+		if key == "up" {
+			step = -step
+		}
+		return m.stepTask(step), true
+	}
+	if m.panel == detailsPanel && !m.detailsShowsWorker() && (key == "j" || key == "k" || key == "up" || key == "down") {
+		if key == "k" || key == "up" {
+			step = -step
+		}
+		if m.stepDetail(step) {
+			return nil, true
+		}
+	}
 	prevFocus := ""
 	if m.panel == discussionChatPanel {
 		prevFocus = m.chatVisibleFocusKey()

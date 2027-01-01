@@ -13,12 +13,15 @@ import (
 
 type docLine struct {
 	text     string
+	file     *board.Document
 	planPath string
 	anchor   string
 }
 
 func panelName(p panel) string {
 	switch p {
+	case teamPanel:
+		return "TEAM DETAILS"
 	case chatPanel:
 		return "CHAT"
 	case plansPanel:
@@ -49,6 +52,8 @@ func (m *model) detailsShowsWorker() bool {
 func (m *model) documentLines() []docLine {
 	var rows []docLine
 	switch m.panel {
+	case teamPanel:
+		return plainDocLines(m.teamDetails(max(1, m.width)))
 	case previewPanel:
 		return m.previewLines()
 	case chatPanel:
@@ -83,7 +88,7 @@ func wrapDocLines(rows []docLine, width int) []docLine {
 	var wrapped []docLine
 	for _, row := range rows {
 		for _, part := range strings.Split(ansi.Wrap(row.text, max(1, width), ""), "\n") {
-			wrapped = append(wrapped, docLine{text: part, planPath: row.planPath})
+			wrapped = append(wrapped, docLine{text: part, planPath: row.planPath, file: row.file})
 		}
 	}
 	return wrapped
@@ -223,7 +228,11 @@ func (m *model) taskDetailLines(task board.Task) []docLine {
 			rows = append(rows, docLine{text: detail("Stance", task.Stance)})
 		}
 	}
-	rows = m.appendTaskDocument(rows, task)
+	if m.panel == detailsPanel && !m.detailsShowsWorker() {
+		rows = m.appendFiles(rows, task)
+	} else {
+		rows = m.appendTaskDocument(rows, task)
+	}
 	rows = append(rows, docLine{text: detail("Worker", m.workerName(worker))}, docLine{text: detail("Task ID", task.ID)})
 	if task.Result != "" {
 		rows = append(rows, docLine{text: detail("Result", task.Result)})
@@ -439,10 +448,11 @@ func helpRows() []string {
 		detail("Ctrl+F / Ctrl+B", "Page down or up, like Page Down / Page Up"),
 		detail("l / o", "Open a team or inspect the selected task or worker"),
 		detail("h", "Go back inside a team. Toggle history in the team list"),
-		detail("Tab / Shift+Tab", "Cycle between Chat (IM stream), Tasks and Workers"),
+		detail("↑ / ↓ in Chat", "Switch task conversations. Above the first task is All conversations"),
+		detail("t / w / i", "Tasks / Workers / Team details"),
 		detail("J / K or ] / [", "Jump to next or previous message/card in Chat or Discussion Chatroom"),
 		detail("Space / z / Click", "Collapse or expand the selected (or clicked) message card in Chat or Chatroom"),
-		detail("Enter", "Open full message preview in Chat, or focus worker terminal in Tasks/Workers"),
+		detail("Enter", "Open message, select task, focus worker, or preview selected file"),
 		detail("x", "Open actions for the current selection. Review the target and press y to confirm"),
 		detail("p / r", "Browse documents or results. Press Enter or click a file to preview it"),
 		detail("c", "Show proposal discussions, stance matrix and Enter for single-discussion chatroom"),

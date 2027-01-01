@@ -103,7 +103,7 @@ func TestNextSearchMatchWrapsTasksAndWorkers(t *testing.T) {
 	if m.task != "t2" {
 		t.Fatalf("next task match = %q, want t2", m.task)
 	}
-	m.send(tea.KeyMsg{Type: tea.KeyTab})
+	m.key('w')
 	m.key('N')
 	if m.worker != "w2" {
 		t.Fatalf("previous worker match = %q, want w2", m.worker)

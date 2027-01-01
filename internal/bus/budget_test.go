@@ -179,7 +179,7 @@ func TestBudgetParallelBound(t *testing.T) {
 		if err != nil || len(teams) != 1 {
 			t.Fatal(teams, err)
 		}
-		snap, err := r.b.dashboardSnapshot(t.Context(), teams[0].ID)
+		snap, err := r.b.dashboardSnapshot(t.Context(), teams[0].ID, "")
 		if err != nil || snap.Usage.Assignments != int64(allowed) || snap.Usage.MissingCost != int64(allowed) || snap.BudgetStop != "max_assignments" {
 			t.Fatal(snap, err)
 		}
