@@ -177,6 +177,11 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 				participantKeys[p.Member] = p.Key
 			}
 		}
+		if d.Synthesizer != nil && d.Synthesizer.Member != "" && d.Synthesizer.Key != "" {
+			if _, exists := participantKeys[d.Synthesizer.Member]; !exists {
+				participantKeys[d.Synthesizer.Member] = d.Synthesizer.Key
+			}
+		}
 	}
 	actorLabel := func(id string) (name, provider, role string) {
 		m := members[id]
@@ -512,6 +517,49 @@ func projectTeamChatPage(ctx context.Context, db *sql.Tx, t *team, before, after
 					key: key,
 				})
 			}
+		}
+		allSyntheses := slices.Clone(d.SynthesisHistory)
+		if d.Synthesis != nil {
+			allSyntheses = append(allSyntheses, *d.Synthesis)
+		}
+		for _, syn := range allSyntheses {
+			if syn.State != "done" {
+				continue
+			}
+			sName, sProv, sRole := actorLabel(syn.Member)
+			if sName == "" {
+				sName = syn.Participant
+			}
+			id := "synthesis:" + syn.Task
+			phase := 10 + syn.Round*10 + 8
+			var key chatSortKey
+			if syn.SubSeq > 0 {
+				key = makeDiscussionSortKey(syn.AfterSeq, syn.SubSeq, syn.CompletedAt, phase, 0, id)
+			} else {
+				key = makeLegacyDiscussionSortKey(anchorLegacySeq(syn.CompletedAt), syn.CompletedAt, phase, 0, id)
+			}
+			entries = append(entries, chatSortEntry{
+				msg: board.ChatMessage{
+					ID:             id,
+					Time:           syn.CompletedAt,
+					Kind:           "result",
+					Sender:         syn.Member,
+					SenderName:     sName,
+					SenderProvider: sProv,
+					SenderRole:     sRole,
+					Recipient:      d.Owner,
+					RecipientName:  ownerName,
+					TaskID:         syn.Task,
+					DiscussionID:   d.ID,
+					Round:          syn.Round,
+					Stance:         "synthesis",
+					State:          "done",
+					Title:          fmt.Sprintf("%s Synthesis (R%d)", d.Title, syn.Round),
+					Summary:        truncateUTF8(strings.TrimSpace(syn.Summary), maxChatSummaryBytes),
+					DocRef:         syn.ResultRef,
+				},
+				key: key,
+			})
 		}
 	}
 

@@ -55,6 +55,8 @@ type model struct {
 	streamSelected             string
 	streamCompact              bool
 	streamFollow               bool
+	streamCollapsed            map[string]bool
+	streamCollapseVer          int64
 	streamSavedScroll          int
 	streamSavedFollow          bool
 	streamSavedAnchor          chatAnchor
@@ -78,8 +80,11 @@ type model struct {
 	streamCacheKey             streamLayoutKey
 	streamCachedLines          []docLine
 	chatDiscID                 string
+	chatSelected               string
 	chatCompact                bool
 	chatFollow                 bool
+	chatCollapsed              map[string]bool
+	chatCollapseVer            int64
 	chatSavedScroll            int
 	chatSavedFollow            bool
 	chatSavedAnchor            chatAnchor
@@ -215,6 +220,7 @@ func (m *model) setTeam(team string) {
 	m.previewRows, m.previewBody, m.fileQuery = nil, "", nil
 	m.discIndex, m.discQuery, m.previewFrom = 0, nil, chatPanel
 	m.streamQuery, m.streamSelected, m.streamCompact, m.streamFollow = nil, "", false, true
+	m.streamCollapsed, m.streamCollapseVer = nil, 0
 	m.streamSavedScroll, m.streamSavedFollow, m.streamSavedAnchor, m.streamSavedSelected, m.streamSavedSelectedVisible, m.streamHasSaved = 0, false, chatAnchor{}, "", false, false
 	m.cancelStreamPageLoad()
 	m.streamOlder, m.streamOlderCursor, m.streamHasMore, m.streamOlderVersion = nil, "", false, 0
@@ -222,7 +228,8 @@ func (m *model) setTeam(team string) {
 	m.streamBufferVersion = -1
 	m.streamPageBusy, m.streamPagePending = false, 0
 	m.streamCacheKey, m.streamCachedLines = streamLayoutKey{}, nil
-	m.chatDiscID, m.chatCompact, m.chatFollow = "", false, false
+	m.chatDiscID, m.chatSelected, m.chatCompact, m.chatFollow = "", "", false, false
+	m.chatCollapsed, m.chatCollapseVer = nil, 0
 	m.chatSavedScroll, m.chatSavedFollow, m.chatSavedAnchor, m.chatHasSaved = 0, false, chatAnchor{}, false
 	m.chatBodies, m.chatTruncated, m.chatBodyOrder, m.chatBodyBytes = nil, nil, nil, 0
 	m.chatWorkSet, m.chatDeferred, m.chatErrors, m.chatPending = nil, nil, nil, nil
@@ -318,6 +325,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.restoreChatAnchor(anchor, prevScroll)
 			} else {
 				m.clampOrSnapChatScroll()
+				m.ensureChatSelectionVisible()
 			}
 			return m, m.loadChatDocs()
 		} else if m.inTeamChat() {
@@ -537,6 +545,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.restoreChatAnchor(anchor, prevScroll)
 				} else {
 					m.clampOrSnapChatScroll()
+					m.ensureChatSelectionVisible()
 				}
 				return m, m.loadChatDocs()
 			}
@@ -616,6 +625,17 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 	k := key.String()
+	// Capture the currently visible fold target BEFORE dismissing any transient
+	// notice banner (which expands viewport body room and would otherwise
+	// expose a previously hidden card to Space/z on the same keypress).
+	var foldTarget string
+	if k == " " || k == "z" {
+		if m.panel == chatPanel {
+			foldTarget = m.streamTargetAnchor()
+		} else if m.panel == discussionChatPanel {
+			foldTarget = m.chatTargetAnchor()
+		}
+	}
 	if m.notice != "" {
 		m.notice = ""
 		if m.inTeamChat() && k != "enter" {
@@ -687,6 +707,13 @@ func (m *model) handleKey(key tea.KeyMsg) tea.Cmd {
 				m.ensureStreamSelectionVisible()
 			}
 			return m.loadChatDocs()
+		}
+	case " ", "z":
+		if m.panel == chatPanel {
+			return m.toggleStreamMessageFold(foldTarget)
+		}
+		if m.panel == discussionChatPanel {
+			return m.toggleChatCardFold(foldTarget)
 		}
 	case "R":
 		if m.panel == discussionChatPanel || m.panel == chatPanel {
@@ -826,6 +853,12 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 		}
 	case tea.MouseButtonLeft:
 		if msg.Action == tea.MouseActionPress && m.team != "" && m.loaded && !m.editing {
+			if m.inTeamChat() {
+				return m.handleStreamClick(msg.X, msg.Y)
+			}
+			if m.panel == discussionChatPanel {
+				return m.handleChatroomClick(msg.X, msg.Y)
+			}
 			if m.browsing() {
 				header, footer, _ := m.frame(m.width, m.height)
 				docs := m.documents()

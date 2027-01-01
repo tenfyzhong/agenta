@@ -10,7 +10,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/tenfyzhong/agenta/internal/board"
 )
 
@@ -25,6 +24,7 @@ type streamLayoutKey struct {
 	snapVersion  int64
 	olderVersion int64
 	bodyVersion  int64
+	collapseVer  int64
 	width        int
 	pendingCount int
 	query        string
@@ -745,6 +745,112 @@ func (m *model) jumpStreamMessageMode(delta int, wrap bool) tea.Cmd {
 	return m.onStreamScrolled(prevFocus, dir)
 }
 
+func (m *model) streamTargetAnchor() string {
+	lines := m.streamLines(m.streamViewportWidth())
+	visStart, visEnd := renderedDocRange(len(lines), m.scroll, m.chatBodyRoom())
+	if visStart >= visEnd {
+		return ""
+	}
+	visible, _, _ := m.streamVisibleAnchors()
+	if len(visible) == 0 {
+		return ""
+	}
+	if m.streamSelected != "" && visible[m.streamSelected] {
+		return m.streamSelected
+	}
+	if m.streamFollow {
+		for i := visEnd - 1; i >= visStart; i-- {
+			if lines[i].anchor != "" {
+				return lines[i].anchor
+			}
+		}
+	}
+	for _, line := range lines[visStart:visEnd] {
+		if line.anchor != "" {
+			return line.anchor
+		}
+	}
+	return ""
+}
+
+func (m *model) toggleStreamMessageFold(id string) tea.Cmd {
+	if !m.inTeamChat() || id == "" {
+		return nil
+	}
+	visible, _, _ := m.streamVisibleAnchors()
+	if !visible[id] {
+		return nil
+	}
+	if m.streamCollapsed == nil {
+		m.streamCollapsed = make(map[string]bool)
+	}
+	anchor := m.currentStreamAnchor()
+	prevScroll := m.scroll
+	wasFollowing := m.streamFollow
+	if wasFollowing {
+		m.syncStreamSelection()
+		if id != m.streamSelected {
+			m.streamFollow = false
+			wasFollowing = false
+		}
+	}
+	m.streamSelected = id
+	selectedVisible := !wasFollowing && m.streamSelectionVisible()
+	nextCollapsed := !m.streamCollapsed[id]
+	if nextCollapsed {
+		m.streamCollapsed[id] = true
+	} else {
+		delete(m.streamCollapsed, id)
+	}
+	m.streamCollapseVer++
+	if wasFollowing {
+		m.snapStreamScroll()
+		if visible, _, _ := m.streamVisibleAnchors(); visible[id] {
+			m.streamSelected = id
+		}
+	} else {
+		m.restoreStreamAnchor(anchor, prevScroll)
+		m.keepStreamSelectionVisible(selectedVisible)
+	}
+	return m.scheduleChatDocs(true, false)
+}
+
+func (m *model) handleStreamClick(x, y int) tea.Cmd {
+	if !m.inTeamChat() {
+		return nil
+	}
+	width, height := max(1, m.width), max(1, m.height)
+	header, footer, _ := m.frame(width, height)
+	room := max(0, height-len(header)-len(footer))
+	if room <= 1 || x < 0 || x >= width {
+		return nil
+	}
+	split := m.streamIsSplit(width, max(m.height, room))
+	streamWidth := width
+	if split {
+		if x < streamSidebarWidth+streamDividerWidth {
+			return nil
+		}
+		streamWidth = max(24, width-streamSidebarWidth-streamDividerWidth)
+	}
+	row := y - len(header) - 1
+	bodyRoom := room - 1
+	if row < 0 || row >= bodyRoom {
+		return nil
+	}
+	lines := m.streamLines(streamWidth)
+	start, end := renderedDocRange(len(lines), m.scroll, bodyRoom)
+	idx := start + row
+	if idx < start || idx >= end {
+		return nil
+	}
+	anchor := lines[idx].anchor
+	if anchor == "" {
+		return nil
+	}
+	return m.toggleStreamMessageFold(anchor)
+}
+
 func (m *model) openStreamMessagePreview() tea.Cmd {
 	msg := m.selectedStreamMessage()
 	if msg.ID == "" {
@@ -787,16 +893,10 @@ func (m *model) returnToStreamChat() tea.Cmd {
 func (m *model) streamVisibleAnchors() (visible map[string]bool, visStart, totalLines int) {
 	lines := m.streamLines(m.streamViewportWidth())
 	totalLines = len(lines)
-	if totalLines == 0 {
-		return nil, 0, 0
+	visStart, visEnd := renderedDocRange(totalLines, m.scroll, m.chatBodyRoom())
+	if visStart >= visEnd {
+		return nil, 0, totalLines
 	}
-	page := max(1, m.pageSize())
-	if m.streamFollow {
-		visStart = max(0, totalLines-page)
-	} else {
-		visStart = max(0, min(m.scroll, totalLines-1))
-	}
-	visEnd := min(totalLines, visStart+page)
 	visible = make(map[string]bool)
 	for _, line := range lines[visStart:visEnd] {
 		if line.anchor != "" {
@@ -876,7 +976,7 @@ func (m *model) streamPriorityRefs() []string {
 	visible, visStart, totalLines := m.streamVisibleAnchors()
 	if m.streamSelected != "" {
 		for _, msg := range msgs {
-			if msg.ID == m.streamSelected && msg.DocRef != "" {
+			if msg.ID == m.streamSelected && msg.DocRef != "" && !m.streamCollapsed[msg.ID] {
 				add(msg.DocRef)
 				break
 			}
@@ -884,12 +984,12 @@ func (m *model) streamPriorityRefs() []string {
 	}
 	if m.streamFollow {
 		for i := len(msgs) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
-			if msgs[i].DocRef != "" && visible[msgs[i].ID] {
+			if msgs[i].DocRef != "" && !m.streamCollapsed[msgs[i].ID] && visible[msgs[i].ID] {
 				add(msgs[i].DocRef)
 			}
 		}
 		for i := len(msgs) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
-			if msgs[i].DocRef != "" {
+			if msgs[i].DocRef != "" && !m.streamCollapsed[msgs[i].ID] {
 				add(msgs[i].DocRef)
 			}
 		}
@@ -897,7 +997,7 @@ func (m *model) streamPriorityRefs() []string {
 	}
 	firstVis, lastVis := -1, -1
 	for i, msg := range msgs {
-		if msg.DocRef != "" && visible[msg.ID] {
+		if msg.DocRef != "" && !m.streamCollapsed[msg.ID] && visible[msg.ID] {
 			if firstVis < 0 {
 				firstVis = i
 			}
@@ -908,19 +1008,23 @@ func (m *model) streamPriorityRefs() []string {
 	if firstVis >= 0 {
 		focusStart, focusEnd = firstVis, lastVis
 		for i := focusStart; i <= focusEnd && len(desired) < maxChatCacheDocs; i++ {
-			add(msgs[i].DocRef)
+			if !m.streamCollapsed[msgs[i].ID] {
+				add(msgs[i].DocRef)
+			}
 		}
 	} else {
 		if visStart < totalLines/2 {
 			focusStart, focusEnd = 0, 0
 		}
-		add(msgs[focusStart].DocRef)
+		if !m.streamCollapsed[msgs[focusStart].ID] {
+			add(msgs[focusStart].DocRef)
+		}
 	}
 	for dist := 1; len(desired) < maxChatCacheDocs && (focusStart-dist >= 0 || focusEnd+dist < len(msgs)); dist++ {
-		if focusEnd+dist < len(msgs) {
+		if focusEnd+dist < len(msgs) && !m.streamCollapsed[msgs[focusEnd+dist].ID] {
 			add(msgs[focusEnd+dist].DocRef)
 		}
-		if focusStart-dist >= 0 {
+		if focusStart-dist >= 0 && !m.streamCollapsed[msgs[focusStart-dist].ID] {
 			add(msgs[focusStart-dist].DocRef)
 		}
 	}
@@ -945,6 +1049,7 @@ func (m *model) streamLines(width int) []docLine {
 		snapVersion:  m.snapshot.Team.Version,
 		olderVersion: m.streamOlderVersion,
 		bodyVersion:  m.chatBodyVersion,
+		collapseVer:  m.streamCollapseVer,
 		width:        width,
 		pendingCount: len(m.chatPending),
 		query:        query,
@@ -978,79 +1083,29 @@ func (m *model) streamLines(width int) []docLine {
 	} else if m.streamHasMore {
 		rows = append(rows, docLine{text: muted.Render("↑ Older history available (scroll to top or press O to load more)")}, docLine{text: ""})
 	}
-	appendWrapped := func(anchor, prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
-		bodyWidth := max(12, width-ansi.StringWidth(prefix)-1)
-		rest := strings.TrimRight(body, "\n")
-		emitted := 0
-		for {
-			var rawLine string
-			hasMore := false
-			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-				rawLine = rest[:nl]
-				rest = rest[nl+1:]
-				hasMore = true
-			} else {
-				rawLine = rest
-				rest = ""
-			}
-			cleaned := CleanText(rawLine)
-			if cleaned == "" {
-				if maxLines > 0 && emitted >= maxLines {
-					truncated = true
-					break
-				}
-				rows = append(rows, docLine{text: style.Render(prefix), anchor: anchor})
-				emitted++
-			} else {
-				wrapped := ansi.Hardwrap(cleaned, bodyWidth, true)
-				for {
-					var part string
-					moreParts := false
-					if nl := strings.IndexByte(wrapped, '\n'); nl >= 0 {
-						part = wrapped[:nl]
-						wrapped = wrapped[nl+1:]
-						moreParts = true
-					} else {
-						part = wrapped
-						wrapped = ""
-					}
-					if maxLines > 0 && emitted >= maxLines {
-						truncated = true
-						break
-					}
-					rows = append(rows, docLine{text: style.Render(prefix) + part, anchor: anchor})
-					emitted++
-					if !moreParts {
-						break
-					}
-				}
-				if maxLines > 0 && emitted >= maxLines && (hasMore || wrapped != "") {
-					truncated = true
-					break
-				}
-			}
-			if !hasMore {
-				break
-			}
-		}
-		if truncated && fullHint != "" {
-			wrappedHint := ansi.Hardwrap("… ("+fullHint+")", bodyWidth, true)
-			for part := range strings.SplitSeq(wrappedHint, "\n") {
-				rows = append(rows, docLine{text: style.Render(prefix) + muted.Render(part), anchor: anchor})
-			}
-		}
+	appendMarkdown := func(anchor, prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
+		appendRenderedMarkdown(&rows, anchor, prefix, body, style, width, maxLines, truncated, fullHint)
+	}
+	appendNotice := func(anchor, prefix, text string, style lipgloss.Style, maxLines int) {
+		appendPlainBlock(&rows, anchor, prefix, text, style, width, maxLines)
 	}
 
+	divider := muted.Render(strings.Repeat("─", max(12, width-1)))
 	for i, msg := range msgs {
 		if i > 0 {
-			rows = append(rows, docLine{text: ""})
+			rows = append(rows, docLine{text: divider})
 		}
 		selected := msg.ID == m.streamSelected
+		collapsed := m.streamCollapsed[msg.ID]
 		borderStyle := muted
 		prefix := "│ "
 		if selected {
 			borderStyle = accent
 			prefix = "┃ "
+		}
+		chevron := muted.Render("▾")
+		if collapsed {
+			chevron = accent.Render("▸")
 		}
 
 		if msg.Kind == "status" {
@@ -1082,16 +1137,16 @@ func (m *model) streamLines(width int) []docLine {
 				icon = muted.Render("○")
 				statusText = muted.Render(stateLabel(msg.State))
 			}
-			header := icon + " " + primary.Render(speaker) + "  " + statusText
+			header := borderStyle.Render(prefix) + chevron + " " + icon + " " + primary.Render(speaker) + "  " + statusText
 			if msg.Title != "" {
 				header += muted.Render("  ·  " + CleanText(msg.Title))
 			}
-			if selected {
-				header = accent.Render("▸ ") + header
+			if collapsed {
+				header += muted.Render("  (collapsed)")
 			}
 			rows = append(rows, docLine{text: header, anchor: msg.ID})
-			if msg.Summary != "" {
-				appendWrapped(msg.ID, prefix, msg.Summary, borderStyle, 16, false, "")
+			if !collapsed && msg.Summary != "" {
+				appendMarkdown(msg.ID, prefix, msg.Summary, borderStyle, 16, false, "")
 			}
 			continue
 		}
@@ -1134,7 +1189,7 @@ func (m *model) streamLines(width int) []docLine {
 			dirBadge = good.Render("◀")
 		}
 
-		header := dirBadge + " " + primary.Render(sender)
+		header := borderStyle.Render(prefix) + chevron + " " + dirBadge + " " + primary.Render(sender)
 		if recipient != "" {
 			header += muted.Render(" → ") + primary.Render(recipient)
 		}
@@ -1157,10 +1212,13 @@ func (m *model) streamLines(width int) []docLine {
 		if at := unixTime(msg.Time); !at.IsZero() {
 			header += muted.Render("  " + at.Format("15:04:05"))
 		}
-		if selected {
-			header = accent.Render("▸ ") + header
+		if collapsed {
+			header += muted.Render("  (collapsed)")
 		}
 		rows = append(rows, docLine{text: header, anchor: msg.ID})
+		if collapsed {
+			continue
+		}
 		if msg.Title != "" && (msg.Kind == "assign" || msg.Kind == "topic" || msg.Kind == "guidance") {
 			rows = append(rows, docLine{text: borderStyle.Render(prefix) + muted.Render(CleanText(msg.Title)), anchor: msg.ID})
 		}
@@ -1202,13 +1260,13 @@ func (m *model) streamLines(width int) []docLine {
 			if m.streamCompact {
 				maxLines = 4
 			}
-			appendWrapped(msg.ID, prefix, body, borderStyle, maxLines, bodyTruncated, hint)
+			appendMarkdown(msg.ID, prefix, body, borderStyle, maxLines, bodyTruncated, hint)
 		}
 		if deferredNotice {
-			appendWrapped(msg.ID, prefix, "Full body deferred by cache budget (press Enter to read full)", muted, 3, false, "")
+			appendNotice(msg.ID, prefix, "Full body deferred by cache budget (press Enter to read full)", muted, 3)
 		}
 		if errMsg != "" {
-			appendWrapped(msg.ID, prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 4, false, "")
+			appendNotice(msg.ID, prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 4)
 		}
 	}
 
@@ -1285,10 +1343,10 @@ func (m *model) streamView(width, room int) []string {
 
 	lines := m.streamLines(streamWidth)
 	bodyRoom := max(0, room-1)
-	start := min(m.scroll, max(0, len(lines)-bodyRoom))
+	start, end := renderedDocRange(len(lines), m.scroll, bodyRoom)
 	right := make([]string, 0, room)
 	right = append(right, heading)
-	for _, line := range lines[start:min(len(lines), start+bodyRoom)] {
+	for _, line := range lines[start:end] {
 		right = append(right, line.text)
 	}
 	if !split {

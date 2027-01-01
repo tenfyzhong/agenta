@@ -96,6 +96,14 @@ func TestDashboardOffersActionsForTheSelectedTarget(t *testing.T) {
 			m.panel, m.worker = workersPanel, "a"
 			m.snapshot.Workers = []board.Worker{{ID: "a", ActionRevision: "guard"}}
 		}, []string{"question"}},
+		{"discussion after synthesis", func(m *model) {
+			m.panel, m.chatDiscID = discussionChatPanel, "d"
+			m.snapshot.Discussions = []board.Discussion{{ID: "d", State: "synthesized", ActionRevision: "guard"}}
+		}, []string{"guide"}},
+		{"discussion still synthesizing", func(m *model) {
+			m.panel, m.chatDiscID = discussionChatPanel, "d"
+			m.snapshot.Discussions = []board.Discussion{{ID: "d", State: "synthesizing", ActionRevision: "guard"}}
+		}, nil},
 		{"discussion closed", func(m *model) {
 			m.panel, m.chatDiscID = discussionChatPanel, "d"
 			m.snapshot.Discussions = []board.Discussion{{ID: "d", State: "concluded", ActionRevision: "guard"}}

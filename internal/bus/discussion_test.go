@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -579,7 +581,23 @@ func TestDiscussionMixedProvidersManualInboxRecyclingAndCapacity(t *testing.T) {
 		t.Fatalf("expected converged, got %+v", info)
 	}
 
-	// Now that discussion is finished, codex SHOULD retire after 3s grace!
+	// While the discussion is still open (converged, not yet concluded), codex
+	// stays online so any discuss.continue follow-up reuses the live session.
+	r.tick()
+	if err := r.b.update(context.Background(), started["team"].(string), func(tx *transaction) error {
+		tx.member(codexL.Member).ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+		tx.dirty = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.tick()
+	if len(h.closed) != 1 {
+		t.Fatalf("codex must stay online while converged discussion is still open, closed=%v", h.closed)
+	}
+
+	// Once the discussion is explicitly concluded, codex retires after 3s grace.
+	r.call("discuss.conclude", obj{"discussion": discID})
 	r.tick()
 	if err := r.b.update(context.Background(), started["team"].(string), func(tx *transaction) error {
 		tx.member(codexL.Member).ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
@@ -590,7 +608,7 @@ func TestDiscussionMixedProvidersManualInboxRecyclingAndCapacity(t *testing.T) {
 	}
 	r.tick()
 	if len(h.closed) < 2 {
-		t.Fatalf("expected codex to retire after discussion converged, closed=%v", h.closed)
+		t.Fatalf("expected codex to retire after discussion concluded, closed=%v", h.closed)
 	}
 }
 
@@ -2557,5 +2575,1284 @@ func TestDiscussionSuccessiveFailuresReplaceQueuedAlert(t *testing.T) {
 	}
 	if !sawAExit || sawStaleBlank || !sawPeerB {
 		t.Fatalf("unexpected alert set (sawAExit=%v sawStaleBlank=%v sawPeerB=%v): %+v", sawAExit, sawStaleBlank, sawPeerB, evs)
+	}
+}
+
+func TestDiscussionDebateModeReviseStancePeerContextAndSummaryTrajectory(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"team_title": "Dialectical Storage Debate",
+		"title":      "Storage Engine Debate",
+		"topic":      "Should we use SQLite WAL or embedded Pebble for team state?",
+		"mode":       "debate",
+		"max_rounds": 3,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi", "focus": "Simplicity and operational footprint"},
+			{"key": "backend", "agent": "pi", "focus": "Write concurrency and durability"},
+			{"key": "reviewer", "agent": "pi", "focus": "Failure modes and edge cases"},
+		},
+	})
+	discID := started["discussion"].(string)
+	if started["mode"] != "debate" {
+		t.Fatalf("expected mode=debate, got %v", started["mode"])
+	}
+
+	// Round 1 in debate mode runs ALL 3 participants in PARALLEL (independent theses).
+	r.tick()
+	if len(h.launches) != 3 {
+		t.Fatalf("expected 3 parallel launches in debate R1, got %d", len(h.launches))
+	}
+	workerByKey := map[string]client{}
+	r1Events := map[string]obj{}
+	for _, l := range h.launches {
+		w := r.worker(l)
+		ev := w.take()
+		pKey := ev["discussion"].(obj)["participant"].(string)
+		workerByKey[pKey] = w
+		r1Events[pKey] = ev
+	}
+
+	// Verify dialectical anti-relay instructions and peer roster metadata.
+	archMeta := r1Events["arch"]["discussion"].(obj)
+	peers, ok := archMeta["peers"].([]any)
+	if !ok || len(peers) != 2 {
+		t.Fatalf("expected 2 peers in discussion metadata, got %+v", archMeta["peers"])
+	}
+	archText := r1Events["arch"]["text"].(string)
+	if !strings.Contains(archText, "Do NOT merely summarize") || !strings.Contains(archText, "backend") || !strings.Contains(archText, "reviewer") {
+		t.Fatalf("expected anti-relay instructions and peer listing in R1 prompt:\n%s", archText)
+	}
+
+	// Round 1 rejects "revise" (only propose/agree/concerns/object allowed in R1).
+	confirmAllRequired(workerByKey["arch"], r1Events["arch"])
+	requireStanceError(t, workerByKey["arch"], obj{"delivery": r1Events["arch"]["id"], "summary": "R1 revise invalid", "stance": "revise"})
+	workerByKey["arch"].call("complete", obj{"delivery": r1Events["arch"]["id"], "summary": "SQLite WAL keeps zero extra deps", "stance": "propose"})
+
+	confirmAllRequired(workerByKey["backend"], r1Events["backend"])
+	workerByKey["backend"].call("complete", obj{"delivery": r1Events["backend"]["id"], "summary": "SQLite write lock contention risk", "stance": "concerns"})
+
+	confirmAllRequired(workerByKey["reviewer"], r1Events["reviewer"])
+	workerByKey["reviewer"].call("complete", obj{"delivery": r1Events["reviewer"]["id"], "summary": "Pebble lacks SQL queryability and adds recovery risk", "stance": "object"})
+
+	// Round 2 in debate mode runs SEQUENTIALLY: ONLY arch receives R2 first!
+	r.tick()
+	if got := events(workerByKey["backend"].call("receive", nil)); len(got) != 0 {
+		t.Fatalf("backend should wait for arch in debate R2, got %+v", got)
+	}
+	if got := events(workerByKey["reviewer"].call("receive", nil)); len(got) != 0 {
+		t.Fatalf("reviewer should wait in debate R2, got %+v", got)
+	}
+
+	evArch2 := workerByKey["arch"].take()
+	arch2Meta := evArch2["discussion"].(obj)
+	hasRevise := false
+	for _, v := range arch2Meta["allowed_stances"].([]any) {
+		if v == "revise" {
+			hasRevise = true
+		}
+	}
+	if !hasRevise {
+		t.Fatalf("expected revise in R2 allowed_stances, got %+v", arch2Meta["allowed_stances"])
+	}
+	arch2Text := evArch2["text"].(string)
+	if strings.HasSuffix(arch2Text, "…") || !strings.Contains(arch2Text, "Cross-Examination") || !strings.Contains(arch2Text, "revise") {
+		t.Fatalf("expected untruncated R2 cross-examination and revise guidance:\n%s", arch2Text)
+	}
+	confirmAllRequired(workerByKey["arch"], evArch2)
+	arch2Res := workerByKey["arch"].call("complete", obj{
+		"delivery": evArch2["id"],
+		"summary":  "Revised unified proposal: SQLite WAL + busy_timeout + batched transactions",
+		"stance":   "revise",
+	})
+	arch2Ref := arch2Res["ref"].(string)
+
+	// Now backend receives R2 and MUST read BOTH round-1.md AND arch's R2 revision!
+	r.tick()
+	if got := events(workerByKey["reviewer"].call("receive", nil)); len(got) != 0 {
+		t.Fatalf("reviewer should still wait for backend in debate R2, got %+v", got)
+	}
+	evBack2 := workerByKey["backend"].take()
+	reqBack2 := evBack2["required"].([]any)
+	sawArch2Req := false
+	for _, raw := range reqBack2 {
+		if raw.(obj)["ref"] == arch2Ref {
+			sawArch2Req = true
+		}
+	}
+	if !sawArch2Req {
+		t.Fatalf("backend R2 must require arch R2 result %q, got %+v", arch2Ref, reqBack2)
+	}
+	confirmAllRequired(workerByKey["backend"], evBack2)
+	back2Res := workerByKey["backend"].call("complete", obj{
+		"delivery": evBack2["id"],
+		"summary":  "Need explicit write-tx retry budget on SQLITE_BUSY",
+		"stance":   "concerns",
+	})
+	back2Ref := back2Res["ref"].(string)
+
+	// Now reviewer receives R2 and MUST read round-1.md + arch R2 + backend R2!
+	r.tick()
+	evRev2 := workerByKey["reviewer"].take()
+	reqRev2 := evRev2["required"].([]any)
+	sawArch2InRev, sawBack2InRev := false, false
+	for _, raw := range reqRev2 {
+		ref := raw.(obj)["ref"]
+		if ref == arch2Ref {
+			sawArch2InRev = true
+		}
+		if ref == back2Ref {
+			sawBack2InRev = true
+		}
+	}
+	if !sawArch2InRev || !sawBack2InRev {
+		t.Fatalf("reviewer R2 must require arch (%v) and backend (%v) R2 results, got %+v", sawArch2InRev, sawBack2InRev, reqRev2)
+	}
+	confirmAllRequired(workerByKey["reviewer"], evRev2)
+	workerByKey["reviewer"].call("complete", obj{
+		"delivery": evRev2["id"],
+		"summary":  "Agree with batched WAL plus retry budget",
+		"stance":   "agree",
+	})
+
+	// Round 3: backend (speaker 1, AFTER arch already spoke) proposes one more
+	// tweak ("revise"), arch & reviewer agree -> MUST NOT falsely converge
+	// because arch has NOT verified backend's R3 revision! Hits max_rounds=3.
+	r.tick()
+	evArch3 := workerByKey["arch"].take()
+	confirmAllRequired(workerByKey["arch"], evArch3)
+	workerByKey["arch"].call("complete", obj{
+		"delivery": evArch3["id"],
+		"summary":  "Accepts current WAL + retry budget",
+		"stance":   "agree",
+	})
+	r.tick()
+	evBack3 := workerByKey["backend"].take()
+	confirmAllRequired(workerByKey["backend"], evBack3)
+	workerByKey["backend"].call("complete", obj{
+		"delivery": evBack3["id"],
+		"summary":  "Add 50ms jittered busy retry cap",
+		"stance":   "revise",
+	})
+	r.tick()
+	evRev3 := workerByKey["reviewer"].take()
+	confirmAllRequired(workerByKey["reviewer"], evRev3)
+	workerByKey["reviewer"].call("complete", obj{
+		"delivery": evRev3["id"],
+		"summary":  "Verified 50ms jittered busy retry cap",
+		"stance":   "agree",
+	})
+
+	// Root wakes with max_rounds (NOT converged, because speaker 1 revised in R3).
+	rootEvs := events(r.call("receive", nil))
+	if len(rootEvs) != 1 || rootEvs[0].(obj)["type"] != "discussion.max_rounds" {
+		t.Fatalf("expected discussion.max_rounds when R3 speaker 1 revises, got %+v", rootEvs)
+	}
+	fullSum3 := r.call("read", obj{"ref": discID, "view": "full"})["text"].(string)
+	for _, want := range []string{
+		"## Evolution Across Rounds",
+		"R1 `propose` -> R2 `revise` -> R3 `agree`",
+		"R1 `concerns` -> R2 `concerns` -> R3 `revise`",
+		"## Unresolved Objections & Revisions",
+		"backend",
+	} {
+		if !strings.Contains(fullSum3, want) {
+			t.Fatalf("summary-r3 missing %q:\n%s", want, fullSum3)
+		}
+	}
+
+	// Continue 1 more round -> all 3 agree -> converges cleanly!
+	r.call("discuss.continue", obj{
+		"discussion": discID,
+		"guidance":   "Confirm final unified WAL + jittered retry design if no objections remain.",
+		"rounds":     1,
+	})
+	for _, key := range []string{"arch", "backend", "reviewer"} {
+		r.tick()
+		ev := workerByKey[key].take()
+		confirmAllRequired(workerByKey[key], ev)
+		workerByKey[key].call("complete", obj{
+			"delivery": ev["id"],
+			"summary":  key + " signs off on final WAL + jittered retry design",
+			"stance":   "agree",
+		})
+	}
+	rootEvs2 := events(r.call("receive", nil))
+	if len(rootEvs2) != 1 || rootEvs2[0].(obj)["type"] != "discussion.converged" {
+		t.Fatalf("expected discussion.converged after unanimous R4 agree, got %+v", rootEvs2)
+	}
+}
+
+func TestDiscussionSequentialSoleFirstReviseConvergesImmediately(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "Fast Sequential Consensus",
+		"topic":      "Choose wire encoding format.",
+		"mode":       "debate",
+		"max_rounds": 3,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi"},
+			{"key": "backend", "agent": "pi"},
+			{"key": "reviewer", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+
+	// R1 (parallel)
+	r.tick()
+	workers := map[string]client{}
+	for _, l := range h.launches {
+		w := r.worker(l)
+		ev := w.take()
+		pKey := ev["discussion"].(obj)["participant"].(string)
+		workers[pKey] = w
+		confirmAllRequired(w, ev)
+		stance := "propose"
+		if pKey != "arch" {
+			stance = "concerns"
+		}
+		w.call("complete", obj{"delivery": ev["id"], "summary": pKey + " R1", "stance": stance})
+	}
+
+	// R2 (sequential): speaker 0 (arch) submits "revise", then speakers 1 & 2
+	// BOTH read arch's R2 revision and submit "agree" -> converges immediately!
+	r.tick()
+	evA2 := workers["arch"].take()
+	confirmAllRequired(workers["arch"], evA2)
+	workers["arch"].call("complete", obj{"delivery": evA2["id"], "summary": "Unified JSONL framing", "stance": "revise"})
+
+	r.tick()
+	evB2 := workers["backend"].take()
+	confirmAllRequired(workers["backend"], evB2)
+	workers["backend"].call("complete", obj{"delivery": evB2["id"], "summary": "Verified JSONL framing", "stance": "agree"})
+
+	r.tick()
+	evR2 := workers["reviewer"].take()
+	confirmAllRequired(workers["reviewer"], evR2)
+	workers["reviewer"].call("complete", obj{"delivery": evR2["id"], "summary": "Approved JSONL framing", "stance": "agree"})
+
+	evs := events(r.call("receive", nil))
+	if len(evs) != 1 || evs[0].(obj)["type"] != "discussion.converged" {
+		t.Fatalf("expected immediate convergence on sequential [revise, agree, agree], got %+v", evs)
+	}
+	info := r.call("read", obj{"ref": discID})
+	if info["state"] != "converged" || int(info["round"].(float64)) != 2 {
+		t.Fatalf("expected converged at round 2, got %+v", info)
+	}
+	// M7: accepted speaker-0 revise in a converged round must NOT appear under
+	// Unresolved Objections & Revisions either before or after conclude.
+	sumConverged := r.call("read", obj{"ref": discID, "view": "full"})["text"].(string)
+	if strings.Contains(sumConverged, "## Unresolved Objections & Revisions") {
+		t.Fatalf("converged [revise, agree, agree] summary falsely listed unresolved objections/revisions:\n%s", sumConverged)
+	}
+	r.call("discuss.conclude", obj{"discussion": discID})
+	sumConcluded := r.call("read", obj{"ref": discID, "view": "full"})["text"].(string)
+	if strings.Contains(sumConcluded, "## Unresolved Objections & Revisions") {
+		t.Fatalf("concluded [revise, agree, agree] summary falsely listed unresolved objections/revisions:\n%s", sumConcluded)
+	}
+}
+
+func TestDiscussionFinalRoundFunnelStallDetectionAndSynthesizerArbiter(t *testing.T) {
+	// 1. Validation checks on synthesizer.
+	rVal, _, _ := setupDiscussion(t)
+	// Reject synthesizer on 1v1.
+	rVal.bad("discuss.start", obj{
+		"title":        "No Synth 1v1",
+		"topic":        "Topic",
+		"participants": []obj{{"key": "solo", "agent": "pi"}},
+		"synthesizer":  obj{"agent": "pi"},
+	})
+	// Reject unknown participant reference.
+	rVal.bad("discuss.start", obj{
+		"title": "Bad Synth Participant",
+		"topic": "Topic",
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+		"synthesizer": obj{"participant": "missing"},
+	})
+	// Reject mixing participant with agent.
+	rVal.bad("discuss.start", obj{
+		"title": "Mixed Synth",
+		"topic": "Topic",
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+		"synthesizer": obj{"participant": "a", "agent": "pi"},
+	})
+	// Reject 6 participants + independent synthesizer (exceeds 6-worker cap).
+	rVal.bad("discuss.start", obj{
+		"title": "Seven Workers",
+		"topic": "Topic",
+		"participants": []obj{
+			{"key": "p1", "agent": "pi"},
+			{"key": "p2", "agent": "pi"},
+			{"key": "p3", "agent": "pi"},
+			{"key": "p4", "agent": "pi"},
+			{"key": "p5", "agent": "pi"},
+			{"key": "p6", "agent": "pi"},
+		},
+		"synthesizer": obj{"agent": "pi"},
+	})
+
+	// 2. Full end-to-end: 2 participants + independent synthesizer + stall + block/retry + continue.
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"team_title": "Arbitrated Cache Debate",
+		"title":      "Cache Strategy Arbitration",
+		"topic":      "Choose between write-through and async invalidation.",
+		"mode":       "debate",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi", "focus": "Simplicity"},
+			{"key": "backend", "agent": "pi", "focus": "Throughput"},
+		},
+		"synthesizer": obj{
+			"agent": "pi",
+			"focus": "Neutral arbiter prioritizing reliability",
+		},
+	})
+	teamID := started["team"].(string)
+	discID := started["discussion"].(string)
+
+	// R1 (parallel): only the 2 debaters launch (synthesizer stays lazy until needed!).
+	r.tick()
+	if len(h.launches) != 2 {
+		t.Fatalf("expected 2 debater launches in R1 (synthesizer lazy), got %d", len(h.launches))
+	}
+	workers := map[string]client{}
+	for _, l := range h.launches {
+		w := r.worker(l)
+		ev := w.take()
+		pKey := ev["discussion"].(obj)["participant"].(string)
+		workers[pKey] = w
+		confirmAllRequired(w, ev)
+		stance := "concerns"
+		if pKey == "backend" {
+			stance = "object"
+		}
+		w.call("complete", obj{"delivery": ev["id"], "summary": pKey + " R1 objection", "stance": stance})
+	}
+
+	// R2 (FINAL ROUND, sequential): verify FINAL ROUND funnel text and no truncation.
+	r.tick()
+	evA2 := workers["arch"].take()
+	a2Text := evA2["text"].(string)
+	if strings.HasSuffix(a2Text, "…") || !strings.Contains(a2Text, "FINAL ROUND") {
+		t.Fatalf("expected untruncated FINAL ROUND funnel prompt:\n%s", a2Text)
+	}
+	confirmAllRequired(workers["arch"], evA2)
+	workers["arch"].call("complete", obj{"delivery": evA2["id"], "summary": "Still concerned about complexity", "stance": "concerns"})
+
+	r.tick()
+	evB2 := workers["backend"].take()
+	confirmAllRequired(workers["backend"], evB2)
+	workers["backend"].call("complete", obj{"delivery": evB2["id"], "summary": "Still objects to write amplification", "stance": "object"})
+
+	// After R2 hits max_rounds without consensus, discussion enters synthesizing
+	// (NOT max_rounds yet!) and detects stall across R1->R2!
+	midInfo := r.call("read", obj{"ref": discID})
+	if midInfo["state"] != "synthesizing" {
+		t.Fatalf("expected state=synthesizing after unresolved final round, got %+v", midInfo)
+	}
+	if midInfo["stalled"] != true {
+		t.Fatalf("expected stalled=true after persistent R1/R2 objections, got %+v", midInfo)
+	}
+
+	// Tick launches the independent synthesizer worker!
+	r.tick()
+	if len(h.launches) != 3 {
+		t.Fatalf("expected 3rd launch for independent synthesizer, got %d", len(h.launches))
+	}
+	synthW := r.worker(h.launches[2])
+	evSyn := synthW.take()
+	synMeta := evSyn["discussion"].(obj)
+	if synMeta["synthesis"] != true {
+		t.Fatalf("expected discussion.synthesis=true on arbiter delivery, got %+v", synMeta)
+	}
+	synText := evSyn["text"].(string)
+	if strings.HasSuffix(synText, "…") || !strings.Contains(synText, "Recommended Unified Design") {
+		t.Fatalf("expected untruncated arbiter synthesis prompt:\n%s", synText)
+	}
+
+	// Test block -> retry recovery while synthesizing: must restore to synthesizing!
+	synthW.call("block", obj{"delivery": evSyn["id"], "text": "temporary tool failure"})
+	if st := r.call("read", obj{"ref": discID})["state"]; st != "blocked" {
+		t.Fatalf("expected blocked when synthesizer blocks, got %v", st)
+	}
+	r.call("retry", obj{"task": evSyn["task"]})
+	if st := r.call("read", obj{"ref": discID})["state"]; st != "synthesizing" {
+		t.Fatalf("expected retry of synthesis task to restore state=synthesizing, got %v", st)
+	}
+	r.tick()
+	evSyn2 := synthW.take()
+	confirmAllRequired(synthW, evSyn2)
+	draft := synthW.call("result.prepare", nil)
+	synthBody := "## Recommended Unified Design\nUse write-through for hot metadata keys and bounded async invalidation for bulk entries.\n\n## Minority Objections & Residual Risks\nBackend noted write amplification under burst updates."
+	if err := os.WriteFile(draft["path"].(string), []byte(synthBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Synthesis turn completes WITHOUT stance!
+	synthW.call("complete", obj{
+		"delivery":   evSyn2["id"],
+		"summary":    "Arbiter verdict: hybrid write-through for hot keys + async bulk invalidation",
+		"result_ref": draft["result_ref"],
+	})
+
+	// Root wakes with discussion.synthesized (drain any earlier blocked notice first).
+	evs := events(r.call("receive", nil))
+	sawSynthesized := false
+	for _, raw := range evs {
+		if raw.(obj)["type"] == "discussion.synthesized" {
+			sawSynthesized = true
+		}
+	}
+	if !sawSynthesized {
+		t.Fatalf("expected discussion.synthesized root wakeup, got %+v", evs)
+	}
+
+	sumDoc := r.call("read", obj{"ref": discID, "view": "full"})["text"].(string)
+	for _, want := range []string{
+		"## Stall / Deadlock Detected",
+		"## Arbiter Synthesis & Final Recommendation",
+		"Use write-through for hot metadata keys",
+	} {
+		if !strings.Contains(sumDoc, want) {
+			t.Fatalf("synthesized summary missing %q:\n%s", want, sumDoc)
+		}
+	}
+
+	// Verify dashboard snapshot & chat projection include Stalled + Synthesis.
+	snap, err := r.b.WatchDashboard(t.Context(), teamID, 0, 0)
+	if err != nil {
+		t.Fatalf("WatchDashboard: %v", err)
+	}
+	if len(snap.Discussions) != 1 || snap.Discussions[0].State != "synthesized" || !snap.Discussions[0].Stalled || snap.Discussions[0].Synthesis == nil {
+		t.Fatalf("unexpected dashboard discussion projection: %+v", snap.Discussions)
+	}
+	sawChatSynth := false
+	for _, cm := range snap.Chat {
+		if cm.Stance == "synthesis" && strings.Contains(cm.Summary, "Arbiter verdict") {
+			sawChatSynth = true
+		}
+	}
+	if !sawChatSynth {
+		t.Fatalf("expected synthesis message in Snapshot.Chat, got %+v", snap.Chat)
+	}
+
+	// Verify discuss.continue works cleanly from synthesized state!
+	r.call("discuss.continue", obj{
+		"discussion": discID,
+		"guidance":   "Accept arbiter hybrid unless blocking bugs remain.",
+		"rounds":     1,
+	})
+	for _, key := range []string{"arch", "backend"} {
+		r.tick()
+		ev := workers[key].take()
+		confirmAllRequired(workers[key], ev)
+		workers[key].call("complete", obj{"delivery": ev["id"], "summary": key + " signs off", "stance": "agree"})
+	}
+	if st := r.call("read", obj{"ref": discID})["state"]; st != "converged" {
+		t.Fatalf("expected converged after follow-up round, got %v", st)
+	}
+
+	// 3. Reusing an existing participant as synthesizer allows 6 participants (0 extra slots).
+	r6, h6, _ := setupDiscussion(t)
+	s6 := r6.call("discuss.start", obj{
+		"title":      "Six Plus Reuse Synth",
+		"topic":      "Check 6-slot reuse",
+		"mode":       "parallel",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "p1", "agent": "pi"},
+			{"key": "p2", "agent": "pi"},
+			{"key": "p3", "agent": "pi"},
+			{"key": "p4", "agent": "pi"},
+			{"key": "p5", "agent": "pi"},
+			{"key": "p6", "agent": "pi"},
+		},
+		"synthesizer": obj{"participant": "p1"},
+	})
+	d6 := s6["discussion"].(string)
+	r6.tick()
+	if len(h6.launches) != 6 {
+		t.Fatalf("expected 6 launches, got %d", len(h6.launches))
+	}
+	w6 := map[string]client{}
+	for _, l := range h6.launches {
+		w := r6.worker(l)
+		ev := w.take()
+		k := ev["discussion"].(obj)["participant"].(string)
+		w6[k] = w
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": k + " R1", "stance": "concerns"})
+	}
+	r6.tick()
+	for _, k := range []string{"p1", "p2", "p3", "p4", "p5", "p6"} {
+		ev := w6[k].take()
+		confirmAllRequired(w6[k], ev)
+		w6[k].call("complete", obj{"delivery": ev["id"], "summary": k + " R2", "stance": "concerns"})
+	}
+	// p1 receives synthesis turn in its EXISTING session (no 7th launch!).
+	r6.tick()
+	if len(h6.launches) != 6 {
+		t.Fatalf("reused participant synthesizer should not launch 7th worker, got %d", len(h6.launches))
+	}
+	evSyn6 := w6["p1"].take()
+	confirmAllRequired(w6["p1"], evSyn6)
+	w6["p1"].call("complete", obj{"delivery": evSyn6["id"], "summary": "p1 arbiter verdict"})
+	if st := r6.call("read", obj{"ref": d6})["state"]; st != "synthesized" {
+		t.Fatalf("expected synthesized on 6-participant reused synth, got %v", st)
+	}
+}
+
+func TestDiscussionParallelRoundNeverLeaksSameRoundPeerOnStaggeredReceiveOrRetry(t *testing.T) {
+	for _, mode := range []string{"parallel", "debate"} {
+		t.Run(mode, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			started := r.call("discuss.start", obj{
+				"title":      "Parallel Blindness Invariant " + mode,
+				"topic":      "Parallel peers must not see same-round answers via delivery or read.",
+				"mode":       mode,
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "arch", "agent": "pi"},
+					{"key": "backend", "agent": "pi"},
+				},
+			})
+			discID := started["discussion"].(string)
+			r.tick()
+			if len(h.launches) != 2 {
+				t.Fatalf("expected 2 launches, got %d", len(h.launches))
+			}
+
+			var launchArch, launchBack Launch
+			for _, l := range h.launches {
+				if strings.Contains(l.Prompt, "arch") {
+					launchArch = l
+				} else {
+					launchBack = l
+				}
+			}
+			if launchArch.Task == "" || launchBack.Task == "" {
+				launchArch, launchBack = h.launches[0], h.launches[1]
+			}
+			wA := r.worker(launchArch)
+			wB := r.worker(launchBack)
+
+			// Arch receives and completes R1 BEFORE backend ever calls receive!
+			evA1 := wA.take()
+			aKey := evA1["discussion"].(obj)["participant"].(string)
+			aTaskID := evA1["task"].(string)
+			confirmAllRequired(wA, evA1)
+			resA1 := wA.call("complete", obj{"delivery": evA1["id"], "summary": "SECRET_SAME_ROUND_THESIS", "stance": "propose"})
+			aRef := resA1["ref"].(string)
+
+			assertReadBlockedForB := func(phase string) {
+				t.Helper()
+				// 1. read on discussion ID must hide arch's R1 stance, summary, result_ref, result_path.
+				discView := wB.call("read", obj{"ref": discID})
+				rawJSON, _ := json.Marshal(discView)
+				if strings.Contains(string(rawJSON), "SECRET_SAME_ROUND_THESIS") || strings.Contains(string(rawJSON), aRef) {
+					t.Fatalf("%s: worker B read(discID) leaked peer A R1 answer: %s", phase, rawJSON)
+				}
+				for _, rawP := range discView["participants"].([]any) {
+					pm := rawP.(obj)
+					if pm["key"] == aKey && pm["latest_stance"] != "" {
+						t.Fatalf("%s: worker B read(discID) leaked peer A latest_stance=%q", phase, pm["latest_stance"])
+					}
+				}
+				// 2. read on peer A's task ID and result ref must be denied to worker B!
+				wB.bad("read", obj{"ref": aTaskID})
+				wB.bad("read", obj{"ref": aRef})
+				// 3. Root STILL sees complete visibility!
+				rootView := r.call("read", obj{"ref": discID})
+				rootJSON, _ := json.Marshal(rootView)
+				if !strings.Contains(string(rootJSON), "SECRET_SAME_ROUND_THESIS") || !strings.Contains(string(rootJSON), aRef) {
+					t.Fatalf("%s: root lost visibility of peer A R1 answer: %s", phase, rootJSON)
+				}
+			}
+
+			// Even BEFORE backend receives, backend cannot peek at arch's R1 answer via read!
+			assertReadBlockedForB("pre-receive R1")
+
+			evB1 := wB.take()
+			assertNoLeak := func(label string, ev obj) {
+				t.Helper()
+				txt := ev["text"].(string)
+				if strings.Contains(txt, "SECRET_SAME_ROUND_THESIS") {
+					t.Fatalf("%s leaked same-round peer summary into text:\n%s", label, txt)
+				}
+				peers := ev["discussion"].(obj)["peers"].([]any)
+				for _, raw := range peers {
+					pm := raw.(obj)
+					if pm["key"] == aKey {
+						if pm["latest_stance"] != nil && pm["latest_stance"] != "" {
+							t.Fatalf("%s leaked same-round peer stance %q into peers: %+v", label, pm["latest_stance"], pm)
+						}
+						if pm["latest_summary"] != nil && pm["latest_summary"] != "" {
+							t.Fatalf("%s leaked same-round peer summary %q into peers: %+v", label, pm["latest_summary"], pm)
+						}
+					}
+				}
+			}
+			assertNoLeak("staggered R1 receive", evB1)
+			assertReadBlockedForB("post-receive R1")
+
+			// Retry backend's R1 task after arch completed R1: STILL must not leak via delivery or read!
+			wB.call("block", obj{"delivery": evB1["id"], "text": "transient"})
+			r.call("retry", obj{"task": evB1["task"]})
+			assertReadBlockedForB("during retry before tick")
+			r.tick()
+			evB1Retry := wB.take()
+			assertNoLeak("retried R1 receive", evB1Retry)
+			assertReadBlockedForB("after retry receive")
+
+			confirmAllRequired(wB, evB1Retry)
+			wB.call("complete", obj{"delivery": evB1Retry["id"], "summary": "Backend independent R1", "stance": "concerns"})
+
+			// In R2, backend MUST now see arch's R1 answer via delivery AND read!
+			r.tick()
+			if mode == "debate" {
+				// Sequential R2: arch speaks first, then backend can see BOTH arch R1 and arch R2!
+				evA2 := wA.take()
+				confirmAllRequired(wA, evA2)
+				resA2 := wA.call("complete", obj{"delivery": evA2["id"], "summary": "ARCH_R2_REVISION", "stance": "revise"})
+				r.tick()
+				evB2 := wB.take()
+				sawArchR2 := false
+				for _, raw := range evB2["discussion"].(obj)["peers"].([]any) {
+					pm := raw.(obj)
+					if pm["key"] == aKey && pm["latest_stance"] == "revise" && pm["latest_summary"] == "ARCH_R2_REVISION" {
+						sawArchR2 = true
+					}
+				}
+				if !sawArchR2 {
+					t.Fatalf("expected sequential R2 delivery to include arch's R2 revision, got %+v", evB2["discussion"])
+				}
+				// Backend CAN read arch's R1 result AND arch's earlier sequential R2 result!
+				wB.call("read", obj{"ref": aRef})
+				wB.call("read", obj{"ref": resA2["ref"]})
+				return
+			}
+
+			evB2 := wB.take()
+			sawArchR1 := false
+			for _, raw := range evB2["discussion"].(obj)["peers"].([]any) {
+				pm := raw.(obj)
+				if pm["key"] == aKey && pm["latest_stance"] == "propose" && pm["latest_summary"] == "SECRET_SAME_ROUND_THESIS" {
+					sawArchR1 = true
+				}
+			}
+			if !sawArchR1 {
+				t.Fatalf("expected R2 delivery to include arch's R1 stance/summary, got %+v", evB2["discussion"])
+			}
+			// Backend CAN read arch's R1 task & result in R2!
+			wB.call("read", obj{"ref": aTaskID})
+			wB.call("read", obj{"ref": aRef})
+		})
+	}
+}
+
+func TestDiscussionParallelRoundHidesPeerBlockReasonAndTaskThreads(t *testing.T) {
+	for _, mode := range []string{"parallel", "debate"} {
+		t.Run(mode, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			started := r.call("discuss.start", obj{
+				"title":      "Hidden Block Reason And Thread " + mode,
+				"topic":      "Parallel peer must not see peer block reason or task-linked questions.",
+				"mode":       mode,
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "a", "agent": "pi"},
+					{"key": "b", "agent": "pi"},
+				},
+			})
+			discID := started["discussion"].(string)
+			r.tick()
+			wA, wB := r.worker(h.launches[0]), r.worker(h.launches[1])
+			evA, evB := wA.take(), wB.take()
+			aTaskID := evA["task"].(string)
+			_ = evB
+
+			// A asks root a question linked to A's R1 task, then blocks with a distinct secret marker.
+			rootID := r.call("read", obj{"ref": "self"})["self"].(string)
+			asked := wA.call("send", obj{"to": rootID, "kind": "question", "task": aTaskID, "text": "SECRET_QUESTION_PROPOSAL"})
+			msgID := asked["id"].(string)
+			threadID := asked["thread"].(string)
+			wA.call("block", obj{"delivery": evA["id"], "text": "SECRET_BLOCK_PROPOSAL"})
+
+			// 1. B calling read(discID), discuss.list, and read("team") MUST NOT see SECRET_BLOCK_PROPOSAL!
+			for name, resp := range map[string]obj{
+				"read(disc)":   wB.call("read", obj{"ref": discID}),
+				"discuss.list": wB.call("discuss.list", nil),
+				"read(team)":   wB.call("read", obj{"ref": "team"}),
+			} {
+				raw, _ := json.Marshal(resp)
+				if strings.Contains(string(raw), "SECRET_BLOCK_PROPOSAL") {
+					t.Fatalf("%s as peer B leaked peer A block reason: %s", name, raw)
+				}
+			}
+
+			// 2. B calling read on A's task threads, thread ID, or direct message MUST NOT see SECRET_QUESTION_PROPOSAL!
+			wB.bad("read", obj{"ref": aTaskID, "view": "threads"})
+			thResp := wB.call("read", obj{"ref": threadID})
+			if rawTh, _ := json.Marshal(thResp); strings.Contains(string(rawTh), "SECRET_QUESTION_PROPOSAL") {
+				t.Fatalf("peer B read(threadID) leaked peer A task question: %s", rawTh)
+			}
+			wB.bad("question.status", obj{"ref": msgID})
+			wB.bad("read", obj{"ref": msgID})
+			for _, participant := range []client{wA, r} {
+				participant.call("question.status", obj{"ref": msgID})
+			}
+
+			// 2b. When A also sends a direct message to B linked to A's hidden task,
+			// B CAN list its own message via read(aTaskID, view="threads") while
+			// A's unrelated question to root remains strictly hidden!
+			bID := wB.call("read", obj{"ref": "self"})["self"].(string)
+			direct := wA.call("send", obj{"to": bID, "kind": "question", "task": aTaskID, "text": "DIRECT_MSG_TO_B"})
+			wB.call("question.status", obj{"ref": direct["id"]})
+			wB.call("read", obj{"ref": direct["id"]})
+			bThreads := wB.call("read", obj{"ref": aTaskID, "view": "threads"})
+			rawBThreads, _ := json.Marshal(bThreads)
+			if !strings.Contains(string(rawBThreads), "DIRECT_MSG_TO_B") {
+				t.Fatalf("peer B could not read its own direct message on A's task via view=threads: %s", rawBThreads)
+			}
+			if strings.Contains(string(rawBThreads), "SECRET_QUESTION_PROPOSAL") {
+				t.Fatalf("peer B view=threads leaked A-to-root question alongside B's direct message: %s", rawBThreads)
+			}
+
+			// 3. Root STILL sees full block reason and A's question!
+			rootDisc := r.call("read", obj{"ref": discID})
+			if rawR, _ := json.Marshal(rootDisc); !strings.Contains(string(rawR), "SECRET_BLOCK_PROPOSAL") {
+				t.Fatalf("root lost block reason visibility: %s", rawR)
+			}
+			rootThreads := r.call("read", obj{"ref": aTaskID, "view": "threads"})
+			if rawRT, _ := json.Marshal(rootThreads); !strings.Contains(string(rawRT), "SECRET_QUESTION_PROPOSAL") {
+				t.Fatalf("root lost task thread visibility: %s", rawRT)
+			}
+		})
+	}
+}
+
+func TestDiscussionSynthesizerLaunchAndWakePromptsOmitStance(t *testing.T) {
+	// 1. Independent synthesizer launch prompt must NOT request stance.
+	r, h, _ := setupDiscussion(t)
+	r.call("discuss.start", obj{
+		"title":      "Independent Synth Prompt Check",
+		"topic":      "Verify launch prompt omits stance on synthesis.",
+		"mode":       "parallel",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "a", "agent": "pi"},
+			{"key": "b", "agent": "pi"},
+		},
+		"synthesizer": obj{"agent": "pi"},
+	})
+	r.tick()
+	var wInd []client
+	for _, l := range h.launches {
+		w := r.worker(l)
+		wInd = append(wInd, w)
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "R1 concern", "stance": "concerns"})
+	}
+	r.tick()
+	for _, w := range wInd {
+		ev := w.take()
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": "R2 concern", "stance": "concerns"})
+	}
+	r.tick()
+	if len(h.launches) != 3 {
+		t.Fatalf("expected 3rd launch for independent synthesizer, got %d", len(h.launches))
+	}
+	launchPrompt := h.launches[2].Prompt
+	if strings.Contains(launchPrompt, `including "stance"`) || !strings.Contains(launchPrompt, "omit stance") {
+		t.Fatalf("independent synthesizer launch prompt must instruct omitting stance, got:\n%s", launchPrompt)
+	}
+
+	// 2. Reused participant synthesizer wake prompt (codex in-place wake) must also omit stance.
+	r2, h2, _ := setupDiscussion(t)
+	r2.call("discuss.start", obj{
+		"title":      "Reused Synth Prompt Check",
+		"topic":      "Verify wake delivery omits stance on synthesis.",
+		"mode":       "parallel",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "a", "agent": "codex"},
+			{"key": "b", "agent": "pi"},
+		},
+		"synthesizer": obj{"participant": "a"},
+	})
+	r2.tick()
+	wByKey := map[string]client{}
+	for _, l := range h2.launches {
+		w := r2.worker(l)
+		if l.Provider == "codex" {
+			w.call("event", obj{"kind": "start", "session": "cx-synth-1", "turn": "t1", "text": l.Prompt})
+		}
+		ev := w.take()
+		k := ev["discussion"].(obj)["participant"].(string)
+		wByKey[k] = w
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": k + " R1 concern", "stance": "concerns"})
+		if l.Provider == "codex" {
+			w.call("event", obj{"kind": "stop", "session": "cx-synth-1", "turn": "t1", "text": "done"})
+		}
+	}
+	r2.tick()
+	for _, k := range []string{"a", "b"} {
+		if k == "a" {
+			if len(h2.wakes) != 1 {
+				t.Fatalf("expected a single second-round wake, got %v", h2.wakes)
+			}
+			// Only the actual wake carries the delivery ID. Free text starts a manual turn.
+			prompt := strings.TrimPrefix(h2.wakes[0], "codex:cx-synth-1:")
+			wByKey[k].call("event", obj{"kind": "start", "session": "cx-synth-1", "turn": "t2", "text": prompt})
+		}
+		ev := wByKey[k].take()
+		confirmAllRequired(wByKey[k], ev)
+		wByKey[k].call("complete", obj{"delivery": ev["id"], "summary": k + " R2 concern", "stance": "concerns"})
+		if k == "a" {
+			wByKey[k].call("event", obj{"kind": "stop", "session": "cx-synth-1", "turn": "t2", "text": "done"})
+		}
+	}
+	r2.tick()
+	if len(h2.wakes) < 2 {
+		t.Fatalf("expected wake prompt for reused codex synthesizer, wakes=%v", h2.wakes)
+	}
+	lastWake := h2.wakes[len(h2.wakes)-1]
+	if strings.Contains(lastWake, `including "stance"`) || !strings.Contains(lastWake, "omit stance") {
+		t.Fatalf("reused synthesizer wake prompt must instruct omitting stance, got:\n%s", lastWake)
+	}
+	evSyn := wByKey["a"].take()
+	synText := evSyn["text"].(string)
+	if strings.Contains(synText, `including "stance"`) || !strings.Contains(synText, "no stance required") {
+		t.Fatalf("reused synthesizer delivery must not ask for stance, got:\n%s", synText)
+	}
+	// Passing stance on synthesis must be rejected; omitting stance succeeds.
+	confirmAllRequired(wByKey["a"], evSyn)
+	wByKey["a"].bad("complete", obj{"delivery": evSyn["id"], "summary": "bad", "stance": "agree"})
+	wByKey["a"].call("complete", obj{"delivery": evSyn["id"], "summary": "clean synthesis"})
+}
+
+func TestDiscussionCloseAfterFailureRetiresIdleWorkersAndHonorsHoldTakeover(t *testing.T) {
+	for _, closeMethod := range []string{"discuss.conclude", "discuss.cancel"} {
+		t.Run(closeMethod, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			started := r.call("discuss.start", obj{
+				"title":      "Close After Block " + closeMethod,
+				"topic":      "Closing after failure must retire idle workers cleanly.",
+				"mode":       "parallel",
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "a", "agent": "pi"},
+					{"key": "b", "agent": "pi"},
+				},
+			})
+			teamID := started["team"].(string)
+			discID := started["discussion"].(string)
+			r.tick()
+			lA, lB := h.launches[0], h.launches[1]
+			wA, wB := r.worker(lA), r.worker(lB)
+			evA, evB := wA.take(), wB.take()
+			confirmAllRequired(wA, evA)
+			wA.call("complete", obj{"delivery": evA["id"], "summary": "A done", "stance": "propose"})
+			// Worker B blocks (which clears Active and ExitTask on member B).
+			wB.call("block", obj{"delivery": evB["id"], "text": "B crashed"})
+
+			// Close discussion immediately while B is blocked.
+			r.call(closeMethod, obj{"discussion": discID})
+			r.tick()
+
+			// Both idle workers must now have ExitAfter armed; expire them and tick.
+			if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+				for _, mid := range []string{lA.Member, lB.Member} {
+					m := tx.member(mid)
+					if m == nil || !m.Online {
+						continue
+					}
+					if m.ExitAfter == 0 {
+						t.Fatalf("%s: expected ExitAfter armed on idle worker %s (ExitTask=%q Active=%q)", closeMethod, mid, m.ExitTask, m.Active)
+					}
+					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+				}
+				tx.dirty = true
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r.tick()
+			if len(h.closed) != 2 {
+				t.Fatalf("%s: expected both idle workers retired after grace, closed=%v", closeMethod, h.closed)
+			}
+		})
+	}
+
+	// Held and TakenOver workers must stay open even after conclude!
+	t.Run("preserves_held_and_taken_over", func(t *testing.T) {
+		r, h, _ := setupDiscussion(t)
+		started := r.call("discuss.start", obj{
+			"title":      "Guard Held And Takeover",
+			"topic":      "Do not retire held or taken-over workers on close.",
+			"mode":       "parallel",
+			"max_rounds": 2,
+			"participants": []obj{
+				{"key": "a", "agent": "pi"},
+				{"key": "b", "agent": "pi"},
+			},
+		})
+		teamID := started["team"].(string)
+		discID := started["discussion"].(string)
+		r.tick()
+		lA, lB := h.launches[0], h.launches[1]
+		wA, wB := r.worker(lA), r.worker(lB)
+		evA, evB := wA.take(), wB.take()
+		wA.call("block", obj{"delivery": evA["id"], "text": "A blocked"})
+		wB.call("block", obj{"delivery": evB["id"], "text": "B blocked"})
+
+		// Hold A and mark B TakenOver.
+		r.call("hold", obj{"agent": lA.Member})
+		if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+			tx.member(lB.Member).TakenOver = true
+			tx.dirty = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		r.call("discuss.conclude", obj{"discussion": discID})
+		r.tick()
+		r.tick()
+		if len(h.closed) != 0 {
+			t.Fatalf("held/taken-over workers must not be retired on close, closed=%v", h.closed)
+		}
+
+		// Releasing held worker A AFTER close must now retire A cleanly while keeping taken-over B open!
+		r.call("release", obj{"agent": lA.Member})
+		r.tick()
+		if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+			m := tx.member(lA.Member)
+			if m.ExitAfter == 0 {
+				t.Fatalf("expected ExitAfter armed for released worker A after close (ExitTask=%q)", m.ExitTask)
+			}
+			m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+			tx.dirty = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.tick()
+		if len(h.closed) != 1 || h.closed[0] != "block"+lA.Member {
+			t.Fatalf("expected only released worker A closed after release, got closed=%v", h.closed)
+		}
+	})
+
+	// H3: Native worker receives start hook (Busy=true), blocks, root concludes/cancels BEFORE stop ->
+	// must NOT close while Busy, and MUST retire cleanly once stop arrives!
+	for _, closeMethod := range []string{"discuss.conclude", "discuss.cancel"} {
+		t.Run("block_before_stop_"+closeMethod, func(t *testing.T) {
+			r, h, _ := setupDiscussion(t)
+			started := r.call("discuss.start", obj{
+				"title":      "Block Before Stop " + closeMethod,
+				"topic":      "Closing while blocked worker is still busy must retire after stop.",
+				"mode":       "parallel",
+				"max_rounds": 2,
+				"participants": []obj{
+					{"key": "a", "agent": "codex"},
+					{"key": "b", "agent": "pi"},
+				},
+			})
+			teamID := started["team"].(string)
+			discID := started["discussion"].(string)
+			r.tick()
+			var lCodex, lPi Launch
+			for _, l := range h.launches {
+				if l.Provider == "codex" {
+					lCodex = l
+				} else {
+					lPi = l
+				}
+			}
+			wC, wP := r.worker(lCodex), r.worker(lPi)
+			wC.call("event", obj{"kind": "start", "session": "cx-blk-1", "turn": "t1", "text": lCodex.Prompt})
+			evC := wC.take()
+			evP := wP.take()
+			confirmAllRequired(wP, evP)
+			wP.call("complete", obj{"delivery": evP["id"], "summary": "P done", "stance": "propose"})
+			// Codex blocks BEFORE sending its stop hook (Busy stays true while Active/Current/ExitTask clear).
+			wC.call("block", obj{"delivery": evC["id"], "text": "codex blocked before stop"})
+
+			// Root closes discussion BEFORE codex stop hook arrives!
+			r.call(closeMethod, obj{"discussion": discID})
+			r.tick()
+			if slices.Contains(h.closed, "block"+lCodex.Member) {
+				t.Fatalf("%s: closed codex pane while still Busy before stop", closeMethod)
+			}
+
+			// Now codex stop hook arrives -> clears Busy, next tick arms grace -> expires -> retires!
+			wC.call("event", obj{"kind": "stop", "session": "cx-blk-1", "turn": "t1", "text": "stopped"})
+			r.tick()
+			if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+				for _, mid := range []string{lCodex.Member, lPi.Member} {
+					m := tx.member(mid)
+					if m == nil || !m.Online {
+						continue
+					}
+					if m.ExitAfter == 0 {
+						t.Fatalf("%s: expected ExitAfter armed on %s after stop (ExitTask=%q Busy=%v Turn=%q)", closeMethod, mid, m.ExitTask, m.Busy, m.Turn)
+					}
+					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+				}
+				tx.dirty = true
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			r.tick()
+			if len(h.closed) != 2 {
+				t.Fatalf("%s: expected both codex and pi workers retired after stop, closed=%v", closeMethod, h.closed)
+			}
+		})
+	}
+}
+
+func TestDiscussionPartialContinuationObjectionNotHiddenByPriorConvergence(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "Partial Continue Objection",
+		"topic":      "New objection in partial continuation must not be hidden by prior round convergence.",
+		"mode":       "debate",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi"},
+			{"key": "backend", "agent": "pi"},
+		},
+	})
+	discID := started["discussion"].(string)
+
+	// R1 (parallel)
+	r.tick()
+	workers := map[string]client{}
+	for _, l := range h.launches {
+		w := r.worker(l)
+		ev := w.take()
+		k := ev["discussion"].(obj)["participant"].(string)
+		workers[k] = w
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": k + " R1", "stance": "propose"})
+	}
+	// R2 (sequential): arch revises, backend agrees -> R2 converges!
+	r.tick()
+	evA2 := workers["arch"].take()
+	confirmAllRequired(workers["arch"], evA2)
+	workers["arch"].call("complete", obj{"delivery": evA2["id"], "summary": "Unified R2 proposal", "stance": "revise"})
+	r.tick()
+	evB2 := workers["backend"].take()
+	confirmAllRequired(workers["backend"], evB2)
+	workers["backend"].call("complete", obj{"delivery": evB2["id"], "summary": "Agree with R2", "stance": "agree"})
+
+	if st := r.call("read", obj{"ref": discID})["state"]; st != "converged" {
+		t.Fatalf("expected R2 converged, got %v", st)
+	}
+
+	// Continue into R3; arch raises a NEW objection in R3, and root concludes BEFORE backend finishes R3!
+	r.call("discuss.continue", obj{
+		"discussion": discID,
+		"guidance":   "Check edge case discovered after R2.",
+		"rounds":     1,
+	})
+	r.tick()
+	evA3 := workers["arch"].take()
+	confirmAllRequired(workers["arch"], evA3)
+	workers["arch"].call("complete", obj{"delivery": evA3["id"], "summary": "NEW_R3_BLOCKING_OBJECTION", "stance": "object"})
+
+	r.call("discuss.conclude", obj{"discussion": discID})
+	sumText := r.call("read", obj{"ref": discID, "view": "full"})["text"].(string)
+	if !strings.Contains(sumText, "## Unresolved Objections & Revisions") || !strings.Contains(sumText, "NEW_R3_BLOCKING_OBJECTION") {
+		t.Fatalf("partial continuation R3 objection was suppressed by prior R2 convergence:\n%s", sumText)
+	}
+}
+
+func TestDiscussionContinuePreservesPriorSynthesisInRequiredAndBoard(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	started := r.call("discuss.start", obj{
+		"title":      "Continue After Synthesis",
+		"topic":      "Follow-up rounds must read prior arbiter synthesis.",
+		"mode":       "debate",
+		"max_rounds": 2,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi"},
+			{"key": "backend", "agent": "pi"},
+		},
+		"synthesizer": obj{"agent": "pi"},
+	})
+	teamID := started["team"].(string)
+	discID := started["discussion"].(string)
+	// R1 (parallel)
+	r.tick()
+	workers := map[string]client{}
+	for _, l := range h.launches {
+		w := r.worker(l)
+		ev := w.take()
+		k := ev["discussion"].(obj)["participant"].(string)
+		workers[k] = w
+		confirmAllRequired(w, ev)
+		w.call("complete", obj{"delivery": ev["id"], "summary": k + " R1", "stance": "concerns"})
+	}
+	// R2 (sequential)
+	for _, k := range []string{"arch", "backend"} {
+		r.tick()
+		ev := workers[k].take()
+		confirmAllRequired(workers[k], ev)
+		workers[k].call("complete", obj{"delivery": ev["id"], "summary": k + " R2", "stance": "concerns"})
+	}
+	r.tick()
+	synthW := r.worker(h.launches[2])
+	evSyn := synthW.take()
+	confirmAllRequired(synthW, evSyn)
+	synRes := synthW.call("complete", obj{"delivery": evSyn["id"], "summary": "R2 arbiter verdict"})
+	synRef := synRes["ref"].(string)
+
+	// Continue into Round 3.
+	r.call("discuss.continue", obj{
+		"discussion": discID,
+		"guidance":   "Review the arbiter verdict and verify edge cases.",
+		"rounds":     1,
+	})
+	r.tick()
+	evA3 := workers["arch"].take()
+
+	assertHasSynthRef := func(label string, ev obj) {
+		t.Helper()
+		foundReq := false
+		for _, raw := range ev["required"].([]any) {
+			if raw.(obj)["ref"] == synRef {
+				foundReq = true
+			}
+		}
+		if !foundReq {
+			t.Fatalf("%s missing prior synthesis ref %q in required: %+v", label, synRef, ev["required"])
+		}
+		refs, ok := ev["references"].(obj)
+		if !ok || refs["synthesis/r2"] != synRef {
+			t.Fatalf("%s missing synthesis/r2 (%q) in references: %+v", label, synRef, ev["references"])
+		}
+	}
+	assertHasSynthRef("initial R3 after continue", evA3)
+
+	// Retry arch's R3 task and verify synthesis ref survives retry!
+	workers["arch"].call("block", obj{"delivery": evA3["id"], "text": "retry check"})
+	r.call("retry", obj{"task": evA3["task"]})
+	r.tick()
+	evA3Retry := workers["arch"].take()
+	assertHasSynthRef("retried R3 after continue", evA3Retry)
+
+	// Verify WatchDashboard exposes archived SynthesisHistory with Round=2.
+	snap, err := r.b.WatchDashboard(t.Context(), teamID, 0, 0)
+	if err != nil {
+		t.Fatalf("WatchDashboard: %v", err)
+	}
+	if len(snap.Discussions) != 1 || len(snap.Discussions[0].SynthesisHistory) != 1 {
+		t.Fatalf("expected 1 archived synthesis in board.Discussion.SynthesisHistory, got %+v", snap.Discussions)
+	}
+	if got := snap.Discussions[0].SynthesisHistory[0]; got.Round != 2 || got.ResultRef != synRef {
+		t.Fatalf("unexpected SynthesisHistory entry: %+v", got)
+	}
+}
+
+func TestDiscussionPlanBoundSingleRoundIncludesFinalRoundFunnel(t *testing.T) {
+	r, h, _ := setupDiscussion(t)
+	planRef := r.draftPlanOnly()
+
+	// 1. Multi-agent plan-bound with max_rounds=1 MUST include FINAL ROUND funnel.
+	r.call("discuss.start", obj{
+		"title":      "Single Round Plan Review",
+		"topic":      "Review the attached plan in one round.",
+		"plan_ref":   planRef,
+		"mode":       "parallel",
+		"max_rounds": 1,
+		"participants": []obj{
+			{"key": "arch", "agent": "pi"},
+			{"key": "backend", "agent": "pi"},
+		},
+	})
+	r.tick()
+	ev := r.worker(h.launches[0]).take()
+	txt := ev["text"].(string)
+	if strings.HasSuffix(txt, "…") || !strings.Contains(txt, "FINAL ROUND") {
+		t.Fatalf("plan-bound multi-agent max_rounds=1 missing untruncated FINAL ROUND funnel:\n%s", txt)
+	}
+
+	// 2. 1v1 plan-bound with max_rounds=1 must NOT include multi-agent FINAL ROUND funnel.
+	r1v1, h1v1, _ := setupDiscussion(t)
+	planRef2 := r1v1.draftPlanOnly()
+	r1v1.call("discuss.start", obj{
+		"title":        "Single Round 1v1",
+		"topic":        "Solo review.",
+		"plan_ref":     planRef2,
+		"max_rounds":   1,
+		"participants": []obj{{"key": "solo", "agent": "pi"}},
+	})
+	r1v1.tick()
+	ev1v1 := r1v1.worker(h1v1.launches[0]).take()
+	if strings.Contains(ev1v1["text"].(string), "FINAL ROUND") {
+		t.Fatalf("1v1 max_rounds=1 should not include multi-agent FINAL ROUND funnel:\n%s", ev1v1["text"])
+	}
+}
+
+func TestDiscussionStallDetectionRequiresTwoConsecutiveZeroReviseRounds(t *testing.T) {
+	participants := []discussionParticipant{{Key: "p1"}, {Key: "p2"}}
+	makeRound := func(round int, stances []string) discussionRound {
+		turns := make([]discussionTurn, len(stances))
+		for i, st := range stances {
+			turns[i] = discussionTurn{
+				Participant: fmt.Sprintf("p%d", i+1),
+				State:       "done",
+				Stance:      st,
+			}
+		}
+		return discussionRound{Round: round, Turns: turns, FinishedAt: int64(1700000000 + round)}
+	}
+
+	// Case 1: R2 had a revise, R3 had zero revise -> NOT stalled (only 1 zero-revise round).
+	dRevPrev := &discussion{
+		Participants: participants,
+		Rounds: []discussionRound{
+			makeRound(1, []string{"propose", "object"}),
+			makeRound(2, []string{"revise", "object"}),
+			makeRound(3, []string{"agree", "object"}),
+		},
+	}
+	if stalled, reason := dRevPrev.detectStall(); stalled {
+		t.Fatalf("expected NOT stalled when previous round had revise, got stalled=%v reason=%q", stalled, reason)
+	}
+
+	// Case 2: Shrinking blockers R1 [object, concerns] -> R2 [agree, object] -> NOT stalled.
+	dShrink := &discussion{
+		Participants: participants,
+		Rounds: []discussionRound{
+			makeRound(1, []string{"object", "concerns"}),
+			makeRound(2, []string{"agree", "object"}),
+		},
+	}
+	if stalled, reason := dShrink.detectStall(); stalled {
+		t.Fatalf("expected NOT stalled when blockers shrank from 2 to 1, got stalled=%v reason=%q", stalled, reason)
+	}
+
+	// Case 3: Two consecutive zero-revise rounds with non-shrinking blockers -> STALLED.
+	dStalled := &discussion{
+		Participants: participants,
+		Rounds: []discussionRound{
+			makeRound(1, []string{"propose", "object"}),
+			makeRound(2, []string{"agree", "object"}),
+			makeRound(3, []string{"agree", "object"}),
+		},
+	}
+	if stalled, _ := dStalled.detectStall(); !stalled {
+		t.Fatalf("expected stalled on two consecutive zero-revise rounds with persistent blocker")
 	}
 }

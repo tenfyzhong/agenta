@@ -330,8 +330,8 @@ func TestOneOnOneContinuousDiscussion(t *testing.T) {
 			}
 			r.tick()
 
-			// For manualInbox providers (agy/claude), let idle timer retire the pane and save ResumeSession.
-			// For persistent providers (codex/opencode/pi), the pane must stay live!
+			// All discussion workers stay open while idle in awaiting_reply so
+			// neither the worker pane nor the team tab closes between turns.
 			if provider == "agy" || provider == "claude" {
 				if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
 					m := tx.member(l1.Member)
@@ -342,8 +342,8 @@ func TestOneOnOneContinuousDiscussion(t *testing.T) {
 					t.Fatal(err)
 				}
 				r.tick()
-				if len(h.closed) != 1 {
-					t.Fatalf("%s should retire idle pane while saving ResumeSession, closed=%v", provider, h.closed)
+				if len(h.closed) != 0 {
+					t.Fatalf("%s must stay open while idle in awaiting_reply until next turn is assigned, closed=%v", provider, h.closed)
 				}
 			} else {
 				if len(h.closed) != 0 {
@@ -360,6 +360,20 @@ func TestOneOnOneContinuousDiscussion(t *testing.T) {
 				t.Fatalf("unexpected discuss.continue receipt: %+v", cont)
 			}
 			r.tick()
+			if provider == "agy" || provider == "claude" {
+				// Now that R2 is assigned (a.Active != ""), expiring the 3s grace
+				// recycles ONLY the worker pane and immediately resumes with --resume.
+				if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+					m := tx.member(l1.Member)
+					m.ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+					tx.dirty = true
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				r.tick()
+				r.tick()
+			}
 
 			var w2 client
 			var r2Prompt string
@@ -527,6 +541,9 @@ func TestClosedDiscussionNeverPreservesResumeSessionAfterGraceExit(t *testing.T)
 				r.call("discuss.conclude", obj{"discussion": discID})
 				expireAndRetire()
 			} else {
+				// Queue Round 2 so manualInbox retires the old pane cleanly with
+				// ResumeSession saved while offline, then conclude before R2 launches.
+				r.call("discuss.continue", obj{"discussion": discID, "guidance": "Follow-up before conclude"})
 				expireAndRetire()
 				r.call("discuss.conclude", obj{"discussion": discID})
 			}
@@ -719,7 +736,10 @@ func TestDiscussionClosedDuringPrepareClearsStaleResumeBeforeStart(t *testing.T)
 			w1.call("complete", obj{"delivery": ev1["id"], "summary": "R1 complete", "stance": "propose"})
 			w1.call("event", obj{"kind": "stop", "session": sessID, "turn": "r1"})
 
-			// Retire partner cleanly so ResumeSession is valid and eligible while offline.
+			// Queue an unrelated normal task on the same queue so manualInbox
+			// retires partner cleanly with ResumeSession saved, then close the
+			// discussion during the fresh launch's Prepare phase!
+			r.call("delegate", obj{"queue": queue, "title": "Normal Task", "task": "Inspect normal file"})
 			r.tick()
 			if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
 				m := tx.member(l1.Member)
@@ -729,9 +749,8 @@ func TestDiscussionClosedDuringPrepareClearsStaleResumeBeforeStart(t *testing.T)
 			}); err != nil {
 				t.Fatal(err)
 			}
-			r.tick()
+			r.tick() // retires old pane and requeues Normal Task with ResumeSession saved
 
-			// Queue an unrelated normal task on the same queue. During Prepare, close the discussion!
 			closedDuringPrepare := false
 			h.onPrepare = func(l Launch) {
 				if l.Task == l1.Task || closedDuringPrepare {
@@ -740,7 +759,6 @@ func TestDiscussionClosedDuringPrepareClearsStaleResumeBeforeStart(t *testing.T)
 				closedDuringPrepare = true
 				r.call(closeMethod, obj{"discussion": discID})
 			}
-			r.call("delegate", obj{"queue": queue, "title": "Normal Task", "task": "Inspect normal file"})
 			r.tick()
 			if !closedDuringPrepare {
 				t.Fatal("expected Prepare hook to close discussion")
@@ -1043,4 +1061,173 @@ func TestSingleParticipantFinalRoundAgreeEntersMaxRoundsNotConverged(t *testing.
 			}
 		})
 	}
+}
+
+type cleanupSpyDiscussionHost struct {
+	*discussionHost
+	cleanups []string
+	destroys []string
+}
+
+func (h *cleanupSpyDiscussionHost) CleanupSession(_ context.Context, session, team string, _ []string) (bool, error) {
+	h.cleanups = append(h.cleanups, session+":"+team)
+	return false, nil
+}
+
+func (h *cleanupSpyDiscussionHost) DestroyEmptySession(_ context.Context, session string) (bool, error) {
+	h.destroys = append(h.destroys, session)
+	return true, nil
+}
+
+func TestDiscussionNeverAutoClosesDashboardOrTeamTab(t *testing.T) {
+	t.Run("push_workers_reuse_same_session_after_max_rounds_and_keep_dashboard_after_conclude", func(t *testing.T) {
+		r, baseHost, _ := setupDiscussion(t)
+		h := &cleanupSpyDiscussionHost{discussionHost: baseHost}
+		r.b.host = h
+
+		started := r.call("discuss.start", obj{
+			"title":      "Persistent Session Debate",
+			"topic":      "Compare storage engines.",
+			"max_rounds": 1,
+			"participants": []obj{
+				{"key": "partner", "agent": "codex"},
+			},
+		})
+		discID := started["discussion"].(string)
+		teamID := started["team"].(string)
+		r.tick()
+		l := h.launches[0]
+		w := r.worker(l)
+		w.call("event", obj{"kind": "start", "session": "codex_keep_1", "turn": "t1", "text": l.Prompt})
+		ev1 := w.take()
+		confirmAllRequired(w, ev1)
+		w.call("complete", obj{"delivery": ev1["id"], "summary": "Round 1 proposal", "stance": "propose"})
+		w.call("event", obj{"kind": "stop", "session": "codex_keep_1", "turn": "t1"})
+
+		if got := r.call("read", obj{"ref": discID})["state"]; got != "max_rounds" {
+			t.Fatalf("expected max_rounds after R1, got %v", got)
+		}
+
+		// Even past the 3s idle grace window, codex MUST remain online in its
+		// existing pane while the discussion is open (not yet concluded/cancelled)
+		// and dashboard/session cleanup MUST NOT run.
+		if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+			tx.member(l.Member).ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+			tx.dirty = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.tick()
+		if len(h.closed) != 0 || len(h.cleanups) != 0 || len(h.destroys) != 0 {
+			t.Fatalf("open discussion must keep worker pane, dashboard, and team tab open; closed=%v cleanups=%v destroys=%v",
+				h.closed, h.cleanups, h.destroys)
+		}
+
+		// Follow-up via discuss.continue MUST wake the SAME codex session as a
+		// new turn without launching a new session or reopening the team tab.
+		r.call("discuss.continue", obj{"discussion": discID, "guidance": "Now evaluate write amplification.", "rounds": 1})
+		r.tick()
+		if len(h.launches) != 1 || len(h.wakes) != 1 || len(h.closed) != 0 {
+			t.Fatalf("follow-up must wake same codex session in-place; launches=%d wakes=%d closed=%v",
+				len(h.launches), len(h.wakes), h.closed)
+		}
+		w.call("event", obj{"kind": "start", "session": "codex_keep_1", "turn": "t2", "text": h.wakes[0]})
+		ev2 := w.take()
+		confirmAllRequired(w, ev2)
+		w.call("complete", obj{"delivery": ev2["id"], "summary": "Round 2 analysis", "stance": "agree"})
+		w.call("event", obj{"kind": "stop", "session": "codex_keep_1", "turn": "t2"})
+
+		// Explicitly conclude -> worker pane retires after 3s grace,
+		// BUT dashboard & team Rex session MUST NOT be auto-closed!
+		r.call("discuss.conclude", obj{"discussion": discID})
+		r.tick()
+		if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+			tx.member(l.Member).ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+			tx.dirty = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.tick()
+		r.tick()
+		if len(h.closed) != 1 {
+			t.Fatalf("expected worker pane to retire after discuss.conclude, closed=%v", h.closed)
+		}
+		if len(h.cleanups) != 0 || len(h.destroys) != 0 {
+			t.Fatalf("discussion team must NEVER auto-close dashboard or Rex session, cleanups=%v destroys=%v",
+				h.cleanups, h.destroys)
+		}
+		// Daemon idle check must still allow clean idle exit once workers are offline.
+		busy, err := r.b.hasWork(context.Background(), teamID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if busy {
+			t.Fatal("concluded discussion with all workers offline should not block daemon idle exit")
+		}
+	})
+
+	t.Run("manual_inbox_keeps_team_tab_and_dashboard_across_resume_and_conclude", func(t *testing.T) {
+		r, baseHost, _ := setupDiscussion(t)
+		h := &cleanupSpyDiscussionHost{discussionHost: baseHost}
+		r.b.host = h
+
+		started := r.call("discuss.start", obj{
+			"title":      "Agy Resume Tab Persistence",
+			"topic":      "Review API design.",
+			"max_rounds": 3,
+			"participants": []obj{
+				{"key": "partner", "agent": "agy"},
+			},
+		})
+		discID := started["discussion"].(string)
+		teamID := started["team"].(string)
+		r.tick()
+		l1 := h.launches[0]
+		w1 := r.worker(l1)
+		w1.call("event", obj{"kind": "start", "session": "agy_sess_keep", "turn": "t1", "text": l1.Prompt})
+		ev1 := w1.take()
+		confirmAllRequired(w1, ev1)
+		w1.call("complete", obj{"delivery": ev1["id"], "summary": "R1 feedback", "stance": "propose"})
+		w1.call("event", obj{"kind": "stop", "session": "agy_sess_keep", "turn": "t1"})
+
+		// Idle in awaiting_reply: pane, dashboard, and team tab all stay open!
+		if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+			tx.member(l1.Member).ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+			tx.dirty = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.tick()
+		if len(h.closed) != 0 || len(h.cleanups) != 0 || len(h.destroys) != 0 {
+			t.Fatalf("agy must stay open while idle in awaiting_reply; closed=%v cleanups=%v destroys=%v",
+				h.closed, h.cleanups, h.destroys)
+		}
+
+		// Queue R2 -> recycles ONLY the agy pane and resumes inside the SAME team session.
+		r.call("discuss.continue", obj{"discussion": discID, "guidance": "Address pagination."})
+		r.tick()
+		if err := r.b.update(context.Background(), teamID, func(tx *transaction) error {
+			tx.member(l1.Member).ExitAfter = time.Now().Add(-5 * time.Second).UnixMilli()
+			tx.dirty = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.tick()
+		r.tick()
+		if len(h.launches) != 2 || h.launches[1].ResumeSession != "agy_sess_keep" {
+			t.Fatalf("expected resumed R2 launch on same session, launches=%+v", h.launches)
+		}
+		wantSession := "session:" + teamID
+		if h.launches[1].RexSession != wantSession {
+			t.Fatalf("expected R2 launch in same Rex team tab %q, got %q", wantSession, h.launches[1].RexSession)
+		}
+		if len(h.cleanups) != 0 || len(h.destroys) != 0 {
+			t.Fatalf("team tab and dashboard must NOT close during agy resume recycle; cleanups=%v destroys=%v",
+				h.cleanups, h.destroys)
+		}
+	})
 }

@@ -371,6 +371,9 @@ func (t *team) capacityUsed() int {
 			for _, p := range d.Participants {
 				queues[p.Queue] = true
 			}
+			if d.Synthesizer != nil {
+				queues[d.Synthesizer.Queue] = true
+			}
 		}
 	}
 	n := 0
@@ -749,7 +752,7 @@ func (t *team) prompt(m message) string {
 			}
 		}
 		if j != nil && j.Discussion != "" {
-			instructions += " Proposal discussion turn (read-only). Engage directly with peers' arguments and include \"stance\" (" + strings.Join(allowedStances(j.DiscussionRound), "|") + ") in agenta call complete."
+			instructions += j.discussionPromptInstructions()
 		}
 		if j != nil && j.BranchReview != "" {
 			instructions += " Review the existing branch read-only. Inspect the complete diff between review_base and review_commit, check changes since previous_commit if present, and account for every prior review_findings key. Call complete with reviewed_commit and a verdict of pass or gaps. Include open defects as findings and evidence for closed defects as resolved_findings. Do not change the branch."

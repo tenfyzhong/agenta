@@ -177,7 +177,7 @@ worktrees. Keep private information out of titles.
 | `budget.set`, `budget.status`, `usage.report` | `max_assignments`, `seconds`, `max_cost_micros`, `delivery` | [Limit dispatch and inspect observed usage](limits.md). |
 | `integration.policy`, `integration.verify` | `require_verification`, `batch`, `head`, `verdict`, `evidence` | [Verify the combined checkout](limits.md) before publishing. |
 | `delegate` | `role`, `worker` or `agent`, `task` and `title` or titled `tasks`, `plan_ref` for writes, optional `task_key` | Reserve a new queue with optional `model` and `effort` overrides, or append to an owned `queue`. |
-| `discuss.start`, `discuss.continue`, `discuss.conclude`, `discuss.cancel`, `discuss.list` | `title`, `topic` or `plan_ref`, `participants`, `mode` (`parallel`/`sequential`), `max_rounds`, `guidance` | Run a [multi-agent proposal discussion](discussions.md) across any mix of providers. |
+| `discuss.start`, `discuss.continue`, `discuss.conclude`, `discuss.cancel`, `discuss.list` | `title`, `topic` or `plan_ref`, `participants`, `mode` (`debate`/`parallel`/`sequential`), `max_rounds`, optional `synthesizer`, `guidance` | Run a [multi-agent proposal discussion](discussions.md) across any mix of providers. |
 | `review.start`, `review.submit`, `review.status`, `review.close` | `reviewers`, `base`, `head`, `criteria`, `review` | Run a [read-only review of an existing branch](branch-reviews.md) across successive commits. |
 | `plan.prepare`, `plan.create`, `plan.approve`, `plan.revise` | `draft_id` for local Markdown, `plan_ref` for a specific version | Prepare and review a [shared plan](#shared-plans) before dispatch. |
 | `plan.check` | `delivery`, `assessment` | Record coverage after reading a write plan with sources. Report gaps with `block`. |
@@ -202,10 +202,14 @@ agenta call read '{"ref":"<result-id>","view":"full"}'
 ```
 
 A question and reply retain their thread. Only the recipient gets a delivery.
-Task-linked peer discussion is visible to team members on demand. Omit
-`task` for a discussion restricted to the participants. Use `kind: "decision"`
-to escalate to your parent. Results and blockers go to the delegating member.
-A reply to a question cannot complete an unrelated task.
+Task-linked peer discussion is visible to team members on demand, except during
+an in-progress parallel discussion round where hidden peer turns (their task
+details, results, block reasons, and third-party task-linked threads) stay
+concealed from same-round participants while actual senders and recipients can
+still read their own messages. Omit `task` for a discussion restricted to the
+participants. Use `kind: "decision"` to escalate to your parent. Results and
+blockers go to the delegating member. A reply to a question cannot complete an
+unrelated task.
 
 A worker that needs a reply before continuing can suspend its current
 assignment. The answer resumes the same task and execution after the old

@@ -562,6 +562,9 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 		return tx.readDiscussion(d, p.View, p.After)
 	}
 	if t := tx.task(p.Ref); t != nil && p.View != "threads" {
+		if !tx.canReadDiscussionTask(t) {
+			return nil, errors.New("unknown reference")
+		}
 		var delivery string
 		if t.Message != "" {
 			m, e := tx.message(t.Message)
@@ -640,10 +643,20 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 	}
 	if strings.HasPrefix(p.Ref, "th") || p.View == "threads" {
 		column := "thread"
+		restrictedTask := false
 		if p.View == "threads" {
 			column = "task"
+			if t := tx.task(p.Ref); t != nil && !tx.canReadDiscussionTask(t) {
+				restrictedTask = true
+			}
 		}
-		rows, err := tx.db.Query(selectMsg+"AND m."+column+"=? AND m.seq>? AND (m.sender=? OR m.recipient=? OR (m.task!='' AND m.kind LIKE 'message.%')) ORDER BY m.seq LIMIT 20", tx.ID, p.Ref, p.After, tx.me.ID, tx.me.ID)
+		query := selectMsg + "AND m." + column + "=? AND m.seq>? AND (m.sender=? OR m.recipient=? OR (m.task!='' AND m.kind LIKE 'message.%')) ORDER BY m.seq LIMIT 20"
+		if restrictedTask {
+			// For a hidden discussion task, restrict to messages where the
+			// caller is an actual sender or recipient before pagination.
+			query = selectMsg + "AND m." + column + "=? AND m.seq>? AND (m.sender=? OR m.recipient=?) ORDER BY m.seq LIMIT 20"
+		}
+		rows, err := tx.db.Query(query, tx.ID, p.Ref, p.After, tx.me.ID, tx.me.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -656,14 +669,26 @@ func (tx *transaction) read(raw json.RawMessage) (any, error) {
 				return nil, e
 			}
 			last = m.Seq
+			if !tx.canReadMessage(m) {
+				continue
+			}
 			m.Text = short(m.Text, 240)
 			records = append(records, m)
 		}
-		return object{"messages": records, "cursor": last}, rows.Err()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if restrictedTask && len(records) == 0 && p.After == 0 {
+			return nil, errors.New("unknown reference")
+		}
+		return object{"messages": records, "cursor": last}, nil
 	}
 	if strings.HasPrefix(p.Ref, "r") {
 		var text, sha, author, task string
 		if err := tx.db.QueryRow("SELECT body,git_sha,author,task FROM results WHERE team=? AND ref=?", tx.ID, p.Ref).Scan(&text, &sha, &author, &task); err != nil {
+			return nil, errors.New("unknown result")
+		}
+		if targetTask := tx.task(task); targetTask != nil && !tx.canReadDiscussionTask(targetTask) {
 			return nil, errors.New("unknown result")
 		}
 		out := object{"commit": sha, "from": author, "task": task}
@@ -701,10 +726,13 @@ func (tx *transaction) canReadMessage(m message) bool {
 	if m.Task == "" {
 		return false
 	}
+	j := tx.task(m.Task)
+	if !tx.canReadDiscussionTask(j) {
+		return false
+	}
 	if strings.HasPrefix(m.Kind, "message.") {
 		return true
 	}
-	j := tx.task(m.Task)
 	return j != nil && j.Owner == tx.me.ID && (m.Kind == "decision.request" || m.Kind == "decision.response")
 }
 

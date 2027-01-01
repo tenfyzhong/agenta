@@ -164,10 +164,13 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	if j.Worker == a.ID && j.Hold {
 		return nil
 	}
-	// Keep persistent-session participants online across active discussion
-	// rounds so follow-up rounds reuse native context. Workers that cannot
-	// auto-wake retire normally and launch fresh sessions for subsequent rounds.
-	if !a.needsFreshLaunchForFollowUp() && tx.memberInActiveDiscussion(a.ID) {
+	// Keep discussion participants online while the discussion remains open
+	// (running, blocked, awaiting_reply, converged, or max_rounds). Push-capable
+	// providers stay in-pane across rounds and follow-ups; manualInbox providers
+	// stay open while idle and only recycle with --resume when a successor turn
+	// is actually assigned (a.Active != ""). Workers retire cleanly once
+	// discuss.conclude or discuss.cancel closes the discussion.
+	if (a.Active == "" || !a.needsFreshLaunchForFollowUp()) && tx.memberInOpenDiscussion(a.ID) {
 		return nil
 	}
 	if j.BranchReview != "" && !a.needsFreshLaunchForFollowUp() {
@@ -194,7 +197,8 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 	cancelledLaunch := j.State == "cancelled" && j.Worker == a.ID &&
 		j.Message != "" && j.Message == a.FirstDelivery && a.TurnDelivery == "" && a.UnclaimedLaunch
 	unclaimedNativeHandoff := a.unconfirmedFirstNativeDelivery() && a.Active != ""
-	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch && !unclaimedNativeHandoff {
+	closedDiscussionIdle := j.Discussion != "" && a.SessionClosed && !tx.memberInOpenDiscussion(a.ID) && a.Active == ""
+	if a.nativeHooks() && a.Turn == "" && !cancelledLaunch && !unclaimedNativeHandoff && !closedDiscussionIdle {
 		if j.State == "cancelled" {
 			if !a.firstClaudeDelivery() {
 				return nil
@@ -309,6 +313,10 @@ func (tx *transaction) retireIfIdle(b *Broker, a *member) error {
 // Called under the scheduler's tick lock, so a new worker cannot start
 // between the last-worker check and the Rex session inspection.
 func (b *Broker) sessionToClean(t *team) (string, []string) {
+	if len(t.Discussions) > 0 {
+		delete(b.cleanupRetry, t.ID)
+		return "", nil
+	}
 	if t.SessionCleanupAt == 0 || t.RexSession == "" || len(t.PendingCloses) != 0 {
 		delete(b.cleanupRetry, t.ID)
 		return "", nil

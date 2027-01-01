@@ -341,11 +341,13 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 	discIndex := make(map[string]*discussion, len(t.Discussions))
 	for _, d := range t.Discussions {
 		discIndex[d.ID] = d
+		stalled, stallReason := d.detectStall()
 		bd := board.Discussion{
 			ActionRevision: t.discussionActionRevision(root, d),
 			ID:             d.ID, Title: d.Title, State: d.State, Reason: d.Reason, Mode: d.Mode,
-			Round: d.CurrentRound, MaxRounds: d.MaxRounds, PlanRef: d.PlanRef,
-			TopicRef: d.TopicRef, SummaryRef: d.SummaryRef,
+			Round: d.CurrentRound, MaxRounds: d.MaxRounds,
+			Stalled: stalled, StallReason: stallReason,
+			PlanRef: d.PlanRef, TopicRef: d.TopicRef, SummaryRef: d.SummaryRef,
 			Created: d.CreatedAt, Updated: d.UpdatedAt, Finished: d.FinishedAt,
 		}
 		for _, p := range d.Participants {
@@ -356,6 +358,43 @@ func (t *team) dashboardSnapshot(home string) board.Snapshot {
 				bp.Provider, bp.Role = m.Provider, m.Role
 			}
 			bd.Participants = append(bd.Participants, bp)
+		}
+		if d.Synthesizer != nil {
+			sp := board.DiscussionParticipant{
+				Key: d.Synthesizer.Key, Member: d.Synthesizer.Member, Focus: d.Synthesizer.Focus,
+			}
+			if m := t.member(d.Synthesizer.Member); m != nil {
+				sp.Provider, sp.Role = m.Provider, m.Role
+			}
+			bd.Synthesizer = &sp
+		}
+		if d.Synthesis != nil {
+			state, reason := t.liveSynthesisState(*d.Synthesis)
+			bd.Synthesis = &board.DiscussionTurn{
+				Participant: d.Synthesis.Participant,
+				Task:        d.Synthesis.Task,
+				Round:       d.Synthesis.Round,
+				State:       state,
+				Stance:      "synthesis",
+				Summary:     d.Synthesis.Summary,
+				Reason:      reason,
+				ResultRef:   d.Synthesis.ResultRef,
+				CompletedAt: d.Synthesis.CompletedAt,
+			}
+		}
+		for _, syn := range d.SynthesisHistory {
+			state, reason := t.liveSynthesisState(syn)
+			bd.SynthesisHistory = append(bd.SynthesisHistory, board.DiscussionTurn{
+				Participant: syn.Participant,
+				Task:        syn.Task,
+				Round:       syn.Round,
+				State:       state,
+				Stance:      "synthesis",
+				Summary:     syn.Summary,
+				Reason:      reason,
+				ResultRef:   syn.ResultRef,
+				CompletedAt: syn.CompletedAt,
+			})
 		}
 		for _, g := range d.Guidance {
 			bd.Guidance = append(bd.Guidance, board.DiscussionGuidance{

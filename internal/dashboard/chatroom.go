@@ -40,6 +40,8 @@ type chatLayoutKey struct {
 	discID       string
 	snapVersion  int64
 	bodyVersion  int64
+	collapseVer  int64
+	selected     string
 	width        int
 	pendingCount int
 	compact      bool
@@ -62,15 +64,17 @@ func (m *model) openDiscussionChat() tea.Cmd {
 		return nil
 	}
 	m.chatDiscID = d.ID
+	m.chatSelected = ""
+	m.chatCollapsed = nil
+	m.chatCollapseVer = 0
 	m.chatFollow = true
 	m.chatHasSaved = false
 	m.chatWorkSet = nil
 	clear(m.chatDeferred)
 	m.chatBodyVersion++
 	m.switchView(discussionChatPanel)
-	cmd := m.loadChatDocs()
 	m.snapChatScroll()
-	return cmd
+	return m.loadChatDocs()
 }
 
 func (m *model) currentChatAnchor() chatAnchor {
@@ -93,6 +97,7 @@ func (m *model) currentChatAnchor() chatAnchor {
 func (m *model) restoreChatAnchor(a chatAnchor, fallbackScroll int) {
 	if a.id == "" {
 		m.clampChatScroll(fallbackScroll)
+		m.ensureChatSelectionVisible()
 		return
 	}
 	lines := m.chatLines()
@@ -106,9 +111,229 @@ func (m *model) restoreChatAnchor(a chatAnchor, fallbackScroll int) {
 		}
 		off := min(a.offset, max(0, end-i))
 		m.clampChatScroll(i + off)
+		m.ensureChatSelectionVisible()
 		return
 	}
 	m.clampChatScroll(fallbackScroll)
+	m.ensureChatSelectionVisible()
+}
+
+func isCollapsibleChatAnchor(anchor string) bool {
+	return anchor == "topic" || strings.HasPrefix(anchor, "guide:") || strings.HasPrefix(anchor, "turn:") || strings.HasPrefix(anchor, "synthesis:")
+}
+
+func (m *model) chatCollapsibleAnchors() []string {
+	lines := m.chatLines()
+	var anchors []string
+	seen := make(map[string]bool)
+	for _, line := range lines {
+		if isCollapsibleChatAnchor(line.anchor) && !seen[line.anchor] {
+			seen[line.anchor] = true
+			anchors = append(anchors, line.anchor)
+		}
+	}
+	return anchors
+}
+
+// renderedDocRange is the Single Source of Truth for the exact [start, end)
+// line slice rendered by View(), hit-tested by mouse clicks, and targeted by
+// Space/z folding in both chatPanel and discussionChatPanel.
+func renderedDocRange(totalLines, scroll, bodyRoom int) (start, end int) {
+	if totalLines <= 0 || bodyRoom <= 0 {
+		return 0, 0
+	}
+	start = max(0, min(scroll, max(0, totalLines-bodyRoom)))
+	end = min(totalLines, start+bodyRoom)
+	return start, end
+}
+
+// chatBodyRoom returns the exact number of body lines rendered by View() for
+// chatPanel and discussionChatPanel (0 when only frame, heading, and controls fit).
+func (m *model) chatBodyRoom() int {
+	width, height := max(1, m.width), max(1, m.height)
+	header, footer, _ := m.frame(width, height)
+	room := max(0, height-len(header)-len(footer))
+	return max(0, room-1)
+}
+
+func (m *model) chatTargetAnchor() string {
+	lines := m.chatLines()
+	visStart, visEnd := renderedDocRange(len(lines), m.scroll, m.chatBodyRoom())
+	if visStart >= visEnd {
+		return ""
+	}
+	visible, _, _ := m.chatVisibleAnchors()
+	if isCollapsibleChatAnchor(m.chatSelected) && visible[m.chatSelected] {
+		return m.chatSelected
+	}
+	if m.chatFollow {
+		for i := visEnd - 1; i >= visStart; i-- {
+			if isCollapsibleChatAnchor(lines[i].anchor) {
+				return lines[i].anchor
+			}
+		}
+	}
+	for _, line := range lines[visStart:visEnd] {
+		if isCollapsibleChatAnchor(line.anchor) {
+			return line.anchor
+		}
+	}
+	return ""
+}
+
+func (m *model) ensureChatSelectionVisible() {
+	if m.panel != discussionChatPanel || m.chatSelected == "" {
+		return
+	}
+	visible, _, _ := m.chatVisibleAnchors()
+	if isCollapsibleChatAnchor(m.chatSelected) && visible[m.chatSelected] {
+		return
+	}
+	m.chatSelected = ""
+	if target := m.chatTargetAnchor(); target != "" && visible[target] {
+		m.chatSelected = target
+	}
+}
+
+func (m *model) chatInitialCardIndex(anchors []string, delta int) int {
+	lines := m.chatLines()
+	visStart, visEnd := renderedDocRange(len(lines), m.scroll, m.chatBodyRoom())
+	base := -1
+	if visStart < visEnd {
+		if delta < 0 || m.chatFollow {
+			for i := visEnd - 1; i >= visStart; i-- {
+				if idx := slices.Index(anchors, lines[i].anchor); idx >= 0 {
+					base = idx
+					break
+				}
+			}
+		} else {
+			for i := visStart; i < visEnd; i++ {
+				if idx := slices.Index(anchors, lines[i].anchor); idx >= 0 {
+					base = idx
+					break
+				}
+			}
+		}
+	}
+	if base < 0 {
+		if delta >= 0 {
+			for i := visStart; i < len(lines); i++ {
+				if idx := slices.Index(anchors, lines[i].anchor); idx >= 0 {
+					base = idx
+					break
+				}
+			}
+			if base < 0 {
+				base = len(anchors) - 1
+			}
+		} else {
+			for i := min(visEnd-1, len(lines)-1); i >= 0; i-- {
+				if idx := slices.Index(anchors, lines[i].anchor); idx >= 0 {
+					base = idx
+					break
+				}
+			}
+			if base < 0 {
+				base = 0
+			}
+		}
+	}
+	if delta > 0 {
+		return max(0, min(base+delta-1, len(anchors)-1))
+	}
+	if delta < 0 {
+		return max(0, min(base+delta+1, len(anchors)-1))
+	}
+	return base
+}
+
+func (m *model) jumpChatCard(delta int) tea.Cmd {
+	if m.panel != discussionChatPanel {
+		return nil
+	}
+	anchors := m.chatCollapsibleAnchors()
+	if len(anchors) == 0 {
+		return nil
+	}
+	prevFocus := m.chatVisibleFocusKey()
+	cur := slices.Index(anchors, m.chatSelected)
+	if cur < 0 {
+		cur = m.chatInitialCardIndex(anchors, delta)
+	} else {
+		cur = max(0, min(cur+delta, len(anchors)-1))
+	}
+	m.chatSelected = anchors[cur]
+	m.chatFollow = false
+	lines := m.chatLines()
+	for i, line := range lines {
+		if line.anchor == m.chatSelected {
+			m.clampChatScroll(i)
+			break
+		}
+	}
+	return m.onChatScrolled(prevFocus)
+}
+
+func (m *model) toggleChatCardFold(anchor string) tea.Cmd {
+	if m.panel != discussionChatPanel || !isCollapsibleChatAnchor(anchor) {
+		return nil
+	}
+	if m.chatCollapsed == nil {
+		m.chatCollapsed = make(map[string]bool)
+	}
+	savedAnchor := m.currentChatAnchor()
+	prevScroll := m.scroll
+	wasFollowing := m.chatFollow
+	if wasFollowing {
+		anchors := m.chatCollapsibleAnchors()
+		if len(anchors) == 0 || anchors[len(anchors)-1] != anchor {
+			m.chatFollow = false
+			wasFollowing = false
+		}
+	}
+	nextCollapsed := !m.chatCollapsed[anchor]
+	if nextCollapsed {
+		m.chatCollapsed[anchor] = true
+	} else {
+		delete(m.chatCollapsed, anchor)
+	}
+	m.chatSelected = anchor
+	m.chatCollapseVer++
+	if wasFollowing {
+		m.snapChatScroll()
+	} else {
+		m.restoreChatAnchor(savedAnchor, prevScroll)
+	}
+	return m.scheduleChatDocs(true, false)
+}
+
+func (m *model) handleChatroomClick(x, y int) tea.Cmd {
+	if m.panel != discussionChatPanel {
+		return nil
+	}
+	width, height := max(1, m.width), max(1, m.height)
+	header, footer, _ := m.frame(width, height)
+	room := max(0, height-len(header)-len(footer))
+	if room <= 1 || x < 0 || x >= width {
+		return nil
+	}
+	row := y - len(header) - 1
+	bodyRoom := room - 1
+	if row < 0 || row >= bodyRoom {
+		return nil
+	}
+	lines := m.chatLines()
+	start, end := renderedDocRange(len(lines), m.scroll, bodyRoom)
+	idx := start + row
+	if idx < start || idx >= end {
+		return nil
+	}
+	anchor := lines[idx].anchor
+	if !isCollapsibleChatAnchor(anchor) {
+		return nil
+	}
+	return m.toggleChatCardFold(anchor)
 }
 
 func (m *model) returnToDiscussionChat() tea.Cmd {
@@ -162,16 +387,10 @@ func orderedTurns(rd board.DiscussionRound) []board.DiscussionTurn {
 func (m *model) chatVisibleAnchors() (visible map[string]bool, visStart, totalLines int) {
 	lines := m.chatLines()
 	totalLines = len(lines)
-	if totalLines == 0 {
-		return nil, 0, 0
+	visStart, visEnd := renderedDocRange(totalLines, m.scroll, m.chatBodyRoom())
+	if visStart >= visEnd {
+		return nil, 0, totalLines
 	}
-	page := max(1, m.pageSize())
-	if m.chatFollow {
-		visStart = max(0, totalLines-page)
-	} else {
-		visStart = max(0, min(m.scroll, totalLines-1))
-	}
-	visEnd := min(totalLines, visStart+page)
 	visible = make(map[string]bool)
 	for _, line := range lines[visStart:visEnd] {
 		if line.anchor != "" {
@@ -187,6 +406,38 @@ type chatDocEntry struct {
 	isTurn bool
 }
 
+// discussionSynthesesByRound groups archived and active arbiter syntheses by
+// the round they follow so chatDocEntries and chatLines render them in the
+// exact same chronological order (Single Source of Truth).
+func discussionSynthesesByRound(d board.Discussion) (byRound map[int][]board.DiscussionTurn, trailing []board.DiscussionTurn) {
+	byRound = make(map[int][]board.DiscussionTurn)
+	roundExists := make(map[int]bool, len(d.Rounds))
+	for _, rd := range d.Rounds {
+		roundExists[rd.Round] = true
+	}
+	seen := make(map[string]bool)
+	add := func(syn board.DiscussionTurn) {
+		if syn.Task != "" {
+			if seen[syn.Task] {
+				return
+			}
+			seen[syn.Task] = true
+		}
+		if syn.Round > 0 && roundExists[syn.Round] {
+			byRound[syn.Round] = append(byRound[syn.Round], syn)
+			return
+		}
+		trailing = append(trailing, syn)
+	}
+	for _, syn := range d.SynthesisHistory {
+		add(syn)
+	}
+	if d.Synthesis != nil {
+		add(*d.Synthesis)
+	}
+	return byRound, trailing
+}
+
 // chatDocEntries returns all previewable documents for d in exact display
 // order (Single Source of Truth matching chatLines).
 func (m *model) chatDocEntries(d board.Discussion) []chatDocEntry {
@@ -198,6 +449,7 @@ func (m *model) chatDocEntries(d board.Discussion) []chatDocEntry {
 	for _, g := range d.Guidance {
 		guidanceByRound[g.BeforeRound] = append(guidanceByRound[g.BeforeRound], g)
 	}
+	synByRound, synTrailing := discussionSynthesesByRound(d)
 	for _, rd := range d.Rounds {
 		for _, g := range guidanceByRound[rd.Round] {
 			if g.Ref != "" {
@@ -210,6 +462,18 @@ func (m *model) chatDocEntries(d board.Discussion) []chatDocEntry {
 		for _, turn := range orderedTurns(rd) {
 			if turn.State == "done" && turn.ResultRef != "" {
 				entries = append(entries, chatDocEntry{anchor: "turn:" + turn.Task, ref: turn.ResultRef, isTurn: true})
+			}
+		}
+		for _, syn := range synByRound[rd.Round] {
+			if syn.State == "done" && syn.ResultRef != "" {
+				entries = append(entries, chatDocEntry{anchor: "synthesis:" + syn.Task, ref: syn.ResultRef, isTurn: true})
+			}
+		}
+	}
+	if !m.chatCompact {
+		for _, syn := range synTrailing {
+			if syn.State == "done" && syn.ResultRef != "" {
+				entries = append(entries, chatDocEntry{anchor: "synthesis:" + syn.Task, ref: syn.ResultRef, isTurn: true})
 			}
 		}
 	}
@@ -257,6 +521,7 @@ func (m *model) onChatScrolled(prevFocus string) tea.Cmd {
 	if m.panel != discussionChatPanel {
 		return nil
 	}
+	m.ensureChatSelectionVisible()
 	if m.chatVisibleFocusKey() == prevFocus {
 		return nil
 	}
@@ -285,31 +550,31 @@ func (m *model) chatPriorityRefs(d board.Discussion) []string {
 	if m.chatFollow {
 		addedVisTurn := false
 		for i := len(entries) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
-			if entries[i].isTurn && visible[entries[i].anchor] {
+			if entries[i].isTurn && !m.chatCollapsed[entries[i].anchor] && visible[entries[i].anchor] {
 				add(entries[i].ref)
 				addedVisTurn = true
 			}
 		}
 		if !addedVisTurn {
 			for i := len(entries) - 1; i >= 0; i-- {
-				if entries[i].isTurn {
+				if entries[i].isTurn && !m.chatCollapsed[entries[i].anchor] {
 					add(entries[i].ref)
 					break
 				}
 			}
 		}
 		for _, e := range entries {
-			if !e.isTurn && visible[e.anchor] {
+			if !e.isTurn && !m.chatCollapsed[e.anchor] && visible[e.anchor] {
 				add(e.ref)
 			}
 		}
 		for i := len(entries) - 1; i >= 0 && len(desired) < maxChatCacheDocs; i-- {
-			if entries[i].isTurn {
+			if entries[i].isTurn && !m.chatCollapsed[entries[i].anchor] {
 				add(entries[i].ref)
 			}
 		}
 		for _, e := range entries {
-			if !e.isTurn {
+			if !e.isTurn && !m.chatCollapsed[e.anchor] {
 				add(e.ref)
 			}
 		}
@@ -318,7 +583,7 @@ func (m *model) chatPriorityRefs(d board.Discussion) []string {
 
 	firstVis, lastVis := -1, -1
 	for i, e := range entries {
-		if visible[e.anchor] {
+		if !m.chatCollapsed[e.anchor] && visible[e.anchor] {
 			if firstVis < 0 {
 				firstVis = i
 			}
@@ -329,19 +594,23 @@ func (m *model) chatPriorityRefs(d board.Discussion) []string {
 	if firstVis >= 0 {
 		focusStart, focusEnd = firstVis, lastVis
 		for i := focusStart; i <= focusEnd && len(desired) < maxChatCacheDocs; i++ {
-			add(entries[i].ref)
+			if !m.chatCollapsed[entries[i].anchor] {
+				add(entries[i].ref)
+			}
 		}
 	} else {
 		if visStart < totalLines/2 {
 			focusStart, focusEnd = 0, 0
 		}
-		add(entries[focusStart].ref)
+		if !m.chatCollapsed[entries[focusStart].anchor] {
+			add(entries[focusStart].ref)
+		}
 	}
 	for dist := 1; len(desired) < maxChatCacheDocs && (focusStart-dist >= 0 || focusEnd+dist < len(entries)); dist++ {
-		if focusEnd+dist < len(entries) {
+		if focusEnd+dist < len(entries) && !m.chatCollapsed[entries[focusEnd+dist].anchor] {
 			add(entries[focusEnd+dist].ref)
 		}
-		if focusStart-dist >= 0 {
+		if focusStart-dist >= 0 && !m.chatCollapsed[entries[focusStart-dist].anchor] {
 			add(entries[focusStart-dist].ref)
 		}
 	}
@@ -431,6 +700,9 @@ func (m *model) retryChatDocs() tea.Cmd {
 		if m.inTeamChat() {
 			m.clampOrSnapStreamScroll()
 			m.ensureStreamSelectionVisible()
+		} else if m.panel == discussionChatPanel {
+			m.clampOrSnapChatScroll()
+			m.ensureChatSelectionVisible()
 		}
 		return nil
 	}
@@ -622,6 +894,7 @@ func (m *model) snapChatScroll() {
 	}
 	last := max(0, len(m.chatLines())-m.pageSize())
 	m.scroll = last
+	m.ensureChatSelectionVisible()
 }
 
 func (m *model) openChatSummaryPreview() tea.Cmd {
@@ -649,13 +922,17 @@ func (m *model) openChatDocumentInEditor() tea.Cmd {
 	return nil
 }
 
+var reviseStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "90", Dark: "177"})
+
 func stanceBadge(stance string) string {
 	label := "[" + strings.ToUpper(stance) + "]"
 	switch stance {
-	case "agree":
+	case "agree", "synthesis":
 		return good.Render(label)
 	case "propose":
 		return accent.Render(label)
+	case "revise":
+		return reviseStyle.Render(label)
 	case "concerns":
 		return notice.Render(label)
 	case "object":
@@ -687,6 +964,8 @@ func (m *model) chatLines() []docLine {
 		discID:       d.ID,
 		snapVersion:  m.snapshot.Team.Version,
 		bodyVersion:  m.chatBodyVersion,
+		collapseVer:  m.chatCollapseVer,
+		selected:     m.chatSelected,
 		width:        width,
 		pendingCount: len(m.chatPending),
 		compact:      m.chatCompact,
@@ -700,67 +979,15 @@ func (m *model) chatLines() []docLine {
 	addText := func(line string) {
 		rows = append(rows, docLine{text: line, anchor: currentAnchor})
 	}
-	addWrappedBlock := func(prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
-		bodyWidth := max(12, width-ansi.StringWidth(prefix)-1)
-		rest := strings.TrimRight(body, "\n")
-		emitted := 0
-		for {
-			var rawLine string
-			hasMore := false
-			if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-				rawLine = rest[:nl]
-				rest = rest[nl+1:]
-				hasMore = true
-			} else {
-				rawLine = rest
-				rest = ""
-			}
-			cleaned := CleanText(rawLine)
-			if cleaned == "" {
-				if maxLines > 0 && emitted >= maxLines {
-					truncated = true
-					break
-				}
-				addText(style.Render(prefix))
-				emitted++
-			} else {
-				wrapped := ansi.Hardwrap(cleaned, bodyWidth, true)
-				for {
-					var part string
-					moreParts := false
-					if nl := strings.IndexByte(wrapped, '\n'); nl >= 0 {
-						part = wrapped[:nl]
-						wrapped = wrapped[nl+1:]
-						moreParts = true
-					} else {
-						part = wrapped
-						wrapped = ""
-					}
-					if maxLines > 0 && emitted >= maxLines {
-						truncated = true
-						break
-					}
-					addText(style.Render(prefix) + part)
-					emitted++
-					if !moreParts {
-						break
-					}
-				}
-				if maxLines > 0 && emitted >= maxLines && (hasMore || wrapped != "") {
-					truncated = true
-					break
-				}
-			}
-			if !hasMore {
-				break
-			}
+	addMarkdownBlock := func(prefix, body string, style lipgloss.Style, maxLines int, truncated bool, fullHint string) {
+		hint := ""
+		if fullHint != "" {
+			hint = fullHint + "; preview truncated in chatroom"
 		}
-		if truncated && fullHint != "" {
-			wrappedHint := ansi.Hardwrap("… ("+fullHint+"; preview truncated in chatroom)", bodyWidth, true)
-			for part := range strings.SplitSeq(wrappedHint, "\n") {
-				addText(style.Render(prefix) + muted.Render(part))
-			}
-		}
+		appendRenderedMarkdown(&rows, currentAnchor, prefix, body, style, width, maxLines, truncated, hint)
+	}
+	addNoticeBlock := func(prefix, text string, style lipgloss.Style, maxLines int) {
+		appendPlainBlock(&rows, currentAnchor, prefix, text, style, width, maxLines)
 	}
 
 	// Header & Topic card.
@@ -794,57 +1021,166 @@ func (m *model) chatLines() []docLine {
 	if d.Reason != "" {
 		addText(notice.Render(CleanText("Reason  " + d.Reason)))
 	}
-	currentAnchor = "topic"
-	if topicBody, ok := m.chatBodies[d.TopicRef]; ok {
-		topic := extractMarkdownSection(topicBody, "Topic")
-		if topic != "" {
-			addText("")
-			addText(accent.Render("Topic"))
-			addWrappedBlock("┃ ", topic, accent, maxChatCardLines, m.chatTruncated[d.TopicRef], "q then p Docs")
-		} else if m.chatTruncated[d.TopicRef] {
-			addText("")
-			addText(accent.Render("Topic"))
-			addWrappedBlock("┃ ", "(leading whitespace truncated)", accent, maxChatCardLines, true, "q then p Docs")
+	if d.Stalled && d.StallReason != "" {
+		addText(notice.Render(CleanText("Stalled  " + d.StallReason)))
+	}
+	cardPrefix := func(anchor string, fallback lipgloss.Style) (string, lipgloss.Style, string) {
+		selected := m.chatSelected == anchor
+		prefix := "│ "
+		style := fallback
+		if selected {
+			prefix = "┃ "
+			style = accent
 		}
-	} else if errMsg := m.chatErrors[d.TopicRef]; errMsg != "" {
-		addWrappedBlock("┃ ", "Topic preview error: "+errMsg+" (press R to retry)", notice, 4, false, "")
-	} else if m.isChatRefLoading(d.TopicRef) {
-		addText(muted.Render("┃ Loading topic…"))
-	} else if d.TopicRef != "" {
-		addWrappedBlock("┃ ", "Topic deferred by cache budget (q then p Docs)", accent, 4, false, "")
+		chevron := muted.Render("▾")
+		if m.chatCollapsed[anchor] {
+			chevron = accent.Render("▸")
+		}
+		return prefix, style, chevron
+	}
+	turnDivider := muted.Render(strings.Repeat("─", max(12, width-1)))
+
+	currentAnchor = "topic"
+	if d.TopicRef != "" {
+		prefix, style, chevron := cardPrefix(currentAnchor, accent)
+		collapsed := m.chatCollapsed[currentAnchor]
+		addText("")
+		topicHeader := style.Render(prefix) + chevron + " " + accent.Render("Topic")
+		if collapsed {
+			topicHeader += muted.Render("  (collapsed)")
+		}
+		addText(topicHeader)
+		if !collapsed {
+			if topicBody, ok := m.chatBodies[d.TopicRef]; ok {
+				topic := extractMarkdownSection(topicBody, "Topic")
+				if topic != "" {
+					addMarkdownBlock(prefix, topic, style, maxChatCardLines, m.chatTruncated[d.TopicRef], "q then p Docs")
+				} else if m.chatTruncated[d.TopicRef] {
+					addMarkdownBlock(prefix, "(leading whitespace truncated)", style, maxChatCardLines, true, "q then p Docs")
+				}
+			} else if errMsg := m.chatErrors[d.TopicRef]; errMsg != "" {
+				addNoticeBlock(prefix, "Topic preview error: "+errMsg+" (press R to retry)", notice, 4)
+			} else if m.isChatRefLoading(d.TopicRef) {
+				addText(style.Render(prefix) + muted.Render("Loading topic…"))
+			} else {
+				addNoticeBlock(prefix, "Topic deferred by cache budget (q then p Docs)", style, 4)
+			}
+		}
 	}
 
-	// Group steering guidance by the round it precedes.
+	// Group steering guidance by the round it precedes, and arbiter syntheses by
+	// the round they follow (including archived SynthesisHistory across continue).
 	guidanceByRound := make(map[int][]board.DiscussionGuidance)
 	for _, g := range d.Guidance {
 		guidanceByRound[g.BeforeRound] = append(guidanceByRound[g.BeforeRound], g)
+	}
+	synByRound, synTrailing := discussionSynthesesByRound(d)
+
+	renderSynthesisCard := func(syn board.DiscussionTurn) {
+		currentAnchor = "synthesis:" + syn.Task
+		prefix, style, chevron := cardPrefix(currentAnchor, good)
+		collapsed := m.chatCollapsed[currentAnchor]
+		addText("")
+		synDiv := "── Arbiter Synthesis "
+		if syn.Round > 0 {
+			synDiv = fmt.Sprintf("── Arbiter Synthesis (R%d) ", syn.Round)
+		}
+		addText(muted.Render(synDiv + strings.Repeat("─", max(2, width-ansi.StringWidth(synDiv)))))
+		arbiter := primary.Render(CleanText(syn.Participant))
+		if d.Synthesizer != nil && d.Synthesizer.Provider != "" {
+			arbiter += muted.Render(" (" + CleanText(d.Synthesizer.Provider) + ")")
+		}
+		if syn.State == "done" {
+			header := style.Render(prefix) + chevron + " ★ " + arbiter + "  " + stanceBadge("synthesis")
+			if at := unixTime(syn.CompletedAt); !at.IsZero() {
+				header += muted.Render("  " + at.Format("15:04:05"))
+			}
+			if collapsed {
+				header += muted.Render("  (collapsed)")
+			}
+			addText(header)
+			if !collapsed {
+				body := strings.TrimSpace(syn.Summary)
+				var errMsg string
+				var deferredNotice bool
+				var bodyTruncated bool
+				if !m.chatCompact && syn.ResultRef != "" {
+					if loaded, ok := m.chatBodies[syn.ResultRef]; ok {
+						bodyTruncated = m.chatTruncated[syn.ResultRef]
+						if trimmed := strings.TrimSpace(loaded); trimmed != "" {
+							body = trimmed
+						}
+					} else if msg, failed := m.chatErrors[syn.ResultRef]; failed {
+						errMsg = msg
+					} else if m.isChatRefLoading(syn.ResultRef) {
+						if body == "" {
+							body = "Loading synthesis…"
+						}
+					} else {
+						deferredNotice = true
+					}
+				}
+				if body == "" && errMsg == "" && !deferredNotice {
+					body = "(empty synthesis)"
+				}
+				if body != "" {
+					addMarkdownBlock(prefix, body, style, maxChatCardLines, bodyTruncated, "r Results")
+				}
+				if deferredNotice {
+					addNoticeBlock(prefix, "Full synthesis deferred by cache budget (r Results)", style, 4)
+				}
+				if errMsg != "" {
+					addNoticeBlock(prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 8)
+				}
+			}
+		} else {
+			statusText := accent.Render(stateLabel(syn.State))
+			if syn.State == "running" {
+				statusText = accent.Render("Synthesizing…")
+			}
+			header := style.Render(prefix) + chevron + " ○ " + arbiter + "  " + statusText
+			if collapsed {
+				header += muted.Render("  (collapsed)")
+			}
+			addText(header)
+			if !collapsed && syn.Reason != "" {
+				addNoticeBlock(prefix, syn.Reason, notice, 16)
+			}
+		}
 	}
 
 	for _, rd := range d.Rounds {
 		for _, g := range guidanceByRound[rd.Round] {
 			currentAnchor = "guide:" + g.Ref
+			prefix, style, chevron := cardPrefix(currentAnchor, notice)
+			collapsed := m.chatCollapsed[currentAnchor]
 			addText("")
-			gHeader := notice.Render("★ Root Steering Guidance")
+			gHeader := style.Render(prefix) + chevron + " " + notice.Render("★ Root Steering Guidance")
 			if g.PlanRef != "" {
 				gHeader += muted.Render("  ·  plan " + g.PlanRef)
 			}
 			if at := unixTime(g.CreatedAt); !at.IsZero() {
 				gHeader += muted.Render("  ·  " + at.Format("15:04:05"))
 			}
+			if collapsed {
+				gHeader += muted.Render("  (collapsed)")
+			}
 			addText(gHeader)
-			if gBody, ok := m.chatBodies[g.Ref]; ok {
-				text := extractMarkdownSection(gBody, "Guidance")
-				if text != "" {
-					addWrappedBlock("┃ ", text, notice, maxChatCardLines, m.chatTruncated[g.Ref], "q then p Docs")
-				} else if m.chatTruncated[g.Ref] {
-					addWrappedBlock("┃ ", "(leading whitespace truncated)", notice, maxChatCardLines, true, "q then p Docs")
+			if !collapsed {
+				if gBody, ok := m.chatBodies[g.Ref]; ok {
+					text := extractMarkdownSection(gBody, "Guidance")
+					if text != "" {
+						addMarkdownBlock(prefix, text, style, maxChatCardLines, m.chatTruncated[g.Ref], "q then p Docs")
+					} else if m.chatTruncated[g.Ref] {
+						addMarkdownBlock(prefix, "(leading whitespace truncated)", style, maxChatCardLines, true, "q then p Docs")
+					}
+				} else if errMsg := m.chatErrors[g.Ref]; errMsg != "" {
+					addNoticeBlock(prefix, "Guidance preview error: "+errMsg+" (press R to retry)", notice, 4)
+				} else if m.isChatRefLoading(g.Ref) {
+					addText(style.Render(prefix) + muted.Render("Loading guidance…"))
+				} else if g.Ref != "" {
+					addNoticeBlock(prefix, "Guidance deferred by cache budget (q then p Docs)", style, 4)
 				}
-			} else if errMsg := m.chatErrors[g.Ref]; errMsg != "" {
-				addWrappedBlock("┃ ", "Guidance preview error: "+errMsg+" (press R to retry)", notice, 4, false, "")
-			} else if m.isChatRefLoading(g.Ref) {
-				addText(muted.Render("┃ Loading guidance…"))
-			} else if g.Ref != "" {
-				addWrappedBlock("┃ ", "Guidance deferred by cache budget (q then p Docs)", notice, 4, false, "")
 			}
 		}
 
@@ -858,8 +1194,13 @@ func (m *model) chatLines() []docLine {
 		// followed by in-progress / pending / failed turns.
 		turns := orderedTurns(rd)
 
-		for _, turn := range turns {
+		for idx, turn := range turns {
+			if idx > 0 {
+				rows = append(rows, docLine{text: turnDivider})
+			}
 			currentAnchor = "turn:" + turn.Task
+			prefix, style, chevron := cardPrefix(currentAnchor, muted)
+			collapsed := m.chatCollapsed[currentAnchor]
 			p := participants[turn.Participant]
 			speaker := primary.Render(CleanText(turn.Participant))
 			var metaParts []string
@@ -873,16 +1214,21 @@ func (m *model) chatLines() []docLine {
 				speaker += muted.Render(" (" + CleanText(strings.Join(metaParts, "/")) + ")")
 			}
 
-			addText("")
 			if turn.State == "done" {
-				header := "● " + speaker
+				header := style.Render(prefix) + chevron + " ● " + speaker
 				if turn.Stance != "" {
 					header += "  " + stanceBadge(turn.Stance)
 				}
 				if at := unixTime(turn.CompletedAt); !at.IsZero() {
 					header += muted.Render("  " + at.Format("15:04:05"))
 				}
+				if collapsed {
+					header += muted.Render("  (collapsed)")
+				}
 				addText(header)
+				if collapsed {
+					continue
+				}
 
 				body := strings.TrimSpace(turn.Summary)
 				var errMsg string
@@ -910,13 +1256,13 @@ func (m *model) chatLines() []docLine {
 					body = "(empty response)"
 				}
 				if body != "" {
-					addWrappedBlock("│ ", body, muted, maxChatCardLines, bodyTruncated, "r Results")
+					addMarkdownBlock(prefix, body, style, maxChatCardLines, bodyTruncated, "r Results")
 				}
 				if deferredNotice {
-					addWrappedBlock("│ ", "Full body deferred by cache budget (r Results)", muted, 4, false, "")
+					addNoticeBlock(prefix, "Full body deferred by cache budget (r Results)", style, 4)
 				}
 				if errMsg != "" {
-					addWrappedBlock("│ ", "Preview error: "+errMsg+" (press R to retry)", notice, 8, false, "")
+					addNoticeBlock(prefix, "Preview error: "+errMsg+" (press R to retry)", notice, 8)
 				}
 				continue
 			}
@@ -939,14 +1285,25 @@ func (m *model) chatLines() []docLine {
 			default:
 				statusText = muted.Render(stateLabel(turn.State))
 			}
-			addText("○ " + speaker + "  " + statusText)
-			if turn.Reason != "" {
-				addWrappedBlock("│ ", turn.Reason, notice, 16, false, "")
+			header := style.Render(prefix) + chevron + " ○ " + speaker + "  " + statusText
+			if collapsed {
+				header += muted.Render("  (collapsed)")
 			}
+			addText(header)
+			if !collapsed && turn.Reason != "" {
+				addNoticeBlock(prefix, turn.Reason, notice, 16)
+			}
+		}
+		for _, syn := range synByRound[rd.Round] {
+			renderSynthesisCard(syn)
 		}
 	}
 
-	if d.State != "running" {
+	for _, syn := range synTrailing {
+		renderSynthesisCard(syn)
+	}
+
+	if d.State != "running" && d.State != "synthesizing" {
 		currentAnchor = "footer"
 		addText("")
 		footer := discussionStateStyle(d.State).Render("■ Discussion " + discussionStateLabel(d.State))

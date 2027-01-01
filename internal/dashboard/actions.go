@@ -59,8 +59,7 @@ func (m *model) actionChoices() []actionChoice {
 		}
 	}
 	addDiscussion := func(disc board.Discussion) {
-		switch disc.State {
-		case "awaiting_reply", "max_rounds", "converged":
+		if board.DiscussionStateAllowsContinue(disc.State) {
 			add("guide", disc.ID, disc.ActionRevision, "Continue discussion", disc.Title, "Guidance")
 		}
 	}

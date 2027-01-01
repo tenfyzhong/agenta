@@ -9,6 +9,9 @@ converge before you draft or approve an implementation plan.
 Use `decision`, `proposal_ref` and `unresolved` on `discuss.conclude` to
 record the chosen proposal and any open questions. Import the saved record
 with [plan.prepare and from_discussion](transfer.md#reference-a-discussion-decision-during-planning).
+To adopt the current arbiter recommendation, pass the completed synthesis's
+`result_ref` as `proposal_ref`. Continuing the discussion archives that
+synthesis, so its result is no longer eligible for direct selection.
 
 ## How discussions work
 
@@ -20,22 +23,33 @@ immutable Markdown document store:
    `discussions/<team>/<disc-id>/<ref>/` and optionally binds an existing draft
    or approved `plan_ref` (superseded revisions are rejected on new bindings,
    while already-running rounds remain pinned to their revision).
-2. **Turn ordering**:
-   - `parallel` (default): every participant runs concurrently in Round `R`
-     against the compiled outputs of Round `1..R-1`.
-   - `sequential`: participants speak in declared order within each round;
+2. **Turn ordering & dialectical debate mode**:
+   - `debate` (recommended for 2–6 agents): Round 1 runs all participants in
+     **parallel** so each forms an independent thesis without anchoring or
+     copying peers; Round 2+ runs **sequentially** so every participant reads
+     earlier critiques and counter-proposals in the same round and cross-examines
+     them directly.
+   - `parallel` (default for backward compatibility): every participant runs
+     concurrently in Round `R` against the compiled outputs of Round `1..R-1`.
+   - `sequential`: participants speak in declared order within every round;
      later turns immediately read earlier turns from the same round.
-3. **Same-session continuity across all 6 providers**:
-   - Live-session providers (`codex`, `pi`, `omp`, `opencode`) stay online across
-     rounds of an active discussion (including 1v1 `awaiting_reply`) so each
-     round runs as a new turn in the same live session without restarting the
-     pane. An ordinary idle worker with no queued work or active discussion
-     still auto-exits after the 3-second idle grace period.
-   - Resume-based providers (`agy`, `claude`) persist their bound conversation /
-     session ID (`--resume`) across turns and `delegate(queue=...)` follow-ups,
-     preserving full conversation context and session-scoped read ledgers while
-     falling back cleanly to a fresh session if a resumed launch fails, the old
-     pane was not confirmed closed, or the pane was manually taken over.
+3. **Same-session continuity & persistent team tab across all 6 providers**:
+   - All discussion participants stay online while the discussion remains open
+     (`running`, `blocked`, `awaiting_reply`, `converged`, or `max_rounds`) and
+     only retire after `discuss.conclude` or `discuss.cancel`.
+   - Live-session providers (`codex`, `pi`, `omp`, `opencode`) handle every
+     follow-up round as a new turn inside the same live pane and conversation
+     session without closing or reopening.
+   - Resume-based providers (`agy`, `claude`) stay open while idle between
+     rounds, recycle only when a follow-up turn is assigned, and immediately
+     resume their bound conversation / session ID (`--resume`) inside the same
+     Rex team tab while preserving full conversation context and session-scoped
+     read ledgers (falling back cleanly to a fresh session if a resumed launch
+     fails, the old pane was not confirmed closed, or the pane was manually
+     taken over).
+   - For teams with discussions, Agenta never auto-closes the team dashboard or
+     destroys the Rex team session so users can keep reading the conversation
+     history and steer follow-up rounds in place.
 4. **1v1 continuous discussions & multi-agent convergence**:
    - **1 participant (1v1 Main ↔ Sub-Agent)**: After the sub-agent finishes a
      round while `round < max_rounds`, Agenta compiles `round-R.md`, pauses in
@@ -45,19 +59,48 @@ immutable Markdown document store:
      `discuss.conclude`. When `round == max_rounds` (including `max_rounds: 1`),
      the discussion finishes in `max_rounds` and wakes the root with
      `discussion.max_rounds` (you can still extend it with `discuss.continue`).
-   - **2 to 6 participants (multi-agent)**: Each participant completes its turn
-     with `agenta call complete` and a required `stance`:
+   - **2 to 6 participants (multi-agent dialectical debate)**: Each participant
+     receives its peers' keys, focuses, and latest stances, must read every
+     required prior round/turn, and must critically cross-examine peer proposals
+     against the codebase rather than passively summarizing or relaying them.
+     Each turn submits `agenta call complete` with a required `stance`:
      - Round 1: `propose`, `agree`, `concerns`, or `object`
-     - Round 2+: `agree`, `concerns`, or `object`
-   - Convergence is deterministic (**Strict Round Unanimity**): a multi-agent
-     discussion converges as soon as all participants finish a round with
-     `stance: "agree"` (Round 2+ for open topics, or Round 1+ when reviewing a
-     `plan_ref`).
-   - Otherwise, Agenta compiles `round-R.md` and automatically queues Round
-     `R+1` until convergence or `max_rounds`.
+     - Round 2+: `agree`, `revise`, `concerns`, or `object`
+       - Use `revise` whenever introducing a modified, alternative, or newly
+         synthesized unified design so peers must verify it before convergence.
+       - Use `agree` only when endorsing an already-proposed design as-is with
+         zero remaining material objections.
+   - Convergence is deterministic with four layered guarantees:
+     1. **Unanimous Agreement / Sequential Sole-Revision Consensus**: a
+        multi-agent discussion converges early when all participants submit
+        `stance: "agree"` (Round 2+ for open topics, Round 1+ with `plan_ref`),
+        or—in sequential rounds (`sequential` mode or Round 2+ of `debate`
+        mode)—when speaker 0 submits `revise` and every subsequent speaker reads
+        it and submits `agree`.
+     2. **Final-Round Convergence Funnel**: on `round == max_rounds`,
+        participants are instructed to stop non-blocking tweaks and either sign
+        off (`agree`) or distill irreconcilable tradeoffs into at most 2
+        concrete decision options for the user/root.
+     3. **Deadlock / Stall Detection**: if two consecutive completed rounds fail
+        to converge with zero `revise` attempts and non-shrinking `object` /
+        `concerns` blockers, Agenta flags `stalled: true` and writes `## Stall
+        Alert` / `## Stall / Deadlock Detected` into round and summary docs.
+     4. **Optional Arbiter Synthesizer (`synthesizer`)**: when `synthesizer` is
+        configured on `discuss.start` (either `{"participant": "<key>"}` to
+        reuse a participant with 0 extra worker slots, or an independent
+        read-only worker within the 6-worker cap) and the final round finishes
+        without consensus, Agenta automatically enters `synthesizing`, schedules
+        one read-only arbiter turn requiring all round transcripts, embeds the
+        arbiter's `## Recommended Unified Design` + minority report directly
+        into `summary-rR.md`, and wakes the root with `discussion.synthesized`
+        (from which you can accept, conclude, or still continue via
+        `discuss.continue`).
+   - Without a `synthesizer`, an unresolved final round stops cleanly in
+     `max_rounds` and compiles `summary-rR.md` with a stance matrix,
+     round-by-round evolution, and any unresolved objections or revisions.
 5. **Root wakeups**: Agenta wakes the root on `discussion.turn_ready` (1v1
-   round replies), `discussion.converged`, `discussion.max_rounds`, or
-   `discussion.blocked`.
+   round replies), `discussion.converged`, `discussion.synthesized`,
+   `discussion.max_rounds`, or `discussion.blocked`.
 
 ## Start an open-topic discussion
 
@@ -67,12 +110,13 @@ agenta call discuss.start '{
   "team_title": "Cache architecture debate",
   "title": "Cache Invalidation Debate",
   "topic": "Should we use write-through caching or event-driven invalidation for session lookups?",
-  "mode": "parallel",
+  "mode": "debate",
   "max_rounds": 3,
   "participants": [
-    {"key": "arch", "agent": "codex", "focus": "Operational simplicity and failure modes"},
-    {"key": "backend", "agent": "claude", "focus": "Consistency guarantees and latency"}
-  ]
+    {"key": "arch", "agent": "codex", "focus": "Operational simplicity and minimal moving parts"},
+    {"key": "backend", "agent": "claude", "focus": "Consistency guarantees, race conditions, and failure modes"}
+  ],
+  "synthesizer": {"participant": "arch"}
 }'
 ```
 
@@ -109,7 +153,7 @@ agenta call discuss.start '{
 ## Steer, conclude, or cancel
 
 - **Steer or reply (`discuss.continue`)**: Available when a discussion is in
-  `awaiting_reply`, `max_rounds`, or `converged`. Injects a durable
+  `awaiting_reply`, `max_rounds`, `synthesized`, or `converged`. Injects a durable
   `guidance-rN.md` note, optionally attaches a current draft or approved
   `plan_ref`, clears the previous summary pointer (preserving it in
   `summary_history`), and schedules the next turn (keeping the existing round
@@ -139,10 +183,16 @@ agenta call discuss.continue '{
 Opening any team in `agenta dashboard` lands directly in the unified **Chat**
 IM stream, which shows every topic, root steering note, participant turn,
 1v1 `delegate` exchange, and live `Working…` / `Awaiting Reply` status bubble
-in chronological order—press `J`/`K` to jump between messages and `Enter` to
-open any message's full Markdown document immediately.
+separated by clear horizontal dividers in chronological order—with rich
+terminal Markdown rendering (headings, inline formatting, lists, checklists,
+tables, blockquotes, code blocks) and embedded ```` ```mermaid ```` diagram
+rendering (`flowchart`, `sequenceDiagram`, `stateDiagram`, `classDiagram`,
+`erDiagram`). Press `J`/`K` to jump between messages, `Space`/`z` or left-click
+a message card to collapse or expand its body, and `Enter` to open any
+message's full Markdown document immediately.
 
 You can also press `c` inside a team view to open **Discussions** for a
 round-by-round stance matrix, and press `Enter` on a specific discussion for
-its focused **Discussion Chatroom** (`f` Full/Compact, `s` compiled summary,
-`p` editor, `G` live tail, `R` retry).
+its focused **Discussion Chatroom** (`Space`/`z`/click to fold individual
+cards, `J`/`K` card navigation, `f` Full/Compact, `s` compiled summary, `p`
+editor, `G` live tail, `R` retry).

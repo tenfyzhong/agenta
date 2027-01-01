@@ -61,13 +61,14 @@ finish its existing integration procedure.
 ## Reference a discussion decision during planning
 
 Conclude the discussion with your decision text, a specific proposal ref, or
-both. List open questions separately.
+both. The reference can point to a completed turn, the current completed
+synthesis, or the currently bound plan. List open questions separately.
 
 ```sh
 agenta call discuss.conclude '{
   "discussion": "<discussion-id>",
   "decision": "Use stable cursor pagination.",
-  "proposal_ref": "<optional-completed-turn-ref>",
+  "proposal_ref": "<optional-proposal-ref>",
   "unresolved": ["Choose the default page size."]
 }'
 agenta call plan.prepare '{"from_discussion":"<discussion-id>"}'

@@ -659,3 +659,198 @@ func TestStreamTabRoundTripRestoresSelectedMessageAndTruncatedInlinePreview(t *t
 		t.Fatalf("truncated inline message preview missing full body:\n%s", ansi.Strip(m.View()))
 	}
 }
+
+func TestStreamMessageDividersAndKeyboardMouseCollapse(t *testing.T) {
+	snap := streamFixtureSnapshot()
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-assign-1": "Assign 1 detailed body\nSecond line of assign",
+			"r-res-1":    "Result 1 detailed body\nSecond line of result 1",
+			"r-res-2":    "Result 2 detailed body\nSecond line of result 2",
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	// Wide split view (120x28) so sidebar + divider + chat stream are all rendered.
+	m.send(tea.WindowSizeMsg{Width: 120, Height: 28})
+	drainCmd(m, m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap}))
+
+	// 1. Consecutive messages must be separated by a horizontal divider line.
+	lines := m.streamLines(m.streamViewportWidth())
+	dividerCount := 0
+	for _, line := range lines {
+		plain := strings.TrimSpace(ansi.Strip(line.text))
+		if line.anchor == "" && strings.HasPrefix(plain, "────────────") {
+			dividerCount++
+		}
+	}
+	if dividerCount < len(snap.Chat)-1 {
+		t.Fatalf("expected at least %d horizontal dividers between %d messages, got %d",
+			len(snap.Chat)-1, len(snap.Chat), dividerCount)
+	}
+
+	// 2. Select m1 and collapse with keyboard Space; body must hide and show (collapsed) + ▸ chevron.
+	m.key('g')
+	m.key('g')
+	if m.streamSelected != "m1" {
+		t.Fatalf("expected m1 selected at top, got %q", m.streamSelected)
+	}
+	m.send(tea.KeyMsg{Type: tea.KeySpace})
+	viewAfterSpace := ansi.Strip(m.View())
+	if strings.Contains(viewAfterSpace, "Assign 1 detailed body") {
+		t.Fatalf("collapsing m1 with Space must hide its body:\n%s", viewAfterSpace)
+	}
+	if !strings.Contains(viewAfterSpace, "collapsed") || !strings.Contains(viewAfterSpace, "▸") {
+		t.Fatalf("collapsed m1 must show collapsed hint and ▸ chevron:\n%s", viewAfterSpace)
+	}
+
+	// Expand m1 back with 'z' key.
+	drainCmd(m, m.key('z'))
+	viewAfterZ := ansi.Strip(m.View())
+	if !strings.Contains(viewAfterZ, "Assign 1 detailed body") {
+		t.Fatalf("pressing z must expand m1 body back:\n%s", viewAfterZ)
+	}
+
+	// 3. Mouse left-click on m2 header in the right-hand chat pane collapses m2,
+	// while clicking the left sidebar or divider must NOT toggle any message.
+	rendered := strings.Split(ansi.Strip(m.View()), "\n")
+	m2Y := -1
+	divY := -1
+	for y, row := range rendered {
+		if m2Y < 0 && strings.Contains(row, "Result 1 detailed body") {
+			m2Y = y
+		}
+		if divY < 0 && strings.Contains(row, " │ ────────────") {
+			divY = y
+		}
+	}
+	if m2Y < 0 || divY < 0 {
+		t.Fatalf("failed to locate m2 body (y=%d) or divider (y=%d) in split view:\n%s", m2Y, divY, strings.Join(rendered, "\n"))
+	}
+	// Clicking left sidebar at X=5 on m2Y must NOT collapse m2.
+	m.send(tea.MouseMsg{X: 5, Y: m2Y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if m.streamSelected == "m2" || !strings.Contains(ansi.Strip(m.View()), "Result 1 detailed body") {
+		t.Fatalf("clicking left sidebar must not toggle chat message m2")
+	}
+	// Clicking divider row in chat pane must NOT collapse anything.
+	m.send(tea.MouseMsg{X: 40, Y: divY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(ansi.Strip(m.View()), "Result 1 detailed body") {
+		t.Fatalf("clicking divider line must not collapse m2")
+	}
+	// Clicking m2 inside the right chat pane selects and collapses m2!
+	m.send(tea.MouseMsg{X: 40, Y: m2Y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if m.streamSelected != "m2" {
+		t.Fatalf("mouse click on m2 must select m2, got %q", m.streamSelected)
+	}
+	if strings.Contains(ansi.Strip(m.View()), "Result 1 detailed body") {
+		t.Fatalf("mouse click on m2 must collapse m2 body:\n%s", ansi.Strip(m.View()))
+	}
+	// Clicking the collapsed m2 header row again expands m2 back!
+	rendered2 := strings.Split(ansi.Strip(m.View()), "\n")
+	m2HeaderY := -1
+	for y, row := range rendered2 {
+		if strings.Contains(row, "collapsed") && strings.Contains(row, "arch") {
+			m2HeaderY = y
+			break
+		}
+	}
+	if m2HeaderY < 0 {
+		t.Fatalf("failed to find collapsed m2 header:\n%s", strings.Join(rendered2, "\n"))
+	}
+	drainCmd(m, m.send(tea.MouseMsg{X: 40, Y: m2HeaderY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}))
+	if !strings.Contains(ansi.Strip(m.View()), "Result 1 detailed body") {
+		t.Fatalf("second mouse click on collapsed m2 must expand m2 back:\n%s", ansi.Strip(m.View()))
+	}
+}
+
+func TestDiscussionChatroomDividersAndKeyboardMouseCollapse(t *testing.T) {
+	snap := discussionSnapshot()
+	client := &chatClient{
+		snap: snap,
+		bodies: map[string]string{
+			"f-topic-1": "## Topic\nShould we use SQLite WAL?",
+			"f-guide-2": "## Guidance\nFocus on durability.",
+			"r-turn-1":  "Arch Round 1 full argument\nExtra arch line",
+			"r-turn-2":  "Backend Round 1 full argument\nExtra backend line",
+			"r-turn-3":  "Arch Round 2 full argument\nExtra arch r2 line",
+		},
+	}
+	m := newModel(t.Context(), client, "g1", false)
+	t.Cleanup(m.cancel)
+	m.send(tea.WindowSizeMsg{Width: 100, Height: 28})
+	m.send(snapshotMsg{team: "g1", generation: m.generation, snapshot: snap})
+	m.key('c')
+	drainCmd(m, m.send(tea.KeyMsg{Type: tea.KeyEnter}))
+	if m.panel != discussionChatPanel {
+		t.Fatalf("expected discussionChatPanel, got %d", m.panel)
+	}
+
+	// 1. Consecutive turns in Round 1 must be separated by a horizontal divider line.
+	lines := m.chatLines()
+	hasTurnDivider := false
+	for _, line := range lines {
+		plain := strings.TrimSpace(ansi.Strip(line.text))
+		if line.anchor == "" && strings.HasPrefix(plain, "────────────") {
+			hasTurnDivider = true
+			break
+		}
+	}
+	if !hasTurnDivider {
+		t.Fatalf("expected horizontal divider between consecutive turns in discussion chatroom")
+	}
+
+	// 2. Jump to turn card with J and collapse with Space, then expand with z.
+	m.key('g')
+	m.key('g')
+	m.key('J') // topic -> first turn (or first collapsible card)
+	// Ensure we land on a turn card (jump until arch or backend body is targeted).
+	for i := 0; i < 4 && !strings.HasPrefix(m.chatSelected, "turn:"); i++ {
+		m.key('J')
+	}
+	if !strings.HasPrefix(m.chatSelected, "turn:") {
+		t.Fatalf("expected J in discussionChatPanel to select a turn card, got %q", m.chatSelected)
+	}
+	m.send(tea.KeyMsg{Type: tea.KeySpace})
+	viewCollapsed := ansi.Strip(m.View())
+	if !strings.Contains(viewCollapsed, "collapsed") {
+		t.Fatalf("Space in discussionChatPanel must collapse selected turn:\n%s", viewCollapsed)
+	}
+	drainCmd(m, m.key('z'))
+	viewExpanded := ansi.Strip(m.View())
+	if strings.Contains(viewExpanded, "collapsed") {
+		t.Fatalf("z in discussionChatPanel must expand selected turn:\n%s", viewExpanded)
+	}
+
+	// 3. Mouse left-click on Backend turn collapses it; clicking again expands it.
+	rendered := strings.Split(ansi.Strip(m.View()), "\n")
+	backY := -1
+	for y, row := range rendered {
+		if strings.Contains(row, "Backend Round 1 full argument") {
+			backY = y
+			break
+		}
+	}
+	if backY < 0 {
+		t.Fatalf("failed to find Backend turn body in chatroom view:\n%s", strings.Join(rendered, "\n"))
+	}
+	m.send(tea.MouseMsg{X: 10, Y: backY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if strings.Contains(ansi.Strip(m.View()), "Backend Round 1 full argument") {
+		t.Fatalf("mouse click on Backend turn must collapse its body:\n%s", ansi.Strip(m.View()))
+	}
+	rendered2 := strings.Split(ansi.Strip(m.View()), "\n")
+	backCollapsedY := -1
+	for y, row := range rendered2 {
+		if strings.Contains(row, "collapsed") && strings.Contains(row, "backend") {
+			backCollapsedY = y
+			break
+		}
+	}
+	if backCollapsedY < 0 {
+		t.Fatalf("failed to find collapsed backend header:\n%s", strings.Join(rendered2, "\n"))
+	}
+	drainCmd(m, m.send(tea.MouseMsg{X: 10, Y: backCollapsedY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}))
+	if !strings.Contains(ansi.Strip(m.View()), "Backend Round 1 full argument") {
+		t.Fatalf("second mouse click on collapsed backend turn must expand it:\n%s", ansi.Strip(m.View()))
+	}
+}

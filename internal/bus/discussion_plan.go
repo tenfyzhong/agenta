@@ -31,7 +31,7 @@ func (tx *transaction) selectDiscussionDecision(d *discussion, text, proposal st
 	}
 	if proposal != "" {
 		if !d.includesProposal(proposal) {
-			return errors.New("proposal_ref must identify a completed turn or the discussion's bound plan")
+			return errors.New("proposal_ref must identify a completed turn, the current completed synthesis, or the discussion's bound plan")
 		}
 		if _, err := tx.readDocBody(proposal); err != nil {
 			return fmt.Errorf("read selected proposal: %w", err)
@@ -43,6 +43,9 @@ func (tx *transaction) selectDiscussionDecision(d *discussion, text, proposal st
 
 func (d *discussion) includesProposal(ref string) bool {
 	if d.PlanRef == ref {
+		return true
+	}
+	if synthesis := d.Synthesis; synthesis != nil && synthesis.State == "done" && synthesis.ResultRef == ref {
 		return true
 	}
 	for _, round := range d.Rounds {
@@ -78,7 +81,7 @@ func (tx *transaction) discussionPlanSource(discussion string, draft *draft) (st
 
 func init() {
 	helpTopics["discuss.conclude"].fields["decision"] = "Decision to record in the immutable conclusion, up to 8192 bytes."
-	helpTopics["discuss.conclude"].fields["proposal_ref"] = "Optional ref of a completed turn or the currently bound plan selected as the decision."
+	helpTopics["discuss.conclude"].fields["proposal_ref"] = "Select a completed turn, the current completed synthesis result, or the currently bound plan as the decision."
 	helpTopics["discuss.conclude"].fields["unresolved"] = "Optional items still open after selecting a decision."
 	helpTopics["plan.prepare"].fields["from_discussion"] = "Import the immutable conclusion of a discussion with an explicit selection as a plan reference source."
 }

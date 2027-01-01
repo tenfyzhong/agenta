@@ -155,6 +155,7 @@ type task struct {
 	Feedback                                                        string            `json:",omitempty"`
 	Discussion, ParticipantKey, Stance                              string            `json:",omitempty"`
 	DiscussionRound                                                 int               `json:",omitempty"`
+	Synthesis                                                       bool              `json:",omitempty"`
 	ReviewerQueue, ReviewOf, ReviewTask, ReviewRef                  string            `json:",omitempty"`
 	ReviewerQueues, ReviewTasks, PanelFeedback                      []string          `json:",omitempty"`
 	Assessment, Verdict                                             string            `json:",omitempty"`

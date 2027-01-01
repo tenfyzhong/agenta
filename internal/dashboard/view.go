@@ -133,8 +133,8 @@ func (m *model) View() string {
 		default:
 			doc := m.documentLines()
 			body = append(body, accent.Render(panelName(m.panel)))
-			start := min(m.scroll, max(0, len(doc)-room+1))
-			for _, line := range doc[start:min(len(doc), start+room-1)] {
+			start, end := renderedDocRange(len(doc), m.scroll, max(0, room-1))
+			for _, line := range doc[start:end] {
 				body = append(body, line.text)
 			}
 		}
@@ -241,7 +241,7 @@ func (m *model) controls() string {
 		if m.streamCompact {
 			mode = "Full"
 		}
-		keys = "q Teams   j/k Scroll   J/K Msg   Enter Open"
+		keys = "q Teams   j/k Scroll   J/K Msg   Space/z Fold   Enter Open"
 		hints = []string{"x Actions", "Tab Tasks", search, "f " + mode, "G Tail", "p Docs", "r Results", "c Discuss", "? Help"}
 		if m.streamHasMore {
 			hints = append([]string{"O Older"}, hints...)
@@ -260,7 +260,7 @@ func (m *model) controls() string {
 			mode = "Full"
 		}
 		keys = "q Back   r Results   p Doc   s Summary"
-		hints = []string{"x Actions", "f " + mode, "j/k Scroll", "G Tail"}
+		hints = []string{"x Actions", "Space/z Fold", "J/K Card", "f " + mode, "j/k Scroll", "G Tail"}
 		if len(m.chatErrors) > 0 || len(m.chatDeferred) > 0 {
 			hints = append([]string{"R Retry"}, hints...)
 		}

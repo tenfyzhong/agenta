@@ -12,7 +12,7 @@ import (
 // machine invariants across modes, participant counts, plan bindings, mixed
 // provider lifecycles, and stance sequences.
 func TestDiscussionInvariantsMatrix(t *testing.T) {
-	modes := []string{"parallel", "sequential"}
+	modes := []string{"parallel", "sequential", "debate"}
 	planBindings := []bool{false, true}
 	providerSets := [][]string{
 		{"pi", "pi"},
@@ -24,6 +24,10 @@ func TestDiscussionInvariantsMatrix(t *testing.T) {
 		{{"propose", "concerns", "propose"}, {"agree", "agree", "agree"}},
 		// Round 1 all agree: converges in R1 ONLY when plan_ref != "".
 		{{"agree", "agree", "agree"}, {"agree", "agree", "agree"}},
+		// Round 2 speaker-0 revise: converges in R2 for sequential/debate, R3 for parallel.
+		{{"propose", "concerns", "propose"}, {"revise", "agree", "agree"}, {"agree", "agree", "agree"}},
+		// Round 2 speaker-1 revise: never converges in R2 (speaker 0 hasn't read it); converges in R3.
+		{{"propose", "concerns", "propose"}, {"agree", "revise", "agree"}, {"agree", "agree", "agree"}},
 		// Never converges -> hits max_rounds.
 		{{"propose", "object", "concerns"}, {"agree", "concerns", "agree"}, {"agree", "object", "agree"}},
 	}
@@ -224,19 +228,23 @@ func TestDiscussionInvariantsMatrix(t *testing.T) {
 							}
 						}
 
-						// Verify exact expected terminal state matches Strict Round Unanimity.
+						// Verify exact expected terminal state matches convergence invariant.
 						wantState := "max_rounds"
 						wantRound := len(pattern)
 						for rIdx, row := range pattern {
 							roundNum := rIdx + 1
+							seqRound := mode == "sequential" || (mode == "debate" && roundNum >= 2)
 							allAgree := true
+							soleFirstRevise := seqRound && row[0] == "revise"
 							for p := 0; p < len(providers); p++ {
 								if row[p] != "agree" {
 									allAgree = false
-									break
+									if p > 0 {
+										soleFirstRevise = false
+									}
 								}
 							}
-							if allAgree && (roundNum >= 2 || withPlan) {
+							if (allAgree || soleFirstRevise) && (roundNum >= 2 || withPlan) {
 								wantState = "converged"
 								wantRound = roundNum
 								break
